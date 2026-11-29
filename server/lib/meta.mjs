@@ -583,7 +583,9 @@ export class MetaFetcher {
     const nowS = Math.floor(this.now() / 1000);
     const d = typeof this.model.computed === "function" ? this.model.computed() : new Map();
     // a uri queued, fetched or answered while the pass was spread over turns is checked again before it is queued
-    const due = (uri) => typeof uri === "string" && !this.queued.has(uri) && !this.inFlight.has(uri) && isFetchableMetaUri(uri) && this.needsFetch(uri, nowS);
+    // the stored-entry check first: nearly every uri is fresh or waiting on its retry, and the URL parse of
+    // isFetchableMetaUri (a `new URL` each) is then skipped (1.4 s per 100 s over 717k coins, Nov 29 2026)
+    const due = (uri) => typeof uri === "string" && !this.queued.has(uri) && !this.inFlight.has(uri) && this.needsFetch(uri, nowS) && isFetchableMetaUri(uri);
     const cands = [];
     let i = 0;
     for (const c of this.model.coins.values()) {

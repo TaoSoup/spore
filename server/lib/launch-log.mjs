@@ -5,6 +5,9 @@
 // trimmed hourly. Off unless LAUNCH_LOG names a file.
 import { DatabaseSync } from "node:sqlite";
 
+/** Rows one trim batch deletes (the hourly trim runs a batch per event-loop turn). */
+export const TRIM_BATCH = 2_000;
+
 export class LaunchLog {
   constructor({ file, keepHours = 72, flushMs = 3000, log = console } = {}) {
     this.log = log; this.keepS = keepHours * 3600;
@@ -18,7 +21,11 @@ CREATE INDEX IF NOT EXISTS creates_t ON creates (t);`);
     this.insC = this.db.prepare("INSERT OR IGNORE INTO creates VALUES (?,?,?,?,?,?,?,?,?,?,?)");
     this.insT = this.db.prepare("INSERT OR IGNORE INTO trades VALUES (?,?,?,?,?,?,?,?,?,?,?)");
     this.buf = []; this.stats = { creates: 0, trades: 0, errors: 0, lastError: "" };
-    this.timers = [setInterval(() => this.flush(), flushMs), setInterval(() => this.trim(), 3600_000)];
+    // trimmed in batches of TRIM_BATCH rows, a loop turn apart: one DELETE over an hour of launches and trades (~500k rows
+    // into three indexes) held the event loop for seconds once an hour
+    this.delT = this.db.prepare("DELETE FROM trades WHERE (sig, i) IN (SELECT sig, i FROM trades WHERE t < ? LIMIT ?)");
+    this.delC = this.db.prepare("DELETE FROM creates WHERE mint IN (SELECT mint FROM creates WHERE t < ? LIMIT ?)");
+    this.timers = [setInterval(() => this.flush(), flushMs), setInterval(() => { this.trimAsync(); }, 3600_000)];
     for (const t of this.timers) t.unref?.();
   }
   create(e, slot) {
@@ -41,11 +48,35 @@ CREATE INDEX IF NOT EXISTS creates_t ON creates (t);`);
       this.stats.errors++; this.stats.lastError = e.message;
     }
   }
-  trim() {
+  /** One batch of the trim: up to `batch` old trades, then (once those are gone) old launches. Returns the rows deleted. */
+  #trimStep(cut, batch) {
+    const t = Number(this.delT.run(cut, batch).changes);
+    return t > 0 ? t : Number(this.delC.run(cut, batch).changes);
+  }
+  /** Drops rows older than the kept hours, at once (tests, scripts). */
+  trim({ batch = TRIM_BATCH } = {}) {
     const cut = Math.floor(Date.now() / 1000) - this.keepS;
-    try { this.db.prepare("DELETE FROM trades WHERE t < ?").run(cut); this.db.prepare("DELETE FROM creates WHERE t < ?").run(cut); }
+    try { while (this.#trimStep(cut, batch) > 0); }
     catch (e) { this.stats.errors++; this.stats.lastError = e.message; }
   }
+  /** trim() a batch per loop turn (the hourly timer); one at a time. Resolves with the rows deleted. */
+  trimAsync({ batch = TRIM_BATCH } = {}) {
+    if (this.trimJob) return this.trimJob;
+    const cut = Math.floor(Date.now() / 1000) - this.keepS;
+    let n = 0;
+    this.trimJob = new Promise((resolve) => {
+      const step = () => {
+        if (this.closed) return resolve(n);
+        let k = 0;
+        try { k = this.#trimStep(cut, batch); } catch (e) { this.stats.errors++; this.stats.lastError = e.message; return resolve(n); }
+        n += k;
+        if (k > 0) setImmediate(step); else resolve(n);
+      };
+      step();
+    }).finally(() => { this.trimJob = null; });
+    return this.trimJob;
+  }
+  trimJob = null;
   snapshot() { return { ...this.stats, buffered: this.buf.length }; }
-  close() { for (const t of this.timers) clearInterval(t); this.flush(); this.db.close(); }
+  close() { this.closed = true; for (const t of this.timers) clearInterval(t); this.flush(); this.db.close(); }
 }

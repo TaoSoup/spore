@@ -28,6 +28,8 @@ import { Gecko } from "./lib/gecko.mjs";
 import { ChartHistory } from "./lib/chart-history.mjs";
 import { Narrative, flagText } from "./lib/narrative.mjs";
 import { XPosts } from "./lib/xposts.mjs";
+import { Posters } from "./lib/posters.mjs";
+import { Profiles } from "./lib/profiles.mjs";
 import { Holders } from "./lib/holders.mjs";
 import { NarrTags, applyTagRules } from "./lib/narrtags.mjs";
 import { PostLines } from "./lib/post-lines.mjs";
@@ -159,6 +161,11 @@ const chartHistory = cfg.history.enabled
 const narrative = cfg.narrative.enabled
   ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, db, log, flag: (text) => flagText(text) }) : null, log })
   : null;
+// Poster roles (lib/posters.mjs, POSTER_STATS, default on): the handles of the stored posts coins link, counted from
+// stored rows only (no network, no model): a measured role per handle and the curated labels of data/known-posters.json
+// on Discover's origin line. Coins are queued by the stories build (model.posters.note) and counted every 30 s.
+const posters = cfg.posterStats.on ? new Posters({ db, model, log }).start() : null;
+model.posters = posters; // the stories build and health
 // Holder facts of the Discover rows (dev and top-10 shares): read only for coins a list shows, one coin at a time, at
 // most 30 calls a minute, on the RPC's own "holders" lane (RPC_URL only, never the metered user endpoint), cached 5 min.
 // Off unless HOLDERS=1 (lib/config.mjs): without it the rows carry the sniper share only.
@@ -182,6 +189,11 @@ const storyIds = linksMode === "on" ? new StoryIds({ db, log }) : null;
 const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, log }) : null;
 const storyLinks = linksMode !== "off" ? { mode: linksMode, ids: storyIds, headers: storyHeaders } : null;
 if (storyLinks) log.info(`story links: ${linksMode}${storyHeaders?.on ? " (story headers on)" : ""}`);
+// Narrative records (lib/profiles.mjs, PROFILES, default on): what the 5m stories build showed per narrative and per
+// persisted story, and each coin's measured outcome 1 h / 6 h / 24 h after launch, from stored rows only (no network,
+// no model), written once a minute; GET /api/narrative/:id/profile serves them.
+const profiles = cfg.profiles.on ? new Profiles({ db, model, posters, ids: storyIds, waves, log }).start() : null;
+model.profiles = profiles; // the stories build, the profile endpoint and health
 // The waves' evidence reads stored data only: the quoted post (XPosts.linkOf), the tag (NarrTags.tagOf), the trend gate's
 // wallets of launches it watches. Started before the indexer, so the restored launches are in place for the first create.
 waves?.attach({ posts: narrative?.posts ?? null, narr: narrTags ?? null, gate: indexer.gate ?? null });
@@ -264,7 +276,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

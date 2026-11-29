@@ -133,7 +133,8 @@ export function SubjectLineBlock({ L, pill, bare }: { L: SubjectLine; pill?: Rea
 }
 
 /// The origin line under a header (lib/discover.ts originParts): small and quiet, its parts joined by " · ", e.g.
-/// "From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h · 3 deployers". The post and the X account
+/// "From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h · 3 deployers" (a newer server adds the
+/// poster's curated name and counts after the time: "Elon Musk · 207 coins from their posts"). The post and the X account
 /// open on x.com in a new tab (links rebuilt by the page, never the server's); the wallet is shortened, its full
 /// address in the title. Nothing when there is no origin (an older server). Text nodes only.
 export function OriginLine({ parts }: { parts: readonly OriginPart[] | null }) {

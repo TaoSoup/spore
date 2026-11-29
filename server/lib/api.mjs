@@ -294,6 +294,10 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
     wordBursts: model.wordBursts?.snapshot?.() ?? null,
     // Name waves (lib/waves.mjs, WAVES=shadow): counts, baseline, waves, coins, evidence pass and caps; null when off.
     waves: model.waves?.snapshot?.() ?? null,
+    // Poster roles (lib/posters.mjs, POSTER_STATS): queue, recorded coins, handles, catch-up, curated list; null when off.
+    posters: model.posters?.snapshot?.() ?? null,
+    // Narrative records (lib/profiles.mjs, PROFILES): queue, outcome checks, summaries, tick times, row counts; null when off.
+    profiles: model.profiles?.snapshot?.() ?? null,
     wsPools: snap.livePools ? { connected: snap.livePools.connected, subscribed: snap.livePools.subscribed, lastNotificationAgoMs: snap.livePools.lastNotificationAgoMs, lastError: snap.livePools.lastError ?? null, lastMessageAgoMs: snap.livePools.lastMessageAgoMs, connects: snap.livePools.connects, errors: snap.livePools.errors, bytes: snap.livePools.bytes, notifications: snap.livePools.notifications, skipped: snap.livePools.skipped, events: snap.livePools.events, tracked: snap.livePools.tracked, trades: snap.livePools.trades } : null,
     activity: model.activity ? { ...model.activity.size(), seededMs: model.activity.seededMs ?? null } : null,
     rpc: rpc?.snapshot?.() ?? snap.rpc ?? null, rpcLanes: rpc?.laneSnapshot?.() ?? null, rpcUser: rpc?.userSnapshot?.() ?? null, meta: meta?.snapshot?.() ?? meta?.stats ?? snap.meta ?? null, images: images?.snapshot?.() ?? images?.stats ?? null,
@@ -422,7 +426,8 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   app.locals.v1 = v1;
 
   // Sliced (model.statsAsync): the synchronous pass held the loop ~0.5 s on the local index (Nov 13 2026).
-  app.get("/api/stats", wrap(async (req, res) => sendCachedJson(req, res, await model.statsAsync(), { maxAge: 3 })));
+  // While a pass runs, the last counts (under 15 s old, model STATS_STALE_MS) are served at once.
+  app.get("/api/stats", wrap(async (req, res) => sendCachedJson(req, res, await model.statsAsync({ stale: true }), { maxAge: 3 })));
   app.get("/api/health", (req, res) => {
     const h = { ...healthOf({ model, indexer, hub, images, meta, metahost, treasury, rpc, startedAt, v1, agents: ag }), jupiter: jupiter ? jupiter.snapshot() : null, pnl: pnlOf.snapshot(), fill: fillOf?.snapshot() ?? null, history: histOf?.snapshot() ?? null, narrative: narrOf?.snapshot() ?? null, wakeups: wake.snapshot(), coinRows: rows.snapshot(), attention: model.attention?.snapshot?.() ?? null, checkpoint: model.db?.checkpointer?.snapshot?.() ?? null, storyGroups: model.storyGroups ? { ...model.storyGroups.stats } : null, narrTags: narrTags?.snapshot?.() ?? { on: false }, postLines: postLines?.snapshot?.() ?? { on: false }, storyLinks: rows.linksSnapshot?.() ?? { mode: "off" }, burstLinks: rows.burstsSnapshot?.() ?? { mode: "off" } };
     res.status(!h.ok && req.query.strict != null ? 503 : 200).json(h);
@@ -675,6 +680,21 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   }));
 
   /**
+   * The record of a narrative ("n<id>") or a persisted story ("s<id>") (README §API, lib/profiles.mjs): its coins,
+   * deployers, bursts seen, posters, the measured outcomes of its coins and its attention. 400 for any other id, 404
+   * when none is recorded (or PROFILES=off). Cached 30 s in memory, header the same.
+   */
+  app.get("/api/narrative/:id/profile", (req, res) => {
+    const id = String(req.params.id ?? "");
+    if (!/^[ns][1-9]\d{0,11}$/.test(id)) return res.status(400).json({ error: "id must be n<narrative id> or s<story id>" });
+    let body = null;
+    try { body = model.profiles?.profile?.(id) ?? null; }
+    catch (e) { log.warn?.(`profile ${id}: ${String(e?.code ?? e?.message ?? e).slice(0, 160)}`); return res.status(503).json({ error: "profile not available" }); }
+    if (!body) return res.status(404).json({ error: "no record for this id" });
+    sendCachedJson(req, res, body, { cacheControl: "public, max-age=30" });
+  });
+
+  /**
    * One X post by its link, for the coin page's "Launch a child" fill (README §API): `?url=` must be an x.com /
    * twitter.com status link (lib/narrative.mjs parsePost; only the id's digits go any further). It answers what the
    * post-text fetcher (lib/xposts.mjs) has stored, and otherwise asks for the post at low priority on this IP's
@@ -737,16 +757,17 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   }));
   // Coins ranked by the buyers ($1+) over the timeframe who have not sold since (README §API): a backtest found "people
   // still buying right now" the one fact that marked moves that kept going. One sliced build per timeframe per
-  // snapshot, at most 5 s old, header the same.
+  // snapshot, at most 5 s old; while it is rebuilt the last body (under 20 s, coinrows STALE_MS) is served at once.
   app.get("/api/trending", wrap(async (req, res) => {
     const tf = tfOf(req, res);
-    if (tf) sendCachedJson(req, res, await rows.trending(tf), WAKE_CACHE);
+    if (tf) sendCachedJson(req, res, await rows.trending(tf, { stale: true }), WAKE_CACHE);
   }));
   // The same rows grouped by story (README §API, lib/stories.mjs): an X post coins link, a family waking up, the rest
-  // loose, bot dust apart. One sliced build per timeframe per snapshot, at most 5 s old, header the same.
+  // loose, bot dust apart. One sliced build per timeframe per snapshot, at most 5 s old; while it is rebuilt the last
+  // body (under 20 s, coinrows STALE_MS) is served at once.
   app.get("/api/stories", wrap(async (req, res) => {
     const tf = tfOf(req, res);
-    if (tf) sendCachedJson(req, res, await rows.stories(tf), WAKE_CACHE);
+    if (tf) sendCachedJson(req, res, await rows.stories(tf, { stale: true }), WAKE_CACHE);
   }));
   // The inputs of the last stories grouping plus the tagger's texts (docs/STORY-LINKS-SPEC.md P4), for
   // scripts/story-snapshot.mjs and story-replay.mjs: loopback only (a direct local connection with no forwarding header;

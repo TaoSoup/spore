@@ -33,10 +33,10 @@
 // is stored, and nothing here is fetched, run or put in a URL.
 import { evidenceOf } from "./coin-lines.mjs";
 import { flagText } from "./narrative.mjs";
-import { cleanText, REF_KINDS, REFS_MAX, REFS_VERSION } from "./narrtags.mjs";
+import { cleanText, REF_KINDS, REFS_MAX, REFS_VERSION, NARR_KINDS, ABOUT_MAX } from "./narrtags.mjs";
 import { NEVER } from "../scripts/subject-replay.mjs";
 
-export { REF_KINDS, REFS_MAX, REFS_VERSION };
+export { REF_KINDS, REFS_MAX, REFS_VERSION, NARR_KINDS, ABOUT_MAX };
 /** Entities listed in a request's <things> block (the most recently seen). */
 export const ENT_ACTIVE = 150;
 /** Longest name and span kept (characters); shortest span. */
@@ -122,6 +122,29 @@ export function checkRef(raw, d, { picture = false } = {}) {
   else if (!(picture && raw.kind !== "person")) return { ref: null, why: "span" };
   const id = Number.isInteger(raw.id) && raw.id > 0 ? raw.id : 0;
   return { ref: { id, name, kind: raw.kind, span: kept }, why: null };
+}
+
+/**
+ * A reply's narrative kind for coin `d` (NARRATIVE_KIND; docs/NARRATIVE-PROFILES-SPEC.md 2), checked: `{ nk, about, why }`.
+ * `nk` not one of NARR_KINDS is "other". `about` (cleanName, at most ABOUT_MAX characters, no $ticker, @handle or
+ * link, not flagged) is kept when it appears as whole words in the coin's own name, description or post (spanIn, as a
+ * ref's span), or when it is (by entityKey) the name of one of `refs` (`[{ name }]`: this coin's named things that passed
+ * checkRef; the stored name is used then). A name seen only in the picture is never kept because of `nk`: the model can
+ * write a person's name under any kind, and a person is never named from a picture; it stands only as a ref that passed
+ * checkRef (which takes no person from a picture). `picture` is accepted and not used. Otherwise `about` is null and
+ * `why` says why ("flag", "name", "span"); "" given is null with why null. `nk` stands either way.
+ */
+export function checkAbout(raw, d, { picture: _picture = false, refs = [] } = {}) {
+  const nk = NARR_KINDS.includes(raw?.nk) ? raw.nk : "other";
+  const given = typeof raw?.about === "string" ? cleanText(raw.about, 400) : "";
+  if (!given) return { nk, about: null, why: null };
+  if (flagText(given)) return { nk, about: null, why: "flag" };
+  const name = cleanName(given);
+  if (!name || [...name].length > ABOUT_MAX) return { nk, about: null, why: "name" };
+  if (spanIn(name, d)) return { nk, about: name, why: null };
+  const key = entityKey(name), ref = key ? (refs ?? []).find((r) => r && typeof r.name === "string" && entityKey(r.name) === key) : null;
+  if (ref) { const stored = cleanName(ref.name); if (stored && [...stored].length <= ABOUT_MAX) return { nk, about: stored, why: null }; }
+  return { nk, about: null, why: "span" };
 }
 
 /**

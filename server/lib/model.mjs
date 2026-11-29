@@ -24,6 +24,19 @@ const nowS = () => Math.floor(Date.now() / 1000);
  */
 export const COMPUTED_MIN_MS = 5_000;
 export const COMPUTED_THROTTLE_MIN_COINS = 20_000;
+/**
+ * The gap between two background passes follows how long the last one took (wall time on the shared scheduler): 3×
+ * that, never under COMPUTED_MIN_MS nor over COMPUTED_MAX_GAP_MS. A pass of 4 s wall time used to restart 5 s after it
+ * ended, so computed() held about half of every scheduler turn (Nov 29 2026, 717k coins).
+ */
+export const COMPUTED_MAX_GAP_MS = 30_000;
+/** statsAsync({ stale: true }) (GET /api/stats) answers with counts this old at most while their next pass runs. */
+export const STATS_STALE_MS = 15_000;
+/** At most this many coins under a new or moved coin are re-priced at once between passes (model #repriceBelow). */
+const REPRICE_MAX = 1_000;
+export const computedGapMs =(lastMs) => Math.max(COMPUTED_MIN_MS, Math.min(COMPUTED_MAX_GAP_MS, 3 * (Number(lastMs) || 0)));
+/** A member of a listed asset's family (assetFamilies): a tracked depth-0 coin quoted in anything but SOL. */
+const isFamMember = (c) => !!c.tracked && c.depth === 0 && !!c.quoteMint && c.quoteMint !== SOL_MINT;
 const SOL_DECIMALS = 9;
 // `PublicKey.toBase58()` encodes on every call (bn.js); `decimalsOf` runs millions of times per
 // derived pass at 15k coins, so the SOL mint is compared as a string constant.
@@ -93,6 +106,10 @@ export const HEAT_CACHE_MS = 15_000;
 // `creatorFee` (fees accrued on the curve, read by the treasury) lives in memory only and moves
 // with every trade without touching a bubble.
 const STAMP_SKIP = new Set(["refreshedAt", "sharesAt", "createdProbe", "updatedAt", "mint", "creatorFee", "launcher"]);
+// Fields that never reach the coins row (creatorFee) or that alone need no row rewrite (refreshedAt: queued and written
+// in one batch, flushRefreshed). The rolling refresh re-reads ~18k curves per tick on a 700k-coin index and nearly all
+// come back identical: rewriting each whole row (one autocommit each) took ~4 s of main thread per 100 s (Nov 29 2026).
+const ROW_SKIP = new Set(["refreshedAt", "creatorFee", "updatedAt", "mint"]);
 // Fields of a child that move its parent's locked value / child count.
 const PARENT_KEYS = ["realQuoteReserves", "migrated", "poolQuote", "tracked"];
 const same = (a, b) => (a === b ? true : typeof a === "object" && typeof b === "object" && a !== null && b !== null ? JSON.stringify(a) === JSON.stringify(b) : false);
@@ -127,7 +144,10 @@ export class Model {
     this.pqMemo = new WeakMap();    // coin → { pq, bd, qd, dv }: dv = `decVersion` the decimals were read at
     this.decVersion = 0;            // moves when any mint's decimals change
     this.lockMemo = new WeakMap();  // coin → bigint it locks in its parent
-    this.structVersion = 0; this.descVersion = -1; this.descCache = new Map();
+    // structVersion moves with every parent → child or tracked change (discoverOnlyStats keys on it); descStructVersion
+    // only with the changes #descIndexed cannot apply in place (a re-parent, a coin turning untracked, a change while
+    // the full rebuild runs), so a new coin no longer rebuilds every descendant count of a 700k-coin forest.
+    this.structVersion = 0; this.descStructVersion = 0; this.descVersion = -1; this.descCache = new Map(); this.descBuilding = false; this.descStats = { rebuilds: 0, applied: 0 };
     // Exact 24 h / 1 h trade counters per mint, seeded from sqlite at load and fed by recordTrade.
     // sqlite keeps every trade of the last 24 h up to 50 000 a mint (db.insertTrade), so the seed is exact below
     // that; a mint above it reads higher than a SQL recount until the next restart re-seeds.
@@ -147,6 +167,7 @@ export class Model {
     // (lib/indexer.mjs #promote). Everything Discover reads has them; the map leaves them out until they have a child.
     this.discoverOnly = new Set(); this.discoverOnlyCache = null;
     this.touched = new Map();       // mint → last API access (ms); the refresh loop prioritises these
+    this.refreshedDue = new Map();  // mint → refreshedAt (s) not written yet (upsertCoin, flushRefreshed)
     this.updatedAt = nowS();
     // Map delta-sync (DESIGN §11.5): coins whose node changed since the last `mapdelta` flush, the
     // uri → mints index that turns a resolved metadata JSON into stamped coins, the cached forest
@@ -214,12 +235,165 @@ export class Model {
     // `shares` is compared by reference: an upsert that does not carry them keeps the previous array.
     const moved = !prev || prev.creator !== c.creator || prev.launcher !== c.launcher || prev.shares !== c.shares;
     if (prev && moved) this.#unindexCreator(prev);
-    if (!prev || prev.quoteMint !== c.quoteMint || prev.tracked !== c.tracked) this.structVersion++;
+    const structural = !prev || prev.quoteMint !== c.quoteMint || prev.tracked !== c.tracked;
+    if (structural) this.structVersion++;
     this.coins.set(c.mint, c);
     if (c.quoteMint) { if (!this.children.has(c.quoteMint)) this.children.set(c.quoteMint, new Set()); this.children.get(c.quoteMint).add(c.mint); }
+    if (structural) { this.#descIndexed(prev, c); this.#derivedIndexed(prev, c); }
+    this.#famIndexed(prev, c);
     if (c.curve) this.curves.set(c.curve, c.mint);
     if (c.pool) this.pools.set(c.pool, c.mint);
     if (moved) for (const w of this.#launchWallets(c)) { let s = this.creators.get(w); if (!s) this.creators.set(w, s = new Set()); s.add(c.mint); }
+  }
+  /**
+   * Keeps descCache (computed()'s descendant counts: Σ over tracked children of 1 + the child's count, for every coin)
+   * up to date for the changes that happen all the time: a new coin (its own count from the children already quoted in
+   * it, then 1 + that added to each ancestor up to the first untracked one, cycle-safe) and an untracked coin turning
+   * tracked under the same parent. Anything else (a re-parent, tracked turning off, any change while the full rebuild in
+   * computed() runs and may or may not have counted it) moves descStructVersion, so the next pass rebuilds them all.
+   */
+  #descIndexed(prev, c) {
+    // the rebuild in flight may or may not have counted this change: the next pass rebuilds (checked first: while it
+    // runs, descVersion is still the old one)
+    if (this.descBuilding) { this.descStructVersion++; return; }
+    if (this.descVersion !== this.descStructVersion) return; // a rebuild is due anyway and will count this change
+    if (prev && (prev.quoteMint !== c.quoteMint || !c.tracked)) { this.descStructVersion++; return; }
+    let own = prev ? this.descCache.get(c.mint) : undefined;
+    if (own === undefined) {
+      own = 0;
+      for (const m of this.children.get(c.mint) ?? []) { const ch = this.coins.get(m); if (ch && ch.tracked) own += 1 + (this.descCache.get(m) ?? 0); }
+      this.descCache.set(c.mint, own);
+    }
+    this.descStats.applied++;
+    if (!c.tracked) return;
+    const add = 1 + own, seen = new Set([c.mint]);
+    for (let x = c; x.quoteMint && !seen.has(x.quoteMint);) {
+      const p = this.coins.get(x.quoteMint); if (!p) break;
+      seen.add(p.mint);
+      this.descCache.set(p.mint, (this.descCache.get(p.mint) ?? 0) + add);
+      if (!p.tracked) break; // an untracked coin's own count moves; its ancestors do not count through it
+      x = p;
+    }
+  }
+  /**
+   * Keeps computed()'s last table current for structural changes between background passes (on a large index a pass
+   * runs at most every computedGapMs, up to 30 s apart): a new coin gets its row at once (prices from its own quote
+   * chain, as priceOf), its parent's children / locked value move with it, and the descendant counts #descIndexed keeps
+   * are copied up its chain. Without this a new coin had no row (null price and cap) and a first-time parent was missing
+   * from allRoots() until the next pass ended. Every change is also remembered for the pass in flight (`#structSince`),
+   * which re-applies it to its own table when it installs it: that pass may or may not have seen the change.
+   * Small indexes recompute synchronously on the next read, so nothing is patched there.
+   */
+  #structSince = new Map(); // coin mint → the parents whose rows it moved (old and new)
+  #derivedIndexed(prev, c) {
+    if (this.derivedVersion < 0 || this.coins.size < this.computeSliceMinCoins) return;
+    const was = prev?.tracked ? prev.quoteMint : null;
+    let ps = this.#structSince.get(c.mint);
+    if (!ps) this.#structSince.set(c.mint, ps = new Set());
+    if (was) ps.add(was);
+    if (c.quoteMint) ps.add(c.quoteMint);
+    const d = this.derived;
+    this.#ownRow(d, c);
+    if (!prev || prev.quoteMint !== c.quoteMint) this.#repriceBelow(d, c);
+    if (was && (was !== c.quoteMint || !c.tracked)) this.#parentRow(d, was); // a removal: recount that parent (rare)
+    if (c.tracked && c.quoteMint && !(prev?.tracked && prev.quoteMint === c.quoteMint)) {
+      // an addition: the parent's row was made without this child, so add it (no walk over a big family)
+      const e = d.get(c.quoteMint), p = this.coins.get(c.quoteMint);
+      if (e && p) {
+        const lockedQuote = e.lockedQuote + this.#lockOf(c);
+        d.set(c.quoteMint, { ...e, children: e.children + 1, lockedQuote, lockedUsd: e.priceUsd != null ? units(lockedQuote, this.decimalsOf(p.mint)) * e.priceUsd : null });
+      }
+    }
+    this.#descUp(d, c);
+  }
+  /** What a tracked child locks in its parent (computed()'s lockMemo: the same BigInt, made once per coin state). */
+  #lockOf(ch) {
+    let v = this.lockMemo.get(ch);
+    if (v === undefined) { v = BigInt((ch.migrated ? ch.poolQuote : ch.realQuoteReserves) ?? 0); this.lockMemo.set(ch, v); }
+    return v;
+  }
+  /** A coin's own row in `d`, made fresh: prices from its quote chain, its children and locked value counted, descendants from descCache. */
+  #ownRow(d, c) {
+    const e = d.get(c.mint);
+    const px = this.priceOf(c.mint) ?? { priceQuote: e?.priceQuote ?? null, priceSol: null, priceUsd: null };
+    const row = { priceQuote: px.priceQuote, priceSol: px.priceSol ?? null, priceUsd: px.priceUsd ?? null, lockedQuote: 0n, lockedUsd: null, descendants: e?.descendants ?? 0, children: 0 };
+    if (this.descVersion === this.descStructVersion) row.descendants = this.descCache.get(c.mint) ?? 0;
+    d.set(c.mint, row);
+    this.#parentRow(d, c.mint);
+  }
+  /**
+   * The coins quoted under `c` (children that arrived before it in a backfill, or a subtree it was moved with) price
+   * through it: their rows are made again, breadth first, cycle-safe, at most REPRICE_MAX of them (the next pass prices the rest).
+   */
+  #repriceBelow(d, c) {
+    const seen = new Set([c.mint]), queue = [c.mint];
+    let n = 0;
+    for (let i = 0; i < queue.length && n < REPRICE_MAX; i++) {
+      for (const m of this.children.get(queue[i]) ?? []) {
+        if (seen.has(m) || n >= REPRICE_MAX) continue;
+        seen.add(m);
+        const k = this.coins.get(m); if (!k) continue;
+        n++;
+        const e = d.get(m), px = this.priceOf(m);
+        if (e && px) d.set(m, { ...e, priceQuote: px.priceQuote, priceSol: px.priceSol ?? null, priceUsd: px.priceUsd ?? null });
+        this.#parentRow(d, m); // its locked value in USD follows its new price
+        queue.push(m);
+      }
+    }
+  }
+  /** Recounts a parent's children and locked value in `d` from its children set (a new row object: readers keep theirs). */
+  #parentRow(d, parent) {
+    const e = d.get(parent), p = this.coins.get(parent);
+    if (!e || !p) return; // SOL, a listed asset, a coin without a row: no row to keep
+    const set = this.children.get(parent);
+    if (!set) { d.set(parent, { ...e, children: 0, lockedQuote: 0n, lockedUsd: null }); return; } // as the pass: never quoted in, no locked value
+    let locked = 0n, k = 0;
+    for (const m of set) { const ch = this.coins.get(m); if (!ch || !ch.tracked) continue; k++; locked += this.#lockOf(ch); }
+    d.set(parent, { ...e, children: k, lockedQuote: locked, lockedUsd: e.priceUsd != null ? units(locked, this.decimalsOf(parent)) * e.priceUsd : null });
+  }
+  /** Copies descCache's counts into the rows of `c` and its ancestors (cycle-safe), when the cache is current. */
+  #descUp(d, c) {
+    if (this.descVersion !== this.descStructVersion) return; // a rebuild is due: the next pass copies its counts
+    const seen = new Set();
+    for (let x = c; x && !seen.has(x.mint);) {
+      seen.add(x.mint);
+      const e = d.get(x.mint), n = this.descCache.get(x.mint) ?? 0;
+      if (e && e.descendants !== n) d.set(x.mint, { ...e, descendants: n });
+      x = x.quoteMint ? this.coins.get(x.quoteMint) : null;
+    }
+  }
+  /** At the end of a pass: re-applies the structural changes made while it ran to the table it installs. */
+  #rePatch(d, since) {
+    for (const [mint, parents] of since) {
+      const c = this.coins.get(mint);
+      if (c) { this.#ownRow(d, c); this.#repriceBelow(d, c); }
+      for (const p of parents) this.#parentRow(d, p);
+      if (c) this.#descUp(d, c);
+    }
+  }
+  /**
+   * The listed-asset families (assetFamilies) as an index kept by #index: asset mint → the tracked depth-0 coins quoted
+   * in it (never SOL), in the order they joined, holding each coin's current object (an upsert replaces it in place).
+   * A removal (a re-parent: rare) installs a new array, so a sliced job holding the old one keeps a stable list.
+   */
+  #fam = new Map();
+  #famAt = new Map(); // coin mint → its position in its asset's list
+  #famIndexed(prev, c) {
+    const was = !!prev && isFamMember(prev), is = isFamMember(c);
+    if (was && is && prev.quoteMint === c.quoteMint) { const l = this.#fam.get(c.quoteMint), i = this.#famAt.get(c.mint); if (l && i !== undefined) { l[i] = c; return; } }
+    if (was) {
+      const l = this.#fam.get(prev.quoteMint);
+      if (l) {
+        const nl = l.filter((k) => k.mint !== prev.mint);
+        this.#famAt.delete(prev.mint);
+        if (nl.length) { this.#fam.set(prev.quoteMint, nl); nl.forEach((k, j) => this.#famAt.set(k.mint, j)); } else this.#fam.delete(prev.quoteMint);
+      }
+    }
+    if (is) {
+      let l = this.#fam.get(c.quoteMint);
+      if (!l) this.#fam.set(c.quoteMint, l = []);
+      this.#famAt.set(c.mint, l.length); l.push(c);
+    }
   }
   /**
    * The wallets `creators` lists a coin under. `launcher` is the wallet of the CreateEvent, known for a
@@ -278,7 +452,12 @@ export class Model {
       c.updatedAt = Math.max(this.now(), this.lastGeneratedAt + 1, (prev?.updatedAt ?? 0) + 1);
       this.dirty.add(c.mint);
     }
-    if (c.tracked) this.db.upsertCoin(c);
+    if (c.tracked) {
+      // the row is rewritten when anything it stores moved; a refresh that only re-stamps refreshedAt is queued
+      const rowMoved = changed || !prev || prev.tracked !== c.tracked || Object.keys(patch).some((k) => !ROW_SKIP.has(k) && !same(prev[k], c[k]));
+      if (rowMoved) { this.db.upsertCoin(c); this.refreshedDue.delete(c.mint); }
+      else if (prev.refreshedAt !== c.refreshedAt) this.refreshedDue.set(c.mint, c.refreshedAt);
+    }
     if (changed) {
       // The parent's locked value and child count follow from the child's state.
       const parentMoved = !prev || PARENT_KEYS.some((k) => !same(prev[k], c[k]));
@@ -287,6 +466,16 @@ export class Model {
       this.#bump();
     }
     return c;
+  }
+  /**
+   * Writes the queued refreshedAt stamps (upsertCoin: a refresh that changed nothing else) in one transaction; the
+   * refresh tick calls it after its reads. Returns how many were written.
+   */
+  flushRefreshed() {
+    if (!this.refreshedDue.size || typeof this.db.refreshedMany !== "function") return 0;
+    const rows = [...this.refreshedDue];
+    this.refreshedDue.clear();
+    return this.db.refreshedMany(rows);
   }
   /**
    * Drops untracked coins nobody asked for in `idleMs` (no children, not pending, not viewed):
@@ -300,6 +489,7 @@ export class Model {
       if (c.tracked || this.pending.has(c.mint) || (this.children.get(c.mint)?.size ?? 0) > 0) continue;
       if ((this.touched.get(c.mint) ?? 0) > cutoff || (c.updatedAt ?? 0) > cutoff) continue;
       this.coins.delete(c.mint);
+      this.descCache.delete(c.mint); // untracked and childless: counted in no ancestor, so no rebuild
       if (c.curve) this.curves.delete(c.curve);
       if (c.pool) this.pools.delete(c.pool);
       if (c.quoteMint) this.children.get(c.quoteMint)?.delete(c.mint);
@@ -319,7 +509,9 @@ export class Model {
     const prev = this.mints.get(info.mint) ?? { mint: info.mint, decimals: null, tokenProgram: null, supply: null, name: null, symbol: null, uri: null, onchainAt: 0 };
     const m = { ...prev, ...stripUndefined(info) };
     this.mints.set(m.mint, m);
-    if (prev.decimals !== m.decimals) this.decVersion++;
+    // decimalsOf reads a missing value as 6 and SOL as 9 whatever is stored: only a change of that effective value
+    // invalidates the per-coin memo (every new mint went null → 6 and forced ~1.4M decimalsOf calls on the next pass).
+    if (m.mint !== SOL_MINT && (prev.decimals ?? 6) !== (m.decimals ?? 6)) this.decVersion++;
     this.#indexUri(m.mint, prev.uri, m.uri);
     this.db.upsertMint(m);
     // A name, ticker or metadata pointer that just resolved changes the coin's label on the map.
@@ -575,53 +767,13 @@ export class Model {
    * (depth 0), so without this the full map has no node above those coins: the asset becomes the
    * top of its family, and every coin quoted in it is drawn under it, with or without children.
    */
-  assetFamilies() {
-    if (this.assetVersion === this.version && this.assetCache) return this.assetCache;
-    const fam = drain(this.#assetFamiliesGen());
-    this.assetCache = fam; this.assetVersion = this.version;
-    return fam;
-  }
+  assetFamilies() { return this.#fam; } // the index #index keeps: a live view, read it, never change it
   /**
-   * assetFamilies() for a generator (`yield*` it). `shared` (only a job on the sliced scheduler: a drained generator
-   * cannot wait for another job): the cached table when it is the current version's, else the pass in flight, whatever
-   * version it started at (which coins sit under which asset changes far less often than the version: every trade
-   * moves it), else a pass in slices (~45 ms at once on the local index) that later callers wait for; cached when no
-   * change came in meanwhile. Without `shared`: assetFamilies(), at once.
+   * assetFamilies() for a generator (`yield*` it): the index #index keeps, so no pass over the coins and nothing to
+   * wait for. `shared` stays for the callers that pass it.
    */
-  *assetFamiliesStep({ shared = false } = {}) {
-    if (this.assetVersion === this.version && this.assetCache) return this.assetCache;
-    if (!shared) return this.assetFamilies();
-    const cur = this.#assetJob;
-    if (cur) {
-      while (!cur.done) yield;
-      if (cur.error) throw cur.error;
-      return cur.value;
-    }
-    const job = { done: false, value: null, error: null };
-    this.#assetJob = job;
-    try {
-      const v0 = this.version;
-      job.value = yield* this.#assetFamiliesGen();
-      if (this.version === v0) { this.assetCache = job.value; this.assetVersion = v0; }
-      return job.value;
-    } catch (e) { job.error = e; throw e; } finally { job.done = true; if (this.#assetJob === job) this.#assetJob = null; }
-  }
-  #assetJob = null; // { done, value, error }: the shared pass in flight
-  /** assetFamilies' pass as a generator (it yields every 2k coins): the sliced map jobs run it, the method drains it. */
-  *#assetFamiliesGen() {
-    const fam = new Map(), v0 = this.version;
-    let n = 0;
-    for (const c of this.coins.values()) {
-      if ((++n & 2047) === 0) yield;
-      if (!c.tracked || c.depth !== 0 || !c.quoteMint || c.quoteMint === SOL_MINT) continue;
-      let list = fam.get(c.quoteMint);
-      if (!list) { list = []; fam.set(c.quoteMint, list); }
-      list.push(c);
-    }
-    this.#assetMadeAt.set(fam, v0);
-    return fam;
-  }
-  #assetMadeAt = new WeakMap(); // asset-family table → the version its pass started at (a job may get one from an older version: assetFamiliesStep)
+  // eslint-disable-next-line require-yield
+  *assetFamiliesStep({ shared = false } = {}) { void shared; return this.#fam; }
   /**
    * The slice of each listed asset's family the full map draws (ASSET_FAMILY_DRAW): every coin that has
    * children or is younger than a day, then the biggest by locked value, then by price. Tens of thousands
@@ -837,7 +989,7 @@ export class Model {
     if (set) for (const m of set) { const c = this.coins.get(m); if (c && c.tracked) out.push(c); }
     return out;
   }
-  tracked() { return [...this.coins.values()].filter((c) => c.tracked); }
+  tracked() { const out = []; for (const c of this.coins.values()) if (c.tracked) out.push(c); return out; } // one array, not a copy of every coin then a filtered one (717k coins per refresh tick)
   metaFor(c) { const uri = this.mints.get(c.mint)?.uri; return uri ? this.meta.get(uri) ?? null : null; }
 
   // ---------------------------------------------------------------- derived numbers
@@ -857,7 +1009,7 @@ export class Model {
   }
   #computeJob = null;
   #startSlicedPass() {
-    if (this.#computeJob || Date.now() - this.derivedAt < COMPUTED_MIN_MS) return;
+    if (this.#computeJob || Date.now() - this.derivedAt < computedGapMs(this.derivedMs)) return;
     // On the scheduler the map jobs share (sliced.mjs): one SLICE_MS budget per event-loop turn for all of them.
     this.#computeJob = runSliced(this.#computePass())
       .catch((e) => { this.log?.warn?.(`computed: ${e?.message ?? e}`); })
@@ -865,7 +1017,8 @@ export class Model {
   }
   /** One full pass as a generator: it yields every few hundred coins so a caller can spread it over ticks. */
   *#computePass() {
-    const t0 = Date.now(), version = this.version, structVersion = this.structVersion;
+    const t0 = Date.now(), version = this.version, descStructVersion = this.descStructVersion;
+    const since = this.#structSince = new Map(); // the structural changes made while this runs (#derivedIndexed)
     const d = new Map();
     let n = 0;
     for (const c of this.coins.values()) {
@@ -911,7 +1064,9 @@ export class Model {
       const parentCoin = this.coins.get(parent);
       e.lockedUsd = e.priceUsd != null && parentCoin ? units(locked, this.decimalsOf(parent)) * e.priceUsd : null;
     }
-    if (this.descVersion !== structVersion) {
+    if (this.descVersion !== descStructVersion) {
+      this.descBuilding = true;
+      try {
       const memo = new Map(); const visiting = new Set();
       const desc = (mint) => {
         if (memo.has(mint)) return memo.get(mint);
@@ -922,9 +1077,13 @@ export class Model {
         visiting.delete(mint); memo.set(mint, c); return c;
       };
       for (const c of this.coins.values()) { if ((++n & 511) === 0) yield; desc(c.mint); }
-      this.descCache = memo; this.descVersion = structVersion;
+      // a change #descIndexed could not apply while this ran moved descStructVersion: the next pass rebuilds again
+      this.descCache = memo; this.descVersion = descStructVersion; this.descStats.rebuilds++;
+      } finally { this.descBuilding = false; }
     }
     for (const [mint, e] of d) { if ((++n & 4095) === 0) yield; e.descendants = this.descCache.get(mint) ?? 0; } // one row per coin: 37-75 ms in one step at 155k
+    // what changed while this ran may be missing from `d` (a coin indexed mid-pass has no row): apply it before install
+    if (since.size) this.#rePatch(d, since);
     this.derived = d; this.derivedVersion = version; this.derivedAt = Date.now(); this.derivedMs = this.derivedAt - t0;
   }
   /** 24 h volume/trade counts per mint (Map<mint, { trades, usd }>), live from the in-memory activity counters. */
@@ -1004,9 +1163,9 @@ export class Model {
     const v0 = this.version, d = this.computed();
     let fam = null, drawn = null, sc = null;
     if (all) {
-      fam = this.assetVersion === v0 && this.assetCache ? this.assetCache : yield* this.#assetFamiliesGen();
+      fam = this.#fam;
       drawn = this.drawnVersion === v0 && this.drawnCache ? this.drawnCache : yield* this.#assetDrawnGen(d, fam);
-      if (this.version === v0) { this.assetCache = fam; this.assetVersion = v0; this.drawnCache = drawn; this.drawnVersion = v0; }
+      if (this.version === v0) { this.drawnCache = drawn; this.drawnVersion = v0; }
     } else if (scoped) {
       sc = this.scopeVersion === v0 && this.scopeCache ? this.scopeCache : yield* this.#scopeGen();
       if (this.version === v0) { this.scopeCache = sc; this.scopeVersion = v0; }
@@ -1422,7 +1581,7 @@ export class Model {
     own += performance.now() - t;
     // stamped with the older of its own start and its asset table's: a table from a pass that started before a change
     // must not make the snapshot pass for the current version's (familyEntry serves a snapshot of the current version)
-    return { mint, version: Math.min(version, this.#assetMadeAt.get(fam) ?? version), rows: out, asset: fam.has(mint), ownMs: own };
+    return { mint, version, rows: out, asset: fam.has(mint), ownMs: own };
   }
   /** Holds a finished build as the family's current snapshot (a leaf's is returned, not held) and counts it. */
   #installFamily(b, buildMs, now) {
@@ -1540,10 +1699,18 @@ export class Model {
    * nothing it already read has moved since, else one follow-up queued behind it, which every caller meanwhile shares.
    * So at most one pass runs and one waits, however often trades move the version.
    */
-  statsAsync() {
+  statsAsync({ stale = false } = {}) {
     this.sweepPending();
     const hit = this.#statsHit();
     if (hit) return Promise.resolve(this.#statsOut(hit));
+    // stale-while-revalidate for GET /api/stats (it waited up to 5 s behind a busy scheduler, Nov 29 2026): the last
+    // counts while under STATS_STALE_MS old, the pass started (or joined) for the next ask; on a large index only (the
+    // one computed() also refreshes in the background), so a small one (tests, a fresh devnet) counts a spawn at once
+    const last = this.#statsCache;
+    if (stale && last && this.coins.size >= this.computeSliceMinCoins && Date.now() - last.at < STATS_STALE_MS && last.mode === this.mode) {
+      this.statsAsync().catch((e) => this.log?.warn?.(`stats: ${e?.message ?? e}`));
+      return Promise.resolve(this.#statsOut(last));
+    }
     const run = this.#statsRun;
     let done;
     if (this.#statsNext) done = this.#statsNext; // queued (its pass may not have started yet, even with none running): it starts after this call
@@ -1581,7 +1748,7 @@ export class Model {
     this.volumes(); // moves the 24 h window to now
     return s.expired !== (this.activity?.dayExpired ?? 0);
   }
-  #installStats(s) { const cur = this.#statsCache; if (!cur || cur.version <= s.version) this.#statsCache = s; return s; }
+  #installStats(s) { const cur = this.#statsCache; s.at ??= Date.now(); if (!cur || cur.version <= s.version) this.#statsCache = s; return s; }
   /** The counts plus the live fields (price, backfill progress, clock), in stats()' key order. */
   #statsOut(s) {
     return { coins: s.coins, roots: s.roots, byDepth: s.byDepth.slice(), lockedUsd: s.lockedUsd, volume24hUsd: s.volume24hUsd, solUsd: this.solUsd, maxDepth: s.maxDepth, backfill: { ...this.backfill }, updatedAt: this.updatedAt, mode: this.mode, ourCoins: s.ourCoins, otherChildren: s.otherChildren };

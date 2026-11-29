@@ -3,7 +3,7 @@
 // (GET /api/discover, `Discover` in lib/api.ts; SSE `wake`), as words, a sparkline and an order. Pure: no DOM, no
 // network, no storage (test/discover.test.mts). Every line says what is measured ("buying 14x its normal", "170 buyers
 // in 5 min"), never why, never what a coin will do, and a linked post is only what coincided.
-import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeRef, PostLineKind, Stories, StoryCard, StoryCopy, StoryOrigin, StoryPostLine, StoryRow, StoryTheme, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
+import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryCard, StoryCopy, StoryOrigin, StoryPostLine, StoryRow, StoryTheme, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
 import { compact, count, plural, short, usd } from "./format";
 import { postHandle, postText, safePostUrl } from "./narrative";
 import { MAX_PRESET_COUNT } from "./trade-settings";
@@ -887,7 +887,30 @@ export function narrativeTitle(raw: unknown): string {
 /// A usable narrative of a row or card: a number id and a title; null otherwise.
 export function narrativeOf(x: { narrative?: unknown } | null | undefined): NarrativeRef | null {
   const n = x && typeof x === "object" ? (x.narrative as Partial<NarrativeRef> | null | undefined) : null;
-  return n && typeof n === "object" && finite(n.id) && typeof n.title === "string" ? { id: n.id, title: n.title, theme: typeof n.theme === "string" ? n.theme : "" } : null;
+  if (!n || typeof n !== "object" || !finite(n.id) || typeof n.title !== "string") return null;
+  const ref: NarrativeRef = { id: n.id, title: n.title, theme: typeof n.theme === "string" ? n.theme : "" };
+  // its kind and about (a newer server) only when known, so a narrative without one reads exactly as before
+  if (typeof n.kind === "string" && Object.prototype.hasOwnProperty.call(KIND_WORDS, n.kind)) {
+    ref.kind = n.kind;
+    const about = typeof n.about === "string" ? plainText(n.about).slice(0, KIND_ABOUT_MAX) : "";
+    ref.about = about || null;
+  }
+  return ref;
+}
+// ---- the kind of a narrative (a newer server, NARRATIVE_KIND): what its story is about, as a model read the coins'
+// own words. One small chip before the header's other chips; no colour meaning, no judgement.
+export const KIND_WORDS: Record<NarrativeKind, string> = {
+  person: "Person", meme_character: "Meme", news_event: "News", product_company: "Product", crypto_internal: "Crypto", animal: "Animal", other: "",
+};
+export const KIND_ABOUT_MAX = 40;
+export const KIND_CHIP_NOTE = "What this story is about, as a model read its coins' own words; it can be wrong";
+/// The kind chip of a narrative: "Person" (title "About: Elon Musk. …"), "Meme", "News", "Product", "Crypto", "Animal";
+/// null for "other", an unknown or missing kind.
+export function kindChip(kind: unknown, about?: unknown): LineChipView | null {
+  const text = typeof kind === "string" && Object.prototype.hasOwnProperty.call(KIND_WORDS, kind) ? KIND_WORDS[kind as NarrativeKind] : "";
+  if (!text) return null;
+  const a = typeof about === "string" ? plainText(about).slice(0, KIND_ABOUT_MAX) : "";
+  return { text, title: a ? `About: ${a}. ${KIND_CHIP_NOTE}` : KIND_CHIP_NOTE };
 }
 /// Whether the page shows anything of the narratives: the server tags them and at least one narrative card is listed.
 /// Without that the page is the one without tagging: no theme pills, no theme on a card, no tag on a loose row, no note.
@@ -1495,7 +1518,15 @@ export function subjectLine(card: StoryCard | null | undefined, nowS: number, na
   if (!L) return null;
   // only a model's line (`auto`) carries its own keys; an empty list from the model means "nothing to mark", not "pick"
   const own = L.auto ? lineKeysOf(card, L.happened) : null;
-  return { ...L, keys: L.quote ? [] : own ?? fallbackKeys(L.happened) };
+  // the narrative's kind (a newer server), one chip before the others
+  const n = lineNarrative(card, nar, o.row ?? card?.coins?.[0] ?? null);
+  const k = n ? kindChip(n.kind, n.about) : null;
+  return { ...L, chips: k ? [k, ...L.chips] : L.chips, keys: L.quote ? [] : own ?? fallbackKeys(L.happened) };
+}
+/// The narrative a header names: a narrative card's own; else, while narratives are shown, the card's, or (no card)
+/// the row's.
+function lineNarrative(card: StoryCard | null | undefined, nar: boolean, row: { narrative?: unknown } | null): NarrativeRef | null {
+  return card?.kind === "narrative" ? narrativeOf(card) : nar ? narrativeOf(card) ?? (card ? null : narrativeOf(row)) : null;
 }
 /// A coin's own story line (StoryRow.storyLine, a newer server) as the same "Subject: what happened" line, or null (an
 /// older server, a damaged value). A model's line: the "AI" badge, its title naming what the model read (the server's
@@ -1540,10 +1571,12 @@ export const LAUNCHES_TITLE = "Coins this wallet launched in the last 24 hours, 
 export const DEPLOYERS_TITLE = "Distinct wallets that launched the coins of this story; the one shown launched the lead coin";
 export const NO_SOURCE_TEXT = "No post or link";
 /// One part of the origin line: its words, a link that opens on x.com in a new tab, a hover title.
-export type OriginPart = { key: "source" | "when" | "deployer" | "launches" | "deployers"; text: string; href?: string | null; title?: string };
+export type OriginPart = { key: "source" | "when" | "label" | "role" | "deployer" | "launches" | "deployers"; text: string; href?: string | null; title?: string };
 /// The origin line under a header (StoryCard.origin, a loose row's `head.origin`), as parts joined by " · ":
 /// - where it comes from: "From @handle's post" (a link to the post, rebuilt from its id) and how long ago ("2 h ago"),
 ///   "X account @handle" (a link to the account, rebuilt from the handle), or "No post or link";
+/// - who the poster is (a newer server, posterParts): the curated public name and the counts of coins linking the
+///   handle's posts ("Elon Musk · 207 coins from their posts"), left out with the source when the facts are another coin's;
 /// - who launched the lead coin: "Deployed by 7xQa…3fAb" (the full wallet in its title) and "4 launches in 24 h";
 /// - a story of several coins (`group`): "3 deployers", the distinct launching wallets among its coins.
 /// `post`: the card's post when it has one (its id rebuilds the link when the source's url does not parse, and it is
@@ -1575,6 +1608,9 @@ export function originParts(o: unknown, nowS: number, opts: { group?: boolean; p
   } else if (!other) {
     parts.push({ key: "source", text: NO_SOURCE_TEXT, title: ORIGIN_NONE_TITLE });
   }
+  // who the poster is, from the server's counts (and its curated list): only beside a drawn handle of the source
+  const ph = s && (s.kind === "post" || s.kind === "account") ? handle(s.handle) : null;
+  if (ph && source && typeof source === "object") parts.push(...posterParts(source, ph));
   const d = deployer && typeof deployer === "object" && typeof deployer.wallet === "string" && WALLET_OK.test(deployer.wallet) ? deployer : null;
   if (d) {
     parts.push({ key: "deployer", text: `Deployed by ${short(d.wallet)}`, title: d.wallet });
@@ -1583,6 +1619,25 @@ export function originParts(o: unknown, nowS: number, opts: { group?: boolean; p
   if (opts.group && finite(deployers) && deployers >= 1) parts.push({ key: "deployers", text: plural(whole(deployers), "deployer"), title: DEPLOYERS_TITLE });
   return parts;
 }
+/// The poster parts of the origin line, after the source: the curated public name ("Elon Musk") and what the counts say
+/// ("207 coins from their posts", "3 coins from their posts, all from 1 deployer", "the coin's own X account"); none for
+/// "unknown" or a count not known. Facts about the coins that link the handle's posts, never about the person.
+function posterParts(src: object, h: string): OriginPart[] {
+  const { role, label, coinsFromPosts, deployersFromPosts } = src as PosterFacts;
+  const out: OriginPart[] = [];
+  const name = typeof label === "string" ? plainText(label).slice(0, KIND_ABOUT_MAX) : "";
+  if (name) out.push({ key: "label", text: name, title: posterLabelTitle(h) });
+  const coins = finite(coinsFromPosts) && coinsFromPosts >= 1 ? whole(coinsFromPosts) : 0;
+  const deps = finite(deployersFromPosts) && deployersFromPosts >= 1 ? whole(deployersFromPosts) : 0;
+  const r: PosterRole | null = typeof role === "string" ? role : null;
+  if (r === "source" && coins) out.push({ key: "role", text: `${plural(coins, "coin")} from their posts`, title: posterRoleTitle(h, coins, deps) });
+  else if (r === "self" && coins && (deps === 1 || deps === 2)) out.push({ key: "role", text: `${plural(coins, "coin")} from their posts, all from ${deps === 1 ? "1 deployer" : "2 deployers"}`, title: posterRoleTitle(h, coins, deps) });
+  else if (r === "coin_account") out.push({ key: "role", text: "the coin's own X account", title: `Every coin Spore indexes that links @${h}'s posts names @${h} as its own X account in its metadata` });
+  return out;
+}
+export const posterLabelTitle = (h: string) => `A public name for @${h} from Spore's own short list of known accounts`;
+const posterRoleTitle = (h: string, coins: number, deps: number) =>
+  `Coins Spore indexes that link @${h}'s posts: ${coins}${deps ? `, launched by ${plural(deps, "different wallet")}` : ""} (counted over the last 90 days)`;
 /// A header line drawn over an origin line: the "no post" chip goes (the origin says "No post or link"). Unchanged
 /// without an origin (an older server).
 export const besideOrigin = (L: SubjectLine, parts: readonly OriginPart[] | null): SubjectLine =>
@@ -1591,7 +1646,7 @@ export const besideOrigin = (L: SubjectLine, parts: readonly OriginPart[] | null
 export const originText = (parts: readonly OriginPart[] | null): string => (parts ?? []).map((p) => p.text).join(" · ");
 function lineBase(card: StoryCard | null | undefined, nowS: number, nar: boolean, o: { row?: (Pick<StoryRow, "name" | "symbol"> & { narrative?: unknown }) | null; coinsN?: number }): Omit<SubjectLine, "keys"> | null {
   const row = o.row ?? card?.coins?.[0] ?? null;
-  const n = card?.kind === "narrative" ? narrativeOf(card) : nar ? narrativeOf(card) ?? (card ? null : narrativeOf(row)) : null;
+  const n = lineNarrative(card, nar, row);
   const title = n ? sentenceCase(card?.subject?.title ?? n.title) : "";
   const coins = whole(o.coinsN ?? card?.coinsN ?? 1), many = !o.row && coins >= 2;
   const base = { auto: false, badge: null, tone: "normal" as const, quote: false, chips: [] as LineChipView[], who: null, when: "", old: null, href: null, words: null, quoted: null };

@@ -195,6 +195,24 @@ test("GET /api/health: waves is null when WAVES is off, the waves' snapshot when
   finally { model.waves = null; }
 });
 
+test("GET /api/narrative/:id/profile: n<id> or s<id> only (400), 404 without a record or with PROFILES off, the record cached 30 s; health has profiles", async () => {
+  assert.equal((await get("/api/narrative/n12/profile")).status, 404, "PROFILES off: no record");
+  assert.equal((await get("/api/health")).body.profiles, null);
+  const asked = [];
+  model.profiles = { profile: (id) => { asked.push(id); return id === "n12" ? { key: "n:12", title: "Moo Deng", coinsN: 3 } : null; }, snapshot: () => ({ on: true, ticks: 2 }) };
+  try {
+    for (const bad of ["12", "x12", "n0", "n-1", "nabc", "s1.5"]) assert.equal((await get(`/api/narrative/${bad}/profile`)).status, 400, bad);
+    const r = await fetch(`${base}/api/narrative/n12/profile`);
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("cache-control") ?? "", /max-age=30/);
+    assert.deepEqual(await r.json(), { key: "n:12", title: "Moo Deng", coinsN: 3 });
+    assert.equal((await get("/api/narrative/s7/profile")).status, 404);
+    assert.deepEqual(asked, ["n12", "s7"], "bad ids never reach the records");
+    assert.deepEqual((await get("/api/health")).body.profiles, { on: true, ticks: 2 });
+    assert.equal((await get(`/api/narrative/${K.A}`)).status !== 400, true, "the mint route is untouched");
+  } finally { model.profiles = null; }
+});
+
 test("GET /api/stories/snapshot: loopback only (a forwarding header is not), tf checked, never cached", async () => {
   const { directLoopback } = await import("../lib/api.mjs");
   assert.equal(directLoopback({ socket: { remoteAddress: "127.0.0.1" }, headers: {} }), true);

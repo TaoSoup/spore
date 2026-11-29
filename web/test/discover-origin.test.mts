@@ -110,3 +110,54 @@ test("review: a header over one coin that is not the story's lead never shows th
   const theirs = D.soloLine(card, other as never, NOW)!;
   assert.deepEqual([theirs.subject, theirs.happened, theirs.auto], ["Moo Deng 2", "No story stated in its name, description or post", false]);
 });
+
+test("profiles 1. the poster: its curated name and what the counts say, after the post and its time", () => {
+  const src = (o: Record<string, unknown>) => ({ source: post({ handle: "elonmusk", ...o }), deployer: dep(), deployers: 1 });
+  assert.equal(text(src({ role: "source", label: "Elon Musk", coinsFromPosts: 207, deployersFromPosts: 150 })),
+    "From @elonmusk's post · 2 h ago · Elon Musk · 207 coins from their posts · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text(src({ role: "self", label: null, coinsFromPosts: 3, deployersFromPosts: 1 })), "From @elonmusk's post · 2 h ago · 3 coins from their posts, all from 1 deployer · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text(src({ role: "self", coinsFromPosts: 4, deployersFromPosts: 2 })), "From @elonmusk's post · 2 h ago · 4 coins from their posts, all from 2 deployers · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text({ source: { kind: "account", handle: "moodeng_zoo", url: "", role: "coin_account", coinsFromPosts: 2, deployersFromPosts: 2 }, deployer: null, deployers: 0 }), "X account @moodeng_zoo · the coin's own X account");
+  // unknown, a curated name with nothing counted, a count not known, an older server: only what is known
+  assert.equal(text(src({ role: "unknown", coinsFromPosts: 1, deployersFromPosts: 1 })), "From @elonmusk's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text(src({ role: "unknown", label: "Elon Musk", coinsFromPosts: null })), "From @elonmusk's post · 2 h ago · Elon Musk · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text(src({ role: "source", coinsFromPosts: null })), "From @elonmusk's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text(src({ role: "nonsense", label: 7, coinsFromPosts: "9" })), "From @elonmusk's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  // a post with no drawn handle: no poster parts
+  assert.equal(text(src({ handle: null, role: "source", label: "Elon Musk", coinsFromPosts: 207 })), "From a linked post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  // hover titles say what was counted; the name is cleaned and cut
+  const P = D.originParts(src({ role: "source", label: "Elon​  Musk", coinsFromPosts: 207, deployersFromPosts: 150 }), NOW)!;
+  assert.equal(P.find((p) => p.key === "label")!.text, "Elon Musk");
+  assert.match(P.find((p) => p.key === "role")!.title!, /207, launched by 150 different wallets/);
+  assert.equal(D.originParts(src({ label: "x".repeat(80) }), NOW)!.find((p) => p.key === "label")!.text.length, 40);
+  // facts only
+  assert.ok(!/\b(good|bad|safe|risky|scam|kol|trader|influencer)\b/i.test(text(src({ role: "source", label: "Elon Musk", coinsFromPosts: 207, deployersFromPosts: 150 }))));
+});
+
+test("profiles 2. the poster parts go with the source when the facts are another coin's", () => {
+  const o = { source: post({ role: "source", label: "Elon Musk", coinsFromPosts: 207, deployersFromPosts: 150 }), deployer: dep(), deployers: 2, lead: "LEAD" };
+  assert.equal(text(o, { row: "LEAD" }), "From @zoo's post · 2 h ago · Elon Musk · 207 coins from their posts · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  // another coin shown: the card's own post stays, with nothing about its poster (those counts came with the lead's source)
+  assert.equal(text(o, { row: "OTHER", post: { id: ID, handle: "zoo", at: NOW - 7200 } }), "From @zoo's post · 2 h ago");
+  const html = renderToStaticMarkup(createElement(OriginLine, { parts: D.originParts(o, NOW) }));
+  assert.ok(html.replaceAll("&#x27;", "'").includes(`<span class="dsc-or-label"><span class="dsc-dot" aria-hidden="true"> · </span><span title="${D.posterLabelTitle("zoo")}">Elon Musk</span></span>`), html);
+});
+
+test("profiles 3. the kind chip: one small chip before the header's others, its about in the title; none for other or unknown", () => {
+  assert.deepEqual(D.kindChip("person", "Elon Musk"), { text: "Person", title: `About: Elon Musk. ${D.KIND_CHIP_NOTE}` });
+  assert.deepEqual(["meme_character", "news_event", "product_company", "crypto_internal", "animal"].map((k) => D.kindChip(k)!.text), ["Meme", "News", "Product", "Crypto", "Animal"]);
+  assert.equal(D.kindChip("animal", null)!.title, D.KIND_CHIP_NOTE);
+  for (const k of ["other", null, undefined, "toString", "Person", 3]) assert.equal(D.kindChip(k, "x"), null, String(k));
+  // narrativeOf: kind and about only when known, so an older narrative reads exactly as before
+  assert.deepEqual(D.narrativeOf({ narrative: { id: 8, title: "t", theme: "x" } }), { id: 8, title: "t", theme: "x" });
+  assert.deepEqual(D.narrativeOf({ narrative: { id: 8, title: "t", theme: "x", kind: "person", about: " Elon​Musk " } }), { id: 8, title: "t", theme: "x", kind: "person", about: "Elon Musk" });
+  assert.deepEqual(D.narrativeOf({ narrative: { id: 8, title: "t", theme: "x", kind: "valueOf", about: "x" } }), { id: 8, title: "t", theme: "x" });
+  const card = (n: Record<string, unknown>) => ({ kind: "narrative" as const, key: "n:8", post: null, family: null, buyers5m: 0, coinsN: 3, coins: [], narrative: { id: 8, title: "elon pfp", theme: "people", ...n } });
+  const L = D.subjectLine(card({ kind: "person", about: "Elon Musk" }) as never, NOW)!;
+  assert.equal(L.chips[0].text, "Person");
+  assert.ok(L.chips.some((c) => c.text === D.NO_POST_CHIP), "the other chips stay after it");
+  assert.ok(!D.subjectLine(card({}) as never, NOW)!.chips.some((c) => c.text === "Person"));
+  assert.ok(!D.subjectLine(card({ kind: "other", about: "" }) as never, NOW)!.chips.some((c) => /^(Person|Meme|News|Product|Crypto|Animal)$/.test(c.text)));
+  const html = renderToStaticMarkup(createElement(SubjectLineBlock, { L }));
+  assert.ok(html.replaceAll("&#x27;", "'").includes(`<span class="dsc-ln-chip" title="About: Elon Musk. ${D.KIND_CHIP_NOTE}">Person`), html);
+});

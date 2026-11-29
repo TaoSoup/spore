@@ -220,7 +220,7 @@ const GUARDED = new Set(["narrative", "subject", "entity", "burst", "child"]);
  * their narrative's, and a card led by it is `{ kind: "narrative", key: "t:...", narrative: { id (the leading angle's),
  * title (the subject's), theme, newCoins1h (summed) }, subject: { key, title, angles: [{ id, title, buyers5m, coinsN }]
  * }, ... }` (`angles`: over the card's coins that carry the subject).
- * `cards` may hold `{ kind: "narrative", key: "n:<id>", narrative: { id, title, theme, newCoins1h }, post, family,
+ * `cards` may hold `{ kind: "narrative", key: "n:<id>", narrative: { id, title, theme, newCoins1h, kind?, about? }, post, family,
  * buyers5m, coinsN, newN, olderN, coins }` (a card led by a narrative; each coin row has `isNew`; `newN` / `olderN`
  * count every coin, copies included, an unknown creation time as older; `post`: the post of its most-bought coin that
  * links one that may be shown and has words, else null; `family`: the waking family on the card, else null;
@@ -265,12 +265,18 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   };
   const dust = [];
   let dustN = 0;
-  // Narrative tags, asked once per row; a tagged row is listed as a copy that carries its narrative.
-  const tags = new Map(); // mint → { id, title, theme }
+  // Narrative tags, asked once per row; a tagged row is listed as a copy that carries its narrative. A tag marked
+  // `unsure` (lib/narrtags.mjs NARRATIVE_QUORUM: its two cheap reads disagreed, or the second is not in yet) links
+  // nothing: no narrative or subject label, no by-name target, no sticky hold by narrative, and the row does not carry
+  // it. The coin counts as read (it is not placed by name), and every other link (post, family, named thing, burst)
+  // still applies to it. (The tagger's own tagOf never returns such a tag; this keeps any caller that passes one safe.)
+  const tags = new Map(), unsure = new Set(); // mint → { id, title, theme, kind?, about? }; mints whose tag is unsure
   if (tagOf) for (const row of rows) {
     let t = null;
     try { t = tagOf(row) ?? null; } catch { t = null; }
-    if (t && Number.isInteger(t.id) && typeof t.title === "string" && typeof t.theme === "string") tags.set(row.mint, { id: t.id, title: t.title, theme: t.theme });
+    if (t && t.unsure === true) { unsure.add(row.mint); continue; }
+    // `kind` / `about` (NARRATIVE_KIND) ride along once the narrative has a kind; without one the tag is as before
+    if (t && Number.isInteger(t.id) && typeof t.title === "string" && typeof t.theme === "string") tags.set(row.mint, { id: t.id, title: t.title, theme: t.theme, ...(typeof t.kind === "string" && t.kind ? { kind: t.kind, about: typeof t.about === "string" && t.about ? t.about : null } : null) });
   }
   const tagged = (row) => { const t = tags.get(row.mint); return t ? { ...row, narrative: t } : row; };
   // 1. The dust floor; `live` are the other rows, in rank order.
@@ -335,7 +341,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   // would join nothing).
   live.forEach((row, i) => { const self = wakes.get(row.mint) ?? null; if (self && kids.has(self.mint) && !famOf.has(i)) famLabel(i, self); });
   // Whether the tagger has read a coin (a tag, or answered "none"); an error counts as read.
-  const answeredRow = (row) => { try { return tags.has(row.mint) || !!answeredOf(row); } catch { return true; } };
+  const answeredRow = (row) => { try { return tags.has(row.mint) || unsure.has(row.mint) || !!answeredOf(row); } catch { return true; } };
   // Story links (lib/story-links.mjs): each coin's stored named things, asked once per row.
   const refsMemo = new Map();
   const refsOfRow = (row) => {
@@ -626,7 +632,8 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
       let newN = 0;
       for (const i of idx) if (isNew(live[i])) newN++;
       const common = { post: bestPost(out.filter((_, k) => !guest.has(idx[k])), prior != null ? priorOf.get(prior).postId ?? null : null), family, buyers5m: t.buyers5m, coinsN: t.coinsN, newN, olderN: idx.length - newN, coins };
-      if (P.kind === "narrative") card = { kind: "narrative", key: P.key, narrative: { id: P.n.id, title: P.n.title, theme: P.n.theme, newCoins1h: newCoins(P.n.id) }, ...common };
+      // its kind and about (NARRATIVE_KIND) once the narrative has one; without one the narrative reads as before
+      if (P.kind === "narrative") card = { kind: "narrative", key: P.key, narrative: { id: P.n.id, title: P.n.title, theme: P.n.theme, newCoins1h: newCoins(P.n.id), ...(P.n.kind ? { kind: P.n.kind, about: P.n.about ?? null } : null) }, ...common };
       else if (P.kind === "entity") {
         // a named thing leads (the subject precedent): `narrative` titled by the thing, its id and theme the most-bought
         // tagged coin's that carries it (0 and "other" when none is tagged), `entity` the thing itself

@@ -1270,7 +1270,8 @@ export class Indexer {
       const newlyMigrated = new Set();
       for (const part of chunks(coins, 100)) {
         const infos = await this.rpc.getMultipleAccounts(part.map((c) => c.curve));
-        infos.forEach((info, i) => {
+        // one transaction per 100 curves, not an autocommit per row (each grew the write-ahead log on its own)
+        const apply = () => infos.forEach((info, i) => {
           if (!info) return;
           try {
             const cur = this.#oneWay(part[i].mint, decodeCurve(info.data, part[i].curve));
@@ -1279,7 +1280,10 @@ export class Indexer {
             if (cur.migrated && !wasMigrated) newlyMigrated.add(part[i].mint);
           } catch { /* account changed type; keep the last state */ }
         });
+        const db = this.model.db;
+        if (typeof db?.transaction === "function" && db.db?.isTransaction !== true) db.transaction(apply); else apply();
       }
+      try { this.model.flushRefreshed?.(); } catch (e) { this.log.warn?.(`refresh: refreshedAt: ${e?.message ?? e}`); }
       // Re-read the model: the objects in `coins` predate the upserts above.
       const fresh = coins.map((c) => this.model.get(c.mint)).filter(Boolean);
       await this.ensurePools(fresh.filter((c) => newlyMigrated.has(c.mint) || (c.migrated && !c.poolQuoteVault)));

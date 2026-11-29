@@ -72,6 +72,17 @@ export const SPARK_STEP = 120, SPARK_N = 30;
 export const HOLD_S = 3660, HOLD_MAX = 250_000;
 /** A snapshot and a trending body are served this long. */
 export const SNAP_TTL_MS = 5_000;
+/**
+ * Stale-while-revalidate (Nov 29 2026: /api/stories took 1-15 s whenever its snapshot had aged past SNAP_TTL_MS, all of
+ * it waiting for the snapshot and the grouping on a busy scheduler): a trending or stories body built from an older
+ * snapshot is served at once while it is younger than this, and the rebuild runs in the background for the next ask.
+ * Only for the callers that ask for it (`{ stale: true }`: the HTTP routes); everyone else waits for the current body.
+ * The age counts from when the body was installed (its build finished), not from its snapshot: a slow build (several
+ * seconds to ~18 s on a busy scheduler) would otherwise land already mostly stale and the next asks would wait again.
+ */
+export const STALE_MS = 20_000;
+/** The hard cap on a stale body's data: its snapshot is never older than this when served (a build slower than STALE_MS waits). */
+export const STALE_SNAP_MAX_MS = 60_000;
 export { MIN_USD };
 /** Below this market cap (USD) a coin is dust and left out of every list (an unknown cap is not dust). */
 export const DUST_USD = 1_000;
@@ -91,6 +102,8 @@ export const FIRST_MAX = 20_000;
 export const LAUNCH_S = 86_400, LAUNCH_TTL_MS = 60_000, LAUNCH_MAX = 2_000;
 /** A wallet's packed times (tfAgg): seconds past the window start, capped under OFF_N (the longest window is 3 600 s plus block-time slack). */
 const OFF_N = 8192;
+/** The gate timer skips its build when a visitor's 5-minute build made the verdicts this many seconds ago or less. */
+const GATE_REUSE_S = 55;
 /** sqlite prices memoized per snapshot, at most. */
 const MEMO_MAX = 4_096;
 const NF = TF_KEYS.length;
@@ -124,7 +137,7 @@ export class CoinRows {
     this.model = model; this.holders = holders; this.now = now; this.log = log; this.narr = null; this.lines = null;
     this.a = []; this.h = 0; this.seq = 0; // held trades from `h` on, in arrival order: { m, t, b, u, v, p, s (arrival number) }
     this.hit = null; this.job = null;          // the latest snapshot and the build under way
-    this.trend = new Map(); this.trendJobs = new Map(); // tf → { at, snap, body }, tf → its build
+    this.trend = new Map(); this.trendJobs = new Map(); // tf → { at, snap, body, builtAt }, tf → its build
     this.story = new Map(); this.storyJobs = new Map(); // the same for the stories body
     this.listed = new Map();  // tf (30m, 1h), and "story:" + tf → { at, set }: the mints that list last showed (the stay rule)
     this.firstSeen = new Map(); // undated coin mint → its first stored trade's time (null when none), oldest first
@@ -145,7 +158,7 @@ export class CoinRows {
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
     // lastTrendMs / trendMaxSliceMs: a trending build's CPU and its longest share of one event-loop turn; lastTrendWaitMs:
     // what the last uncached request waited for, wall clock ({ snap, build, total }). Health had no figure for trending.
-    this.stats = { trades: 0, seedRows: 0, capped: 0, snaps: 0, lastSnapMs: null, maxSliceMs: 0, snapCoins: 0, trendBuilt: 0, lastTrendMs: null, trendMaxSliceMs: 0, lastTrendWaitMs: null, storiesBuilt: 0, lastStoriesMs: null, storiesMaxSliceMs: 0, served: 0, dbReads: 0, firstReads: 0 };
+    this.stats = { trades: 0, seedRows: 0, capped: 0, snaps: 0, lastSnapMs: null, maxSliceMs: 0, snapCoins: 0, trendBuilt: 0, lastTrendMs: null, trendMaxSliceMs: 0, lastTrendWaitMs: null, storiesBuilt: 0, lastStoriesMs: null, storiesMaxSliceMs: 0, served: 0, servedStale: 0, dbReads: 0, firstReads: 0 };
   }
   /** `narr`: the narrative tagger (lib/narrtags.mjs) or null: the stories body then has narrative cards and the snapshot offers it the coins with buyers. */
   /** `lines`: the post lines (lib/post-lines.mjs) or null: the listed cards that show a post then offer it and carry `line` once it is written. */
@@ -178,6 +191,9 @@ export class CoinRows {
    */
   async #gateTick() {
     if (this.gateBusy) return;
+    // a visitor's 5-minute build in the last minute computed and recorded the verdicts already: no second scan
+    const gv = this.gateVals;
+    if (gv && Math.floor(this.now() / 1000) - gv.at < GATE_REUSE_S) { this.gateStats.reused = (this.gateStats.reused ?? 0) + 1; return; }
     this.gateBusy = true;
     try {
       const wk = this.model.wakeups;
@@ -583,10 +599,22 @@ export class CoinRows {
    * (the head of the file). Each row names its parent (null for a coin priced in SOL) and whether that family is
    * waking up. Built once per snapshot and served while that snapshot is current.
    */
-  async trending(tf) {
+  async trending(tf, { stale = false } = {}) {
     this.stats.served++;
     const hit = this.trend.get(tf);
     if (hit && hit.snap === this.current()) return hit.body;
+    const job = this.#trendJob(tf);
+    if (stale && this.#fresh(hit)) { this.stats.servedStale++; return hit.body; }
+    return job;
+  }
+  /** Whether a cached body may be served while its rebuild runs: installed under STALE_MS ago, snapshot under STALE_SNAP_MAX_MS old. */
+  #fresh(hit) {
+    if (!hit || !Number.isFinite(hit.builtAt) || !Number.isFinite(hit.snap?.at)) return false;
+    const now = this.now();
+    return now - hit.builtAt < STALE_MS && now - hit.snap.at < STALE_SNAP_MAX_MS;
+  }
+  /** The trending build of `tf` in flight, started when none is (its failure is logged when nobody waits for it). */
+  #trendJob(tf) {
     let job = this.trendJobs.get(tf);
     if (!job) {
       const t0 = performance.now();
@@ -596,9 +624,10 @@ export class CoinRows {
         this.stats.trendBuilt++; this.stats.lastTrendMs = r2(run.cpuMs);
         if (run.maxSliceMs > this.stats.trendMaxSliceMs) this.stats.trendMaxSliceMs = r2(run.maxSliceMs);
         this.stats.lastTrendWaitMs = { snap: r2(t1 - t0), build: r2(t2 - t1), total: r2(t2 - t0) };
-        this.trend.set(tf, run.value);
+        this.trend.set(tf, { ...run.value, builtAt: this.now() });
         return run.value.body;
       }).finally(() => this.trendJobs.delete(tf));
+      job.catch((e) => { this.log.warn?.(`coinrows: trending ${tf}: ${e?.message ?? e}`); });
       this.trendJobs.set(tf, job);
     }
     return job;
@@ -666,10 +695,16 @@ export class CoinRows {
    * dust apart. Built once per snapshot and served while that snapshot is current, like trending. The waking families
    * come from the wake-up list's own build over the same timeframe (lib/wakeups.mjs storyWakes).
    */
-  async stories(tf) {
+  async stories(tf, { stale = false } = {}) {
     this.stats.served++;
     const hit = this.story.get(tf);
     if (hit && hit.snap === this.current()) return hit.body;
+    const job = this.#storyJob(tf);
+    if (stale && this.#fresh(hit)) { this.stats.servedStale++; return hit.body; }
+    return job;
+  }
+  /** The stories build of `tf` in flight, started when none is (its failure is logged when nobody waits for it). */
+  #storyJob(tf) {
     let job = this.storyJobs.get(tf);
     if (!job) {
       const wk = this.model.wakeups;
@@ -677,9 +712,10 @@ export class CoinRows {
       job = Promise.all([this.snap(), wakes]).then(([snap, w]) => runSliced(this.#storyGen(snap, tf, w))).then((run) => {
         this.stats.storiesBuilt++; this.stats.lastStoriesMs = r2(run.cpuMs);
         if (run.maxSliceMs > this.stats.storiesMaxSliceMs) this.stats.storiesMaxSliceMs = r2(run.maxSliceMs);
-        this.story.set(tf, run.value);
+        this.story.set(tf, { ...run.value, builtAt: this.now() });
         return run.value.body;
       }).finally(() => this.storyJobs.delete(tf));
+      job.catch((e) => { this.log.warn?.(`coinrows: stories ${tf}: ${e?.message ?? e}`); });
       this.storyJobs.set(tf, job);
     }
     return job;
@@ -801,6 +837,13 @@ export class CoinRows {
       if (this.storyGate.mode === "on" && c && snap.nowS - c.at <= 120) this.#gateRank(g, cards, c.vals);
       return;
     }
+    // the verdicts of this very snapshot were made already (the timer's build and a visitor's on one snapshot): reused
+    // when they cover every card, so the held hour is scanned and recorded once
+    const prev = this.gateVals;
+    if (prev && prev.at === snap.nowS && cards.every((card) => prev.vals.has(card.key))) {
+      if (this.storyGate.mode === "on") this.#gateRank(g, cards, prev.vals);
+      return;
+    }
     let vals;
     try {
       vals = yield* storyGateGen({
@@ -900,6 +943,9 @@ export class CoinRows {
    * - `source`: `{ kind: "post", handle, at, url }` for the card's post, else the post the lead coin links when its
    *   handle is stored (never fetched here); else `{ kind: "account", handle, url }` when the lead coin's metadata
    *   `twitter` link is an X account (lib/narrative.mjs xAccountOf: not a post, not a community); else null.
+   *   With poster roles on (lib/posters.mjs), a source whose handle is counted or curated also has `role` ("source" |
+   *   "self" | "coin_account" | "unknown"), `label` (curated, or null), `coinsFromPosts` and `deployersFromPosts`
+   *   (the coins linking the handle's posts and their distinct launching wallets; null when none is counted yet).
    * - `deployer`: the lead coin's launching wallet (lib/model.mjs creatorKey: the CreateEvent's wallet, else the first
    *   fee-share wallet) `{ wallet, short (first 4 … last 4), launches24h }`, null when no wallet is known.
    * - `deployers`: the distinct launching wallets among the story's coins, copies included (coins with none known
@@ -926,6 +972,14 @@ export class CoinRows {
       try { meta = model.metaFor(c); } catch { meta = null; }
       const a = xAccountOf(meta?.twitter);
       if (a) source = { kind: "account", handle: a.handle, url: a.url };
+    }
+    // Who the source is, as counted (lib/posters.mjs, POSTER_STATS=on): the measured role, the curated label, and the
+    // coins (and their distinct launching wallets) that link this handle's posts; absent when nothing is counted.
+    if (source && model.posters?.of) {
+      try {
+        const ps = model.posters.of(source.handle);
+        if (ps) Object.assign(source, { role: ps.role, label: ps.label ?? null, coinsFromPosts: ps.coins ?? null, deployersFromPosts: ps.deployers ?? null });
+      } catch { /* the source as before */ }
     }
     let deployer = null;
     const key = c ? model.creatorKey?.(c) ?? c.creator ?? null : null;
@@ -1062,6 +1116,9 @@ export class CoinRows {
       let id = null;
       try { id = c ? postOf(model.metaFor(c)) : null; } catch { id = null; }
       if (id) ids.set(r.mint, id);
+      // Poster roles (lib/posters.mjs, POSTER_STATS): the page's coins are queued to be counted by their poster (memory only)
+      const ps = model.posters;
+      if (ps?.note) { ps.note(r.mint); for (const cp of r.copies ?? []) ps.note(cp.mint); }
     }
     yield;
     // Narrative tags (lib/narrtags.mjs), when the server runs them: the page's coins go to the head of the tagger's
@@ -1148,6 +1205,12 @@ export class CoinRows {
         } catch (e) { st.errors++; this.log.warn?.(`coinrows: story ids: ${e?.code ?? e?.message ?? "error"}`); }
       }
       if (linkMode === "shadow" && tf === TF_DEFAULT) this.#shadowRun(args, g, lf, snap.nowS);
+    }
+    // Narrative records (lib/profiles.mjs, PROFILES): what the 5m build shows is queued (memory only): each card's story
+    // id and coins, each tagged coin's narrative, a burst card's start and deployers.
+    if (tf === TF_DEFAULT && model.profiles?.observe) {
+      try { model.profiles.observe(g.cards, snap.nowS, { loose: g.loose, tagOf: nt ? (m) => tags.get(m) ?? null : null }); }
+      catch (e) { this.log.warn?.(`coinrows: profiles: ${e?.code ?? e?.name ?? "error"}`); }
     }
     if (bf) {
       const st = this.burstStats;

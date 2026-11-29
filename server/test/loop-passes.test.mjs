@@ -340,38 +340,21 @@ test("family pages: familyEntryAsync builds what familyEntry builds, giving the 
   assert.equal(await model.familyEntryAsync(keyN("unknown")), null);
   const kid = model.childrenOf(rootsOf[1]);
   assert.deepEqual((await model.familyEntryAsync(rootsOf[1])).rows.map((r) => r[0]).sort(), kid.map((c) => c.mint).sort(), "a coin's children");
-  // ten families asked for at once (unknown mints here: each answer needs the asset families first): one pass over the coins
-  model.upsertCoin({ mint: rootsOf[0], realQuoteReserves: "124000000000" }); // the cached asset families are stale now
+  // ten families asked for at once (unknown mints here: each answer needs the asset families first): the families are an
+  // index #index keeps, so no build walks the coins for them (it was one shared pass over every coin per version)
+  model.upsertCoin({ mint: rootsOf[0], realQuoteReserves: "124000000000" });
   const values = model.coins.values;
   let passes = 0;
   model.coins.values = function () { passes++; return values.call(this); };
   const res = await Promise.all(Array.from({ length: 10 }, (_, i) => model.familyEntryAsync(keyN(`nobody-${i}`))));
   delete model.coins.values;
   assert.deepEqual(res, new Array(10).fill(null));
-  assert.equal(passes, 1, "one asset-family pass shared by ten builds");
-  // the same while the version moves during the pass (a trade): builds that start after the move join the pass in flight
-  // rather than making their own (each version would have one with the per-version cache alone), and a snapshot made
-  // from it is stamped with the pass's older version, so it does not pass for the current version's
-  model.upsertCoin({ mint: rootsOf[0], realQuoteReserves: "125000000000" });
-  const v0 = model.version;
-  passes = 0;
-  let seen = 0, late = null, priced = 0; // priced: the new version's computed() pass walks the coins too; not an asset pass
-  model.coins.values = function* () {
-    passes++;
-    for (const c of values.call(this)) {
-      if (++seen === 100) setImmediate(() => { model.upsertCoin({ mint: rootsOf[0], realQuoteReserves: "126000000000" }); const p = passes; model.computed(); priced += passes - p; late = [model.familyEntryAsync(keyN("late-1")), model.familyEntryAsync(keyN("late-2")), model.familyEntryAsync(rootsOf[2])]; });
-      spin(0.005); yield c;
-    }
-  };
-  await Promise.all(Array.from({ length: 5 }, (_, i) => model.familyEntryAsync(keyN(`early-${i}`))));
-  const lateRes = await Promise.all(late ?? []);
-  delete model.coins.values;
-  assert.ok(late, "the late asks went out while the pass ran");
-  assert.ok(model.version > v0);
-  assert.equal(passes - priced, 1, "one asset-family pass for the early and the late builds");
-  assert.deepEqual(lateRes.slice(0, 2), [null, null]);
-  assert.equal(lateRes[2].version, v0, "the late family's snapshot carries the pass's version");
-  assert.equal(await model.familyEntryAsync(rootsOf[2]), lateRes[2], "and is served as before within MAP_CACHE_MS");
+  assert.equal(passes, 0, "no pass over the coins for the asset families");
+  // the index holds each member's current object: an upsert shows at once, in the same place
+  const fam = model.assetFamilies().get(ASSET), at = fam.findIndex((c) => c.mint === fam[7].mint), m7 = fam[7].mint;
+  const next = model.upsertCoin({ mint: m7, realQuoteReserves: "777000000000" });
+  assert.equal(model.assetFamilies().get(ASSET)[at], next, "the member's new state, same position");
+  assert.equal(model.assetFamilies().get(ASSET).length, 3000);
 });
 
 test("share cards: cardDataAsync says what cardData says on an independent model; a stale map is rebuilt in slices, never at once; the card waits only for a table older than CARD_SHARES_MAX_AGE_MS", async () => {

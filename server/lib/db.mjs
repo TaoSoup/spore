@@ -169,7 +169,8 @@ CREATE TABLE IF NOT EXISTS post_lines (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS narratives (
   id INTEGER PRIMARY KEY, title TEXT NOT NULL, theme TEXT NOT NULL, key TEXT NOT NULL,
-  created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, retitled INTEGER NOT NULL DEFAULT 0
+  created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL, retitled INTEGER NOT NULL DEFAULT 0,
+  kind TEXT, about TEXT, kind_at INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS narratives_key ON narratives(key);
 CREATE INDEX IF NOT EXISTS narratives_seen ON narratives(last_seen_at);
@@ -289,9 +290,52 @@ CREATE TABLE IF NOT EXISTS wave_cands (mint TEXT NOT NULL, key TEXT NOT NULL, r 
 CREATE INDEX IF NOT EXISTS wave_cands_t ON wave_cands(t);
 CREATE TABLE IF NOT EXISTS wave_hours (h INTEGER NOT NULL, key TEXT NOT NULL, n6 INTEGER, n24 INTEGER, all6 INTEGER, all24 INTEGER, e6 REAL, e24 REAL, members INTEGER, pending INTEGER, unconfirmed INTEGER, PRIMARY KEY (h, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS wave_tests (h INTEGER NOT NULL, feature TEXT NOT NULL, v INTEGER NOT NULL, win INTEGER, n INTEGER, ctx INTEGER, e REAL, c_base INTEGER, c_missing INTEGER, tail REAL, fail TEXT, PRIMARY KEY (h, feature)) WITHOUT ROWID;
+-- Poster roles (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md): one row per coin that links a readable, unflagged
+-- stored post (handle lower case; creator: the coin's launching wallet; own: the coin's own X account is the post's
+-- author; at: the coin's creation time, else when it was recorded), kept 90 days by at; and one row per handle counted
+-- from them (rewritten for the handles a pass touched; role: lib/posters.mjs roleOf).
+CREATE TABLE IF NOT EXISTS poster_coins (mint TEXT PRIMARY KEY, handle TEXT NOT NULL, post_id TEXT NOT NULL, creator TEXT, at INTEGER NOT NULL, own INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS poster_coins_handle ON poster_coins(handle, at);
+CREATE INDEX IF NOT EXISTS poster_coins_at ON poster_coins(at);
+CREATE TABLE IF NOT EXISTS poster_stats (
+  handle TEXT PRIMARY KEY, shown TEXT NOT NULL, coins INTEGER NOT NULL, posts INTEGER NOT NULL, deployers INTEGER NOT NULL,
+  top_deployer_coins INTEGER NOT NULL, own_coins INTEGER NOT NULL, role TEXT NOT NULL,
+  narratives INTEGER NOT NULL DEFAULT 0, peak24_median REAL, peak24_n INTEGER NOT NULL DEFAULT 0,
+  first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+-- Narrative records (lib/profiles.mjs, docs/NARRATIVE-PROFILES-SPEC.md 3; PROFILES=on). coin_outcomes: per coin seen on
+-- Discover, measured at fixed marks after its launch (1 h, 6 h, 24 h): peak cap (USD), $1+ buyers, a trade in the hour
+-- before the mark; done = marks passed (0-3), next_at = when the next one is due; partial: the stored trades did not
+-- cover the window (a late check, or none near launch). Kept 90 days by launch_at.
+CREATE TABLE IF NOT EXISTS coin_outcomes (
+  mint TEXT PRIMARY KEY, launch_at INTEGER NOT NULL, supply REAL, next_at INTEGER NOT NULL,
+  peak1_usd REAL, buyers1 INTEGER, live1 INTEGER, peak6_usd REAL, buyers6 INTEGER, live6 INTEGER,
+  peak24_usd REAL, buyers24 INTEGER, live24 INTEGER, done INTEGER NOT NULL DEFAULT 0, partial INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS coin_outcomes_due ON coin_outcomes(next_at) WHERE done < 3;
+CREATE INDEX IF NOT EXISTS coin_outcomes_launch ON coin_outcomes(launch_at);
+-- profile_coins: membership as seen, per narrative ('n:<id>', by the coin's tag) or persisted story ('s:<id>', by its
+-- card); handle: the author of the post the coin links (poster_coins), once known. profiles: one row per key (title and
+-- card_key as last seen; first_handle: the handle of its earliest coin; bursts counted once per burst start). Both kept
+-- 30 days after last_at.
+CREATE TABLE IF NOT EXISTS profile_coins (
+  pkey TEXT NOT NULL, mint TEXT NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, creator TEXT, handle TEXT,
+  PRIMARY KEY (pkey, mint)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS profile_coins_mint ON profile_coins(mint);
+CREATE INDEX IF NOT EXISTS profile_coins_last ON profile_coins(last_at);
+CREATE TABLE IF NOT EXISTS profiles (
+  pkey TEXT PRIMARY KEY, title TEXT, card_key TEXT, first_handle TEXT, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL,
+  bursts INTEGER NOT NULL DEFAULT 0, burst_max_deployers INTEGER NOT NULL DEFAULT 0, last_burst_since INTEGER,
+  coins INTEGER NOT NULL DEFAULT 0, deployers INTEGER NOT NULL DEFAULT 0, summary TEXT, built_at INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS profiles_last ON profiles(last_at);
+CREATE INDEX IF NOT EXISTS profiles_first_handle ON profiles(first_handle) WHERE first_handle IS NOT NULL;
 `;
 
 const now = () => Math.floor(Date.now() / 1000);
+/** A narratives row as the tagger reads it (Db narrGet / narrRecent / narrByKey): kind and about only once known. */
+const narrRow = (r) => (r.kind ? { id: Number(r.id), title: r.title, theme: r.theme, kind: r.kind, about: r.about ?? null } : { id: Number(r.id), title: r.title, theme: r.theme });
 
 export class Db {
   /**
@@ -393,7 +437,9 @@ export class Db {
     // line rules it was asked under (COIN_LINE_VERSION; 0 in older rows: asked before lines, read once more for it).
     // `coin_tags.refs_v` (the named-things rules the coin's refs were read under, lib/entities.mjs REFS_VERSION; 0 = not
     // read for them) the same way; `coin_tags.quick` (1: the answer is a quick first read of the batched reads,
-    // NARRATIVE_BATCH, not re-read carefully yet; 0 in older rows and for every careful read) too; `entities`, `entity_aliases`, `coin_refs` and `entity_days` are new tables only, and so
+    // NARRATIVE_BATCH, not re-read carefully yet; 0 in older rows and for every careful read) too; so are `coin_tags.quorum`
+    // (NARRATIVE_QUORUM, lib/quorum.mjs Q: 0 none, 1 first read waiting for its second, 2 both agreed, 3 unsure, 4 decided
+    // by the careful read; 0 in older rows) and `coin_tags.pend` (the first read's answer as JSON while 1 or 3, else NULL); `entities`, `entity_aliases`, `coin_refs` and `entity_days` are new tables only, and so
     // are `stories`, `story_members`, `story_ents` and `story_link_diffs` (story identity, lib/story-ids.mjs).
     // `story_buckets`, `story_starts`, `calib`, `coin_days` and `event_buckets` (story attention, lib/attention.mjs) are new
     // tables only too: what each story drew per 5 minutes (one row per story with a trade in it, plus one `story_key` '*'
@@ -424,8 +470,11 @@ export class Db {
     // keep their lines and simply have no keys.
     // `post_links` (what a starting post's link leads to) is a new table only.
     { const lineCols = this.db.prepare("PRAGMA table_info(post_lines)").all(); for (const c of ["source", "quoted_id", "chain_id", "chips", "keys"]) if (!lineCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE post_lines ADD COLUMN ${c} TEXT`); }
-    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); if (!tagCols.some((x) => x.name === "line")) this.db.exec("ALTER TABLE coin_tags ADD COLUMN line TEXT"); }
+    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick", "quorum"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); for (const c of ["line", "pend"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} TEXT`); }
     if (!this.db.prepare("PRAGMA table_info(narratives)").all().some((c) => c.name === "retitled")) this.db.exec("ALTER TABLE narratives ADD COLUMN retitled INTEGER NOT NULL DEFAULT 0");
+    // `narratives.kind` / `about` / `kind_at` (NARRATIVE_KIND, docs/NARRATIVE-PROFILES-SPEC.md 2): what the story is
+    // about (lib/narrtags.mjs NARR_KINDS) and its short name, set once; NULL in older rows (filled on their next coin).
+    { const nCols = this.db.prepare("PRAGMA table_info(narratives)").all(); for (const [c, t] of [["kind", "TEXT"], ["about", "TEXT"], ["kind_at", "INTEGER"]]) if (!nCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE narratives ADD COLUMN ${c} ${t}`); }
     const calibCols = this.db.prepare("PRAGMA table_info(calib)").all();
     for (const c of ["cov_1h", "cov_6h"]) if (!calibCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE calib ADD COLUMN ${c} INTEGER`);
     // calib keyed time first (Nov 23 2026; it was story first): a close writes ~300 snapshots of one bucket time and fills
@@ -470,6 +519,7 @@ export class Db {
           fee_paid = COALESCE(excluded.fee_paid, fee_paid), launcher = COALESCE(excluded.launcher, launcher)`),
       coinsAll: p("SELECT * FROM coins"),
       coinTouch: p("UPDATE coins SET updated_at = ? WHERE mint = ? AND updated_at < ?"),
+      coinRefreshed: p("UPDATE coins SET refreshed_at = ? WHERE mint = ?"),
       tradeInsert: p(`INSERT OR IGNORE INTO trades (sig, mint, idx, slot, time, is_buy, user, base_amount, quote_amount, price_quote, price_usd, value_usd)
         VALUES (@sig, @mint, @idx, @slot, @time, @isBuy, @user, @baseAmount, @quoteAmount, @priceQuote, @priceUsd, @valueUsd)`),
       tradeTrim: p("DELETE FROM trades WHERE mint = ? AND rowid NOT IN (SELECT rowid FROM trades WHERE mint = ? ORDER BY time DESC, rowid DESC LIMIT ?)"),
@@ -560,10 +610,11 @@ export class Db {
       linkPrune: p("DELETE FROM post_links WHERE post_id NOT IN (SELECT id FROM x_posts)"),
       linkCount: p("SELECT COUNT(*) AS n FROM post_links"),
       // The narrative tags (lib/narrtags.mjs).
-      narrRecent: p("SELECT id, title, theme FROM narratives ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
-      narrGet: p("SELECT id, title, theme FROM narratives WHERE id = ?"),
-      narrByKey: p("SELECT id, title, theme FROM narratives WHERE key = ?"),
-      narrAdd: p("INSERT INTO narratives (title, theme, key, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)"),
+      narrRecent: p("SELECT id, title, theme, kind, about FROM narratives ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
+      narrGet: p("SELECT id, title, theme, kind, about FROM narratives WHERE id = ?"),
+      narrByKey: p("SELECT id, title, theme, kind, about FROM narratives WHERE key = ?"),
+      narrAdd: p("INSERT INTO narratives (title, theme, key, created_at, last_seen_at, kind, about, kind_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+      narrKindSet: p("UPDATE narratives SET kind = ?, about = ?, kind_at = ? WHERE id = ? AND kind IS NULL"),
       narrTouch: p("UPDATE narratives SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1"),
       narrCount: p("SELECT COUNT(*) AS n FROM narratives"),
       narrRetitled: p("SELECT retitled FROM narratives WHERE id = ?"),
@@ -571,9 +622,11 @@ export class Db {
       narrTagged: p("SELECT COUNT(*) AS n FROM coin_tags WHERE narrative_id = ?"),
       narrWipe: p("DELETE FROM narratives"),
       tagWipe: p("DELETE FROM coin_tags"),
-      tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick FROM coin_tags WHERE mint = ?"),
-      tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick)
-        VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick)`),
+      tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend FROM coin_tags WHERE mint = ?"),
+      tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend)
+        VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick, :quorum, :pend)`),
+      tagQuorumSet: p("UPDATE coin_tags SET narrative_id = :narrativeId, quorum = :quorum, pend = :pend WHERE mint = :mint"),
+      tagQuorumCounts: p("SELECT COALESCE(SUM(quorum = 1), 0) AS pending, COALESCE(SUM(quorum = 3), 0) AS unsure, COALESCE(SUM(quorum = 3 AND quick = 0), 0) AS gave_up FROM coin_tags"),
       tagLineSet: p("UPDATE coin_tags SET line = :line, line_v = :lineV, had_img = MAX(had_img, :hadImg), quick = COALESCE(:quick, quick) WHERE mint = :mint"),
       tagQuickClear: p("UPDATE coin_tags SET quick = 0 WHERE mint = ? AND quick = 1"),
       tagRefsSet: p("UPDATE coin_tags SET refs_v = :refsV WHERE mint = :mint"),
@@ -741,6 +794,64 @@ export class Db {
       waveCandsTrim: p("DELETE FROM wave_cands WHERE (mint, key) IN (SELECT mint, key FROM wave_cands WHERE t < ? ORDER BY t LIMIT ?)"),
       waveHourPut: p("INSERT OR IGNORE INTO wave_hours (h, key, n6, n24, all6, all24, e6, e24, members, pending, unconfirmed) VALUES (:h, :key, :n6, :n24, :all6, :all24, :e6, :e24, :members, :pending, :unconfirmed)"),
       waveHoursTrim: p("DELETE FROM wave_hours WHERE (h, key) IN (SELECT h, key FROM wave_hours WHERE h < ? ORDER BY h LIMIT ?)"),
+      // Poster roles (lib/posters.mjs)
+      posterCoinHas: p("SELECT 1 AS x FROM poster_coins WHERE mint = ?"),
+      posterCoinPut: p("INSERT OR IGNORE INTO poster_coins (mint, handle, post_id, creator, at, own) VALUES (?, ?, ?, ?, ?, ?)"),
+      posterCount: p("SELECT COUNT(*) AS coins, COUNT(DISTINCT post_id) AS posts, COUNT(DISTINCT creator) AS deployers, COALESCE(SUM(creator IS NOT NULL), 0) AS known, COALESCE(SUM(own), 0) AS own, MIN(at) AS first, MAX(at) AS last FROM poster_coins WHERE handle = ?"),
+      posterTop: p("SELECT COUNT(*) AS n FROM poster_coins WHERE handle = ? AND creator IS NOT NULL GROUP BY creator ORDER BY n DESC LIMIT 1"),
+      posterStatsGet: p("SELECT * FROM poster_stats WHERE handle = ?"),
+      posterStatsPut: p(`INSERT INTO poster_stats (handle, shown, coins, posts, deployers, top_deployer_coins, own_coins, role, first_at, last_at, updated_at)
+        VALUES (:handle, :shown, :coins, :posts, :deployers, :top, :own, :role, :firstAt, :lastAt, :updatedAt)
+        ON CONFLICT(handle) DO UPDATE SET shown = excluded.shown, coins = excluded.coins, posts = excluded.posts, deployers = excluded.deployers, top_deployer_coins = excluded.top_deployer_coins,
+          own_coins = excluded.own_coins, role = excluded.role, first_at = excluded.first_at, last_at = excluded.last_at, updated_at = excluded.updated_at`),
+      posterStatsDel: p("DELETE FROM poster_stats WHERE handle = ?"),
+      posterStatsAfter: p("SELECT handle FROM poster_stats WHERE handle > ? ORDER BY handle LIMIT ?"),
+      posterStatsN: p("SELECT COUNT(*) AS n FROM poster_stats"),
+      posterCoinsN: p("SELECT COUNT(*) AS n FROM poster_coins"),
+      posterCoinsOld: p("SELECT mint, handle FROM poster_coins WHERE at < ? ORDER BY at LIMIT ?"),
+      posterCoinDel: p("DELETE FROM poster_coins WHERE mint = ?"),
+      posterHandleOf: p("SELECT handle FROM poster_coins WHERE mint = ?"),
+      posterPeaks24: p(`SELECT o.peak24_usd AS v FROM poster_coins pc JOIN coin_outcomes o ON o.mint = pc.mint
+        WHERE pc.handle = ? AND o.peak24_usd IS NOT NULL AND o.partial = 0`),
+      posterNarratives: p("SELECT COUNT(*) AS n FROM profiles WHERE first_handle = ? AND pkey LIKE 'n:%'"),
+      posterHistorySet: p("UPDATE poster_stats SET narratives = ?, peak24_median = ?, peak24_n = ? WHERE handle = ?"),
+      // Narrative records (lib/profiles.mjs)
+      outcomeAdd: p("INSERT OR IGNORE INTO coin_outcomes (mint, launch_at, supply, next_at, done, partial) VALUES (:mint, :launchAt, :supply, :nextAt, :done, :partial)"),
+      outcomeGet: p("SELECT * FROM coin_outcomes WHERE mint = ?"),
+      outcomesDue: p("SELECT * FROM coin_outcomes WHERE done < 3 AND next_at <= ? ORDER BY next_at LIMIT ?"),
+      outcomeSet: p(`UPDATE coin_outcomes SET next_at = :nextAt, done = :done, partial = :partial,
+        peak1_usd = :peak1, buyers1 = :buyers1, live1 = :live1, peak6_usd = :peak6, buyers6 = :buyers6, live6 = :live6,
+        peak24_usd = :peak24, buyers24 = :buyers24, live24 = :live24 WHERE mint = :mint`),
+      outcomeWindow: p(`SELECT MAX(CASE WHEN value_usd >= 1 THEN price_usd END) AS peak,
+        COUNT(DISTINCT CASE WHEN is_buy = 1 AND value_usd >= 1 THEN user END) AS buyers, COUNT(*) AS n
+        FROM trades WHERE mint = ? AND time >= ? AND time <= ?`),
+      outcomeLive: p("SELECT EXISTS (SELECT 1 FROM trades WHERE mint = ? AND time > ? AND time <= ?) AS x"),
+      outcomesTrim: p("DELETE FROM coin_outcomes WHERE mint IN (SELECT mint FROM coin_outcomes WHERE launch_at < ? ORDER BY launch_at LIMIT ?)"),
+      outcomesN: p("SELECT COUNT(*) AS n, COALESCE(SUM(done < 3), 0) AS open FROM coin_outcomes"),
+      profileCoinPut: p(`INSERT INTO profile_coins (pkey, mint, first_at, last_at, creator, handle)
+        VALUES (:pkey, :mint, :at, :at, :creator, (SELECT handle FROM poster_coins WHERE mint = :mint))
+        ON CONFLICT(pkey, mint) DO UPDATE SET last_at = MAX(profile_coins.last_at, excluded.last_at),
+          creator = COALESCE(profile_coins.creator, excluded.creator), handle = COALESCE(profile_coins.handle, excluded.handle)`),
+      profilePut: p(`INSERT INTO profiles (pkey, title, card_key, first_at, last_at) VALUES (:pkey, :title, :cardKey, :at, :at)
+        ON CONFLICT(pkey) DO UPDATE SET last_at = MAX(profiles.last_at, excluded.last_at),
+          title = COALESCE(excluded.title, profiles.title), card_key = COALESCE(excluded.card_key, profiles.card_key)`),
+      profileBurst: p(`UPDATE profiles SET bursts = bursts + (CASE WHEN last_burst_since IS NULL OR :since > last_burst_since THEN 1 ELSE 0 END),
+        burst_max_deployers = MAX(burst_max_deployers, :deployers), last_burst_since = MAX(COALESCE(last_burst_since, :since), :since) WHERE pkey = :pkey`),
+      profileGet: p("SELECT * FROM profiles WHERE pkey = ?"),
+      profileCounts: p("SELECT COUNT(*) AS coins, COUNT(DISTINCT creator) AS deployers FROM profile_coins WHERE pkey = ?"),
+      profileFirstHandle: p("SELECT handle FROM profile_coins WHERE pkey = ? ORDER BY first_at, mint LIMIT 1"),
+      profilePosters: p("SELECT handle, COUNT(*) AS coins FROM profile_coins WHERE pkey = ? AND handle IS NOT NULL GROUP BY handle ORDER BY coins DESC, handle LIMIT ?"),
+      profileOutcomes: p(`SELECT o.done, o.partial, o.peak1_usd, o.buyers1, o.live1, o.peak6_usd, o.buyers6, o.live6, o.peak24_usd, o.buyers24, o.live24
+        FROM profile_coins pc JOIN coin_outcomes o ON o.mint = pc.mint WHERE pc.pkey = ?`),
+      profileCoinsList: p(`SELECT pc.mint, pc.first_at, o.launch_at, o.peak24_usd, o.buyers24, o.live24, o.done, o.partial
+        FROM profile_coins pc LEFT JOIN coin_outcomes o ON o.mint = pc.mint WHERE pc.pkey = ?
+        ORDER BY COALESCE(o.launch_at, pc.first_at) DESC, pc.mint LIMIT ?`),
+      profileSummarySet: p("UPDATE profiles SET coins = ?, deployers = ?, first_handle = ?, summary = ?, built_at = ? WHERE pkey = ?"),
+      profileKeysOf: p("SELECT pkey FROM profile_coins WHERE mint = ?"),
+      profileCoinsTrim: p("DELETE FROM profile_coins WHERE (pkey, mint) IN (SELECT pkey, mint FROM profile_coins WHERE last_at < ? ORDER BY last_at LIMIT ?)"),
+      profilesTrim: p("DELETE FROM profiles WHERE pkey IN (SELECT pkey FROM profiles WHERE last_at < ? ORDER BY last_at LIMIT ?)"),
+      profilesN: p("SELECT COUNT(*) AS n FROM profiles"),
+      profileCoinsN: p("SELECT COUNT(*) AS n FROM profile_coins"),
       waveTestPut: p("INSERT OR IGNORE INTO wave_tests (h, feature, v, win, n, ctx, e, c_base, c_missing, tail, fail) VALUES (:h, :feature, :v, :win, :n, :ctx, :e, :cBase, :cMissing, :tail, :fail)"),
       waveTestsTrim: p("DELETE FROM wave_tests WHERE (h, feature) IN (SELECT h, feature FROM wave_tests WHERE h < ? ORDER BY h LIMIT ?)"),
       wavesAnyRows: p("SELECT EXISTS (SELECT 1 FROM waves) OR EXISTS (SELECT 1 FROM wave_coins) AS n"),
@@ -782,6 +893,8 @@ export class Db {
   }
   /** Moves a coin's `updated_at` (ms) forward without rewriting the row (a child's trade changes the parent's locked value). */
   touchCoin(mint, at) { this.q.coinTouch.run(at, mint, at); }
+  /** Writes many refreshedAt stamps (`[[mint, at]]`) in one transaction (a refresh tick's unchanged curves); returns how many rows moved. */
+  refreshedMany(rows) { let n = 0; if (rows.length) this.transaction(() => { for (const [mint, at] of rows) n += Number(this.q.coinRefreshed.run(at, mint).changes); }); return n; }
   allCoins() {
     return this.q.coinsAll.all().map((r) => ({
       mint: r.mint, curve: r.curve, depth: r.depth, quoteMint: r.quote_mint, creator: r.creator, tracked: !!r.tracked,
@@ -988,10 +1101,15 @@ export class Db {
   linkCount() { return this.q.linkCount.get().n; }
 
   // ---- the narrative tags (lib/narrtags.mjs): the store its tagger reads and writes; times in unix s
-  narrRecent(limit = 150) { return this.q.narrRecent.all(limit).map((r) => ({ id: Number(r.id), title: r.title, theme: r.theme })); }
-  narrGet(id) { const r = this.q.narrGet.get(id); return r ? { id: Number(r.id), title: r.title, theme: r.theme } : null; }
-  narrByKey(key) { const r = this.q.narrByKey.get(key); return r ? { id: Number(r.id), title: r.title, theme: r.theme } : null; }
-  narrAdd({ title, theme, key, at }) { return Number(this.q.narrAdd.run(title, theme, key, at, at).lastInsertRowid); }
+  // A narrative row as the tagger reads it: `{ id, title, theme }`, plus `kind` and `about` (null when none) once its
+  // kind is known (NARRATIVE_KIND); rows without one read exactly as before.
+  narrRecent(limit = 150) { return this.q.narrRecent.all(limit).map(narrRow); }
+  narrGet(id) { const r = this.q.narrGet.get(id); return r ? narrRow(r) : null; }
+  narrByKey(key) { const r = this.q.narrByKey.get(key); return r ? narrRow(r) : null; }
+  /** A new narrative; `kind` / `about` (NARRATIVE_KIND, already checked) stored with it when given. */
+  narrAdd({ title, theme, key, at, kind = null, about = null }) { return Number(this.q.narrAdd.run(title, theme, key, at, at, kind ?? null, kind ? (about ?? null) : null, kind ? at : null).lastInsertRowid); }
+  /** Narrative `id`'s kind and about, set once: only while it has none (a later read never flips it); whether it was set. */
+  narrKindSet(id, kind, about = null, at = Math.floor(Date.now() / 1000)) { return !!kind && Number(this.q.narrKindSet.run(kind, about ?? null, at, id).changes) > 0; }
   narrTouch(id, at) { this.q.narrTouch.run(at, id); }
   narrCount() { return this.q.narrCount.get().n; }
   /** Whether narrative `id` had its one retitle. */
@@ -1026,9 +1144,15 @@ export class Db {
     if (r.line_v > 0) { let line = null; try { line = r.line ? JSON.parse(r.line) : null; } catch { line = null; } o.line = line && typeof line === "object" ? line : null; o.lineV = Number(r.line_v); }
     if (r.refs_v > 0) o.refsV = Number(r.refs_v);
     if (r.quick) o.quick = true;
+    // the quorum (NARRATIVE_QUORUM): its state, and the first read's answer while it waits (a damaged value reads as null)
+    if (r.quorum) { o.qs = Number(r.quorum); let pend = null; try { pend = r.pend ? JSON.parse(r.pend) : null; } catch { pend = null; } o.pend = pend && typeof pend === "object" ? pend : null; }
     return o;
   }
-  tagSet(t) { this.q.tagSet.run({ mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: t.hadPost ? 1 : 0, bare: t.bare ? 1 : 0, hadImg: t.hadImg ? 1 : 0, line: t.lineV && t.line ? JSON.stringify(t.line) : null, lineV: Number.isInteger(t.lineV) ? t.lineV : 0, refsV: Number.isInteger(t.refsV) ? t.refsV : 0, quick: t.quick ? 1 : 0 }); }
+  tagSet(t) { this.q.tagSet.run({ mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: t.hadPost ? 1 : 0, bare: t.bare ? 1 : 0, hadImg: t.hadImg ? 1 : 0, line: t.lineV && t.line ? JSON.stringify(t.line) : null, lineV: Number.isInteger(t.lineV) ? t.lineV : 0, refsV: Number.isInteger(t.refsV) ? t.refsV : 0, quick: t.quick ? 1 : 0, quorum: Number.isInteger(t.qs) ? t.qs : 0, pend: t.qs && t.pend ? JSON.stringify(t.pend) : null }); }
+  /** Only the quorum of a stored answer (NARRATIVE_QUORUM): its narrative (null: none), state and pending first answer; false when the coin has no row. */
+  /** `{ pending, unsure, gaveUp }`: coins waiting for their second read, coins whose two reads disagreed, and of those the ones the careful read gave up on (quick 0) (NARRATIVE_QUORUM health; one pass, read once at start). */
+  tagQuorumCounts() { const r = this.q.tagQuorumCounts.get(); return { pending: Number(r.pending) || 0, unsure: Number(r.unsure) || 0, gaveUp: Number(r.gave_up) || 0 }; }
+  tagQuorumSet({ mint, narrativeId = null, qs = 0, pend = null }) { return Number(this.q.tagQuorumSet.run({ mint, narrativeId: narrativeId ?? null, quorum: Number.isInteger(qs) ? qs : 0, pend: qs && pend ? JSON.stringify(pend) : null }).changes) > 0; }
   /** Only the named-things version of a stored answer (lib/narrtags.mjs: its refs were read, lib/entities.mjs); false when the coin has no row. */
   tagRefsSet({ mint, refsV }) { return Number(this.q.tagRefsSet.run({ mint, refsV: Number.isInteger(refsV) ? refsV : 0 }).changes) > 0; }
   /** Coins whose refs were read under `version` or later (health; one pass, read once at start). */
@@ -1311,6 +1435,60 @@ export class Db {
   waveHoursTrim(cutH, limit) { return Number(this.q.waveHoursTrim.run(cutH, limit).changes); }
   waveTestPut(r) { return Number(this.q.waveTestPut.run({ h: r.h, feature: r.feature, v: r.v, win: r.win ?? null, n: r.n ?? null, ctx: r.ctx ?? null, e: r.e ?? null, cBase: r.cBase ?? null, cMissing: r.cMissing == null ? null : r.cMissing ? 1 : 0, tail: r.tail ?? null, fail: r.fail ?? null }).changes) > 0; }
   waveTestsTrim(cutH, limit) { return Number(this.q.waveTestsTrim.run(cutH, limit).changes); }
+  /** Poster roles (lib/posters.mjs): whether `mint` is recorded; record it (false when it already was). */
+  posterCoinHas(mint) { return !!this.q.posterCoinHas.get(mint); }
+  posterCoinPut(r) { return Number(this.q.posterCoinPut.run(r.mint, r.handle, r.postId, r.creator ?? null, r.at, r.own ? 1 : 0).changes) > 0; }
+  /** A handle's counts from poster_coins: `{ coins, posts, deployers, top (the largest one wallet's coins), own, first, last }`. */
+  posterCount(handle) {
+    const r = this.q.posterCount.get(handle), t = this.q.posterTop.get(handle);
+    return { coins: r.coins, posts: r.posts, deployers: r.deployers, known: r.known, top: t?.n ?? 0, own: r.own, first: r.first, last: r.last };
+  }
+  /** Up to `limit` counted handles after `after` (by handle), for the role-rules recheck. */
+  posterStatsHandlesAfter(after, limit) { return this.q.posterStatsAfter.all(after ?? "", limit).map((r) => r.handle); }
+  posterStatsGet(handle) { return this.q.posterStatsGet.get(handle) ?? null; }
+  posterStatsPut(r) { this.q.posterStatsPut.run({ handle: r.handle, shown: r.shown, coins: r.coins, posts: r.posts, deployers: r.deployers, top: r.top, own: r.own, role: r.role, firstAt: r.firstAt, lastAt: r.lastAt, updatedAt: r.updatedAt }); }
+  posterStatsDel(handle) { return Number(this.q.posterStatsDel.run(handle).changes) > 0; }
+  posterCounts() { return { coins: this.q.posterCoinsN.get().n, handles: this.q.posterStatsN.get().n }; }
+  /** Up to `limit` recorded coins older than `cutAt`, oldest first, `[{ mint, handle }]`; and one coin's removal. */
+  posterCoinsOld(cutAt, limit) { return this.q.posterCoinsOld.all(cutAt, limit); }
+  posterCoinDel(mint) { return Number(this.q.posterCoinDel.run(mint).changes) > 0; }
+  /** The (lower-case) handle whose post `mint` links, as recorded, or null. */
+  posterHandleOf(mint) { return this.q.posterHandleOf.get(mint)?.handle ?? null; }
+  /** A handle's history (lib/profiles.mjs): its coins' 24 h peaks (non-partial, filled), the narratives its posts started; and the write. */
+  posterPeaks24(handle) { return this.q.posterPeaks24.all(handle).map((r) => r.v); }
+  posterNarratives(handle) { return this.q.posterNarratives.get(handle).n; }
+  posterHistorySet(handle, { narratives, peak24Median, peak24N }) { return Number(this.q.posterHistorySet.run(narratives, peak24Median ?? null, peak24N, handle).changes) > 0; }
+
+  // ---------------------------------------------------------------- narrative records (lib/profiles.mjs)
+  /** A coin's outcome row (false when it already had one). */
+  outcomeAdd(r) { return Number(this.q.outcomeAdd.run({ mint: r.mint, launchAt: r.launchAt, supply: r.supply ?? null, nextAt: r.nextAt, done: r.done ?? 0, partial: r.partial ? 1 : 0 }).changes) > 0; }
+  outcomeGet(mint) { return this.q.outcomeGet.get(mint) ?? null; }
+  /** Up to `limit` rows whose next mark is due at `nowS`, the most overdue first (raw rows). */
+  outcomesDue(nowS, limit) { return this.q.outcomesDue.all(nowS, limit); }
+  outcomeSet(r) {
+    this.q.outcomeSet.run({ mint: r.mint, nextAt: r.next_at, done: r.done, partial: r.partial ? 1 : 0,
+      peak1: r.peak1_usd ?? null, buyers1: r.buyers1 ?? null, live1: r.live1 ?? null, peak6: r.peak6_usd ?? null, buyers6: r.buyers6 ?? null, live6: r.live6 ?? null,
+      peak24: r.peak24_usd ?? null, buyers24: r.buyers24 ?? null, live24: r.live24 ?? null });
+  }
+  /** Over `mint`'s stored trades in [from, to]: `{ peak (the highest price of a $1+ trade, USD), buyers (distinct $1+ buyers), n }`. */
+  outcomeWindow(mint, from, to) { const r = this.q.outcomeWindow.get(mint, from, to); return { peak: r.peak ?? null, buyers: r.buyers ?? 0, n: r.n ?? 0 }; }
+  /** Whether `mint` has a stored trade in (from, to]. */
+  outcomeLive(mint, from, to) { return !!this.q.outcomeLive.get(mint, from, to).x; }
+  outcomesTrim(cutAt, limit) { return Number(this.q.outcomesTrim.run(cutAt, limit).changes); }
+  profileCoinPut(r) { this.q.profileCoinPut.run({ pkey: r.pkey, mint: r.mint, at: r.at, creator: r.creator ?? null }); }
+  profilePut(r) { this.q.profilePut.run({ pkey: r.pkey, title: r.title ?? null, cardKey: r.cardKey ?? null, at: r.at }); }
+  profileBurst(pkey, since, deployers) { this.q.profileBurst.run({ pkey, since, deployers: deployers ?? 0 }); }
+  profileGet(pkey) { return this.q.profileGet.get(pkey) ?? null; }
+  profileCounts(pkey) { return this.q.profileCounts.get(pkey); }
+  profileFirstHandle(pkey) { return this.q.profileFirstHandle.get(pkey)?.handle ?? null; }
+  profilePosters(pkey, limit) { return this.q.profilePosters.all(pkey, limit); }
+  profileOutcomes(pkey) { return this.q.profileOutcomes.all(pkey); }
+  profileCoinsList(pkey, limit) { return this.q.profileCoinsList.all(pkey, limit); }
+  profileSummarySet(pkey, { coins, deployers, firstHandle, summary, builtAt }) { this.q.profileSummarySet.run(coins, deployers, firstHandle ?? null, summary, builtAt, pkey); }
+  profileKeysOf(mint) { return this.q.profileKeysOf.all(mint).map((r) => r.pkey); }
+  profileCoinsTrim(cutAt, limit) { return Number(this.q.profileCoinsTrim.run(cutAt, limit).changes); }
+  profilesTrim(cutAt, limit) { return Number(this.q.profilesTrim.run(cutAt, limit).changes); }
+  profileCountsAll() { const o = this.q.outcomesN.get(); return { profiles: this.q.profilesN.get().n, profileCoins: this.q.profileCoinsN.get().n, outcomes: o.n, outcomesOpen: o.open }; }
   /** Whether waves or wave_coins hold any row (lib/waves.mjs: a rules-version change resets only a non-empty store). */
   wavesAnyRows() { return !!this.q.wavesAnyRows.get().n; }
   /**

@@ -242,6 +242,108 @@ row, the cap refuses either, careful stops at its share; `usdPerCoin` from usage
 down; a careful read keeps the tag and clears `quick`; a careful read of a "none" coin may tag it.
 `test/db.test.mjs` (column), `test/config.test.mjs` (settings, the price rule).
 
+## 2b. Quorum (NARRATIVE_QUORUM, Nov 29)
+
+Measured first (scripts/quorum-probe.mjs, 145 coins, Sonnet careful read C as the reference): one Haiku quick read A
+matches C for 59 %; a second independent Haiku read B (plain prompt, card-mates in different requests) agrees with A
+for 69 %; P(A~C | A~B) 77 % against P(A~C | A!~B) 19 %; sending only the A!~B coins (31 %) to C makes the final answer
+match C for 84 %, at about $0.0008 a coin against $0.0022 for C on every coin (C at about 8 coins a request). The
+owner chose to build it. C is a reference, not the truth.
+
+### Flow
+
+1. A (the quick engine, unchanged request) answers. With the quorum on its answer is not filed: the row is stored with
+   `quorum = 1` (pending) and `pend` (A's outcome after every check: the empty-coin guard, the title merge by titleKey),
+   `narrative_id` NULL. No narrative is made or touched, no retitle applied. Its line and refs are stored as ever.
+2. B (a third engine `qb`: NARRATIVE_BATCH_MODEL and its price, SYSTEM_TEXT exactly, no `<group>` / `<page_stories>`,
+   no pictures, no named things, nothing stored) reads every pending coin. Each B request is made up anew from the
+   coins waiting, oldest first, by lib/quorum.mjs `pickB` (the probe's `dealB` rule, one request at a time): at most one
+   coin of a card, and of one A request at most half a request and never all its coins (so B never repeats A's
+   make-up), up to NARRATIVE_BATCH_SIZE, shuffled. It goes when full; when the oldest coin waited 120 s
+   (QUORUM_FILL_MS) and it has half a request (QUORUM_MIN_FILL); or, thinner, when the oldest waited 10 min
+   (QUORUM_STALE_MS), at most one such thin request every 120 s (`bThin`). Why: A takes coins card by card, so the coins
+   waiting are often a few cards' worth; dealing them all at once (the first build) made one request per card-mate,
+   two cards of 16 = 16 requests of 2 coins, each paying the whole prompt. Now a card's other coins wait and fill later
+   requests with the coins that come in meanwhile; a lone card's coins trickle out one a request at most every 120 s.
+   B shares A's narrative snapshot (`snapOf`), so both are offered the same list (plus what was made since, uncached).
+3. Compare: `sameOutcome(normOutcome(A), normOutcome(B))` (lib/quorum.mjs, the probe's own rule: the same id, new titles
+   with the same titleKey, none = none; `normOutcome` turns a new title a narrative has meanwhile been made with into that
+   narrative). The probe imports the same functions.
+   - Agree: the coin is filed under the answer, a new narrative made now (`narrAdd`, or the one with the key),
+     `quorum = 2` (confirmed), `pend` cleared.
+   - Disagree (or B had no usable answer twice, `bMissed`): `quorum = 3` (unsure), no tag. It goes in line for the
+     careful read as reason "quorum": after leads, before busy coins; never twice (a lead or busy trigger only raises
+     its place); a pending coin is never read carefully before its B. The careful read decides it like a first read
+     (it may make a narrative; `quorum = 4`). A careful read with no usable answer for it (left out of the reply, or
+     an unusable reply) sends it once more alone; when that fails too it stays unsure for good (`quick` cleared, so it
+     is never put in line again, after a restart too) and is counted: `carefulGaveUp` (since start) and
+     `unsureGaveUpNow` (stored: quorum 3 with quick 0). It has no quick answer to keep, unlike a busy or lead coin.
+4. The careful share (NARRATIVE_CAREFUL_SHARE of NARRATIVE_DAILY_USD) covers these reads. When it (or the day's cap) is
+   spent, a disagreeing coin stays unsure and unlinked; it is counted once (`capStopped`) and put in line again when
+   it is offered on a later day. B's spend goes to the day's row (one cap), never the careful share.
+
+Restarts: the pending and unsure rows are in sqlite; a coin offered again goes back to B (pending) or the careful line
+(unsure). Nothing else is persisted.
+
+### Why pending, not "filed now, maybe undone"
+
+Every request is offered the narratives that exist. If A's unconfirmed "new" answer made its narrative at once, later
+coins (A's and B's alike) could be filed under it before anyone checked it, and an A-only story would gather coins that
+then link through it. Pending answers make a narrative only once two reads agree or the careful read decides, so an
+unsure answer can neither link coins nor seed one. Cost: a coin links to its narrative story after its B (about 2
+minutes at busy times; up to 10 minutes and more for the later coins of a big lone card); its line, post, family, burst and named-thing links apply from its first read.
+
+### Page
+
+`NarrTags.tagOf` returns null for a pending or unsure coin (no narrative or subject label, no sticky hold by
+narrative, not a parent's narrative in a child's request, not counted in story attention), and `answered()` is true
+(never placed by name, never read again as a first read). `groupStories` also skips any tag passed with
+`unsure: true` (a guard for other callers): no label, no row narrative, no by-name target; post, family, entity,
+child and burst links still apply. The coin's story line still shows.
+
+### Data
+
+`coin_tags.quorum INTEGER NOT NULL DEFAULT 0` and `coin_tags.pend TEXT` (added when absent); `Db.tagQuorumSet`,
+`Db.tagQuorumCounts` (`{ pending, unsure, gaveUp }`); `MemoryTagStore` too. Off: both columns stay 0 / NULL. A row left
+pending or unsure by a run with the quorum on (filed under nothing, A's answer unused in `pend`) is no answer at all
+with it off: `#settled` does not count it and the first read treats it as a coin never read (asks 0), whatever its
+post or asks, so it is read again as today and that read replaces the row (quorum 0, `pend` NULL). (The first build
+counted such a row with a post, or on its second ask, as a settled "none": never read again.)
+
+### Settings
+
+`NARRATIVE_QUORUM=off|on` (off). On needs `NARRATIVE_BATCH=on` (config error otherwise; a batch model without a price
+leaves it off with a warning). Off: requests, queue, stores and health are exactly those without it (tested).
+
+### Health (`narrTags.quorum`, only when on)
+
+`{ on, model, bReads, bRequests, bThin, bCoinsPerRequest, waiting, agree, disagree, agreeRate, bMissed, escalated,
+resolvedByCareful, carefulSidedA, carefulGaveUp, pendingNow, unsureNow, unsureGaveUpNow, capStopped, usdB, usdPerCoinB,
+malformed, failed, storeFailed, lastError }`;
+`careful.changedOnCareful` is kept (quorum coins are not counted in it; a careful tag of one counts in the careful
+engine's `quorumTagged`); `pendingBy.quorum`.
+
+### Cost at 3,500 coins a day
+
+From the probe's per-coin costs: A about $0.0001 (as today), B about $0.00006-0.0001 at 8-16 coins a request (fewer
+tokens than A: no group blocks, no refs). B requests go with at least 8 coins except the thin ones, at most one every
+2 minutes (720 a day at the very most; `bThin` and `bCoinsPerRequest` show how many and how full), 31 % escalated at $0.0022 a coin (C at 8 a request) to about
+$0.0045 (thin escalation-only requests, refs on). A + B + escalations: about $2.8 a day at the probe's fill
+(3,500 x $0.0008), $3.5-5 at thinner fills. Escalations (about 1,100 coins) share the careful budget with the lead and
+busy reads; at NARRATIVE_DAILY_USD=10 the share is $5, and what does not fit stays unsure (`capStopped`).
+
+### Tests (fake clients only)
+
+`test/narrtags-quorum.test.mjs`: the probe and the tagger share `sameOutcome` / `dealB` (`pickB` applies its rule one
+request at a time); B fill (two cards of 16 send nothing before 10 min, then one thin request every 2 min; twelve
+cards of 2 go as two full requests of one coin per card; `pickB`'s caps); a careful read with no usable answer for an
+unsure coin (left out, or malformed) sends it once more alone, then it stays unsure, counted, never re-queued, after a
+restart too; off after on reads pending/unsure rows again as today; agree (pending, no narrative
+until B, then filed and confirmed, B's request make-up and prompt); disagree goes to the careful read first and once,
+which decides it; a pending coin is not read carefully, a B miss twice is a disagreement; careful share spent leaves
+it unsure, counted once; a restart keeps the quorum open; unsure tags link nothing in `groupStories`; off = today's
+requests and rows. `test/config.test.mjs` (the setting and its rule).
+
 ## 3. Split
 
 | | P1 burst link | P2 batched reads |

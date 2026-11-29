@@ -77,6 +77,29 @@
 //   refs and picture flag, clears `quick`, and changes the tag only when the quick answer was "none" (a re-read never
 //   moves a coin between stories). Careful reads stop at NARRATIVE_CAREFUL_SHARE of the day's cap (their own spend row,
 //   `<day>:careful`, beside the day's). Both engines write the same day's row: one cap. Off: one engine, today's requests.
+// - The quorum (NARRATIVE_QUORUM=on, needs NARRATIVE_BATCH=on; docs/BURST-BATCH-SPEC.md "Quorum", lib/quorum.mjs): a
+//   first read's answer is stored as pending (coin_tags.quorum 1, `pend`: its outcome after the checks above), the coin
+//   filed under nothing and no narrative made or touched for it. A third engine (`qb`, the batch model) reads it again
+//   with the plain first-read instructions (SYSTEM_TEXT: no group blocks, no pictures, no named things), offered the
+//   same narrative snapshot, no two coins of one card in a request (pickB: the probe's dealB rule, one request at a
+//   time); second-read requests wait to fill (QUORUM_FILL_MS, QUORUM_MIN_FILL; thin ones at most one every
+//   QUORUM_FILL_MS once a coin waited QUORUM_STALE_MS). The same answer (sameOutcome after normOutcome: the probe's rule)
+//   files the coin, making a new narrative only now (quorum 2, confirmed); another answer leaves it unsure (quorum 3:
+//   no tag, so no narrative or subject link anywhere; its line still shows) and puts it in line for the careful read as
+//   reason "quorum" (after leads, before busy coins; never twice), which decides it like a first read (quorum 4). With the
+//   careful share or the day's cap spent the coin stays unsure (counted once: capStopped) and is put in line again when
+//   offered on a later day. Why pending and not "filed, then maybe undone": a first read that makes a narrative lets
+//   later coins be filed under it (it is offered to every request), so an unconfirmed answer would spread before its
+//   second read; pending, it spreads only once two reads (or the careful read) agree. Off: none of this, byte for byte;
+//   a row an earlier run left pending or unsure (filed under nothing) is read again like a coin never read (#settled).
+// - Narrative kind (NARRATIVE_KIND=on; docs/NARRATIVE-PROFILES-SPEC.md 2): every coin entry also carries `nk` (what
+//   the STORY is about: NARR_KINDS) and `about` (its person, character, event, product or animal by a short name), asked
+//   with kind "new" and for a listed narrative that shows no kind yet (its list line ends in " [kind ?]"; a known one in
+//   " [person: Elon Musk]"). lib/entities.mjs checkAbout keeps `about` only when it is in the coin's own text (or is the
+//   name of a named thing of the coin that passed checkRef; a name from the picture alone never stands). The narrative
+//   stores both once (narratives.kind / about: at narrAdd, else narrKindSet, which never overwrites). The quorum compares
+//   the tag only, as before; the first read's pending outcome carries the kind to #agree. The second read (`qb`) is not
+//   asked for it. Off: every request is byte for byte the one without it.
 //
 // RULES_VERSION names the rules above. Answers stored under older rules are deleted once at startup (applyTagRules):
 // every row of `coin_tags` and `narratives`, never `narrative_spend`.
@@ -88,7 +111,8 @@ import { flagText, postOf, parsePost } from "./narrative.mjs";
 import { SOL_MINT } from "./jupiter.mjs";
 import { isPng, readThumb, makeLogo } from "./thumbs.mjs";
 import { COIN_LINE_VERSION, readCoinLine, checkCoinLine, checkGroupLine, storedLine } from "./coin-lines.mjs";
-import { EntityStore, checkRef, checkParody, ENT_ACTIVE } from "./entities.mjs";
+import { EntityStore, checkRef, checkParody, checkAbout, ENT_ACTIVE } from "./entities.mjs";
+import { sameOutcome, normOutcome, pickB, rng, Q, qUnsure } from "./quorum.mjs";
 
 /** The themes a narrative can have. Fixed here; the model picks from this list and anything else becomes "other". */
 export const THEMES = Object.freeze(["ai", "animals", "politics", "celebrity", "market crash", "tech & products", "gaming", "sports", "culture & memes", "finance & stocks", "crypto native", "world events", "other"]);
@@ -144,6 +168,13 @@ export const OUT_BASE = 64, OUT_PER_COIN = 112;
 export const REF_KINDS = Object.freeze(["person", "org", "product", "event", "asset"]), REFS_MAX = 3, REFS_VERSION = 1;
 export const OUT_PER_COIN_REFS = 184;
 /**
+ * Narrative kind (NARRATIVE_KIND=on): what a story is about, one per narrative, and the longest `about` kept. With it
+ * on a coin's entry grows by about 10-14 tokens (`"nk":"person","about":"Elon Musk",`): OUT_PER_COIN_KIND more a coin
+ * on every allowance.
+ */
+export const NARR_KINDS = Object.freeze(["person", "meme_character", "news_event", "product_company", "crypto_internal", "animal", "other"]), ABOUT_MAX = 40;
+export const OUT_PER_COIN_KIND = 16;
+/**
  * Batched first reads (NARRATIVE_BATCH): the output allowance of a batched request (a base for the group line plus this
  * much a coin: the cut-offs of Nov 28 were at 112 / 184), how long page coins wait to fill a group's request, the coins
  * of one card a careful request carries, careful reads waiting at most, coins read carefully remembered, group lines
@@ -162,6 +193,16 @@ export const BATCH_FILL_MS = 20_000, CAREFUL_BATCH = 5, CAREFUL_MAX = 300, CARED
 export const CAREFUL_FILL = 8, CAREFUL_MIN = 3, CAREFUL_FILL_MS = 30_000, CAREFUL_WAIT_MS = 600_000;
 export const CAREFUL_WINDOW_S = 1_800, CAREFUL_LEAD_S = 300, CAREFUL_LEAD_BUYERS = 10;
 export const GROUP_LINE_MS = 6 * 3_600_000, GROUP_LINES_MAX = 500, PAGE_STORIES_MAX = 20, GROUP_COINS_MAX = 20_000, GROUP_CARDS_MAX = 2_000;
+/**
+ * The quorum (NARRATIVE_QUORUM): a second-read request is made up from the coins waiting, oldest first, at most one coin
+ * of a card and at most half a request (and never all) of one first-read request's coins (#bPick). It goes when it is
+ * full (NARRATIVE_BATCH_SIZE coins); or when the oldest coin waited QUORUM_FILL_MS and it has QUORUM_MIN_FILL of a full
+ * request; or, thinner, when the oldest waited QUORUM_STALE_MS, at most one such thin request every QUORUM_FILL_MS (a
+ * card's coins can only go one a request: the rest wait for other cards' coins to fill theirs). At most QUORUM_MAX coins
+ * wait (the oldest then leaves and stays unconfirmed until it is offered again); a coin whose second read gave no usable
+ * answer is asked QUORUM_TRIES times in all, then counts as a disagreement (unsure, to the careful read).
+ */
+export const QUORUM_FILL_MS = 120_000, QUORUM_MIN_FILL = 0.5, QUORUM_STALE_MS = 600_000, QUORUM_MAX = 2_000, QUORUM_TRIES = 2;
 /** The spend row of the careful reads' share (narrative_spend.day), beside the day's own row. */
 export const shareDayKey = (day) => `${day}:careful`;
 /** A request whose estimated input is over this many tokens is not sent (it would also leave the short-prompt price). */
@@ -550,8 +591,23 @@ COINS THAT ARRIVED TOGETHER
 THE GROUP LINE
 - group.same_story: the n of every coin of this request whose own text shows ONE shared specific story, when there are 2 or more such coins; else [].
 - group.line: one line for that shared story under the rules of THE LINE, written only from the own texts of the coins in same_story (their names, symbols, descriptions, sites, x and posts). When same_story is [], subject "", happened "" and keys [].`;
-/** The instructions a tagger sends: with pictures and/or named things on, or neither (SYSTEM_TEXT); `batch`: with SYSTEM_TEXT_BATCH appended. */
-export const systemTextOf = ({ pictures = false, refs = false, batch = false } = {}) => `${refs ? (pictures ? SYSTEM_TEXT_PICTURES_REFS : SYSTEM_TEXT_REFS) : pictures ? SYSTEM_TEXT_PICTURES : SYSTEM_TEXT}${batch ? SYSTEM_TEXT_BATCH : ""}`;
+/**
+ * The instructions with the narrative kind on (NARRATIVE_KIND=on): the STORY KIND rules before OUTPUT, on top of any
+ * of the texts above (about 150 tokens, cached with them). Off: not a byte of it.
+ */
+export const KIND_SECTION = `\n\nSTORY KIND (every coin)
+- nk says what the STORY is about, not the coin: person (a real person), meme_character (a meme, cartoon or fictional character), news_event (a news story or event), product_company (a product, company or app), crypto_internal (a crypto project, chain, token or crypto culture), animal (a real animal), other.
+- about: that person, character, event, product or animal by its short common name, copied from the coin's own text ("Elon Musk", "Moo Deng"); "" when the text names none.
+- Give nk and about with kind "new", and with kind "existing" when the listed narrative ends in [kind ?]. Otherwise nk "other" and about "". A narrative line may end in [its kind: its about]; that is data too.
+
+OUTPUT\n`;
+const withKindText = (s) => insertOnce(s, "\n\nOUTPUT\n", KIND_SECTION);
+const KIND_TEXTS = new Map([SYSTEM_TEXT, SYSTEM_TEXT_PICTURES, SYSTEM_TEXT_REFS, SYSTEM_TEXT_PICTURES_REFS].map((t) => [t, withKindText(t)]));
+/** The instructions a tagger sends: with pictures and/or named things on, or neither (SYSTEM_TEXT); `kind`: with KIND_SECTION; `batch`: with SYSTEM_TEXT_BATCH appended. */
+export const systemTextOf = ({ pictures = false, refs = false, batch = false, kind = false } = {}) => {
+  const base = refs ? (pictures ? SYSTEM_TEXT_PICTURES_REFS : SYSTEM_TEXT_REFS) : pictures ? SYSTEM_TEXT_PICTURES : SYSTEM_TEXT;
+  return `${kind ? KIND_TEXTS.get(base) : base}${batch ? SYSTEM_TEXT_BATCH : ""}`;
+};
 
 export const REPLY_SCHEMA = Object.freeze({
   type: "object",
@@ -597,6 +653,20 @@ export const withGroup = (schema) => {
   return Object.freeze({ ...schema, properties: { ...schema.properties, group }, required: [...schema.required, "group"] });
 };
 export const REPLY_SCHEMA_BATCH = withGroup(REPLY_SCHEMA), REPLY_SCHEMA_BATCH_REFS = withGroup(REPLY_SCHEMA_REFS);
+/** A reply schema with the narrative kind (NARRATIVE_KIND=on): every coin entry also carries `nk` (NARR_KINDS) and `about`. */
+export const withKind = (schema) => {
+  const item = schema.properties.coins.items;
+  const props = { ...item.properties, nk: { type: "string", enum: [...NARR_KINDS] }, about: { type: "string" } };
+  return Object.freeze({ ...schema, properties: { ...schema.properties, coins: { type: "array", items: { ...item, properties: props, required: [...item.required, "nk", "about"] } } } });
+};
+export const REPLY_SCHEMA_KIND = withKind(REPLY_SCHEMA), REPLY_SCHEMA_REFS_KIND = withKind(REPLY_SCHEMA_REFS);
+export const REPLY_SCHEMA_BATCH_KIND = withKind(REPLY_SCHEMA_BATCH), REPLY_SCHEMA_BATCH_REFS_KIND = withKind(REPLY_SCHEMA_BATCH_REFS);
+/** The schema a request is forced into: with named things, the group line and/or the narrative kind, or none of them (REPLY_SCHEMA). */
+export const schemaOf = ({ refs = false, batch = false, kind = false } = {}) => (batch
+  ? (refs ? (kind ? REPLY_SCHEMA_BATCH_REFS_KIND : REPLY_SCHEMA_BATCH_REFS) : kind ? REPLY_SCHEMA_BATCH_KIND : REPLY_SCHEMA_BATCH)
+  : refs ? (kind ? REPLY_SCHEMA_REFS_KIND : REPLY_SCHEMA_REFS) : kind ? REPLY_SCHEMA_KIND : REPLY_SCHEMA);
+/** The ` [kind: about]` / ` [kind ?]` a narrative's list line ends in with the narrative kind on. */
+export const kindTag = (n) => (n?.kind ? ` [${n.kind}${n.about ? `: ${cleanText(n.about, ABOUT_MAX)}` : ""}]` : " [kind ?]");
 /** The `<group>` block's data: counts only (`{ word, coins, deployers, minutes }`, each when known), or {}. */
 export function groupHint(h) {
   if (!h || typeof h !== "object") return {};
@@ -623,11 +693,14 @@ export function groupHint(h) {
  * `refs` (STORY_LINKS shadow or on): the instructions are SYSTEM_TEXT_REFS (SYSTEM_TEXT_PICTURES_REFS with pictures),
  * a `<things>` block of `things` follows the narratives, the schema is REPLY_SCHEMA_REFS and the allowance
  * OUT_PER_COIN_REFS a coin. Without `refs` none of that changes a byte.
+ *
+ * `kind` (NARRATIVE_KIND=on): the instructions carry KIND_SECTION, every narrative line ends in kindTag, the schema
+ * asks for `nk` and `about` (withKind) and the allowance is OUT_PER_COIN_KIND more a coin. Without it no byte changes.
  */
-export function buildRequest({ model = DEFAULT_MODEL, coins, narratives = [], fresh = null, pictures = false, refs = false, things = [], batch = null, careful = false }) {
+export function buildRequest({ model = DEFAULT_MODEL, coins, narratives = [], fresh = null, pictures = false, refs = false, things = [], batch = null, careful = false, kind = false }) {
   // `fresh` given: `narratives` is the cached snapshot (its own block, marked for the prompt cache, the same bytes from
   // request to request) and `fresh` the stories made or seen since, after it and uncached. Without it, one plain string.
-  const line = (n) => `${n.id} | ${n.theme} | ${cleanText(n.title, TITLE_MAX)}`;
+  const line = (n) => `${n.id} | ${n.theme} | ${cleanText(n.title, TITLE_MAX)}${kind ? kindTag(n) : ""}`;
   const list = [...narratives].sort((a, b) => a.id - b.id).map(line);
   const tail = fresh ? [...fresh].sort((a, b) => a.id - b.id).map(line) : [];
   const sent = pictures ? coins : coins.map((d) => (d && "picture" in d ? { ...d, picture: null } : d));
@@ -663,10 +736,11 @@ export function buildRequest({ model = DEFAULT_MODEL, coins, narratives = [], fr
     // a careful re-read (`careful`) gets a batched read's allowance a coin (it has no group line): the old one was cut off
     max_tokens: batch ? OUT_BASE_BATCH + (refs ? OUT_PER_COIN_BATCH_REFS : OUT_PER_COIN_BATCH) * coins.length
       : OUT_BASE + (careful ? (refs ? OUT_PER_COIN_BATCH_REFS : OUT_PER_COIN_BATCH) : refs ? OUT_PER_COIN_REFS : OUT_PER_COIN) * coins.length,
-    system: [{ type: "text", text: systemTextOf({ pictures, refs, batch: !!batch }), cache_control: { type: "ephemeral" } }],
+    system: [{ type: "text", text: systemTextOf({ pictures, refs, batch: !!batch, kind }), cache_control: { type: "ephemeral" } }],
     messages: [{ role: "user", content: user }],
-    output_config: { format: { type: "json_schema", schema: batch ? (refs ? REPLY_SCHEMA_BATCH_REFS : REPLY_SCHEMA_BATCH) : refs ? REPLY_SCHEMA_REFS : REPLY_SCHEMA } },
+    output_config: { format: { type: "json_schema", schema: schemaOf({ refs, batch: !!batch, kind }) } },
   };
+  if (kind) req.max_tokens += OUT_PER_COIN_KIND * coins.length;
   // Claude Haiku 5.5 thinks by default; this is a classification, so thinking is off and effort low (both accepted there).
   // Other models keep their defaults: some reject a disabled thinking setting.
   if (model === "claude-haiku-5-5") { req.thinking = { type: "disabled" }; req.output_config.effort = "low"; }
@@ -732,8 +806,10 @@ export function costOf(usage, price) {
  * With `refs` (named things on) an answer also carries `refs` (the entry's first REFS_MAX refs as given, [] when it
  * has none) and `parody` (its parody_of object, or null), unchecked: lib/entities.mjs checkRef / checkParody judge them
  * against the coin, and a bad one never makes the answer null either.
+ * With `kind` (NARRATIVE_KIND=on) an answer also carries `nk` and `about` as given (strings or null), unchecked:
+ * lib/entities.mjs checkAbout judges them.
  */
-export function readReply(text, { count, offered, refs = false, batch = false }) {
+export function readReply(text, { count, offered, refs = false, batch = false, kind = false }) {
   let body;
   try { body = JSON.parse(text); } catch { return { ok: false }; }
   if (!body || typeof body !== "object" || !Array.isArray(body.coins)) return { ok: false };
@@ -758,6 +834,7 @@ export function readReply(text, { count, offered, refs = false, batch = false })
       answers[e.n - 1].refs = Array.isArray(e.refs) ? e.refs.filter((x) => x && typeof x === "object").slice(0, REFS_MAX) : [];
       answers[e.n - 1].parody = e.parody_of && typeof e.parody_of === "object" ? e.parody_of : null;
     }
+    if (answers[e.n - 1] && kind) { answers[e.n - 1].nk = typeof e.nk === "string" ? e.nk : null; answers[e.n - 1].about = typeof e.about === "string" ? e.about : null; }
   }
   // a batched read: the group as given (lib/coin-lines.mjs checkGroupLine judges it); never a reason to drop the reply
   return batch ? { ok: true, answers, group: body.group && typeof body.group === "object" ? body.group : null } : { ok: true, answers };
@@ -790,17 +867,23 @@ export function classifyError(e) {
 /** The store TagEngine needs, in memory (the replay tool, tests). lib/db.mjs Db has the same methods over sqlite. */
 export class MemoryTagStore {
   constructor() { this.narr = new Map(); this.keys = new Map(); this.tags = new Map(); this.spend = new Map(); this.nextId = 1; }
-  narrRecent(limit = NARR_ACTIVE) { return [...this.narr.values()].sort((a, b) => b.seen - a.seen || b.id - a.id).slice(0, limit).map(({ id, title, theme }) => ({ id, title, theme })); }
-  narrGet(id) { const n = this.narr.get(id); return n ? { id: n.id, title: n.title, theme: n.theme } : null; }
+  narrRecent(limit = NARR_ACTIVE) { return [...this.narr.values()].sort((a, b) => b.seen - a.seen || b.id - a.id).slice(0, limit).map((n) => this.narrGet(n.id)); }
+  narrGet(id) { const n = this.narr.get(id); return n ? (n.kind ? { id: n.id, title: n.title, theme: n.theme, kind: n.kind, about: n.about ?? null } : { id: n.id, title: n.title, theme: n.theme }) : null; }
   narrByKey(key) { const id = this.keys.get(key); return id == null ? null : this.narrGet(id); }
-  narrAdd({ title, theme, key, at }) { const id = this.nextId++; this.narr.set(id, { id, title, theme, key, created: at, seen: at }); this.keys.set(key, id); return id; }
+  narrAdd({ title, theme, key, at, kind = null, about = null }) { const id = this.nextId++; this.narr.set(id, { id, title, theme, key, created: at, seen: at, ...(kind ? { kind, about: about ?? null, kindAt: at } : null) }); this.keys.set(key, id); return id; }
+  /** Narrative `id`'s kind and about, only while it has none; whether it was set. */
+  narrKindSet(id, kind, about = null, at = 0) { const n = this.narr.get(id); if (!n || n.kind || !kind) return false; n.kind = kind; n.about = about ?? null; n.kindAt = at; return true; }
   narrTouch(id, at) { const n = this.narr.get(id); if (n && n.seen < at) n.seen = at; }
   narrCount() { return this.narr.size; }
   narrRetitled(id) { return !!this.narr.get(id)?.retitled; }
   narrRetitle(id, title, key) { const n = this.narr.get(id); if (!n || n.retitled) return false; this.keys.delete(n.key); n.title = title; n.key = key; n.retitled = true; this.keys.set(key, id); return true; }
   narrTagged(id) { let k = 0; for (const t of this.tags.values()) if (t.narrativeId === id) k++; return k; }
   tagGet(mint) { return this.tags.get(mint) ?? null; }
-  tagSet(t) { this.tags.set(t.mint, { mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: !!t.hadPost, bare: !!t.bare, hadImg: !!t.hadImg, ...(t.lineV ? { line: t.line ?? null, lineV: t.lineV } : null), ...(t.refsV ? { refsV: t.refsV } : null), ...(t.quick ? { quick: true } : null) }); }
+  tagSet(t) { this.tags.set(t.mint, { mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: !!t.hadPost, bare: !!t.bare, hadImg: !!t.hadImg, ...(t.lineV ? { line: t.line ?? null, lineV: t.lineV } : null), ...(t.refsV ? { refsV: t.refsV } : null), ...(t.quick ? { quick: true } : null), ...(t.qs ? { qs: t.qs, pend: t.pend ?? null } : null) }); }
+  /** Only the quorum of a stored answer (NARRATIVE_QUORUM): narrative, state and the first read's pending answer; false when the coin has no row. */
+  tagQuorumSet({ mint, narrativeId = null, qs = 0, pend = null }) { const t = this.tags.get(mint); if (!t) return false; t.narrativeId = narrativeId ?? null; if (qs) { t.qs = qs; t.pend = pend ?? null; } else { delete t.qs; delete t.pend; } return true; }
+  /** `{ pending, unsure }`: coins waiting for their second read, and coins whose two reads disagreed (health, at start). */
+  tagQuorumCounts() { let pending = 0, unsure = 0, gaveUp = 0; for (const t of this.tags.values()) { if (t.qs === Q.PENDING) pending++; else if (t.qs === Q.UNSURE) { unsure++; if (!t.quick) gaveUp++; } } return { pending, unsure, gaveUp }; }
   /** Only the named-things version of a stored answer; false when the coin has no row. */
   tagRefsSet({ mint, refsV }) { const t = this.tags.get(mint); if (!t) return false; if (refsV) t.refsV = refsV; else delete t.refsV; return true; }
   tagRefsCount(version) { let n = 0; for (const t of this.tags.values()) if ((t.refsV ?? 0) >= version) n++; return n; }
@@ -859,10 +942,16 @@ export class TagEngine {
    * owner for a model PRICES does not list; `badRunPause`: unusable replies in a row that count as a run (the replay
    * tool, which halves a failed batch, allows more); `pictures`: the tagger sends pictures (buildRequest); `entities`:
    * a lib/entities.mjs EntityStore over the same store, which turns named things on (refs and parody_of are asked
-   * for, checked and stored; null: off, the requests are those without them). `now` (ms) is injectable for tests.
+   * for, checked and stored; null: off, the requests are those without them). `kind` (NARRATIVE_KIND=on): every entry
+   * also carries the narrative kind (`nk`, `about`; checkAbout), stored on the narrative once. `now` (ms) is injectable for tests.
    */
-  constructor({ store, model = DEFAULT_MODEL, clientFactory, dailyUsd = 1, perMin = PER_MIN, price = null, badRunPause = BAD_RUN_PAUSE, pictures = false, entities = null, quick = false, share = null, now = Date.now, log = console } = {}) {
-    this.badRunPause = Math.max(1, badRunPause); this.pictures = !!pictures; this.entities = entities;
+  constructor({ store, model = DEFAULT_MODEL, clientFactory, dailyUsd = 1, perMin = PER_MIN, price = null, badRunPause = BAD_RUN_PAUSE, pictures = false, entities = null, kind = false, quick = false, share = null, quorum = false, vote = false, snapOf = null, now = Date.now, log = console } = {}) {
+    this.badRunPause = Math.max(1, badRunPause); this.pictures = !!pictures; this.entities = entities; this.kind = !!kind;
+    // The quorum (NARRATIVE_QUORUM): `quorum` (the quick engine) stores a first read's answer as pending (coin_tags.quorum
+    // 1, `pend`) instead of filing the coin: no narrative is made or touched for it until a second read agrees; `vote`
+    // (the second-read engine) stores nothing at all and returns each coin's outcome (`votes`); `snapOf`: the engine whose
+    // snapshot of the offered narratives this one shares, so both reads are offered the same list.
+    this.quorum = !!quorum; this.vote = !!vote; this.snapOf = snapOf;
     // `quick` (NARRATIVE_BATCH): this engine makes the batched first reads: its requests carry the group blocks and ask
     // for the group line, and its answers are stored as quick reads. `share` `{ usd }`: the most this engine may spend in
     // a UTC day (its own row, shareDayKey), inside the day's cap; null: none of its own (the careful engine off batch).
@@ -874,10 +963,11 @@ export class TagEngine {
     this.badRun = 0; // unusable replies in a row
     this.ac = new AbortController();
     this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, usd: 0, lastError: null, lastMs: null,
-      careful: 0, changedOnCareful: 0, carefulLineKept: 0, shareStopped: 0, groupLinesKept: 0, groupLinesDropped: 0, groupLinesNone: 0, lastGroupDrop: null };
+      careful: 0, changedOnCareful: 0, carefulLineKept: 0, shareStopped: 0, voted: 0, pended: 0, quorumTagged: 0, groupLinesKept: 0, groupLinesDropped: 0, groupLinesNone: 0, lastGroupDrop: null,
+      aboutKept: 0, aboutDropped: 0, lastAboutDrop: null, kindsSet: 0 };
   }
   /** Coins answered so far (first reads, re-reads and careful reads alike): what the spend per coin is over. */
-  coinsRead() { const s = this.stats; return s.coinsTagged + s.coinsNone + s.relined + s.careful; }
+  coinsRead() { const s = this.stats; return s.coinsTagged + s.coinsNone + s.relined + s.careful + s.voted + s.pended; }
   /** Its share of the day is spent (`share`): nothing more is sent by it until the next UTC day. */
   shareStopped() { return !!this.share && this.shareDay === this.day(); }
   /** The day's spend of its share so far, or null without one. */
@@ -937,9 +1027,9 @@ export class TagEngine {
     }
     let narratives, fresh;
     try {
-      const recent = this.store.narrRecent(NARR_ACTIVE), t = this.now();
-      if (!this.snap || t - this.snap.at >= SNAP_MS) this.snap = { at: t, list: recent, ids: new Set(recent.map((n) => n.id)) };
-      narratives = this.snap.list; fresh = recent.filter((n) => !this.snap.ids.has(n.id));
+      const recent = this.store.narrRecent(NARR_ACTIVE), t = this.now(), src = this.snapOf ?? this;
+      if (!src.snap || t - src.snap.at >= SNAP_MS) src.snap = { at: t, list: recent, ids: new Set(recent.map((n) => n.id)) };
+      narratives = src.snap.list; fresh = recent.filter((n) => !src.snap.ids.has(n.id));
     } catch { return { ok: false, why: "store" }; }
     // Named things on: the known entities, snapshotted like the narratives (the most recently seen ENT_ACTIVE, renewed
     // after SNAP_MS) plus those seen since; an id the reply gives counts only when it was listed here.
@@ -951,7 +1041,7 @@ export class TagEngine {
     }
     const thingIds = new Set(things.map((x) => x.id));
     const batch = this.quick ? { hint: ctx?.hint ?? null, page: ctx?.page ?? [] } : null;
-    const req = buildRequest({ model: this.model, coins, narratives, fresh, pictures: this.pictures, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful) });
+    const req = buildRequest({ model: this.model, coins, narratives, fresh, pictures: this.pictures, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful), kind: this.kind });
     const estIn = estimateInputTokens(req);
     if (estIn > MAX_INPUT_TOKENS) return { ok: false, why: "too_large" };
     // Worst case: every input token written to the cache at the write rate, and all of max_tokens used.
@@ -1003,7 +1093,7 @@ export class TagEngine {
     try { this.#spendAdd(day, res?.usage ? { usd: real - worst, inTokens: inTok, outTokens: outTok } : {}); } catch { /* the reserve stays */ }
     this.stats.inTokens += inTok; this.stats.outTokens += outTok; this.stats.cacheReadTokens += Number(u.cache_read_input_tokens) || 0; this.stats.usd += res?.usage ? real : worst;
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
-    const reply = typeof text === "string" ? readReply(text, { count: coins.length, offered: new Set([...narratives, ...fresh].map((n) => n.id)), refs: !!this.entities, batch: !!batch }) : { ok: false };
+    const reply = typeof text === "string" ? readReply(text, { count: coins.length, offered: new Set([...narratives, ...fresh].map((n) => n.id)), refs: !!this.entities, batch: !!batch, kind: this.kind }) : { ok: false };
     if (!reply.ok) {
       const cls = res?.stop_reason === "refusal" ? "refusal" : res?.stop_reason === "max_tokens" ? "cut_off" : "malformed";
       this.stats.malformed++; this.stats.lastError = cls; this.badRun++;
@@ -1017,17 +1107,33 @@ export class TagEngine {
     }
     this.backoffMs = 0; this.badRun = 0; this.stats.ok++;
     const done = new Map(), lines = new Map(), relined = new Set(), refsRead = new Set(), missed = [], retitled = [], nowS = Math.floor(this.now() / 1000);
+    const votes = new Map(), pended = new Map(); // the quorum: a second read's outcomes; a first read's pending outcomes
     const lineCount = { kept: 0, empty: 0, dropped: 0, last: null };
+    // The narrative kind (NARRATIVE_KIND): asked for a "new" answer and for a listed narrative shown without a kind
+    // (" [kind ?]"); an "existing" answer for a narrative shown with one carries "other" / "" by the rules: not used.
+    const listedKind = new Map([...narratives, ...fresh].map((n) => [n.id, !!n.kind]));
+    const kindAsked = (a) => this.kind && (a.kind === "new" || (a.kind === "existing" && listedKind.get(a.id) === false));
+    const kinded = new Set(), aboutCount = { kept: 0, dropped: 0, last: null };
+    // `{ nk, about }` of answer `a` for coin `c` after checkAbout (`named`: its refs that passed checkRef), or null when not asked
+    const kindOf = (a, c, pic, named) => {
+      if (!kindAsked(a)) return null;
+      const k = checkAbout({ nk: a.nk, about: a.about }, c, { picture: pic, refs: named });
+      if (k.about) aboutCount.kept++; else if (k.why) { aboutCount.dropped++; aboutCount.last = k.why; }
+      return { nk: k.nk, about: k.about };
+    };
+    const setKind = (id, k) => { if (id != null && k && this.store.narrKindSet?.(id, k.nk, k.about, nowS)) kinded.add(id); };
     const refCount = { kept: 0, dropped: 0, last: null, parodies: 0, parodyDropped: 0, parodyLast: null, created: 0 };
     // A coin's named things checked (lib/entities.mjs checkRef / checkParody) and filed under entities: the rows to
     // store for it (`[{ id, how, span }]`, [] when none stand). A ref or parody that fails is dropped, never the tag.
-    const refRows = (a, c, pic) => {
+    const refRows = (a, c, pic, named = null) => {
       const rows = [], made = (r) => { if (r?.created) refCount.created++; return r; };
       for (const raw of a.refs ?? []) {
         const ck = checkRef(raw, c, { picture: pic });
         const r = ck.ref ? made(this.entities.resolve(ck.ref.name, ck.ref.kind, { offeredId: thingIds.has(ck.ref.id) ? ck.ref.id : 0, span: ck.ref.span, nowS })) : null;
         if (!r) { refCount.dropped++; refCount.last = ck.why ?? "name"; continue; }
         refCount.kept++; rows.push({ id: r.id, how: "ref", span: ck.ref.span });
+        // the entity's stored name (checkAbout uses it for an `about` that names this thing)
+        if (named) { let nm = ck.ref.name; try { nm = this.entities.db.entGet?.(r.id)?.name ?? nm; } catch { /* the ref's own name */ } named.push({ name: nm }); }
       }
       const p = checkParody(a.parody, c);
       if (p.parody) {
@@ -1046,6 +1152,8 @@ export class TagEngine {
         const a = reply.answers[i];
         if (!a) { missed.push(c.mint); return; }
         const pic = this.pictures && hasPicture(c);
+        // A second read (the quorum's vote): only the coin's outcome, through the same checks; nothing is stored.
+        if (this.vote) { votes.set(c.mint, this.#outcomeOf(a, c, titles, pic, count)); done.set(c.mint, null); return; }
         // The story line: kept when it passes the checks; "" or no line is "nothing stated" (null); a line that fails is
         // stored as dropped, so the server's own line may quote the coin's text instead. Never a reason to drop the tag.
         const ck = checkCoinLine(a.line, c, { picture: pic });
@@ -1055,7 +1163,8 @@ export class TagEngine {
         // checks (`prevLine`, set by NarrTags) stays when the careful reply states none or fails the checks.
         if (c.careful && !ck.line && c.prevLine && typeof c.prevLine === "object" && !c.prevLine.dropped) { line = c.prevLine; this.stats.carefulLineKept++; }
         lines.set(c.mint, line);
-        const refs = this.entities ? refRows(a, c, pic) : null;
+        const named = [];
+        const refs = this.entities ? refRows(a, c, pic, named) : null;
         if (refs) { this.entities.setRefs(c.mint, refs, nowS); refsRead.add(c.mint); }
         if (c.careful && c.prevId != null) {
           // A careful re-read of a coin its quick read filed under a narrative: the tag stands (a re-read never moves a
@@ -1064,6 +1173,8 @@ export class TagEngine {
           const prev = titles.get(c.prevId) ?? this.store.narrGet(c.prevId)?.title ?? "";
           const same = (a.kind === "existing" && a.id === c.prevId) || (a.kind === "new" && titleKey(a.title) === titleKey(prev));
           if (!same) careChanged++;
+          // its narrative's kind, only when it has none and the careful answer is the same story
+          else setKind(c.prevId, kindOf(a, c, pic, named));
           this.store.tagLineSet({ mint: c.mint, line, lineV: COIN_LINE_VERSION, hadImg: pic, quick: false });
           if (refs) this.store.tagRefsSet({ mint: c.mint, refsV: REFS_VERSION });
           cared.add(c.mint); done.set(c.mint, c.prevId);
@@ -1077,6 +1188,18 @@ export class TagEngine {
           relined.add(c.mint); done.set(c.mint, null);
           return;
         }
+        // The quorum's first read: its outcome (the same checks) is stored as pending beside its line and refs, the coin
+        // filed under nothing and no narrative made or touched, until a second read agrees (NarrTags #agree) or the
+        // careful read decides. A retitle it suggests is not applied.
+        if (this.quorum && !c.careful) {
+          const o = this.#outcomeOf(a, c, titles, pic, count);
+          // the narrative kind waits with the outcome (sameOutcome compares the tag only) for #agree to store it
+          const k = o.kind !== "none" ? kindOf(a, c, pic, named) : null;
+          if (k) { o.nk = k.nk; o.about = k.about; }
+          this.store.tagSet({ mint: c.mint, narrativeId: null, at: nowS, model: this.model, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick, qs: Q.PENDING, pend: o });
+          pended.set(c.mint, o); done.set(c.mint, null);
+          return;
+        }
         // The empty-coin guard: a coin whose text names no subject (saysSubject: no text of its own, or only its own
         // name again) is filed only under a title that names it by its name or ticker (titleFitsName). The coin it is
         // priced in does not stand in for text. A coin sent with its picture is not guarded: the picture is its evidence.
@@ -1085,6 +1208,7 @@ export class TagEngine {
         if (a.kind === "existing") {
           if (fits(titles.get(a.id))) {
             id = a.id;
+            setKind(id, kindOf(a, c, pic, named));
             // The first suggestion that is not the listed title again counts; an echo is no suggestion (nothing refused).
             if (a.retitle && !wider.has(id) && titleKey(a.retitle) !== titleKey(titles.get(id))) wider.set(id, a.retitle);
           } else count.forced++;
@@ -1094,14 +1218,15 @@ export class TagEngine {
           if (!key) { /* no words: "none" */ }
           else if (!fits(a.title)) count.forced++;
           else {
-            const have = this.store.narrByKey(key);
-            if (have) { id = have.id; count.merged++; }
-            else { id = this.store.narrAdd({ title: a.title, theme: a.theme, key, at: nowS }); count.added++; }
+            const have = this.store.narrByKey(key), k = kindOf(a, c, pic, named);
+            if (have) { id = have.id; count.merged++; setKind(id, k); }
+            else { id = this.store.narrAdd({ title: a.title, theme: a.theme, key, at: nowS, ...(k ? { kind: k.nk, about: k.about } : null) }); count.added++; if (k) this.stats.kindsSet++; }
           }
         }
         if (id != null) { this.store.narrTouch(id, nowS); filed.set(id, (filed.get(id) ?? 0) + 1); }
-        this.store.tagSet({ mint: c.mint, narrativeId: id, at: nowS, model: this.model, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick && !c.careful });
-        if (c.careful) { cared.add(c.mint); if (id != null) careChanged++; } // a careful read of a quick "none": it may tag it
+        this.store.tagSet({ mint: c.mint, narrativeId: id, at: nowS, model: this.model, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick && !c.careful, ...(c.quorum ? { qs: Q.CAREFUL } : null) });
+        // a careful read of a quick "none": it may tag it; of a quorum's unsure coin (`quorum`): it decides (quorumTagged)
+        if (c.careful) { cared.add(c.mint); if (id != null) { if (c.quorum) this.stats.quorumTagged++; else careChanged++; } }
         done.set(c.mint, id);
       });
       for (const [id, title] of wider) { if (this.#retitle(id, title, filed.get(id) ?? 0)) { count.retitled++; retitled.push(id); this.snap = null; } else count.refused++; }
@@ -1111,7 +1236,10 @@ export class TagEngine {
     this.stats.refsKept += refCount.kept; this.stats.refsDropped += refCount.dropped; this.stats.parodies += refCount.parodies; this.stats.parodiesDropped += refCount.parodyDropped; this.stats.entitiesNew += refCount.created;
     if (refCount.last) this.stats.lastRefDrop = refCount.last;
     if (refCount.parodyLast) this.stats.lastParodyDrop = refCount.parodyLast;
-    for (const [mint, id] of done) { if (relined.has(mint) || cared.has(mint)) continue; if (id == null) this.stats.coinsNone++; else this.stats.coinsTagged++; }
+    this.stats.aboutKept += aboutCount.kept; this.stats.aboutDropped += aboutCount.dropped; this.stats.kindsSet += kinded.size;
+    if (aboutCount.last) this.stats.lastAboutDrop = aboutCount.last;
+    for (const [mint, id] of done) { if (relined.has(mint) || cared.has(mint) || votes.has(mint) || pended.has(mint)) continue; if (id == null) this.stats.coinsNone++; else this.stats.coinsTagged++; }
+    this.stats.voted += votes.size; this.stats.pended += pended.size;
     this.stats.careful += cared.size; this.stats.changedOnCareful += careChanged;
     // the group line of a batched read: checked against the texts of the coins it names only; one that fails is dropped
     let group = null;
@@ -1125,7 +1253,32 @@ export class TagEngine {
     if (lineCount.last) this.stats.lastLineDrop = lineCount.last;
     this.stats.coinsMissed += missed.length; this.stats.merged += count.merged; this.stats.newNarratives += count.added;
     this.stats.forcedNone += count.forced; this.stats.retitled += count.retitled; this.stats.retitleRefused += count.refused;
-    return batch ? { ok: true, done, lines, refsRead, missed, retitled, group } : { ok: true, done, lines, refsRead, missed, retitled };
+    const out = batch ? { ok: true, done, lines, refsRead, missed, retitled, group } : { ok: true, done, lines, refsRead, missed, retitled };
+    // narratives whose kind this reply set (NarrTags reads them again); absent with the kind off
+    // (the cached snapshot of the list is not renewed for it: a stale " [kind ?]" only asks again, and the set stays once)
+    if (this.kind) out.kinded = [...kinded];
+    if (this.vote) out.votes = votes;
+    if (this.quorum) out.pended = pended;
+    return out;
+  }
+  /**
+   * What answer `a` files coin `c` under, by the same checks the store path applies (the empty-coin guard, a title
+   * merged into the narrative with its titleKey), without storing anything: `{ kind: "existing", id }`, `{ kind: "new",
+   * key, title, theme }` (no narrative has that key yet) or `{ kind: "none" }` (lib/quorum.mjs outcomes). `count`: the
+   * batch's forced / merged counters.
+   */
+  #outcomeOf(a, c, titles, pic, count) {
+    const fits = (title) => pic || saysSubject(c) || titleFitsName(title, c);
+    if (a.kind === "existing") { if (fits(titles.get(a.id))) return { kind: "existing", id: a.id }; count.forced++; return { kind: "none" }; }
+    if (a.kind === "new") {
+      const key = titleKey(a.title);
+      if (!key) return { kind: "none" };
+      if (!fits(a.title)) { count.forced++; return { kind: "none" }; }
+      const have = this.store.narrByKey(key);
+      if (have) { count.merged++; return { kind: "existing", id: have.id }; }
+      return { kind: "new", key, title: a.title, theme: a.theme };
+    }
+    return { kind: "none" };
   }
   /**
    * A wider title the model suggested for narrative `id`, applied only when all of this holds: the narrative was never
@@ -1189,6 +1342,12 @@ export class NarrTags {
     // elsewhere); `skipSeen`: coins counted once in `skipped` (a lead or busy coin already read carefully).
     this.careQ = new Map(); this.cared = new Map(); this.skipSeen = new Set(); this.groupOf = new Map(); this.groupInfo = new Map(); this.pageTitles = []; this.groupLines = new Map();
     this.bstats = { groups: 0, groupLinesNoCard: 0, leads: 0, busy: 0, carefulMissed: 0, carefulSolo: 0, carefulSkipped: 0, carefulSent: 0, carefulCoinsSent: 0 };
+    // The quorum (cfg.quorum.on, NARRATIVE_QUORUM; needs the batched reads): `qb` the second-read engine (null: off), the
+    // coins waiting for it (mint → { at, group, a: the first read's outcome, tries, aReq: { n, size } its first-read
+    // request }), the first-read requests numbered (`aReqN`), when the last thin second-read request went (`bThinAt`),
+    // coins counted once as stopped by the careful share, and the counters.
+    this.qb = null; this.bQ = new Map(); this.aReqN = 0; this.bThinAt = -Infinity; this.capSeen = new Set(); this.bRand = rng(0x51ed);
+    this.qstats = { agree: 0, disagree: 0, bMissed: 0, bThin: 0, escalated: 0, resolvedByCareful: 0, carefulSidedA: 0, carefulGaveUp: 0, capStopped: 0, storeFailed: 0 };
     // Answers made under older rules go before anything reads one, with the tagger on or off (applyTagRules: once).
     if (db && typeof db.narrRulesReset === "function") applyTagRules(db, log);
     if (!cfg.on) return;
@@ -1203,7 +1362,9 @@ export class NarrTags {
     // Named things (cfg.refs: STORY_LINKS shadow or on): asked for in the same requests, stored beside the tags.
     this.entities = cfg.refs ? new EntityStore({ db, now }) : null;
     const factory = clientFactory ?? anthropicClientFactory(cfg.keyFile);
-    this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: cfg, pictures: this.pics.on, entities: this.entities, now, log });
+    // The narrative kind (cfg.kind: NARRATIVE_KIND=on): asked by the careful and quick engines, never by the quorum's second read.
+    this.kind = !!cfg.kind; this.kstats = { agreedSet: 0 };
+    this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: cfg, pictures: this.pics.on, entities: this.entities, kind: this.kind, now, log });
     this.on = true;
     // Batched first reads: the quick engine has its own model and price (never NARRATIVE_*_USD_PER_M), no pictures, the
     // same store and day row; the careful engine (above) gets its share of the day. No price for the batch model: off.
@@ -1214,13 +1375,22 @@ export class NarrTags {
       else {
         const size = Math.min(BATCH, Math.max(4, Number.isInteger(b.size) ? b.size : 16));
         this.batch = { model: bModel, size, carefulBuyers: b.carefulBuyers ?? 25, carefulAfterS: b.carefulAfterS ?? 600, carefulShare: Math.min(1, Math.max(0, b.carefulShare ?? 0.5)) };
-        this.quick = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: this.entities, quick: true, now, log });
+        this.quick = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: this.entities, kind: this.kind, quick: true, now, log });
         this.engine.share = { usd: (cfg.dailyUsd ?? 1) * this.batch.carefulShare };
+        // The quorum: a second cheap read of every first read (the batch model, the plain first-read instructions, no
+        // group blocks, no pictures, no named things, card-mates in different requests), offered the same narratives;
+        // the first read's answers wait as pending until it agrees. Its spend goes to the day's row (one cap).
+        if (cfg.quorum?.on) {
+          this.quick.quorum = true;
+          this.qb = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: null, vote: true, snapOf: this.quick, now, log });
+        }
       }
     }
+    if (cfg.quorum?.on && !this.qb) log.warn?.("narrtags: NARRATIVE_QUORUM=on needs the batched first reads (NARRATIVE_BATCH=on with a priced model); the quorum stays off");
     try { this.counts = db.tagCounts(); } catch { /* counted from here on */ }
     try { this.counts.lined = db.tagLineCount?.() ?? 0; } catch { /* counted from here on */ }
     if (this.entities) { try { this.counts.refs = db.tagRefsCount?.(REFS_VERSION) ?? 0; } catch { /* counted from here on */ } }
+    if (this.qb) { try { const q = db.tagQuorumCounts?.() ?? {}; this.counts.pending = Number(q.pending) || 0; this.counts.unsure = Number(q.unsure) || 0; this.counts.unsureGaveUp = Number(q.gaveUp) || 0; } catch { this.counts.pending = 0; this.counts.unsure = 0; this.counts.unsureGaveUp = 0; } }
   }
 
   /** Loads the last hour's tagged coins (for `newCoins1h`) and starts looking for work every TICK_MS. */
@@ -1230,12 +1400,12 @@ export class NarrTags {
     try { for (const r of this.db.tagRecentCreated(Math.floor(this.now() / 1000) - NEW_S)) this.#noteNew(r.id, r.mint, r.createdAt); } catch (e) { this.log.warn?.(`narrtags: recent tags not loaded (${e?.code ?? "error"})`); }
     this.timer = setInterval(() => { this.sweep(); this.pump(); }, TICK_MS); this.timer.unref?.();
     const s = this.engine.spent();
-    this.log.info?.(`narrtags: on (model ${this.modelId}, at most $${this.engine.dailyUsd} a UTC day, $${s.usd.toFixed(4)} spent today; coins with ${this.minBuyers}+ buyers${this.pics.on ? `; with their ${this.pics.px} px pictures` : ""}${this.quick ? `; first reads batched by card on ${this.batch.model}, careful reads up to $${this.engine.share.usd.toFixed(2)}` : ""})`);
+    this.log.info?.(`narrtags: on (model ${this.modelId}, at most $${this.engine.dailyUsd} a UTC day, $${s.usd.toFixed(4)} spent today; coins with ${this.minBuyers}+ buyers${this.pics.on ? `; with their ${this.pics.px} px pictures` : ""}${this.quick ? `; first reads batched by card on ${this.batch.model}, careful reads up to $${this.engine.share.usd.toFixed(2)}` : ""}${this.qb ? "; every first read checked by a second (quorum), disagreements read carefully" : ""})`);
     return this;
   }
   stop() {
     if (this.stopped) return;
-    this.stopped = true; clearInterval(this.timer); this.engine?.stop(); this.quick?.stop(); this.#wake();
+    this.stopped = true; clearInterval(this.timer); this.engine?.stop(); this.quick?.stop(); this.qb?.stop(); this.#wake();
   }
   #wake() { if (!this.running) for (const r of this.idleWaiters.splice(0)) r(); }
   /** Resolves when no pump runs (tests). */
@@ -1250,7 +1420,7 @@ export class NarrTags {
   #rec(mint) {
     let r = this.cache.get(mint);
     if (r !== undefined) return r;
-    try { const t = this.db.tagGet(mint); r = t ? { id: t.narrativeId, asks: t.asks, hadPost: t.hadPost, bare: !!t.bare, hadImg: !!t.hadImg, model: t.model, at: t.at, line: t.line ?? null, lineV: t.lineV ?? 0, refsV: t.refsV ?? 0, ...(t.quick ? { quick: true } : null) } : null; } catch { return null; }
+    try { const t = this.db.tagGet(mint); r = t ? { id: t.narrativeId, asks: t.asks, hadPost: t.hadPost, bare: !!t.bare, hadImg: !!t.hadImg, model: t.model, at: t.at, line: t.line ?? null, lineV: t.lineV ?? 0, refsV: t.refsV ?? 0, ...(t.quick ? { quick: true } : null), ...(t.qs ? { qs: t.qs, pend: t.pend ?? null } : null) } : null; } catch { return null; }
     this.#remember(mint, r);
     return r;
   }
@@ -1331,6 +1501,10 @@ export class NarrTags {
   /** Whether a stored answer settles the coin: tagged, asked with its post, asked twice, or given up within GAVE_UP_S. */
   #settled(r) {
     if (r.model === GAVE_UP) return Math.floor(this.now() / 1000) - (r.at ?? 0) < GAVE_UP_S;
+    // the quorum on: a first read waiting for its second, or unsure (waiting for the careful read), is read; never asked
+    // again as a first read. Off, such a row (left by a run with it on: filed under nothing, its first answer unused in
+    // `pend`) is not an answer at all: the coin is read again like a coin never read, and that read replaces the row.
+    if (qUnsure(r.qs)) return !!this.qb;
     return r.id != null || r.hadPost || r.asks >= 2;
   }
   /**
@@ -1376,7 +1550,7 @@ export class NarrTags {
   }
   /** `tagging` of the stories body. */
   pageStats() { return this.on ? { on: true, tagged: this.counts.tagged, pending: this.pending(), capped: this.#first.capped() } : { on: false, tagged: 0, pending: 0, capped: false }; }
-  pending() { return this.hot.size + this.wait.size + this.relines.size + this.flight.size + this.careQ.size; }
+  pending() { return this.hot.size + this.wait.size + this.relines.size + this.flight.size + this.careQ.size + this.bQ.size; }
   /** The engine that makes first reads: the quick one with NARRATIVE_BATCH on, else the one engine. */
   get #first() { return this.quick ?? this.engine; }
   /** Health: counts and the day's spend; `lastError` is a class name, never a provider's text; `refs` only with named things on. */
@@ -1392,8 +1566,25 @@ export class NarrTags {
       lines: { version: COIN_LINE_VERSION, stored: this.counts.lined ?? 0, kept: e.linesKept, empty: e.linesEmpty, dropped: e.linesDropped, lastDrop: e.lastLineDrop, rereadWaiting: [...this.relines.values()].filter((x) => x.line !== false).length, reread: e.relined, rereadOffered: this.stats.relineOffered, rereadGaveUp: this.stats.relineGaveUp },
       // named things (STORY_LINKS shadow or on): coins with refs read under REFS_VERSION (sqlite at start, then counted),
       // page coins waiting to be read for them, refs kept / dropped and parodies since start, the entity table
+      // the narrative kind (NARRATIVE_KIND=on): abouts kept / dropped (checkAbout) and kinds stored, by the first-read engine; set at a quorum agreement
+      ...(this.kind ? { kind: { aboutKept: e.aboutKept, aboutDropped: e.aboutDropped, lastAboutDrop: e.lastAboutDrop, kindsSet: e.kindsSet + (this.quick && this.engine !== e ? this.engine.stats.kindsSet : 0), agreedSet: this.kstats.agreedSet } } : null),
       ...(this.entities ? { refs: { version: REFS_VERSION, stored: this.counts.refs ?? 0, rereadWaiting: [...this.relines.values()].filter((x) => x.refs).length, kept: e.refsKept, dropped: e.refsDropped, lastDrop: e.lastRefDrop, parodies: e.parodies, parodiesDropped: e.parodiesDropped, lastParodyDrop: e.lastParodyDrop, entitiesNew: e.entitiesNew, ...this.entities.snapshot() } } : null),
-      ...(this.quick ? this.#batchSnapshot() : null) };
+      ...(this.quick ? this.#batchSnapshot() : null), ...(this.qb ? { quorum: this.#quorumSnapshot() } : null) };
+  }
+  /**
+   * Health of the quorum (NARRATIVE_QUORUM on): second reads made, their agreements and disagreements with the first
+   * (a second read with no usable answer after QUORUM_TRIES counts as a disagreement, `bMissed`), coins put in line for
+   * the careful read for it and decided there (`carefulSidedA`: the careful answer was the first read's), coins waiting
+   * for their second read or unsure now (stored state), disagreements left unsure because the careful share or the day's
+   * cap was spent (`capStopped`, each coin once), unsure coins the careful read gave no usable answer for, alone too
+   * (`carefulGaveUp` since start; `unsureGaveUpNow` stored: they stay unsure, never linked, never read again), thin
+   * second-read requests (`bThin`, below QUORUM_MIN_FILL), coins a second-read request, and the second reads' spend.
+   */
+  #quorumSnapshot() {
+    const s = this.qstats, b = this.qb.stats, r6 = (x) => Math.round(x * 1e6) / 1e6, n = s.agree + s.disagree;
+    return { on: true, model: this.qb.model, bReads: b.voted, bRequests: b.requests, bThin: s.bThin, bCoinsPerRequest: b.requests ? Math.round((b.voted / b.requests) * 100) / 100 : null, waiting: this.bQ.size, agree: s.agree, disagree: s.disagree, agreeRate: n ? Math.round((s.agree / n) * 1e4) / 1e4 : null, bMissed: s.bMissed,
+      escalated: s.escalated, resolvedByCareful: s.resolvedByCareful, carefulSidedA: s.carefulSidedA, carefulGaveUp: s.carefulGaveUp, pendingNow: this.counts.pending ?? 0, unsureNow: this.counts.unsure ?? 0, unsureGaveUpNow: this.counts.unsureGaveUp ?? 0, capStopped: s.capStopped,
+      usdB: r6(b.usd), usdPerCoinB: b.voted ? r6(b.usd / b.voted) : null, malformed: b.malformed, failed: b.failed, storeFailed: s.storeFailed, lastError: b.lastError };
   }
   /** Health of the batched first reads and the careful reads (NARRATIVE_BATCH on): requests, coins, spend and spend a coin of each. */
   #batchSnapshot() {
@@ -1411,7 +1602,7 @@ export class NarrTags {
         // unusable careful replies (`cutOff`: stopped at max_tokens), and coins of such a reply sent again one a request (`retriedAlone`)
         malformed: cs.malformed, cutOff: cs.cutOff, retriedAlone: this.bstats.carefulSolo, capped: c.capped(),
         shareUsd: r6(c.share?.usd ?? 0), shareSpentUsd: r6(sh?.usd ?? 0), capStopped: cs.shareStopped, stopped: c.shareStopped(), changedOnCareful: cs.changedOnCareful, linesKept: cs.carefulLineKept, lastError: cs.lastError },
-      pendingBy: { quick: this.hot.size, careful: this.careQ.size, relines: this.relines.size, rest: this.wait.size, flight: this.flight.size },
+      pendingBy: { quick: this.hot.size, careful: this.careQ.size, relines: this.relines.size, rest: this.wait.size, flight: this.flight.size, ...(this.qb ? { quorum: this.bQ.size } : null) },
     };
   }
 
@@ -1434,6 +1625,7 @@ export class NarrTags {
     if (!(buyers >= (hot ? PAGE_MIN_BUYERS : this.minBuyers))) return;
     const r = this.cache.get(mint);
     if (r) {
+      if (this.qb && hot) this.#quorumRecover(mint, r);
       if (this.quick && r.quick && hot) this.#busy(mint, r, recent);
       if (this.#settled(r) && !(hot && this.#picAsk(r, mint))) return;
       const t = this.now();
@@ -1477,23 +1669,30 @@ export class NarrTags {
    * a later quick read that files it elsewhere may be read again), and not while it is in a request. Returns whether it
    * was put in line. Leads go first; past CAREFUL_MAX the oldest non-lead leaves.
    */
-  careful(mint, { lead = false, buyers = 0, group = undefined } = {}) {
+  careful(mint, { lead = false, buyers = 0, group = undefined, quorum = false } = {}) {
     if (!this.on || !this.quick || this.stopped || typeof mint !== "string") return false;
     const had = this.careQ.get(mint);
-    if (had) { if (lead && !had.lead) { had.lead = true; this.bstats.leads++; } had.buyers = Math.max(had.buyers, Number(buyers) || 0); return false; }
+    // already in line (a quorum coin is never put in twice: a lead or busy trigger only raises its place)
+    if (had) { if (lead && !had.lead) { had.lead = true; this.bstats.leads++; } if (quorum) had.quorum = true; had.buyers = Math.max(had.buyers, Number(buyers) || 0); return false; }
     if (this.flight.has(mint)) return false;
     const r = this.#rec(mint);
     if (!r || r.model === GAVE_UP) return false;
+    // the quorum: a coin waiting for its second read is not read carefully yet (a disagreement sends it, an agreement
+    // makes it an ordinary quick read); an unsure coin read carefully for any reason is decided by that read
+    if (this.qb && r.qs === Q.PENDING) return false;
+    quorum = quorum || (!!this.qb && r.qs === Q.UNSURE);
     if (!r.quick || (this.cared.has(mint) && this.cared.get(mint) === (r.id ?? null))) {
       // already read carefully (or read before the batched reads): counted once
       if (!this.skipSeen.has(mint)) { this.skipSeen.add(mint); this.bstats.carefulSkipped++; if (this.skipSeen.size > CARED_MAX) this.skipSeen.delete(this.skipSeen.values().next().value); }
       return false;
     }
-    this.careQ.set(mint, { at: this.now(), lead: !!lead, buyers: Number(buyers) || 0, group: group !== undefined ? group : this.groupOf.get(mint) ?? null });
-    if (lead) this.bstats.leads++; else this.bstats.busy++;
+    this.careQ.set(mint, { at: this.now(), lead: !!lead, buyers: Number(buyers) || 0, group: group !== undefined ? group : this.groupOf.get(mint) ?? null, ...(quorum ? { quorum: true } : null) });
+    if (lead) this.bstats.leads++; else if (!quorum) this.bstats.busy++;
     if (this.careQ.size > CAREFUL_MAX) {
+      // the oldest busy coin leaves first, then the oldest quorum coin (it stays unsure, offered again later), never a lead first
       let out = null;
-      for (const [m, e] of this.careQ) if (!e.lead) { out = m; break; }
+      for (const [m, e] of this.careQ) if (!e.lead && !e.quorum) { out = m; break; }
+      if (out == null) for (const [m, e] of this.careQ) if (!e.lead) { out = m; break; }
       this.careQ.delete(out ?? this.careQ.keys().next().value);
     }
     return true;
@@ -1632,7 +1831,8 @@ export class NarrTags {
    * may go on with another careful request.
    */
   async #carefulRun() {
-    const list = [...this.careQ].sort((x, y) => (y[1].solo ? 1 : 0) - (x[1].solo ? 1 : 0) || (y[1].lead ? 1 : 0) - (x[1].lead ? 1 : 0) || y[1].buyers - x[1].buyers || x[1].at - y[1].at);
+    // leads first, then the quorum's disagreements, then the most bought, then the oldest
+    const list = [...this.careQ].sort((x, y) => (y[1].solo ? 1 : 0) - (x[1].solo ? 1 : 0) || (y[1].lead ? 1 : 0) - (x[1].lead ? 1 : 0) || (y[1].quorum ? 1 : 0) - (x[1].quorum ? 1 : 0) || y[1].buyers - x[1].buyers || x[1].at - y[1].at);
     // a coin sent again after an unusable reply for several (`solo`) goes alone, and is never taken along with others
     const pick = this.#carePick(list);
     const batch = [];
@@ -1645,7 +1845,9 @@ export class NarrTags {
       this.flight.add(mint);
       // `prevLine`: the quick read's line under the current rules, kept when the careful reply has none that passes
       const prevLine = r.lineV === COIN_LINE_VERSION && r.line && typeof r.line === "object" && !r.line.dropped ? r.line : null;
-      batch.push({ ...d, asks: r.asks ?? 0, careful: true, prevId: r.id ?? null, prevLine, careAt: e.at, lead: e.lead, careBuyers: e.buyers, group: e.group, ...(e.solo ? { solo: true } : null) });
+      // a quorum coin (unsure: its first read's answer `pendA`, no tag) is decided by this read: stored like a first read
+      const q = !!this.qb && r.qs === Q.UNSURE;
+      batch.push({ ...d, asks: r.asks ?? 0, careful: true, prevId: r.id ?? null, prevLine, careAt: e.at, lead: e.lead, careBuyers: e.buyers, group: e.group, ...(e.solo ? { solo: true } : null), ...(q ? { quorum: true, pendA: r.pend ?? null } : null) });
     }
     if (!batch.length) return true;
     if (this.pics.on) await this.#pictures(batch);
@@ -1663,11 +1865,20 @@ export class NarrTags {
       const had = this.cache.get(m);
       if (had) had.quick = false;
     };
+    // A quorum coin has no quick answer to keep (its first answer waits unused in `pend`): with no usable careful answer it
+    // is sent once more alone (`solo`); one that fails alone too stays unsure for good (quick cleared as above, so it is
+    // never put in line again, after a restart too) and is counted (`carefulGaveUp`, `unsureGaveUpNow`).
+    const soloAgain = (c) => { this.careQ.set(c.mint, { at: c.careAt, lead: c.lead, buyers: c.careBuyers, group: c.group, solo: true, ...(c.quorum ? { quorum: true } : null) }); this.bstats.carefulSolo++; };
+    const missed = (c) => {
+      if (!c.quorum) { keepQuick(c.mint, c.prevId); return; }
+      if (!c.solo) { soloAgain(c); return; }
+      keepQuick(c.mint, c.prevId); this.qstats.carefulGaveUp++; this.counts.unsureGaveUp = (this.counts.unsureGaveUp ?? 0) + 1;
+    };
     if (res.ok) {
-      for (const id of res.retitled ?? []) this.narrs.delete(id);
+      for (const id of [...(res.retitled ?? []), ...(res.kinded ?? [])]) this.narrs.delete(id);
       for (const c of batch) {
         this.flight.delete(c.mint);
-        if (!res.done.has(c.mint)) { keepQuick(c.mint, c.prevId); continue; }
+        if (!res.done.has(c.mint)) { missed(c); continue; }
         markCared(c.mint, c.prevId ?? res.done.get(c.mint) ?? null);
         const id = res.done.get(c.mint), line = res.lines?.get(c.mint) ?? null, had = this.cache.get(c.mint);
         if (line && !line.dropped && !(had?.line && !had.line.dropped)) this.counts.lined = (this.counts.lined ?? 0) + 1;
@@ -1679,20 +1890,177 @@ export class NarrTags {
           had.model = this.modelId; had.asks = c.asks + 1; had.hadPost = postSays(c.post?.text);
           if (id != null) { had.id = id; this.counts.tagged++; this.counts.none = Math.max(0, this.counts.none - 1); this.#noteNew(id, c.mint, this.model.coins.get(c.mint)?.createdAt ?? null); }
         }
+        if (c.quorum) {
+          // decided: no longer unsure; whether the careful answer was the first read's (as it stands now)
+          had.qs = Q.CAREFUL; had.pend = null; this.counts.unsure = Math.max(0, (this.counts.unsure ?? 0) - 1); this.qstats.resolvedByCareful++;
+          if (sameOutcome(normOutcome(c.pendA, (k) => this.db.narrByKey(k)), id == null ? { kind: "none" } : { kind: "existing", id })) this.qstats.carefulSidedA++;
+        }
       }
       return true;
     }
+    // the careful share or the day's cap is spent: the quorum's coins in this request stay unsure (counted once each)
+    if (res.why === "share" || res.why === "capped") for (const c of batch) if (c.quorum) this.#capStop(c.mint);
     const drop = res.why === "malformed" || res.why === "too_large" || res.why === "picture_refused";
     // an unusable reply for several coins (cut off, malformed, too large) blames none of them: each is sent once more
     // alone (`solo`); only a coin that fails alone keeps its quick answer for good
     const solo = drop && batch.length > 1;
     for (const c of batch) {
       this.flight.delete(c.mint);
-      if (solo) { this.careQ.set(c.mint, { at: c.careAt, lead: c.lead, buyers: c.careBuyers, group: c.group, solo: true }); this.bstats.carefulSolo++; }
-      else if (drop) keepQuick(c.mint, c.prevId);
-      else this.careQ.set(c.mint, { at: c.careAt, lead: c.lead, buyers: c.careBuyers, group: c.group, ...(c.solo ? { solo: true } : null) });
+      const qf = c.quorum ? { quorum: true } : null;
+      if (solo) soloAgain(c);
+      else if (drop) missed(c);
+      else this.careQ.set(c.mint, { at: c.careAt, lead: c.lead, buyers: c.careBuyers, group: c.group, ...(c.solo ? { solo: true } : null), ...qf });
     }
     return drop;
+  }
+  // ---------------------------------------------------------------- the quorum (NARRATIVE_QUORUM)
+  /** `mint`'s first read `a` waits for its second read (`had`: the answer it had before, for the counts). Bounded: past QUORUM_MAX the oldest leaves (it stays pending and comes back when offered: #quorumRecover). */
+  #bQueue(mint, a, had = null, aReq = null) {
+    if (!(had && had.qs === Q.PENDING)) this.counts.pending = (this.counts.pending ?? 0) + 1;
+    if (had && had.qs === Q.UNSURE) this.counts.unsure = Math.max(0, (this.counts.unsure ?? 0) - 1);
+    this.bQ.delete(mint);
+    this.bQ.set(mint, { at: this.now(), group: this.groupOf.get(mint) ?? null, a, tries: 0, aReq });
+    if (this.bQ.size > QUORUM_MAX) this.bQ.delete(this.bQ.keys().next().value);
+  }
+  /**
+   * A coin seen again whose quorum is open (its stored answer `r`): a first read waiting for a second read that is no
+   * longer in line (a restart, or pushed out) goes back in line; an unsure coin not in line for its careful read (a
+   * restart, the careful share spent earlier, pushed out) is put in line again (#escalate). Nothing for any other coin.
+   */
+  #quorumRecover(mint, r) {
+    if (!this.qb || this.stopped || !r || this.flight.has(mint)) return;
+    if (r.qs === Q.PENDING && r.pend && !this.bQ.has(mint)) { this.bQ.set(mint, { at: this.now(), group: this.groupOf.get(mint) ?? null, a: r.pend, tries: 0, aReq: null }); if (this.bQ.size > QUORUM_MAX) this.bQ.delete(this.bQ.keys().next().value); }
+    else if (r.qs === Q.UNSURE && r.quick && !this.careQ.has(mint)) this.#escalate(mint);
+  }
+  /** The second-read engine may send now: not capped, not paused, the minute's limit allows it. */
+  #bReady() { const b = this.qb; return !b.capped() && b.pausedMs() === 0 && b.rateWaitMs() === 0; }
+  /**
+   * The next second-read request's coins (mints), from the coins waiting oldest first: at most one coin of a card (the
+   * probe's B: card-mates in different requests), and of one first-read request at most half a request and never all of
+   * its coins (so the second read never repeats the first read's make-up), up to NARRATIVE_BATCH_SIZE. Made up anew each
+   * time from what waits, so a card's other coins fill later requests with coins that came in since. Shuffled.
+   */
+  #bPick() {
+    const waiting = [...this.bQ].filter(([m]) => !this.flight.has(m)).sort((x, y) => x[1].at - y[1].at).map(([mint, e]) => ({ mint, group: e.group, aReq: e.aReq }));
+    return pickB(waiting, this.bRand, { size: this.batch.size }).map((e) => e.mint);
+  }
+  /**
+   * The second-read request to send now (#bPick's coins), or null to wait: a full one at once; once the oldest coin
+   * waited QUORUM_FILL_MS, one with QUORUM_MIN_FILL of a full request; once it waited QUORUM_STALE_MS, a thinner one, at
+   * most one such every QUORUM_FILL_MS (a lone card's coins go one a request: they trickle out, each request taking
+   * whatever other coins came in meanwhile, instead of a burst of one-coin requests).
+   */
+  #bDue() {
+    if (!this.bQ.size) return null;
+    const pick = this.#bPick();
+    if (!pick.length) return null;
+    const size = this.batch.size;
+    if (pick.length >= size) return pick;
+    let oldest = Infinity;
+    for (const m of pick) { const at = this.bQ.get(m).at; if (at < oldest) oldest = at; }
+    const t = this.now(), waited = t - oldest;
+    if (waited >= QUORUM_FILL_MS && pick.length >= Math.ceil(size * QUORUM_MIN_FILL)) return pick;
+    if (waited >= QUORUM_STALE_MS && t - this.bThinAt >= QUORUM_FILL_MS) { pick.thin = true; return pick; }
+    return null;
+  }
+  /** The careful reads can take a coin today: not capped, their share not spent (as stored, before any refusal). */
+  #careOpen() {
+    const c = this.engine, t = this.now();
+    if (c.capped() || c.shareStopped()) return false;
+    // the stored share read at most once every TICK_MS (page builds offer every unsure coin again)
+    if (this.careOpenMemo && t - this.careOpenMemo.at < TICK_MS) return this.careOpenMemo.open;
+    const sh = c.shareSpent(), open = !(c.share && sh && sh.usd >= c.share.usd);
+    this.careOpenMemo = { at: t, open };
+    return open;
+  }
+  /** A disagreement left unsure because the careful share or the day's cap is spent: counted once per coin. */
+  #capStop(mint) {
+    if (this.capSeen.has(mint)) return;
+    this.capSeen.add(mint); this.qstats.capStopped++;
+    if (this.capSeen.size > CARED_MAX) this.capSeen.delete(this.capSeen.values().next().value);
+  }
+  /** An unsure coin goes in line for its careful read (reason "quorum"), unless the careful share is spent (it stays unsure: #capStop). */
+  #escalate(mint) {
+    if (!this.#careOpen()) { this.#capStop(mint); return false; }
+    const ok = this.careful(mint, { quorum: true });
+    if (ok) this.qstats.escalated++;
+    return ok;
+  }
+  /**
+   * Both reads gave the same answer `a` (the first read's, as it stands now): the coin is filed under it, the narrative
+   * made now when it is new. `first`: the first read's outcome as stored, whose narrative kind (`nk`, `about`, already
+   * checked; NARRATIVE_KIND) goes with the new narrative, or onto the existing one while it has none.
+   */
+  #agree(mint, a, first = null) {
+    const nowS = Math.floor(this.now() / 1000);
+    const k = this.kind && first && NARR_KINDS.includes(first.nk) ? { kind: first.nk, about: typeof first.about === "string" && first.about ? first.about : null } : null;
+    let id = null, made = false, kinded = false;
+    try {
+      const write = () => {
+        if (a.kind === "existing") id = this.db.narrGet(a.id) ? a.id : null;
+        else if (a.kind === "new") { const have = this.db.narrByKey(a.key); if (have) id = have.id; else { id = this.db.narrAdd({ title: a.title, theme: THEMES.includes(a.theme) ? a.theme : "other", key: a.key, at: nowS, ...k }); made = true; kinded = !!k; } }
+        if (id != null && k && !made && this.db.narrKindSet?.(id, k.kind, k.about, nowS)) kinded = true;
+        if (id != null) this.db.narrTouch(id, nowS);
+        this.db.tagQuorumSet({ mint, narrativeId: id, qs: Q.AGREED, pend: null });
+      };
+      if (typeof this.db.transaction === "function") this.db.transaction(write); else write();
+    } catch { this.qstats.storeFailed++; return; }
+    if (made) this.quick.stats.newNarratives++;
+    if (kinded) { this.kstats.agreedSet++; this.narrs.delete(id); }
+    this.qstats.agree++;
+    this.counts.pending = Math.max(0, (this.counts.pending ?? 0) - 1);
+    const had = this.cache.get(mint);
+    if (id != null) { this.counts.tagged++; this.counts.none = Math.max(0, this.counts.none - 1); this.#noteNew(id, mint, this.model.coins.get(mint)?.createdAt ?? null); }
+    if (had) { had.id = id; had.qs = Q.AGREED; had.pend = null; }
+  }
+  /** The reads disagree (or the second gave no usable answer, `missed`): the coin is unsure, filed under nothing, and goes to the careful read. */
+  #disagree(mint, a, missed = false) {
+    try { this.db.tagQuorumSet({ mint, narrativeId: null, qs: Q.UNSURE, pend: a }); } catch { this.qstats.storeFailed++; return; }
+    if (missed) this.qstats.bMissed++;
+    this.qstats.disagree++;
+    this.counts.pending = Math.max(0, (this.counts.pending ?? 0) - 1); this.counts.unsure = (this.counts.unsure ?? 0) + 1;
+    const had = this.cache.get(mint);
+    if (had) { had.qs = Q.UNSURE; had.pend = a; }
+    this.#escalate(mint);
+  }
+  /**
+   * One second-read request of `mints` (#bDue: no two coins of one card together, the probe's B design). Each coin's
+   * second outcome is compared with its first, both as they stand now (normOutcome: a title a narrative was made with
+   * since is that narrative), by sameOutcome: the same answer files the coin (#agree), another makes it unsure
+   * (#disagree). A coin without a usable answer is asked again (QUORUM_TRIES in all), then counts as a disagreement.
+   * Coins of a request that was not sent go back in line. Resolves whether the pump may go on.
+   */
+  async #quorumRun(mints) {
+    if (mints.thin) { this.bThinAt = this.now(); this.qstats.bThin++; }
+    const batch = [];
+    for (const mint of mints) {
+      const e = this.bQ.get(mint);
+      if (!e) continue;
+      this.bQ.delete(mint);
+      const r = this.#rec(mint);
+      if (!r || r.qs !== Q.PENDING || this.flight.has(mint)) continue; // decided meanwhile, or in another request
+      const d = this.describe(mint);
+      if (!d) continue; // gone from the index: stays pending until it is offered again
+      this.flight.add(mint);
+      batch.push({ ...d, asks: 0, qe: e });
+    }
+    if (!batch.length) return true;
+    const res = await this.qb.tag(batch);
+    const narrBy = (k) => this.db.narrByKey(k);
+    const again = (c) => { c.qe.tries++; if (c.qe.tries >= QUORUM_TRIES) this.#disagree(c.mint, c.qe.a, true); else this.bQ.set(c.mint, c.qe); };
+    if (res.ok) {
+      for (const c of batch) {
+        this.flight.delete(c.mint);
+        const v = res.votes?.get(c.mint) ?? null;
+        if (!v) { again(c); continue; }
+        const a = normOutcome(c.qe.a, narrBy), b = normOutcome(v, narrBy);
+        if (sameOutcome(a, b)) this.#agree(c.mint, a, c.qe.a); else this.#disagree(c.mint, c.qe.a);
+      }
+      return true;
+    }
+    const bad = res.why === "malformed" || res.why === "too_large";
+    for (const c of batch) { this.flight.delete(c.mint); if (bad) again(c); else this.bQ.set(c.mint, c.qe); }
+    return bad;
   }
   /** A page coin leaves `hot` for the other coins, keeping its place in time; dropped when those are full. */
   #cool(mint, at) {
@@ -1758,14 +2126,15 @@ export class NarrTags {
         if (level != null && a !== level) continue;
         const r = this.#rec(mint);
         const picAsk = isHot && this.#picAsk(r, mint);
-        if (r && this.#settled(r) && !picAsk) { drop(); continue; }
+        if (r && this.#settled(r) && !picAsk) { drop(); if (this.qb) this.#quorumRecover(mint, r); continue; }
         const d = this.describe(mint);
         if (!d) { drop(); continue; }
         // "none" before: asked once more, now with its post, or with the description an ask without any text did not have,
         // or (a page coin, pictures on) with the picture an ask without it did not have; the picture must be on disk now,
         // else the coin waits RECHECK_MS like one without its post and its thumbnail is started.
-        // A given-up row past GAVE_UP_S counts as never asked.
-        const prior = r && r.model !== GAVE_UP ? r : null;
+        // A given-up row past GAVE_UP_S counts as never asked; so does, with the quorum off, a row a quorum run left
+        // pending or unsure (filed under nothing: no answer of its own to keep or to re-ask with its post).
+        const prior = r && r.model !== GAVE_UP && !(qUnsure(r.qs) && !this.qb) ? r : null;
         if (!prior && !d.hasMeta && t - at < META_WAIT_MS) continue; // its metadata is still being fetched
         if (prior) {
           if (!this.#settled(prior) && (postSays(d.post?.text) || (prior.bare && d.description))) this.stats.rechecked++;
@@ -1868,6 +2237,13 @@ export class NarrTags {
           if (this.stopped) break;
           if (go) continue;
         }
+        // The quorum: second reads waiting go next, once enough wait to fill their requests (#bDue).
+        const bNext = this.qb && this.bQ.size && this.#bReady() ? this.#bDue() : null;
+        if (bNext) {
+          const go = await this.#quorumRun(bNext);
+          if (this.stopped) break;
+          if (go) continue;
+        }
         const e = this.#first;
         if (e.capped() || e.pausedMs() > 0 || e.rateWaitMs() > 0) break;
         // Page coins wait to fill a batch too: they arrive a few at a time, and a request of one or two coins pays for the
@@ -1895,8 +2271,10 @@ export class NarrTags {
         const r = await e.tag(batch, ctx);
         if (this.stopped) break;
         if (r.ok) {
-          for (const id of r.retitled ?? []) this.narrs.delete(id); // a widened title is read again
+          for (const id of [...(r.retitled ?? []), ...(r.kinded ?? [])]) this.narrs.delete(id); // a widened title, a kind set: read again
           if (r.group?.line) this.#keepGroupLine(r.group, batch.group ?? null);
+          // the quorum: this first-read request's coins that wait for their second read (#bPick keeps them apart enough)
+          const aReq = r.pended?.size ? { n: ++this.aReqN, size: r.pended.size } : null;
           for (const c of batch) {
             // No answer for this coin in a usable reply: a smaller batch next, and given up when it was alone or at the smallest size.
             if (!r.done.has(c.mint)) { if (solo || (this.attempts.get(c.mint)?.lvl ?? 0) >= BATCH_BY_ATTEMPT.length - 1) this.#giveUp(c); else { this.#lower(c); this.#back(c); } continue; }
@@ -1919,7 +2297,9 @@ export class NarrTags {
             if (line && !line.dropped && !(had?.line && !had.line.dropped)) this.counts.lined = (this.counts.lined ?? 0) + 1;
             if (readRefs && (had?.refsV ?? 0) < REFS_VERSION) this.counts.refs = (this.counts.refs ?? 0) + 1;
             if (!had) { if (id != null) this.counts.tagged++; else this.counts.none++; } else if (id != null && had.id == null) { this.counts.tagged++; this.counts.none = Math.max(0, this.counts.none - 1); }
-            this.#remember(c.mint, { id, asks: c.asks + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !c.description, hadImg: !this.quick && this.pics.on && hasPicture(c), model: this.quick ? this.batch.model : this.modelId, at: Math.floor(this.now() / 1000), chk: this.now(), line, lineV: COIN_LINE_VERSION, refsV: readRefs ? REFS_VERSION : 0, ...(this.quick ? { quick: true } : null) });
+            const pend = r.pended?.get(c.mint) ?? null; // the quorum: the first read's answer, waiting for its second
+            this.#remember(c.mint, { id, asks: c.asks + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !c.description, hadImg: !this.quick && this.pics.on && hasPicture(c), model: this.quick ? this.batch.model : this.modelId, at: Math.floor(this.now() / 1000), chk: this.now(), line, lineV: COIN_LINE_VERSION, refsV: readRefs ? REFS_VERSION : 0, ...(this.quick ? { quick: true } : null), ...(pend ? { qs: Q.PENDING, pend } : null) });
+            if (pend) this.#bQueue(c.mint, pend, had, aReq);
             this.attempts.delete(c.mint);
             if (c.reask && hasPicture(c)) this.imgStats.reasked++;
             if (id != null) this.#noteNew(id, c.mint, this.model.coins.get(c.mint)?.createdAt ?? null);

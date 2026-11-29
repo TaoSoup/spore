@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "posters": [
+    { "handle": "elonmusk", "label": "Elon Musk", "type": "person" },
+    { "handle": "realDonaldTrump", "label": "Donald Trump", "type": "person" },
+    { "handle": "POTUS", "label": "President of the United States", "type": "official" },
+    { "handle": "WhiteHouse", "label": "The White House", "type": "official" },
+    { "handle": "blknoiz06", "label": "Ansem", "type": "person" },
+    { "handle": "cz_binance", "label": "CZ (Binance founder)", "type": "person" },
+    { "handle": "VitalikButerin", "label": "Vitalik Buterin", "type": "person" },
+    { "handle": "aeyakovenko", "label": "Anatoly Yakovenko", "type": "person" },
+    { "handle": "sama", "label": "Sam Altman", "type": "person" },
+    { "handle": "Reuters", "label": "Reuters", "type": "news" },
+    { "handle": "AP", "label": "The Associated Press", "type": "news" },
+    { "handle": "BBCBreaking", "label": "BBC Breaking News", "type": "news" },
+    { "handle": "CNN", "label": "CNN", "type": "news" },
+    { "handle": "nytimes", "label": "The New York Times", "type": "news" },
+    { "handle": "WSJ", "label": "The Wall Street Journal", "type": "news" },
+    { "handle": "business", "label": "Bloomberg", "type": "news" },
+    { "handle": "CoinDesk", "label": "CoinDesk", "type": "news" },
+    { "handle": "Cointelegraph", "label": "Cointelegraph", "type": "news" },
+    { "handle": "WatcherGuru", "label": "Watcher.Guru", "type": "news" },
+    { "handle": "binance", "label": "Binance", "type": "company" },
+    { "handle": "coinbase", "label": "Coinbase", "type": "company" },
+    { "handle": "solana", "label": "Solana", "type": "project" },
+    { "handle": "pumpdotfun", "label": "pump.fun", "type": "project" },
+    { "handle": "OpenAI", "label": "OpenAI", "type": "company" },
+    { "handle": "nvidia", "label": "NVIDIA", "type": "company" }
+  ]
+}

@@ -122,6 +122,13 @@ export function scoreLabels(groups, labels, activeIds) {
 const hasCol = (db, table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((r) => r.name === col);
 
 /** Narratives with their window's wallets, the site's buyers, and launches per word now and in the base period. */
+/** readWindow's time range per statement (s). */
+export const READ_CHUNK_S = 3600;
+/** The rows of `stmt` (bound to [from, to) by its two parameters) over [since, until), read in consecutive ranges of `step` s. */
+export function* ranged(stmt, since, until, step) {
+  for (let t = since; t < until; t += step) yield* stmt.iterate(t, Math.min(until, t + step));
+}
+
 export function readWindow(dbPath, { untilT, hours = 24, baseHours = 72, botCoins = 25 }) {
   const db = new DatabaseSync(resolve(dbPath), { readOnly: true });
   try {
@@ -131,7 +138,10 @@ export function readWindow(dbPath, { untilT, hours = 24, baseHours = 72, botCoin
     const tagOf = new Map(db.prepare("SELECT mint, narrative_id FROM coin_tags").all().map((r) => [r.mint, Number(r.narrative_id)]));
     const titleOf = new Map(narrs.map((n) => [n.id, n.title]));
     const wallets = new Map(narrs.map((n) => [n.id, new Set()])), coinsOf = new Map(), site = new Set();
-    for (const r of db.prepare("SELECT mint, user FROM trades WHERE time >= ? AND time < ? AND is_buy = 1 AND value_usd >= 1").iterate(sinceT, untilT)) {
+    // read in hour-long ranges, one statement (so one short read transaction) each: one statement over the whole day
+    // held a read transaction for ~20 s on the live 18 GB file and pinned the write-ahead log (Nov 29 2026)
+    const tradesIn = db.prepare("SELECT mint, user FROM trades WHERE time >= ? AND time < ? AND is_buy = 1 AND value_usd >= 1");
+    for (const r of ranged(tradesIn, sinceT, untilT, READ_CHUNK_S)) {
       site.add(r.user);
       let s = coinsOf.get(r.user); if (!s) coinsOf.set(r.user, s = new Set()); s.add(r.mint);
       const id = tagOf.get(r.mint); if (id != null) wallets.get(id)?.add(r.user);
@@ -140,7 +150,8 @@ export function readWindow(dbPath, { untilT, hours = 24, baseHours = 72, botCoin
     for (const n of narrs) { n.wallets = wallets.get(n.id) ?? new Set(); n.buyers = n.wallets.size; }
     const launches = new Map();
     const bump = (w, k) => { let L = launches.get(w); if (!L) launches.set(w, L = { now: 0, base: 0 }); L[k]++; };
-    for (const c of db.prepare(hasCol(db, "coins", "name") ? "SELECT mint, name, symbol, created_at FROM coins WHERE created_at >= ? AND created_at < ?" : "SELECT c.mint, m.name, m.symbol, c.created_at FROM coins c LEFT JOIN mints m ON m.mint = c.mint WHERE c.created_at >= ? AND c.created_at < ?").iterate(baseT, untilT)) {
+    const coinsIn = db.prepare(hasCol(db, "coins", "name") ? "SELECT mint, name, symbol, created_at FROM coins WHERE created_at >= ? AND created_at < ?" : "SELECT c.mint, m.name, m.symbol, c.created_at FROM coins c LEFT JOIN mints m ON m.mint = c.mint WHERE c.created_at >= ? AND c.created_at < ?");
+    for (const c of ranged(coinsIn, baseT, untilT, 6 * READ_CHUNK_S)) {
       const k = c.created_at >= sinceT ? "now" : "base";
       for (const w of new Set([...words(c.name), ...words(c.symbol)])) if (anchorOk(w)) bump(w, k);
     }

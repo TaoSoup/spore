@@ -53,3 +53,28 @@ test("launch log: trim drops rows older than the kept hours", () => {
     r.close();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("launch log: the hourly trim deletes in batches, a loop turn apart, and drops what trim() drops", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "launchlog-")), file = join(dir, "l.sqlite");
+  try {
+    const ll = new LaunchLog({ file, keepHours: 1, flushMs: 60_000 });
+    const now = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 250; i++) ll.trade({ mint: "A", timestamp: now - 7200 - i, isBuy: true, user: "U", quoteAmount: "1", virtualQuoteReserves: "1", virtualTokenReserves: "1", quoteMint: null }, `OLD${i}`, 1, 0);
+    for (let i = 0; i < 30; i++) ll.create({ mint: `M${i}`, timestamp: now - 7200, name: "n", symbol: "s", uri: null, creator: "C", depth: 0, quoteMint: null }, 1);
+    ll.trade({ mint: "A", timestamp: now, isBuy: true, user: "U", quoteAmount: "1", virtualQuoteReserves: "1", virtualTokenReserves: "1", quoteMint: null }, "NEW", 2, 0);
+    ll.create({ mint: "KEEP", timestamp: now, name: "n", symbol: "s", uri: null, creator: "C", depth: 0, quoteMint: null }, 2);
+    ll.flush();
+    let turns = 0, done = false;
+    const tick = () => { if (!done) { turns++; setImmediate(tick); } };
+    setImmediate(tick);
+    const n = await ll.trimAsync({ batch: 50 });
+    done = true;
+    assert.equal(n, 280);
+    assert.ok(turns >= 5, `the loop turned between batches (${turns})`);
+    ll.close();
+    const r = new DatabaseSync(file, { readOnly: true });
+    assert.deepEqual(r.prepare("SELECT sig FROM trades").all().map((x) => x.sig), ["NEW"]);
+    assert.deepEqual(r.prepare("SELECT mint FROM creates").all().map((x) => x.mint), ["KEEP"]);
+    r.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

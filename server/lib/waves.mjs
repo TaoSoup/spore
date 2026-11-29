@@ -203,6 +203,12 @@ export class NameWaves {
     this.#advance(Math.floor(this.now() / 1000));
     return this.byCreator.get(creator) ?? 0;
   }
+  /** When `mint` launched (unix s) if its launch is in the 24 h ring, else null. Not a rule input: lib/profiles.mjs reads it. */
+  launchedAt(mint) {
+    if (!this.started || this.off || typeof mint !== "string") return null;
+    const t = this.byMint.get(mint)?.t;
+    return Number.isFinite(t) ? t : null;
+  }
 
   // ---------------------------------------------------------------- lifecycle
   start() {

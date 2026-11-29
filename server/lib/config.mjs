@@ -159,6 +159,12 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     carefulShare: num("NARRATIVE_CAREFUL_SHARE", 0.5, { min: 0, max: 1 }),
   };
   if ((narrTags.batch.inUsdPerM == null) !== (narrTags.batch.outUsdPerM == null)) errors.push("NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M must be set together");
+  // NARRATIVE_QUORUM=off|on (docs/BURST-BATCH-SPEC.md "Quorum", default off): every batched first read is followed by a
+  // second cheap read of the same coin (the batch model, the plain first-read instructions, card-mates in different
+  // requests); the answer stands only when both agree, otherwise the coin is unsure (linked to no story) and goes to the
+  // careful read, inside NARRATIVE_CAREFUL_SHARE. It needs NARRATIVE_BATCH=on. Off: exactly the reads without it.
+  narrTags.quorum = { on: oneOf("NARRATIVE_QUORUM", "off", ["off", "on"]) === "on" };
+  if (narrTags.quorum.on && !narrTags.batch.on) errors.push("NARRATIVE_QUORUM=on needs NARRATIVE_BATCH=on (the quorum checks the batched first reads)");
   // The Anthropic SDK adds the headers of ANTHROPIC_CUSTOM_HEADERS to every request and no option turns that off, so
   // the tagger does not run beside it. (ANTHROPIC_BASE_URL and ANTHROPIC_LOG need no check: lib/narrtags.mjs fixes the
   // host and the logging in code.) The value is never echoed.
@@ -174,6 +180,13 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   if (storyLinksRaw !== "off" && !narrTags.on) errors.push(`STORY_LINKS=${storyLinksRaw} needs NARRATIVES=on (story links read named things with the narrative tagger)`);
   const storyLinks = { mode: narrTags.on ? storyLinksRaw : "off" };
   narrTags.refs = storyLinks.mode !== "off";
+  // NARRATIVE_KIND=off|on (docs/NARRATIVE-PROFILES-SPEC.md 2, default off): the tagger also says per narrative what the
+  // story is about (person, meme_character, news_event, product_company, crypto_internal, animal, other) and its short
+  // name, in the same requests (about +8% output tokens; the cached instructions change once). It needs NARRATIVES=on.
+  // Off: every request is the one without it.
+  const narrKindRaw = oneOf("NARRATIVE_KIND", "off", ["off", "on"]);
+  if (narrKindRaw === "on" && !narrTags.on) errors.push("NARRATIVE_KIND=on needs NARRATIVES=on (the narrative kind is read by the narrative tagger)");
+  narrTags.kind = narrTags.on && narrKindRaw === "on";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of
@@ -222,6 +235,14 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const burstLinks = { mode: waves.mode === "off" ? "off" : burstRaw,
     cfg: { windowS: num("BURST_WINDOW_S", 600, { min: 60, max: 3600, integer: true }), minCreators: num("BURST_MIN_CREATORS", 4, { min: 2, max: 100, integer: true }), maxShare: num("BURST_MAX_SHARE", 0.001, { min: 0, max: 1 }),
       holdS: num("BURST_HOLD_S", 1800, { min: 0, max: 86_400, integer: true }), maxLifeS: num("BURST_MAX_LIFE_S", 21_600, { min: 60, max: 7 * 86_400, integer: true }) } };
+  // POSTER_STATS=on|off (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md 1; default on): who posted the posts coins link,
+  // counted from stored rows only (the coins that link each handle's posts, their deployers): a measured role per handle
+  // and the curated labels of data/known-posters.json beside Discover's origin line. No network, no model, no spend.
+  const posterStats = { on: oneOf("POSTER_STATS", "on", ["off", "on"]) === "on" };
+  // PROFILES=on|off (lib/profiles.mjs, docs/NARRATIVE-PROFILES-SPEC.md 3; default on): records of what Discover showed per
+  // narrative and per persisted story (coins, deployers, bursts, posters) and each coin's measured outcome 1 h / 6 h / 24 h
+  // after launch (peak cap, buyers, still trading), from stored trades only. No network, no model, no spend.
+  const profiles = { on: oneOf("PROFILES", "on", ["off", "on"]) === "on" };
   // Jupiter /build for coins priced in a listed asset with no pump SOL pool (lib/jupiter.mjs). JUP_API_KEY is optional
   // (a free key from developers.jup.ag lifts 0.5 to 1 request/s); it is never logged or sent to the browser.
   const jupApiKey = get("JUP_API_KEY", "");
@@ -318,5 +339,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, posterStats, profiles };
 }

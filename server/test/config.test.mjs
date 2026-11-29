@@ -146,13 +146,13 @@ test("narrative tags config: off by default with its own names; the key only fro
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false });
     // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
     writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
     const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF });
+    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false });
     assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
@@ -200,6 +200,18 @@ test("story links config: off by default; shadow and on need NARRATIVES=on and s
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("narrative kind config: off by default; on needs NARRATIVES=on; any other value fails the boot", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.equal(loadConfig(base, { here: dir }).narrTags.kind, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on" }, { here: dir }).narrTags.kind, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KIND: "on" }, { here: dir }).narrTags.kind, true);
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_KIND: "on" }, { here: dir }), /NARRATIVE_KIND=on needs NARRATIVES=on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KIND: "yes" }, { here: dir }), /NARRATIVE_KIND="yes" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("burst links config: off by default; shadow and on need WAVES=shadow; window, creators, share, hold and life parsed with bounds", () => {
   const dir = tmp();
   try {
@@ -236,5 +248,36 @@ test("batched first reads config: off by default; the batch model, size, its own
     assert.deepEqual([c.narrTags.inUsdPerM, c.narrTags.outUsdPerM], [3, 15], "the careful model's price stays its own");
     assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH: "yes" }, { here: dir }), /NARRATIVE_BATCH="yes" must be one of off, on/);
     assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH_SIZE: "21", NARRATIVE_CAREFUL_SHARE: "2", NARRATIVE_BATCH_IN_USD_PER_M: "1" }, { here: dir }), (e) => ["NARRATIVE_BATCH_SIZE", "NARRATIVE_CAREFUL_SHARE", "NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M must be set together"].every((k) => e.message.includes(k)));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("quorum config: NARRATIVE_QUORUM off by default, on only beside NARRATIVE_BATCH=on", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags.quorum, { on: false });
+    assert.deepEqual(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_QUORUM: "on" }, { here: dir }).narrTags.quorum, { on: true });
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_QUORUM: "on" }, { here: dir }), /NARRATIVE_QUORUM=on needs NARRATIVE_BATCH=on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_QUORUM: "yes" }, { here: dir }), /NARRATIVE_QUORUM="yes" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("poster roles config: POSTER_STATS on by default (stored rows only), off when asked", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).posterStats, { on: true });
+    assert.deepEqual(loadConfig({ ...base, POSTER_STATS: "off" }, { here: dir }).posterStats, { on: false });
+    assert.throws(() => loadConfig({ ...base, POSTER_STATS: "yes" }, { here: dir }), /POSTER_STATS="yes" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("narrative records config: PROFILES on by default (stored rows only), off when asked", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).profiles, { on: true });
+    assert.deepEqual(loadConfig({ ...base, PROFILES: "off" }, { here: dir }).profiles, { on: false });
+    assert.throws(() => loadConfig({ ...base, PROFILES: "1" }, { here: dir }), /PROFILES="1" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

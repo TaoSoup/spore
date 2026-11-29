@@ -332,7 +332,10 @@ export type StoryCopy = { mint: string; createdAt: number | null; firstSeenAt: n
 /// belongs to. `title` is model-written, untrusted text (shown as plain text only); `theme` is one of the server's fixed
 /// lower-case themes. Context only. A row anywhere may carry its `narrative`; a row of a "narrative" card carries
 /// `isNew` (created within the last 60 min; an unknown launch time counts as older).
-export type NarrativeRef = { id: number; title: string; theme: string };
+/// `kind`, `about` (a newer server with NARRATIVE_KIND on, once the narrative has a kind): what the story is about as a
+/// model read the coins' own words ("person", "Elon Musk"); absent or null when unknown. A model's reading, never a judgement.
+export type NarrativeKind = "person" | "meme_character" | "news_event" | "product_company" | "crypto_internal" | "animal" | "other";
+export type NarrativeRef = { id: number; title: string; theme: string; kind?: NarrativeKind | null; about?: string | null };
 /// `byName`: the coin has no tag of its own yet and sits under the story because the story's title names it (the server's
 /// rule 2d, lib/stories.mjs); its own tag decides once read.
 /// `storyLine` (a newer server): the coin's own "Subject: what happened" line, on every row of GET /api/stories, never
@@ -354,7 +357,14 @@ export type CoinStoryLine = { subject: string; happened: string; keys?: string[]
 /// launched in the last 24 h (`launches24h`: only coins the index holds, so a lower bound; null when unknown); null
 /// when no wallet is known. `deployers`: distinct launching wallets among the story's coins, copies included. `lead`:
 /// the mint `source` and `deployer` are of (a newer server), so a header over one coin can tell whether they are its.
-export type StoryOriginSource = { kind: "post"; handle: string | null; at: number | null; url: string } | { kind: "account"; handle: string; url: string };
+/// Poster facts on a source (a newer server with POSTER_STATS on, when the handle is counted or on the curated list):
+/// `role` from counts of the coins that link the handle's posts ("source": 5+ launching wallets, none with over half;
+/// "self": 2+ coins from 1 or 2 wallets; "coin_account": every such coin names the handle as its own X account;
+/// "unknown": too few to tell), `label` a public name from the repo's curated list (or null), `coinsFromPosts` and
+/// `deployersFromPosts` the coins counted and their distinct launching wallets (null when none counted yet).
+export type PosterRole = "source" | "self" | "coin_account" | "unknown";
+export type PosterFacts = { role?: PosterRole | null; label?: string | null; coinsFromPosts?: number | null; deployersFromPosts?: number | null };
+export type StoryOriginSource = ({ kind: "post"; handle: string | null; at: number | null; url: string } | { kind: "account"; handle: string; url: string }) & PosterFacts;
 export type StoryDeployer = { wallet: string; short: string; launches24h: number | null };
 export type StoryOrigin = { source: StoryOriginSource | null; deployer: StoryDeployer | null; deployers: number; lead?: string | null };
 /// A loose row's own header (a newer server): the same line rules as a card's header, of that coin alone, and its origin.

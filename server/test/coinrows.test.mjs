@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { CoinRows, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, ENTER_5M, STAY_MS, parseTf, isDust } from "../lib/coinrows.mjs";
+import { CoinRows, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, ENTER_5M, STAY_MS, STALE_MS, STALE_SNAP_MAX_MS, parseTf, isDust } from "../lib/coinrows.mjs";
 import { BUCKET_S, BASE_BUCKETS, GRACE_S, DEAD_SOLD_S, SNIPE_S } from "../lib/wakeups.mjs";
 import { Holders } from "../lib/holders.mjs";
 import { Narrative, postUrl } from "../lib/narrative.mjs";
@@ -1142,14 +1142,26 @@ test("story headers' origin facts: the card's post or the coin's X account, the 
   const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "big news about the hippo", flagged: false }]]);
   const posts = { peek: (id) => records.get(id) ?? null, canQueue: (id) => (records.has(id) ? "cached" : "ok"), want: () => "ok", state: () => "wait", snapshot: () => ({}), start() {}, stop() {} };
   w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
+  // poster roles (lib/posters.mjs): the build queues its coins; a counted handle's role, label and counts join its source
+  const noted = new Set();
+  w.model.posters = { note: (m) => noted.add(m), of: (h) => (h === "poster" ? { handle: "poster", role: "source", label: "A Poster", coins: 207, deployers: 150, posts: 9 } : null) };
+  // narrative records (lib/profiles.mjs): the 5m build hands its cards and loose rows over (memory only)
+  const seen = [];
+  w.model.profiles = { observe: (cards, nowS, o) => seen.push({ cards, nowS, loose: o.loose, tagOf: o.tagOf }) };
   w.clock.t = (T0 + 100) * 1000;
   const app = await serveApp(w);
   try {
     const b = (await app.get("/api/stories")).body;
     const card = b.cards.find((c) => c.kind === "post");
     assert.deepEqual(card.coins.map((r) => r.symbol), ["R0", "R1", "R2"]);
+    for (const m of [R0, R1, R2, ACC]) assert.ok(noted.has(m), "every row of the build is queued for the poster counts");
+    assert.ok(seen.length >= 1, "the 5m build is observed");
+    assert.deepEqual(seen[0].cards.find((c) => c.kind === "post")?.coins.map((r) => r.symbol), ["R0", "R1", "R2"]);
+    assert.deepEqual(seen[0].loose.map((r) => r.symbol).sort(), ["ACC", "COM", "NONE"]);
+    assert.equal(seen[0].tagOf, null, "no tagger: no narratives");
+    assert.equal(seen[0].nowS, T0 + 100);
     assert.deepEqual(card.origin, {
-      source: { kind: "post", handle: "poster", at: T0 - 7200, url: postUrl(X) },
+      source: { kind: "post", handle: "poster", at: T0 - 7200, url: postUrl(X), role: "source", label: "A Poster", coinsFromPosts: 207, deployersFromPosts: 150 },
       deployer: { wallet: W1, short: `${W1.slice(0, 4)}…${W1.slice(-4)}`, launches24h: 2 },
       deployers: 2,
       lead: R0,
@@ -1423,4 +1435,77 @@ test("batched first reads: a card's group line heads it in place of a coin's own
   c = await build();
   assert.notDeepEqual(c.get(ids.model).line?.chips, ["ai", "ai_group"]);
   L.close();
+});
+
+test("stale-while-revalidate ({ stale: true }, the HTTP routes): a body under STALE_MS is served at once while its rebuild runs; older ones and callers without the flag wait", async () => {
+  const w = world();
+  const E = [0, 1].map((i) => w.coin(mintN(290 + i), `S${i}`));
+  for (let i = 0; i < 6; i++) w.trade(E[0], `a${i}`, NOW - 30 + i);
+  w.clock.t = NOW * 1000;
+  const first = await w.rows.trending("5m", { stale: true });
+  assert.deepEqual(first.rows.map((r) => r.symbol), ["S0"]);
+  for (let i = 0; i < 9; i++) w.trade(E[1], `b${i}`, NOW + 1 + i);
+  w.clock.t = (NOW + 10) * 1000; // past SNAP_TTL_MS, under STALE_MS
+  const stale0 = w.rows.stats.servedStale;
+  const again = await w.rows.trending("5m", { stale: true });
+  assert.equal(again, first, "the last body, at once");
+  assert.equal(w.rows.stats.servedStale, stale0 + 1);
+  const fresh = await w.rows.trending("5m"); // waits for the build the stale answer started
+  assert.deepEqual(fresh.rows.map((r) => r.symbol), ["S1", "S0"]);
+  assert.equal(await w.rows.trending("5m", { stale: true }), fresh, "the rebuilt body is current now");
+  // past STALE_MS the ask waits for the rebuild
+  w.trade(E[1], "late", NOW + 40);
+  w.clock.t = (NOW + 10) * 1000 + STALE_MS + 1;
+  const late = await w.rows.trending("5m", { stale: true });
+  assert.notEqual(late, fresh);
+  // stories the same
+  w.clock.t = (NOW + 60) * 1000;
+  const s1 = await w.rows.stories("5m", { stale: true });
+  w.clock.t = (NOW + 67) * 1000;
+  assert.equal(await w.rows.stories("5m", { stale: true }), s1);
+  const s2 = await w.rows.stories("5m");
+  assert.notEqual(s2, s1);
+  w.close();
+});
+
+test("stale-while-revalidate counts a body's age from when its build finished, not from its snapshot: a slow build is still served stale afterwards; the snapshot cap still holds", async () => {
+  const w = world();
+  const E = [0, 1].map((i) => w.coin(mintN(296 + i), `L${i}`));
+  for (let i = 0; i < 6; i++) w.trade(E[0], `a${i}`, NOW - 30 + i);
+  // every build is slow: it installs 15 s (`slow`) after its snapshot was taken (set absolutely: stories reads the snapshot twice)
+  const snapOf = w.rows.snap.bind(w.rows);
+  let slow = 15_000, gate = null;
+  w.rows.snap = async () => { const s = await snapOf(); if (gate) await gate.promise; w.clock.t = Math.max(w.clock.t, s.at + slow); return s; };
+  for (const kind of ["trending", "stories"]) {
+    w.rows.trend.clear(); w.rows.story.clear(); w.rows.hit = null; gate = null;
+    w.clock.t = NOW * 1000;
+    const first = await w.rows[kind]("5m", { stale: true }); // snapshot at NOW, installed at NOW+15
+    assert.equal(w.clock.t, (NOW + 15) * 1000);
+    gate = Promise.withResolvers(); // the rebuild is held until released
+    w.clock.t = (NOW + 22) * 1000; // the snapshot is 22 s old (over STALE_MS), the body 7 s
+    const stale0 = w.rows.stats.servedStale;
+    assert.equal(await w.rows[kind]("5m", { stale: true }), first, `${kind}: served at once, the body is young`);
+    assert.equal(w.rows.stats.servedStale, stale0 + 1);
+    // while that rebuild runs, an ask at NOW+30 (snapshot 30 s old, body 15 s) is still answered at once
+    w.clock.t = (NOW + 30) * 1000;
+    assert.equal(await w.rows[kind]("5m", { stale: true }), first, `${kind}: still served at once mid-rebuild`);
+    assert.equal(w.rows.stats.servedStale, stale0 + 2);
+    // past STALE_MS from the install (NOW+15), the ask waits for the rebuild
+    w.clock.t = (NOW + 36) * 1000;
+    const late = w.rows[kind]("5m", { stale: true });
+    gate.resolve(); gate = null;
+    assert.notEqual(await late, first, `${kind}: waited for the rebuild`);
+    assert.equal(w.rows.stats.servedStale, stale0 + 2);
+  }
+  // the snapshot cap: a body whose snapshot is over STALE_SNAP_MAX_MS old waits even when it was installed recently
+  slow = STALE_SNAP_MAX_MS - 5_000;
+  w.rows.trend.clear(); w.rows.hit = null;
+  w.clock.t = (NOW + 200) * 1000;
+  const old = await w.rows.trending("5m", { stale: true }); // installed STALE_SNAP_MAX_MS - 5 s after its snapshot
+  slow = 0;
+  w.clock.t += 6_000; // body 6 s old, snapshot over the cap
+  const stale1 = w.rows.stats.servedStale;
+  assert.notEqual(await w.rows.trending("5m", { stale: true }), old, "waits for the rebuild");
+  assert.equal(w.rows.stats.servedStale, stale1);
+  w.close();
 });

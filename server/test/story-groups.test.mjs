@@ -1,7 +1,11 @@
 // scripts/story-groups.mjs: stories found from attention (shared distinctive word + shared buyers), replayed.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { autoGroup, medianOverlap, anchorOk, scoreLabels, parseArgs, STOP } from "../scripts/story-groups.mjs";
+import { autoGroup, medianOverlap, anchorOk, scoreLabels, parseArgs, STOP, ranged } from "../scripts/story-groups.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const n = (id, title, ws) => ({ id, title, buyers: ws.length, wallets: new Set(ws) });
 const range = (p, a, b) => Array.from({ length: b - a }, (_, i) => `${p}${a + i}`);
@@ -80,4 +84,43 @@ test("StoryGroups (live): one pass at a time; the answer maps each narrative to 
   w.emit("exit", 1);
   assert.equal(sg.stats.alive, false);
   await sg.stop();
+});
+
+test("readWindow's ranged reads: consecutive [from, to) statements give every row of the window once, in time order, and no statement stays open between them (a file-backed WAL database: a checkpoint between ranges is never held up by the reader)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "story-groups-wal-"));
+  const file = join(dir, "t.db");
+  const w = new DatabaseSync(file);
+  let r = null;
+  try {
+    w.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (time INTEGER, v INTEGER); CREATE INDEX t_time ON t (time); CREATE TABLE side (x INTEGER)");
+    const ins = w.prepare("INSERT INTO t VALUES (?, ?)");
+    for (let i = 0; i < 500; i++) ins.run(1000 + i * 7, i);
+    const side = w.prepare("INSERT INTO side VALUES (?)");
+    // the writer appends to the log, then a TRUNCATE checkpoint: busy = 1 when a reader still holds a snapshot in it
+    const pinned = () => { side.run(1); return w.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get().busy === 1; };
+    r = new DatabaseSync(file, { readOnly: true });
+    const stmt = r.prepare("SELECT v FROM t WHERE time >= ? AND time < ? ORDER BY time");
+    const whole = stmt.all(1000, 4000).map((x) => x.v);
+    assert.equal(pinned(), false, "nothing open after .all()");
+    // the probe can fail: a partly read iterator holds the log
+    const open = stmt.iterate(1000, 4000);
+    open.next();
+    assert.equal(pinned(), true, "a partly read statement pins the log");
+    open.return?.();
+    assert.equal(pinned(), false);
+    // between two ranges (each next range's statement starts only after the last one ran out) the log is free;
+    // inside a range it is held, as it must be while rows are read
+    let starts = 0, freeBetween = 0, heldInside = 0;
+    const probe = { iterate: (a, b) => { if (starts++ > 0 && !pinned()) freeBetween++; return stmt.iterate(a, b); } };
+    const parts = [];
+    for (const x of ranged(probe, 1000, 4000, 300)) { if (parts.length === 1 && pinned()) heldInside++; parts.push(x.v); }
+    assert.deepEqual(parts, whole);
+    assert.equal(starts, 10);
+    assert.equal(freeBetween, starts - 1, "no statement stays open between ranges");
+    assert.equal(heldInside, 1, "the probe sees a range that is being read");
+    assert.equal(pinned(), false, "and none after the last");
+  } finally {
+    r?.close(); w.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
