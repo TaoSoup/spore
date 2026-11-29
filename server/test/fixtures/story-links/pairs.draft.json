@@ -1,0 +1,19 @@
+{
+  "_about": "DRAFT labelled pairs for scripts/story-replay.mjs (docs/STORY-LINKS-SPEC.md P4), from the Nov 28 2026 failures. Mints taken from GET /api/stories?tf=5m and ?tf=1h at 07:07 UTC; coins not on the page then are named by selectors (name, symbol, parent, narrative). Not confirmed by the owner: it gates nothing until they do. Each entry is [a, b, note]; a side is a mint, a list, or a selector.",
+  "must": [
+    ["HmGQsYJyeiWrV6jABUY2Cb3bEmVxwk6LzVxCchsCpump", "AHZR7sRtUcpt2a1AzrvWHMbZrPjz1DoNNvZ4T4Bv9f5h", "$WLFI \"We Literally Fuck Investors\" with $tremp \"eruc tremp\" (both link the Coffeezilla post)"],
+    ["HmGQsYJyeiWrV6jABUY2Cb3bEmVxwk6LzVxCchsCpump", ["B29od4bd54VAVAqJFToRKkKJadUGK5v8pkAVb5uvpump", "4qGLjoXmNDf6dWPK9FM2ev81bLswCrguoS6gGuLD6z19", "H8iuXwh7Juf9VYEiPip9yXJdeGHDXbyVUip462eLpump", { "symbol": "USD1", "name": "Useless Shitty Dollar 1" }, { "name": "United States Dog Shit 1" }], "$WLFI with the $USD1 parodies (USD1 is World Liberty Financial's stablecoin; 4qGL... is also a child of $WLFI)"],
+    ["HmGQsYJyeiWrV6jABUY2Cb3bEmVxwk6LzVxCchsCpump", { "parent": "HmGQsYJyeiWrV6jABUY2Cb3bEmVxwk6LzVxCchsCpump", "symbol": "TRUMP" }, "$WLFI with its child $TRUMP launched during the story"]
+  ],
+  "cannot": [
+    ["5RhTigT5wDBPj6XVMLHwQwB4HYm8DxuMbCmGcAiQpump", ["4CxjZyMNoF1p6eXHXHv1TWpS2X47CuUmLwtGe18spump", "CXiFtcydRwRXhDp6YgUkzvjUvASFdbxHNRQfMCBfpump", "Gsex8ZfMSyseJ8Yex8ub29YZoT4qvNgkFanrMtuTpump", "4qPZrToEBxq3vKkN41PaG8Re8kLVbLDNsjCn7quDpump", "65q7e9mAe8sNG4y23A8ngy7dibUBet8Z3aYutBjgpump", "5hq6VVX7qa2zeXAkiGobLCgJuR1iYLN6b5E4vmNvpump", "3XsFunPdji9U1EgJXokZysw8SB3t74un89b6KLEVpump"], "$BTC \"Big Titty Christmas\" (a child of $BTC \"Big Titty Coin\") with the Ni Hao Cat coins. Owner to confirm: the 1h page showed it tagged \"ni hao cat christmas\""],
+    [{ "name": "Grab That Ass" }, ["viCEWiReoWxwmRRfGmWmpP1FFdB8Jm8PzZChVJ9dvg6", "CkiFLYVrAnf8thBBR7L8RZVYUpp3WF8XV8jz7NQSpump", "GexThZHgaswpAQ7Fi8QrHFubjPimUNSYhJiAA7XZpump", "4HdH4EKBKCVaPD9f4TxdGhcWyhm259qKa7JHSGhMpump", "HSbk2kPyr4uAkEHpcYyD89MHpzNshLbijZJNdD2fpump", { "narrative": "gta 6" }], "\"Grab That Ass\" with the gta 6 coins"],
+    ["2pNpcdMmyJyupLWSgZCJoCVmB3GFtHLTd6bMwQnfFjsa", ["ANvsL4A6tJKAXJsPg7XVSHQA7KYmFcpW42jPuhVtpump", "7fmD1p3jzva28EPP9bPqbDoxZGj5j398yJoE3EVypump", "8hJUz2ggdXTTJMvDayWiJXamJKd9vT1dtSLQgf8qpump", { "narrative": "duval the white bull" }], "$Jadis \"The White Witch\" (tagged narnia white witch jadis) with the duval the white bull coins"],
+    [{ "symbol": "USD1" }, { "narrative": "useful coin vs useless coin", "not": { "symbol": "USD1" } }, "the $USD1 parodies with coins tagged \"useful coin vs useless coin\" (on Nov 28 that card held only the USD1s, placed by name)"],
+    ["C5xph2yL6gMdxmuLGxJBkGpmuDFfyi5fqkBNhvL6pump", { "narrativeHas": "bitcoin" }, "$BTC \"Big Titty Coin\" (a re-expanded ticker) with any Bitcoin-story coin"],
+    ["8tbftTu8cJgRXxu4tkKHRSqbSfAPeaboc8vTNzFKpump", { "narrativeHas": "christmas" }, "$XMAS \"Xtra Massive Ass Season\" (a re-expanded ticker) with any Christmas coin"]
+  ],
+  "soft": [
+    ["7rUMBAXwQP4XszazSXiRxUiXY7tEaGtD3AZmA4oZpump", "HmGQsYJyeiWrV6jABUY2Cb3bEmVxwk6LzVxCchsCpump", "Seth Meyers post $TRUMP \"I Am Not Corrupt\" with $WLFI: joins only through two independent links (lone-bridge guard)"]
+  ]
+}

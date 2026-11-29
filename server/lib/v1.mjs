@@ -330,6 +330,7 @@ export class V1Stream {
 
   /** The /v1/heat row of one mint, sent after each of its trades. */
   #heat(mint) {
+    if (this.model.mapHidden?.(mint)) return null; // a Discover-only coin is off the map, as in /v1/heat (model.heatEntry)
     const a = this.model.activity?.get(mint);
     if (!a) return null;
     return { mint, at: Math.floor(Date.now() / 1000), t1h: a.t1h, n24: a.trades, v24: Math.round(a.usd * 100) / 100, last: a.last, buys1h: a.buys1h };

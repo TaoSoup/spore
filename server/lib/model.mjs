@@ -143,6 +143,9 @@ export class Model {
     // (calibration, coin days, pre-registered events); the server starts its close timer.
     this.attention = new Attention({ model: this, now: () => this.now(), log });
     this.heatCache = null;
+    // Discover-only coins (DISCOVER_ONLY below): plain SOL launches the trending gate promoted into the tree
+    // (lib/indexer.mjs #promote). Everything Discover reads has them; the map leaves them out until they have a child.
+    this.discoverOnly = new Set(); this.discoverOnlyCache = null;
     this.touched = new Map();       // mint → last API access (ms); the refresh loop prioritises these
     this.updatedAt = nowS();
     // Map delta-sync (DESIGN §11.5): coins whose node changed since the last `mapdelta` flush, the
@@ -160,6 +163,8 @@ export class Model {
     this.decVersion++;
     for (const m of this.db.allMeta()) { this.meta.set(m.uri, m); if (m.image) this.imageUrls.add(m.image); }
     for (const c of this.db.allCoins()) this.#index(c);
+    // the flag is the gate's own record (trend_gate outcome "promoted"), so it survives restarts with no column on coins
+    for (const m of this.db.trendGatePromoted?.() ?? []) this.discoverOnly.add(m);
     this.solUsd = this.db.kvGet("solUsd"); this.solUsdAt = this.db.kvGet("solUsdAt", 0);
     this.quoteUsd = new Map(Object.entries(this.db.kvGet("quoteUsd", {})));
     this.quoteMcap = new Map(Object.entries(this.db.kvGet("quoteMcap", {})));
@@ -746,6 +751,39 @@ export class Model {
     if (all) for (const c of this.coins.values()) { if ((++n & 2047) === 0) yield; if (c.tracked) add(c.mint); }
     return [...out];
   }
+  // ---------------------------------------------------------------- Discover-only coins (DISCOVER_ONLY)
+  // The map is for navigating pair relations, Discover for trending coins: a coin the trending gate promoted (a plain SOL
+  // launch with no family) is "Discover-only". Prices, trades, charts, the coin page, the tagger, story cards, trading and
+  // the portfolio have it like any tracked coin; the map's surfaces leave it out (the heat sidecar and /v1 heat rows,
+  // `mapdelta`, the SSE "coin" event, /api/map/family) until it is a parent (a tracked coin quoted in it), and then it is
+  // drawn like any parent. The map bodies (/api/map, since=, /v1/map) need no check: a depth-0 SOL coin is drawn only
+  // with a child. One Set lookup (and a look at its children) per check, never a scan of the coins.
+  /** Marks a coin Discover-only (the gate promoted it; the trend_gate row persists the flag). */
+  markDiscoverOnly(mint) { if (!this.discoverOnly.has(mint)) { this.discoverOnly.add(mint); this.discoverOnlyCache = null; } }
+  /** Whether a tracked coin is quoted in `mint`. */
+  hasTrackedChild(mint) {
+    const set = this.children.get(mint);
+    if (set) for (const m of set) if (this.coins.get(m)?.tracked) return true;
+    return false;
+  }
+  /** Whether the map leaves this coin out now: Discover-only and not (yet) a parent. */
+  mapHidden(mint) { return this.discoverOnly.size > 0 && this.discoverOnly.has(mint) && !this.hasTrackedChild(mint); }
+  /**
+   * Health: `flagged` (every coin the gate promoted, all time), `hidden` (tracked, off the map now), `parents` (tracked and
+   * a parent since: on the map), `untracked` (flagged, not in the tree: a promotion that failed). Cached per structure.
+   */
+  discoverOnlyStats() {
+    const key = `${this.structVersion}:${this.discoverOnly.size}`;
+    if (this.discoverOnlyCache?.key === key) return this.discoverOnlyCache.stats;
+    const stats = { flagged: this.discoverOnly.size, hidden: 0, parents: 0, untracked: 0 };
+    for (const m of this.discoverOnly) {
+      if (!this.coins.get(m)?.tracked) stats.untracked++;
+      else if (this.hasTrackedChild(m)) stats.parents++;
+      else stats.hidden++;
+    }
+    this.discoverOnlyCache = { key, stats };
+    return stats;
+  }
   /** Every depth-0 coin with at least one child on pump.fun, regardless of the mode. */
   allRoots() { const d = this.computed(); return this.tracked().filter((c) => c.depth === 0 && (d.get(c.mint)?.children ?? 0) > 0); }
   inScope(mint) { return this.scope().inScope.has(mint); }
@@ -900,7 +938,7 @@ export class Model {
     const hit = this.heatCache;
     if (hit && this.now() - hit.at < HEAT_CACHE_MS) return hit;
     const t0 = performance.now();
-    const body = this.activity.heat({ keep: (mint) => !!this.coins.get(mint)?.tracked });
+    const body = this.activity.heat({ keep: (mint) => !!this.coins.get(mint)?.tracked && !this.mapHidden(mint) }); // Discover-only coins stay off the map
     this.heatCache = { at: this.now(), body, prepared: null, buildMs: Math.round(performance.now() - t0) };
     return this.heatCache;
   }
@@ -1311,7 +1349,7 @@ export class Model {
     const asset = this.assetFamilies().get(mint);
     if (asset) return asset;
     const c = this.coins.get(mint);
-    return c && c.tracked ? this.childrenOf(mint) : null;
+    return c && c.tracked && !this.mapHidden(mint) ? this.childrenOf(mint) : null; // a Discover-only coin is no map family
   }
   /**
    * A family's snapshot `{ mint, v, at, version, rows, pages, buildMs, ownMs, readAt, bytes, pool }`, or null when
@@ -1364,7 +1402,7 @@ export class Model {
   *#familyBuildGen(mint, shared) {
     const version = this.version, fam = yield* this.assetFamiliesStep({ shared });
     const c0 = this.coins.get(mint);
-    const members = fam.get(mint) ?? (c0 && c0.tracked ? this.childrenOf(mint) : null);
+    const members = fam.get(mint) ?? (c0 && c0.tracked && !this.mapHidden(mint) ? this.childrenOf(mint) : null); // familyMembers' rule
     if (!members) return null;
     const d = this.computed(), n = members.length;
     let own = 0, t = performance.now();

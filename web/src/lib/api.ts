@@ -339,12 +339,34 @@ export type NarrativeRef = { id: number; title: string; theme: string };
 /// blank. `by` "model": a language model wrote it with the coin's tag, from the coin's name, ticker, description, links,
 /// linked post and picture only, and the server checked it (no price, praise, prediction, link or day word, no name the
 /// coin's texts do not have); it can be wrong. `by` "server": written by the server from facts: the coin's own
-/// description or post in quote marks (`quote`), or "Name only: ..." saying what the coin has and what was not read.
+/// description or post in quote marks (`quote`), or "No story stated in its name, description or post" / "Not read
+/// yet: ..." saying what the coin has and what was not read. The page no longer draws it on a row: a coin alone is headed by
+/// its `head`, a story by its card's line.
 /// `source`: where its substance is from, read by the server ("name": it says nothing beyond the coin's name).
 /// `keys`: up to 3 phrases of `happened` drawn brighter (a model's line only; checked again by the page).
 export type CoinLineSource = "description" | "picture" | "post" | "name";
 export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean };
-export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null };
+/// Where a story comes from (a newer server: StoryCard.origin, a loose row's `head.origin`), facts only.
+/// `source`: the card's post (`kind` "post": its handle, `at` unix s, `url`), else the post the lead coin links, else
+/// the lead coin's metadata X account (`kind` "account", a profile, never a post or a community), else null. The web
+/// rebuilds every link itself (a post from its id, an account from its handle) and never opens `url` as sent.
+/// `deployer`: the lead coin's launching wallet (`wallet` in full, `short` first 4 … last 4) and how many coins it
+/// launched in the last 24 h (`launches24h`: only coins the index holds, so a lower bound; null when unknown); null
+/// when no wallet is known. `deployers`: distinct launching wallets among the story's coins, copies included. `lead`:
+/// the mint `source` and `deployer` are of (a newer server), so a header over one coin can tell whether they are its.
+export type StoryOriginSource = { kind: "post"; handle: string | null; at: number | null; url: string } | { kind: "account"; handle: string; url: string };
+export type StoryDeployer = { wallet: string; short: string; launches24h: number | null };
+export type StoryOrigin = { source: StoryOriginSource | null; deployer: StoryDeployer | null; deployers: number; lead?: string | null };
+/// A loose row's own header (a newer server): the same line rules as a card's header, of that coin alone, and its origin.
+export type StoryRowHead = { line: StoryPostLine | null; origin: StoryOrigin | null };
+/// `why` (a newer server, every coin of a card): what keeps the coin in its story, facts only. `how`: "post" (it links the
+/// story's post; `ref` the handle), "family" (its waking family; `ref` the ticker), "narrative" / "subject" (the same
+/// narrative; `ref` its title), "entity" (it names the same thing; `ref` its name), "parody" (its ticker re-expanded
+/// from that thing; `ref` its name), "child" (priced in `ref`, launched during the story), "name" (placed by name, not
+/// read yet; `ref` the story's title), "held" (placed earlier; `ref` the reason then).
+export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "child" | "name" | "held";
+export type StoryWhy = { how: StoryWhyHow; ref: string | null };
+export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null };
 export type DustReason = "paper" | "tiny";
 export type DustRow = StoryRow & { reason: DustReason };
 export type StoryPost = { id: string; handle: string | null; text: string | null; at: number | null; url: string };
@@ -361,7 +383,7 @@ export type StoryAngle = { id: number; title: string; buyers5m: number; coinsN: 
 /// server itself, no model (the poster's own words when `quote` is set; an older server also wrote a counted sentence
 /// over the card's coins). A card whose post has no words, or no post, is headed by its coins' story lines
 /// (StoryRow.storyLine): chip "coin_line" and `of` (the coin whose line it is), a model's line kind "event", a quote of a
-/// coin's own text `quote`, or "Name only: ..." with no chip. `kind`: what the post is ("event", an attributed "claim" or "pitch", "personal", "mismatch" for a
+/// coin's own text `quote`, or "No story stated ..." / "Not read yet: ..." with no chip. `kind`: what the post is ("event", an attributed "claim" or "pitch", "personal", "mismatch" for a
 /// post about something else than the coin; every server line is "thin"). `chips`: codes the server sets, never the
 /// model: "ai", "via_quoted" (the sentence is the quoted post's), "names_quoted" / "names_chain" (a name comes from the
 /// quoted post, or from the post that one quotes), "mismatch", "no_post", "ai_group" (a model grouped these coins),
@@ -372,7 +394,8 @@ export type StoryAngle = { id: number; title: string; buyers5m: number; coinsN: 
 /// catch first (names, the concrete thing that is new), drawn brighter in the sentence; absent on older lines and on
 /// the server's own. The page checks them again (lib/discover.ts lineKeysOf) and falls back to its own pick when absent.
 export type PostLineKind = "event" | "claim" | "pitch" | "personal" | "mismatch" | "thin";
-export type LineChip = "ai" | "via_quoted" | "names_quoted" | "names_chain" | "mismatch" | "no_post" | "ai_group" | "coin_line";
+/// "story" (STORY_LINKS=on): the line is the story's header, written by a model from its coins' texts and checked.
+export type LineChip = "ai" | "via_quoted" | "names_quoted" | "names_chain" | "mismatch" | "no_post" | "ai_group" | "coin_line" | "story" | "burst";
 export type StoryPostLine = { subject: string; happened: string; kind: PostLineKind; by?: "model" | "server"; quote?: boolean; chips?: LineChip[]; n?: number | null; keys?: string[]; of?: { mint: string; symbol: string | null } | null };
 /// The post a card's post quotes, when the server could read it, and (`chain`) the post that one quotes when a name in the line comes from it.
 export type StoryQuoted = { id: string; handle: string | null; text: string | null; at: number | null; url?: string };
@@ -387,6 +410,8 @@ export type StoryCard = {
   /// distinct wallets with a $1+ buy over the timeframe across all the card's coins (copies included), each counted once (a newer server)
   buyers?: number | null;
   attention?: StoryAttention | null;
+  /// where the story comes from: its post or X account, its deployer (a newer server; StoryOrigin)
+  origin?: StoryOrigin | null;
   /// The story gate (a server with STORY_GATE=on; absent otherwise): over the last 30 min, its counted buyers, its lift
   /// against its own normal, capped net inflow in SOL, coins with 5+ buyers, its busiest same-word launch burst. A passing
   /// story is listed first, by `score` (lift x ln(1 + buyers)). Facts, never a forecast.
@@ -396,8 +421,18 @@ export type StoryCard = {
   /// with the keys comma-separated, summed per bucket).
   keys?: string[];
   parts?: StoryPart[];
+  /// Story links (a server with STORY_LINKS=on): the story's id, kept across reads and restarts ("s:<id>"); `story`
+  /// its title and claim (`by` "model": the checked header the line shows; "server": a title without a model, claim "");
+  /// `entity`: the named thing a card led by one is about (key "e:<id>").
+  sid?: string;
+  story?: { id: string; title: string | null; claim: string; by: "model" | "server" } | null;
+  entity?: { id: number; name: string; kind: string | null } | null;
+  /// Burst links (a server with BURST_LINKS=on): the word stem a card led by one is about (key "b:<stem>"), the coins that
+  /// carry it (copies included), those named for it, their distinct deployers, from the first to the last of their launch
+  /// times (s, null when unknown), when the burst opened (unix s) and the window creators were counted over (s). Counts only.
+  burst?: { stem: string; coinsN: number; named: number; deployers: number; spanS: number | null; since: number | null; windowS: number } | null;
 };
-export type StoryPart = { kind: "subject" | "narrative" | "post" | "family"; key: string; title: string | null; coinsN: number; buyers5m: number };
+export type StoryPart = { kind: "subject" | "narrative" | "entity" | "burst" | "post" | "family" | "child"; key: string; title: string | null; coinsN: number; buyers5m: number };
 export type StoryGate = { pass: boolean; buyers30m: number; lift: number; inflowSol: number; coins5: number; word: { word: string; creators: number } | null; score: number };
 /// Story attention (a newer server; absent on an older one): how many wallets the story draws now, as context, never a
 /// forecast. `phase` describes the last hour against the hour before and the story's own peak ("new": no normal yet,
@@ -436,8 +471,9 @@ export type Timeline = { from: number; to: number; asOf: number; bucketS: number
 export type TimelineGate = { passes: number; firstAt: number; best: { at: number; buyers: number; lift: number; inflowSol: number; coins5: number; word: string | null } };
 export type TimelineGateStory = TimelineGate & { key: string; title: string };
 /// A launch the coin gate passed: when, how many seconds after its launch, its ticker and market cap at the pass, and
-/// whether it was only recorded ("shadow"), added to the tree ("promoted") or over the hourly cap ("capped").
-export type TimelineGateCoin = { mint: string; at: number; secs: number | null; symbol: string | null; mcapUsd: number | null; outcome: "shadow" | "promoted" | "capped" };
+/// whether it was only recorded ("shadow"), added to the tree ("promoted"), over the hourly cap ("capped") or already
+/// in the tree another way ("tree": a coin launched in it pulled it in).
+export type TimelineGateCoin = { mint: string; at: number; secs: number | null; symbol: string | null; mcapUsd: number | null; outcome: "shadow" | "promoted" | "capped" | "tree" };
 export type StorySeries = {
   key: string; asOf: number; bucketS: number; startAt: number | null; startSource: "post" | "wake" | "buyers" | null; firstBuyersAt: number | null;
   baseline: { ratio: number; buckets: number; ready: boolean } | null; buckets: StoryBucket[];

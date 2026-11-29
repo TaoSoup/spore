@@ -261,3 +261,94 @@ test("name waves: the tables exist; counts, hours, launches, waves, coins, candi
   assert.equal(db.waveLaunchesTrim(150, 10), 1); assert.equal(db.waveCandsTrim(150, 10), 1); assert.equal(db.waveHoursTrim(11, 10), 1); assert.equal(db.waveTestsTrim(11, 10), 1); assert.equal(db.wavesTrim(500, 10), 1);
   db.close();
 });
+
+test("named things: refs_v is added to an older coin_tags (0 = not read for refs), the entity tables exist, rows round-trip and trim", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "spore-refs-"));
+  try {
+    const file = join(dir, "t.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec("CREATE TABLE coin_tags (mint TEXT PRIMARY KEY, narrative_id INTEGER, tagged_at INTEGER NOT NULL, model TEXT, asks INTEGER NOT NULL DEFAULT 1, had_post INTEGER NOT NULL DEFAULT 0, bare INTEGER NOT NULL DEFAULT 0, had_img INTEGER NOT NULL DEFAULT 0, line TEXT, line_v INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID");
+    raw.prepare("INSERT INTO coin_tags (mint, narrative_id, tagged_at, model, line_v) VALUES ('old', 3, 1, 'm', 3)").run();
+    raw.close();
+    const db = new Db(file);
+    try {
+      assert.ok(db.db.prepare("PRAGMA table_info(coin_tags)").all().some((c) => c.name === "refs_v"));
+      for (const t of ["entities", "entity_aliases", "coin_refs", "entity_days"]) assert.ok(db.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(t), t);
+      assert.equal(db.tagGet("old").refsV, undefined, "an older row: not read for refs");
+      assert.deepEqual([db.tagRefsSet({ mint: "old", refsV: 1 }), db.tagGet("old").refsV, db.tagGet("old").lineV, db.tagRefsSet({ mint: "nope", refsV: 1 })], [true, 1, 3, false]);
+      db.tagSet({ mint: "new", narrativeId: null, at: 2, model: "m", line: null, lineV: 3, refsV: 1 });
+      db.tagSet({ mint: "plain", narrativeId: null, at: 2, model: "m" });
+      assert.deepEqual([db.tagGet("new").refsV, db.tagGet("plain").refsV, db.tagRefsCount(1)], [1, undefined, 2]);
+      // entities, aliases, refs, days
+      const id = db.entAdd({ name: "World Liberty Financial", kind: "org", key: "world liberty financial", at: 10 });
+      assert.equal(db.entAdd({ name: "World Liberty Financial", kind: "org", key: "world liberty financial", at: 11 }), id, "one row a key");
+      assert.deepEqual([db.aliasAdd("wlfi", id), db.aliasAdd("wlfi", 99), db.entByAlias("wlfi"), db.entByAlias("nope")], [true, false, id, null]);
+      db.entTouch(id, 20);
+      assert.deepEqual([db.entGet(id), db.entRecent(5), db.entCount(), db.aliasCount()], [{ id, name: "World Liberty Financial", kind: "org", key: "world liberty financial" }, [{ id, name: "World Liberty Financial", kind: "org" }], 1, 1]);
+      db.transaction(() => db.refsReplace("m1", [{ entityId: 0, how: "read", span: null, at: 100 }, { entityId: id, how: "ref", span: "WLFI", at: 100 }]));
+      db.transaction(() => db.refsReplace("m2", [{ entityId: id, how: "parody", span: "USD1", at: 5_000 }]));
+      assert.deepEqual(db.refsGet("m1").sort((a, b) => a.entityId - b.entityId), [{ entityId: 0, how: "read", span: null, at: 100 }, { entityId: id, how: "ref", span: "WLFI", at: 100 }]);
+      db.entDayAdd("2026-11-20", id, 2); db.entDayAdd("2026-11-20", id, 1); db.entDayAdd("2026-11-28", id, 4);
+      assert.deepEqual(db.entDaysOf(id, "2026-11-21"), [{ day: "2026-11-28", coins: 4 }]);
+      assert.deepEqual(db.entDaysOf(id, "2026-01-01"), [{ day: "2026-11-20", coins: 3 }, { day: "2026-11-28", coins: 4 }]);
+      assert.deepEqual([db.refsTrim(1_000, 1), db.refsGet("m1"), db.refsGet("m2").length, db.entDaysTrim("2026-11-21"), db.entDaysOf(id, "2026-01-01").length], [2, [], 1, 1, 1]);
+    } finally { db.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("story identity tables (STORY_LINKS): created on open, rows written in one flush and read back, trimmed by time", () => {
+  const db = new Db(":memory:");
+  for (const t of ["stories", "story_members", "story_ents", "story_link_diffs"]) assert.ok(db.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(t), t);
+  db.migrate();
+  assert.equal(db.storiesFlush({}), 0);
+  const n = db.storiesFlush({
+    stories: [{ id: 7, key: "e:2", firstAt: 100, lastAt: 200, labelAt: 200, head: JSON.stringify({ kind: "entity" }), postId: null, lead: "m1", mergedInto: null, title: "World Liberty Financial", claim: "x", headerHash: "h", headerAt: 150, headerBy: "model", headerBasis: "{}" }],
+    members: [{ storyId: 7, mint: "m1", how: "parody", ref: "World Liberty Financial", since: 100, seen: 200, hold: "{\"eid\":2}" }],
+    ents: [{ entityId: 2, storyId: 7, seen: 200 }],
+  });
+  assert.equal(n, 3);
+  assert.equal(db.storiesMaxId(), 7);
+  assert.deepEqual(db.storiesSince(0)[0], { id: 7, key: "e:2", firstAt: 100, lastAt: 200, labelAt: 200, head: "{\"kind\":\"entity\"}", postId: null, lead: "m1", mergedInto: null, title: "World Liberty Financial", claim: "x", headerHash: "h", headerAt: 150, headerBy: "model", headerBasis: "{}" });
+  assert.deepEqual(db.storyMembersSince(0), [{ storyId: 7, mint: "m1", how: "parody", ref: "World Liberty Financial", since: 100, seen: 200, hold: "{\"eid\":2}" }]);
+  assert.deepEqual(db.storyEntsSince(0), [{ entityId: 2, storyId: 7, seen: 200 }]);
+  db.storyDiffPut({ at: 200, hash: "abc", cardsNow: 3, cardsLinks: 2, merges: 1, splits: 0, moved: 2, largestNow: 0.2, largestLinks: 0.3, noWhy: 0, detail: [{ mint: "m1" }] });
+  assert.equal(JSON.parse(db.db.prepare("SELECT detail FROM story_link_diffs").get().detail)[0].mint, "m1");
+  assert.deepEqual(db.storiesTrim({ membersS: 300, storiesS: 300, diffsS: 300 }), { members: 1, ents: 1, stories: 1, diffs: 1 });
+  db.close();
+});
+
+test("batched first reads: coin_tags.quick is added to an older table (0 in its rows), written by tagSet, cleared by a careful tagLineSet, kept by a plain one; the careful share's spend row sits beside the day's", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "spore-quick-"));
+  try {
+    const file = join(dir, "t.sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec("CREATE TABLE coin_tags (mint TEXT PRIMARY KEY, narrative_id INTEGER, tagged_at INTEGER NOT NULL, model TEXT, asks INTEGER NOT NULL DEFAULT 1, had_post INTEGER NOT NULL DEFAULT 0, bare INTEGER NOT NULL DEFAULT 0, had_img INTEGER NOT NULL DEFAULT 0, line TEXT, line_v INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID");
+    raw.prepare("INSERT INTO coin_tags (mint, narrative_id, tagged_at, model, line_v) VALUES ('old', 3, 1, 'm', 3)").run();
+    raw.close();
+    const db = new Db(file);
+    try {
+      assert.ok(db.db.prepare("PRAGMA table_info(coin_tags)").all().some((c) => c.name === "quick"));
+      assert.equal(db.tagGet("old").quick, undefined, "an older row is no quick read");
+      db.tagSet({ mint: "q", narrativeId: 3, at: 2, model: "claude-haiku-5-5", line: null, lineV: 3, quick: true });
+      assert.equal(db.tagGet("q").quick, true);
+      assert.equal(db.tagLineSet({ mint: "q", line: { subject: "S", happened: "h", keys: [] }, lineV: 3 }), true);
+      assert.deepEqual([db.tagGet("q").quick, db.tagGet("q").narrativeId], [true, 3], "a plain re-read keeps quick");
+      assert.equal(db.tagLineSet({ mint: "q", line: null, lineV: 3, hadImg: true, quick: false }), true);
+      assert.deepEqual([db.tagGet("q").quick, db.tagGet("q").hadImg, db.tagGet("q").narrativeId], [undefined, true, 3], "a careful re-read clears it and keeps the tag");
+      // a careful read with no usable answer: only quick cleared, the line and tag kept
+      db.tagSet({ mint: "m", narrativeId: 4, at: 3, model: "claude-haiku-5-5", line: { subject: "S", happened: "h", keys: [] }, lineV: 3, quick: true });
+      assert.deepEqual([db.tagQuickClear("m"), db.tagQuickClear("m"), db.tagQuickClear("nope")], [true, false, false]);
+      assert.deepEqual([db.tagGet("m").quick, db.tagGet("m").narrativeId, db.tagGet("m").line, db.tagGet("m").lineV], [undefined, 4, { subject: "S", happened: "h", keys: [] }, 3]);
+      db.spendAdd("2026-11-28", { usd: 0.5, requests: 1 }); db.spendAdd("2026-11-28:careful", { usd: 0.2, requests: 1 });
+      assert.deepEqual([db.spendGet("2026-11-28").usd, db.spendGet("2026-11-28:careful").usd], [0.5, 0.2]);
+    } finally { db.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

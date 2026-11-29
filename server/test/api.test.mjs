@@ -194,3 +194,21 @@ test("GET /api/health: waves is null when WAVES is off, the waves' snapshot when
   try { assert.deepEqual((await get("/api/health")).body.waves, { mode: "shadow", launches: 3 }); }
   finally { model.waves = null; }
 });
+
+test("GET /api/stories/snapshot: loopback only (a forwarding header is not), tf checked, never cached", async () => {
+  const { directLoopback } = await import("../lib/api.mjs");
+  assert.equal(directLoopback({ socket: { remoteAddress: "127.0.0.1" }, headers: {} }), true);
+  assert.equal(directLoopback({ socket: { remoteAddress: "::ffff:127.0.0.1" }, headers: {} }), true);
+  assert.equal(directLoopback({ socket: { remoteAddress: "10.0.0.2" }, headers: {} }), false);
+  assert.equal(directLoopback({ socket: { remoteAddress: "127.0.0.1" }, headers: { "x-forwarded-for": "1.2.3.4" } }), false);
+  assert.equal(directLoopback({ socket: { remoteAddress: "::1" }, headers: { "cf-connecting-ip": "1.2.3.4" } }), false);
+  const r = await fetch(base + "/api/stories/snapshot");
+  assert.equal(r.status, 200);
+  assert.equal(r.headers.get("cache-control"), "no-store");
+  const body = await r.json();
+  assert.equal(body.tf, "5m");
+  assert.ok(Array.isArray(body.rows) && Number.isFinite(body.nowS));
+  assert.equal((await fetch(base + "/api/stories/snapshot?tf=2m")).status, 400);
+  const fwd = await fetch(base + "/api/stories/snapshot", { headers: { "x-forwarded-for": "203.0.113.9" } });
+  assert.equal(fwd.status, 404);
+});

@@ -6,22 +6,26 @@
 //   the request shows of that coin only (its name, ticker, description, site, X handle or search, its linked post's
 //   text and, with NARRATIVE_IMAGES=on, its picture). It is checked here (checkCoinLine) with the post lines' own
 //   checks (lib/post-lines.mjs checkLine: length caps, no price, hype, link, day, block-list words, no number or name
-//   the coin's texts do not have) and its key phrases with keepKeys. The line states what the coin is about like a
-//   short headline ("A cat peeking out of a McDonald's fries bag"), never where it was read: a line that opens with its
-//   source ("Description says", "Picture shows", "Site points to", "Linked post says", "This coin is") is refused
-//   (lineOpener; the page names what was read beside it). A line that fails is dropped: the tag is stored as ever,
-//   never held back by its line.
+//   the coin's texts do not have) and its key phrases with keepKeys. The line states the coin's NARRATIVE like a short
+//   headline (what it refers to and why it exists: "People article on viral pygmy hippo Moo Deng"), never where it was
+//   read: a line that opens with its source ("Description says", "Picture shows", "Site points to", "Linked post says",
+//   "This coin is") is refused (lineOpener), and so is a line that describes the coin's picture instead (lineVisual:
+//   colours, drawing style, clothing, poses: "A cat wearing sunglasses drawn in neon pink"). A line that fails is
+//   dropped: the tag is stored as ever, never held back by its line.
 // - by "server": everything else, written here from facts only (coinServerLine): a description, else the linked post,
 //   in quote marks when the server's quote rules let it through (lib/post-lines.mjs quoteText: no prediction, promise
-//   of gain or call to buy, no block-list, hype or price words, not noise) and the model has not read the coin;
-//   otherwise "Name only: ...", saying honestly what the coin has (nothing, or what was not read yet, or what the model
-//   read and found no subject in). Never blank.
+//   of gain or call to buy, no block-list, hype or price words, not noise, no picture description) and the model has not
+//   read the coin (or its line was dropped); otherwise NO_STORY ("No story stated in its name, description or post": it
+//   has nothing, or the model read it and found no story), or "Not read yet: its ..." while what it has waits for the
+//   model. A coin whose name spells out a known ticker as a joke ("Useless Shitty Dollar 1" for USD1, found by the
+//   tagger with STORY_LINKS on, lib/entities.mjs) gets that fact instead of NO_STORY: "Ticker USD1 re-expanded as a
+//   joke name" (parodyLine, source "name"). Never blank.
 //
 // `source` (where the line's substance is from; the server's reading, never the model's word):
 // - a model line: the first of "post", "description" that holds a content word of the line that the coin's name and
 //   ticker do not; else "picture" when its picture was sent (words a picture shows cannot be checked against text);
 //   else the first text the coin has ("description", "post"); "name" when the line adds nothing to the name at all.
-// - a server line: "description" or "post" for a quote, "name" for every "Name only" line.
+// - a server line: "description" or "post" for a quote, "name" for every "No story stated" / "Not read yet" line.
 // A line of source "name" is "name only": it never heads a card while another coin of the card has more.
 //
 // COIN_LINE_VERSION names the rules and instructions a stored line was made under (coin_tags.line_v). A coin whose
@@ -32,17 +36,19 @@ import { flagText } from "./narrative.mjs";
 import { cleanText } from "./narrtags.mjs";
 
 // 2 (Nov 28): headline lines without a source opener ("Description says ..." read mechanical); v1 lines are read again.
-export const COIN_LINE_VERSION = 2;
-/** The line of a coin that has no description, no picture and no post. */
-export const NAME_ONLY = "Name only: no description, picture or post";
-/** The header of a card whose coins have nothing but their names. */
-export const NAME_ONLY_MANY = "Name only: no description, picture or post on these coins";
-/** The header of a card whose coins have something, none of it read by the model yet (or nothing at all). */
-export const NAME_ONLY_UNREAD = "Name only: these coins are not read yet";
-/** The header of a card whose coins were read, and nothing names a subject. */
-export const NAME_ONLY_SOME = "Name only: nothing on these coins names a clear subject";
-/** How a coin's "Name only" line ends when what it has was not read by the model yet. */
-export const NOT_READ = "not read yet";
+// 3 (Nov 28): the line is the NARRATIVE (what the coin refers to and why it exists), never a description of its
+// picture (lineVisual: "A cat wearing sunglasses drawn in neon pink and purple"); v2 lines are read again.
+export const COIN_LINE_VERSION = 3;
+/** The line of a coin whose name, description and post state no story (it has nothing, or it was read and nothing is stated). */
+export const NO_STORY = "No story stated in its name, description or post";
+/** The header of a card whose coins state no story. */
+export const NO_STORY_MANY = "No story stated in these coins' names, descriptions or posts";
+/** How a coin's line starts while what it has was not read by the model yet ("Not read yet: its description"). */
+export const NOT_READ = "Not read yet";
+/** The header of a card whose coins have something, none of it read by the model yet. */
+export const NO_STORY_UNREAD = "Not read yet: what these coins say";
+// The names these lines had before ("Name only: ..."), kept for callers: they are the lines above now.
+export const NAME_ONLY = NO_STORY, NAME_ONLY_MANY = NO_STORY_MANY, NAME_ONLY_UNREAD = NO_STORY_UNREAD, NAME_ONLY_SOME = NO_STORY_MANY;
 export const SOURCES = Object.freeze(["description", "picture", "post", "name"]);
 
 const hasWords = (s) => typeof s === "string" && /[\p{L}\p{N}]/u.test(s);
@@ -65,6 +71,58 @@ export const linePromises = (l) => { const t = `${l?.subject ?? ""} : ${l?.happe
 const OPENER_RE = /^[\s"'“‘(]*(?:(?:per|according\s+to|from|in)\s+(?:its|the|this|that)\s+(?:coin['’]s\s+)?(?:description|desc|picture|pic|image|logo|site|website|page|post|tweet|bio|text)(?![\p{L}\p{N}])|(?:(?:the|its|this|that|a|an|their|his|her|linked|quoted|pinned|x|twitter|(?:coin|token|dev|creator)['’]s)\s+)*(?:description|desc|picture|pic|image|logo|site|website|page|post|tweet|thread|bio|caption|text|coin|token|name|ticker|symbol|dev|developer|creator)\s*(?::|(?:says|said|say|shows|showed|show|depicts|depicted|points|pointed|reads|states|stated|claims|claimed|describes|described|mentions|calls|links|refers|references|means|features|names|is|was)(?![\p{L}\p{N}])))/iu;
 /** Whether a coin line's `happened` opens with its source ("Description says ...") instead of what the coin is about. */
 export const lineOpener = (happened) => OPENER_RE.test(String(happened ?? ""));
+// A line built around what the coin's PICTURE looks like instead of its story (the owner, Nov 28: "A low-poly guy with a
+// lightbulb over his head" tells the reader nothing about the coin). Most single picture words are common in real news
+// headlines too ("Trump wearing a garbage vest", "Gold and silver hit record highs", "Standing ovation for Jensen",
+// "Neon Genesis Evangelion", "Cartoon Network show"), so one alone is not enough. Refused ("visual") when the line has
+// - a drawing word that only a picture's description uses: drawn in / as / with, depicts / depicted / depicting,
+//   illustration / illustrated, clipart, low-poly, 3D render(ed), pixelated, pixel art, "in the style of", art style,
+//   gradient background; or
+// - two or more of these signals (each counted once):
+//   * a pose or look: wearing / wears / dressed in, holding, standing, sitting, smiling, grinning, posing, staring,
+//     peeking, looking at;
+//   * an outfit or feature: sunglasses, outfit, hoodie, or "with / in" + a feature (big eyes, long hair, a tiny hat, a
+//     red cap, glasses, a beard, cat ears, a spacesuit, ...);
+//   * a picture word: shows / showing / shown as, cartoon, neon, background, silhouette, pixel(s), an "X-style", "image / picture
+//     / photo of";
+//   * colours: two colour words, or a colour word with "colour(s) / hued / tones / tinted";
+//   * a figure shape: the description starts with a creature or person ("A frog ...", "Smug dog ...", "Anime girl ...",
+//     "Cat face ...": up to three words, then guy, man, girl, cat, frog, character, face, ...).
+// So "A cat wearing sunglasses drawn in neon pink and purple", "Pixel pepe-style green face with white hair on a gold
+// coin", "An astronaut cartoon character taking one small step" and "A frog with big eyes and a tiny hat" are refused,
+// and every single-word headline above passes. `own` (the coin's name and ticker): the subject's words that are the
+// coin's own name are not read (a coin named "Pink Panther Black" or "Neon" is not a picture), the rest of the line is.
+// A word check is a backstop only; the tagger's instructions are what keep the picture out of the line.
+const STRONG_RE = /(?<![\p{L}\p{N}])(?:drawn\s+(?:in|as|with)|depict(?:s|ed|ing)|illustrat(?:ion|ions|ed)|clip-?art|low[-\s]?poly|3d\s+render(?:ed|ing)?|pixelated|pixel[-\s]art|in\s+the\s+style\s+of|art\s+style|gradient\s+background)(?![\p{L}\p{N}])/iu;
+const POSE_RE = /(?<![\p{L}\p{N}])(?:wear(?:s|ing)?|dressed\s+(?:in|as|up)|holding|standing|sitting|smiling|grinning|posing|staring|peek(?:s|ing)|looking\s+at)(?![\p{L}\p{N}])/iu;
+const FEATURES = String.raw`(?:eyes|hair|hat|cap|beanie|beard|mustache|moustache|glasses|sunglasses|ears|tongue|smile|grin|spacesuit|costume|helmet|scarf|bow\s*tie|horns|wings|fangs|teeth)`;
+const FEATURE_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:sunglasses|outfit|hoodie|(?:with|in|wearing)\s+(?:(?:a|an|the|his|her|its|their)\s+)?(?:[\p{L}-]+\s+){0,2}?${FEATURES})(?![\p{L}\p{N}])`, "iu");
+const PICWORD_RE = /(?<![\p{L}\p{N}])(?:shows|showing|shown\s+as|cartoon(?:s|ish|y)?|neon|background|silhouettes?|(?<!google\s)pixels?|[\p{L}]+-style|(?:image|picture|photo|pic)s?\s+of)(?![\p{L}\p{N}])/iu;
+const FIGURES = String.raw`(?:guy|man|men|woman|women|girl|boy|kid|baby|person|character|figure|face|head|creature|mascot|astronaut|alien|robot|wizard|cat|kitten|dog|puppy|shiba|frog|toad|hamster|monkey|ape|bear|pig|duck|bird|penguin|fish|shark|rabbit|bunny|mouse|rat|fox|wolf|lion|tiger|horse|cow|goat|owl|chicken|capybara|hippo|seal|otter|panda|koala|sloth|lizard|snake|dragon)`;
+const FIGURE_RE = new RegExp(String.raw`^[\s"'“‘(]*(?:(?:a|an|the)\s+)?(?:[\p{L}-]+\s+){0,3}?${FIGURES}(?![\p{L}\p{N}])`, "iu");
+const COLOURS = String.raw`(?:red|orange|yellow|green|blue|purple|violet|pink|magenta|cyan|teal|turquoise|brown|black|white|gr[ae]y|gold(?:en)?|silver|beige|crimson|lime|navy|maroon)`;
+const COLOUR_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])${COLOURS}(?![\p{L}\p{N}])`, "giu");
+const COLOUR_WORD_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:colou?r(?:s|ed|ful)?|hued?|tones?|tinted)(?![\p{L}\p{N}])`, "iu");
+/**
+ * Whether a coin line (`subject` and `happened`, or a string) describes the coin's picture instead of its story (see
+ * above). `own`: the coin's name and ticker (a string), whose words are not read in the subject. `figure` false: the
+ * figure shape is not a signal, for a POST's line or quote (lib/coinrows.mjs), whose subject doing something is the
+ * post's event ("A cat in a wizard hat walks across a stage"), written from the post's text, not from a coin's picture.
+ */
+export function lineVisual(l, { own = "", figure: shape = true } = {}) {
+  const str = typeof l === "string";
+  const ownSet = new Set(wordsOf(own));
+  const subj = str ? "" : String(l?.subject ?? "").replace(/[\p{L}\p{N}]+/gu, (w) => (ownSet.has(w.toLowerCase()) ? " " : w));
+  const happened = str ? l : String(l?.happened ?? "");
+  const t = `${subj} : ${happened}`;
+  if (STRONG_RE.test(t)) return true;
+  const cs = new Set((t.match(COLOUR_RE) ?? []).map((w) => w.toLowerCase().replace(/^grey$/, "gray").replace(/^golden$/, "gold")));
+  // the figure shape is read where a description starts: the line's `happened` (or the string), else a subject that is
+  // not the coin's own name
+  const figure = shape && (FIGURE_RE.test(happened) || (hasWords(subj) && FIGURE_RE.test(subj.trim())));
+  const n = [POSE_RE.test(t), FEATURE_RE.test(t), PICWORD_RE.test(t), cs.size >= 2 || (cs.size >= 1 && COLOUR_WORD_RE.test(t)), figure].filter(Boolean).length;
+  return n >= 2;
+}
 const inHay = (w, hay) => hay.includes(w) || (w.length > 4 && w.endsWith("s") && hay.includes(w.slice(0, -1)));
 
 /**
@@ -116,6 +174,7 @@ export function checkCoinLine(raw, d, { picture = false } = {}) {
   if (!hasWords(l.happened)) return { line: null, why: "empty" };
   if (lineOpener(l.happened)) return { line: null, why: "opener" };
   if (linePromises(l)) return { line: null, why: "promise" };
+  if (lineVisual(l, { own: `${d?.name ?? ""} ${d?.symbol ?? ""}` })) return { line: null, why: "visual" };
   const ev = evidenceOf(d);
   const src = { handle: ev.handle, coins: [{ name: d?.name ?? "", symbol: d?.symbol ?? "" }] }, line = { subject: l.subject, happened: l.happened, kind: "event" };
   let why = checkLine(line, `${ev.post} ${ev.desc}`, src);
@@ -127,11 +186,16 @@ export function checkCoinLine(raw, d, { picture = false } = {}) {
   return { line: { subject: l.subject, happened: l.happened, keys, source: lineSource(l, d, { picture }) }, why: null };
 }
 
-/** A stored line (JSON from coin_tags.line) read back, its key phrases checked again; null for anything unusable. */
-export function storedLine(v) {
+/**
+ * A stored line (JSON from coin_tags.line) read back, its key phrases checked again; null for anything unusable, and for
+ * a picture's description (lineVisual with `own`, the coin's name and ticker) unless `visual` is false (lib/narrtags.mjs
+ * storyLineOf, which does not know the coin's name: coinStoryLine checks it again with the name).
+ */
+export function storedLine(v, { own = "", visual = true } = {}) {
   let o = v;
   if (typeof v === "string") { try { o = JSON.parse(v); } catch { return null; } }
   if (!o || typeof o !== "object" || typeof o.subject !== "string" || !hasWords(o.happened) || !hasWords(o.subject)) return null;
+  if (visual && lineVisual(o, { own })) return null; // checked again on the way out: a picture's description is never shown
   return { subject: o.subject, happened: o.happened, keys: keepKeys(o.keys, o.happened), source: SOURCES.includes(o.source) ? o.source : "name" };
 }
 
@@ -147,14 +211,24 @@ export function nameSubject(name, symbol, flag = flagText) {
 }
 
 /**
+ * The fact line of a coin whose name spells out a known ticker as a joke: "Ticker USD1 re-expanded as a joke name".
+ * `ticker` is cleaned here (2-6 letters or digits, upper case, without $); null for anything else.
+ */
+export function parodyLine(ticker) {
+  const t = typeof ticker === "string" ? ticker.trim().replace(/^\$+/, "").toUpperCase() : "";
+  return /^[\p{Lu}\p{N}]{2,6}$/u.test(t) && !flagText(t) ? `Ticker ${t} re-expanded as a joke name` : null;
+}
+
+/**
  * The line the server writes for a coin with no model line to show: `{ subject, happened, keys: [], by: "server",
  * source, quote? }`. `f`: `{ name, symbol, description (raw), post (the linked post's raw text, or null), image (the coin
  * has a picture), read (the model read it under COIN_LINE_VERSION), hadImg (its picture was sent), dropped (the
- * model's line failed the checks) }`.
+ * model's line failed the checks), parody (`{ ticker }`: the tagger found its name spells out that known ticker as a
+ * joke, lib/entities.mjs) }`.
  * - Not read by the model, or its line was dropped: its description, else its post, in quote marks when quoteText lets
- *   it through (`quote: true`, source "description" / "post").
- * - Nothing: NAME_ONLY. Read: "Name only: its <what it read> name(s) no clear subject" (and "; picture not read yet"
- *   for a picture it was not sent with). Not read: "Name only: <what it has> not read yet".
+ *   it through and it does not describe a picture (lineVisual) (`quote: true`, source "description" / "post").
+ * - Else, a parody: parodyLine ("Ticker USD1 re-expanded as a joke name"), source "name".
+ * - Nothing at all, or read by the model: NO_STORY. Not read yet: "Not read yet: its <what it has>".
  */
 export function coinServerLine(f, { flag = flagText } = {}) {
   const subject = nameSubject(f?.name, f?.symbol, flag);
@@ -163,16 +237,16 @@ export function coinServerLine(f, { flag = flagText } = {}) {
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }];
   if (!f?.read || f?.dropped) {
     const d = desc ? quoteText(desc, coins, { flag }) : null;
-    if (d) return mk(d, "description", true);
+    if (d && !lineVisual(d)) return mk(d, "description", true);
     const p = post ? quoteText(f.post, coins, { flag }) : null;
-    if (p) return mk(p, "post", true);
+    if (p && !lineVisual(p)) return mk(p, "post", true);
   }
-  if (!desc && !post && !image) return mk(NAME_ONLY, "name");
-  if (f?.read) {
-    const seen = [desc && "description", f.hadImg && image && "picture", post && "post"].filter(Boolean);
-    if (seen.length) return mk(`Name only: its ${listOf(seen)} name${seen.length === 1 ? "s" : ""} no clear subject${image && !f.hadImg ? "; picture not read yet" : ""}`, "name");
-  }
-  return mk(`Name only: ${listOf([desc && "description", image && "picture", post && "post"].filter(Boolean))} ${NOT_READ}`, "name");
+  // A coin whose name spells out a known ticker as a joke (lib/entities.mjs checkParody, read by the tagger): that
+  // fact, in place of "No story stated". Source "name", so it never heads a card while another coin has more.
+  const joke = parodyLine(f?.parody?.ticker);
+  if (joke) return mk(joke, "name");
+  if (f?.read || (!desc && !post && !image)) return mk(NO_STORY, "name");
+  return mk(`${NOT_READ}: its ${listOf([desc && "description", image && "picture", post && "post"].filter(Boolean))}`, "name");
 }
 
 /**
@@ -180,9 +254,13 @@ export function coinServerLine(f, { flag = flagText } = {}) {
  * read, hadImg, dropped }` or null) when there is one, `by: "model"`; else coinServerLine over the facts `f`.
  */
 export function coinStoryLine(m, f, { flag = flagText } = {}) {
-  const l = m?.read ? storedLine(m.line) : null;
+  const own = `${f?.name ?? ""} ${f?.symbol ?? ""}`;
+  const l = m?.read ? storedLine(m.line, { own }) : null;
   if (l) return { subject: l.subject, happened: l.happened, keys: l.keys, by: "model", source: l.source };
-  return coinServerLine({ ...f, read: !!m?.read, hadImg: !!m?.hadImg, dropped: !!m?.dropped }, { flag });
+  // a stored line refused on the way out (a picture's description) counts as dropped: the coin's own words may be quoted
+  let refused = false;
+  if (m?.read && m.line != null && !m.dropped) { try { const o = typeof m.line === "string" ? JSON.parse(m.line) : m.line; refused = !!o && !o.dropped && hasWords(o.happened); } catch { refused = false; } }
+  return coinServerLine({ ...f, read: !!m?.read, hadImg: !!m?.hadImg, dropped: !!m?.dropped || refused }, { flag });
 }
 
 /** Whether a story line is "name only" (it says nothing beyond the coin's name). */
@@ -196,16 +274,17 @@ export const nameOnly = (l) => !l || l.source === "name";
  * name only, a model's line before a quote. Its line becomes the header: a model's `{ kind: "event", by: "model",
  * chips: ["ai", "coin_line"], keys, of }`, a quote `{ kind: "thin", by: "server", quote: true, chips: ["coin_line"],
  * of }` (`of`: `{ mint, symbol }` of that coin, so the page can say whose line it is). No such coin: one row keeps its
- * own name-only line; several get their shared name (sharedWord, else the title, the family's ticker, the first coin's
- * name) with NAME_ONLY_MANY when every coin has nothing at all, NAME_ONLY_UNREAD when what they have was not read
- * yet, else NAME_ONLY_SOME. "ai_group" is added for a grouping
+ * own "No story stated" / "Not read yet" line; several get their shared name (sharedWord, else the title, the family's
+ * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else NO_STORY_MANY. A line
+ * that describes a picture (lineVisual) is never chosen. "ai_group" is added for a grouping
  * a model made (`grouped`). Returns `{ line, mint }` (`mint` null for a name-only header).
  */
 export function headerLine(rows, { keep = null, title = null, familySymbol = null, grouped = false, flag = flagText } = {}) {
   const list = (rows ?? []).filter((r) => r?.storyLine);
   const g = grouped ? ["ai_group"] : [];
   const bought = (r) => [Number(r.tf?.buyers) || 0, Number(r.buyers5m) || 0];
-  const rank = [...list].filter((r) => !nameOnly(r.storyLine)).sort((a, b) => {
+  const ownOf = (r) => `${r.name ?? ""} ${r.symbol ?? ""}`;
+  const rank = [...list].filter((r) => !nameOnly(r.storyLine) && !lineVisual(r.storyLine, { own: ownOf(r) })).sort((a, b) => {
     const ma = a.storyLine.by === "model" ? 1 : 0, mb = b.storyLine.by === "model" ? 1 : 0;
     const [ba, fa] = bought(a), [bb, fb] = bought(b);
     return mb - ma || bb - ba || fb - fa;
@@ -217,12 +296,65 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
     return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: true, chips: ["coin_line", ...g], of } };
   }
   if (!list.length) return { mint: null, line: null };
-  if (list.length === 1) { const l = list[0].storyLine; return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: g } }; }
+  if (list.length === 1) { const l0 = list[0].storyLine, l = lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY } : l0; return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: g } }; }
   const w = sharedWord(list.map((r) => ({ name: r.name, symbol: r.symbol })), flag);
   const t = title ? nameSubject(title, null, flag) : "";
   const fam = familySymbol ? nameSubject(null, familySymbol, flag) : "";
   const subject = w?.word ?? (title && t !== "This coin" ? t.replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : fam && fam !== "This coin" ? `$${fam.replace(/^\$+/, "")}` : nameSubject(list[0].name, list[0].symbol, flag));
   const h = list.map((r) => r.storyLine.happened);
-  const happened = h.every((x) => x === NAME_ONLY) ? NAME_ONLY_MANY : h.every((x) => x === NAME_ONLY || x.endsWith(NOT_READ)) ? NAME_ONLY_UNREAD : NAME_ONLY_SOME;
+  // every coin not read yet (or with nothing at all), at least one not read: "Not read yet"; else "No story stated"
+  const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : NO_STORY_MANY;
   return { mint: null, line: { subject, happened, kind: "thin", by: "server", quote: false, chips: g } };
+}
+
+/**
+ * The header of a card led by a burst of one word (lib/stories.mjs `card.burst`, BURST_LINKS) while nothing has read its
+ * coins: counts only, `{ subject: the word (`burst.word`, else the stem), happened: "6 new coins named for this word within 9 min, from 5 deployers", kind:
+ * "thin", by: "server", quote: false, chips: ["burst"] }` ("within N min": from the first to the last of their launch times,
+ * left out when fewer than two are known). null when the stem may not be shown or fewer than two coins carry it by name.
+ * A model's line (a post's, a group line, a story header) takes its place once stored.
+ */
+export function burstHeader(burst, { flag = flagText } = {}) {
+  // the word as the coins wrote it (lib/burst-links.mjs shownWord); the stem is only a key and often no word (christma, trend)
+  const shown = typeof burst?.word === "string" && burst.word ? burst.word : burst?.stem;
+  const stem = typeof shown === "string" ? cleanField(cleanText(shown, SUBJECT_MAX)) : "";
+  const named = Number(burst?.named) || 0, deps = Number(burst?.deployers) || 0;
+  if (!stem || named < 2) return null;
+  try { if (flag(stem)) return null; } catch { return null; }
+  const span = Number.isFinite(burst?.spanS) && burst.spanS >= 0 ? ` within ${Math.max(1, Math.ceil(burst.spanS / 60))} min` : "";
+  const from = deps >= 2 ? `, from ${deps} deployers` : "";
+  return { subject: stem, happened: `${named} new coins named for this word${span}${from}`, kind: "thin", by: "server", quote: false, chips: ["burst"] };
+}
+
+/**
+ * The group line of a batched first read (lib/narrtags.mjs, NARRATIVE_BATCH): `group` as the reply gave it (`{ same_story:
+ * [n], line: { subject, happened, keys } }`) for `coins` (the request's descriptions, coin n = coins[n - 1]), checked
+ * like a coin's line but against the joined texts of the coins it names only: `same_story` must name 2+ coins of this
+ * request; the line must state something, open with no source, promise nothing, describe no picture, pass
+ * lib/post-lines.mjs checkLine over those coins' own texts and names (an @handle or a name they do not have fails), and
+ * its subject is no poster's handle. Returns `{ line: { subject, happened, keys } | null, mints, why }`; a group line that
+ * fails is dropped, never a coin.
+ */
+export function checkGroupLine(group, coins = []) {
+  const no = (why) => ({ line: null, mints: [], why });
+  if (!group || typeof group !== "object" || !Array.isArray(coins)) return no("missing");
+  const ns = Array.isArray(group.same_story) ? [...new Set(group.same_story.filter((n) => Number.isInteger(n) && n >= 1 && n <= coins.length))] : [];
+  if (ns.length < 2) return no("same_story");
+  const picked = ns.map((n) => coins[n - 1]).filter((c) => c && typeof c === "object");
+  if (picked.length < 2) return no("same_story");
+  const l = readCoinLine(group.line);
+  if (!l) return no("missing");
+  if (!hasWords(l.happened)) return no("empty");
+  if (lineOpener(l.happened)) return no("opener");
+  if (linePromises(l)) return no("promise");
+  const own = picked.map((c) => `${c.name ?? ""} ${c.symbol ?? ""}`).join(" ");
+  if (lineVisual(l, { own })) return no("visual");
+  const evs = picked.map(evidenceOf);
+  const hk = (s) => String(s ?? "").trim().replace(/^@+/, "").toLowerCase();
+  const handles = new Set(evs.map((e) => hk(e.handle)).filter(Boolean));
+  if (/^\s*@/.test(l.subject) || handles.has(hk(l.subject))) return no("handle");
+  const text = evs.map((e) => `${e.post} ${e.desc}`).join(" ");
+  const why = checkLine({ subject: l.subject, happened: l.happened, kind: "event" }, text, { coins: picked.map((c) => ({ name: c.name ?? "", symbol: c.symbol ?? "" })) });
+  if (why) return no(why);
+  return { line: { subject: l.subject, happened: l.happened, keys: keepKeys(l.keys, l.happened) }, mints: picked.map((c) => c.mint).filter((m) => typeof m === "string"), why: null };
 }

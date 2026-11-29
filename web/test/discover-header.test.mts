@@ -32,3 +32,12 @@ test("header sparkline: scaled to its own peak; nothing for no series or no buye
   assert.equal(D.sparkGeo(null, 100, 30), null);
   assert.equal(D.sparkGeo([3], 100, 30), null);
 });
+
+test("story header (STORY_LINKS=on, chip \"story\"): the model's story name and claim, no new chip, the AI badge says it", () => {
+  const head = { subject: "World Liberty Financial", happened: "Coins call the project a scheme, per the linked posts", kind: "event" as const, by: "model" as const, quote: false, chips: ["ai" as const, "story" as const] };
+  const L = D.subjectLine(card({ kind: "narrative", key: "e:5", narrative: { id: 0, title: "World Liberty Financial", theme: "other" }, line: head, sid: "s:3", story: { id: "s:3", title: head.subject, claim: head.happened, by: "model" } }), NOW)!;
+  assert.equal(L.subject, "World Liberty Financial");
+  assert.equal(L.happened, head.happened);
+  assert.equal(L.badge?.title, D.STORY_HEAD_TITLE);
+  assert.equal(L.chips.length, 0, "no visible chip for a story header");
+});

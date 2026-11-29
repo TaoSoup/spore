@@ -1,6 +1,7 @@
 // The pieces of a Discover entry that say what it is about (pages/Discover.tsx draws them): the "Subject: what
-// happened" line with its chips and its opened body (SubjectLineBlock), and a coin row's own chips and its one muted
-// line (RowTags: the "Open post" link of a single coin with nothing to say, its "under $PARENT" mark). Kept apart from
+// happened" line with its chips and its opened body (SubjectLineBlock), the small origin line under a header (OriginLine:
+// the post or X account, the deployer), and a coin row's own chips and its one muted line (RowTags: the "Open post" link
+// of a coin with no header, its "under $PARENT" mark). Kept apart from
 // the page so they can be rendered on their own (test/discover-line.test.mts): no stylesheet, no wallet, no trade.
 // Every class starts with "dsc-" (components/dsc.css, loaded by the page). Every text is a stranger's or a model's:
 // React text nodes only. The pragma gives tsx (the tests, which read the root tsconfig without `jsx`) the build's JSX runtime.
@@ -10,7 +11,7 @@ import { Link } from "react-router-dom";
 import {
   COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NEW_ROW_PILL, NEW_ROW_TITLE, NO_POST_TEXT, TAG_NOTE,
   cardPostHref, copiesMark, dustChip, keySpans, narrativeOf, narrativeTitle, parentTag,
-  type StoryShown, type SubjectLine,
+  type OriginPart, type StoryShown, type SubjectLine,
 } from "../lib/discover";
 import type { StoryCard } from "../lib/api";
 import { NARRATIVE_FOOT } from "../lib/narrative";
@@ -33,9 +34,8 @@ export const XIcon = <svg className="dsc-x" width="12" height="12" viewBox="0 0 
 /// its parent (on the map) where the list mixes parents.
 /// `story`: the row also names its narrative (a single coin while narratives are shown): the title as a small muted
 /// tag, a text node cut to one line. `sub`: a single coin's post or family, one muted line under its name.
-/// `theme`: the row also names its story's theme (a single coin under its subject line, which already says the story):
-/// one small muted tag, a model's word.
-export function RowTags({ r, parent, story, fresh, sub, theme }: { r: StoryShown; parent: boolean; story?: boolean; fresh?: boolean; sub?: { text: string; href: string | null } | null; theme?: string }) {
+/// No story line, AI badge or theme on a row: the story is said once, in its header.
+export function RowTags({ r, parent, story, fresh, sub }: { r: StoryShown; parent: boolean; story?: boolean; fresh?: boolean; sub?: { text: string; href: string | null } | null }) {
   const tag = parent ? parentTag(r) : null, copies = copiesMark(r), dust = dustChip(r.reason), nar = story ? narrativeOf(r) : null;
   const line = sub && sub.text ? (
     <span className="dsc-csub">
@@ -44,13 +44,12 @@ export function RowTags({ r, parent, story, fresh, sub, theme }: { r: StoryShown
         : <span>{sub.text}</span>}
     </span>
   ) : null;
-  if (!tag && !copies && !dust && !r.left && !nar && !fresh && !theme) return line;
+  if (!tag && !copies && !dust && !r.left && !nar && !fresh) return line;
   return (
     <>
       {line}
       <span className="dsc-ptags">
         {fresh && <span className="dsc-pill sm dsc-newp" title={NEW_ROW_TITLE}>{NEW_ROW_PILL}</span>}
-        {theme && <span className="dsc-st-ntag" title={TAG_NOTE}><span className="dsc-vh">Theme: </span>{theme}</span>}
         {nar && <span className="dsc-st-ntag" title={TAG_NOTE}><span className="dsc-vh">Story: </span>{narrativeTitle(nar.title)}</span>}
         {r.left && (r.moved
           ? <span className="dsc-pill sm st-left" title={MOVED_TITLE}>{MOVED_PILL}</span>
@@ -74,8 +73,9 @@ export function RowTags({ r, parent, story, fresh, sub, theme }: { r: StoryShown
 /// and the post it quotes under them, each with its handle and a link to the post on X (rebuilt from the id); a
 /// model-written line also carries the note that a model wrote the summary. Without a post there is nothing to open
 /// and it is plain text. Every text is a stranger's or a model's: React text nodes only.
-/// `pill`: a state pill drawn before the subject (a story that left the read).
-export function SubjectLineBlock({ L, pill }: { L: SubjectLine; pill?: ReactNode }) {
+/// `pill`: a state pill drawn before the subject (a story that left the read). `bare`: an origin line under it already
+/// says who posted and when (OriginLine), so the summary does not say it again (the opened body still does).
+export function SubjectLineBlock({ L, pill, bare }: { L: SubjectLine; pill?: ReactNode; bare?: boolean }) {
   const cls = `dsc-ln${L.tone === "personal" ? " dsc-ln-personal" : L.tone === "light" ? " dsc-ln-light" : ""}${L.quote ? " dsc-ln-quote" : ""}`;
   const inner = (
     <>
@@ -84,12 +84,13 @@ export function SubjectLineBlock({ L, pill }: { L: SubjectLine; pill?: ReactNode
         <b className="dsc-ln-s">{L.subject}:</b>{" "}
         <span className="dsc-ln-h">{L.quote ? `“${L.happened}”` : keySpans(L.happened, L.keys).map((p, i) => (p.key ? <mark key={i} className="dsc-key">{p.text}</mark> : p.text))}</span>
       </span>
-      {(L.badge || L.chips.length > 0 || L.who || L.when || L.old) && (
+      {/* the meta also carries the mark that the line opens (dsc.css), so a line with something to open keeps it */}
+      {(L.badge || L.chips.length > 0 || (!bare && (L.who || L.when || L.old)) || L.href || L.words || L.quoted) && (
         <span className="dsc-ln-m">
           {L.badge && <span className="dsc-ln-ai" title={L.badge.title}>{L.badge.text}<span className="dsc-vh">: {L.badge.title}</span></span>}
           {L.chips.map((c) => <span key={c.text} className="dsc-ln-chip" title={c.title}>{c.text}<span className="dsc-vh">: {c.title}</span></span>)}
-          {L.who && <span className="dsc-ln-who">{L.who}</span>}
-          {L.old ? <span className="dsc-ln-old" title="How old the linked post is">{L.old}</span> : L.when && <span className="dsc-ln-when">{L.when}</span>}
+          {!bare && L.who && <span className="dsc-ln-who">{L.who}</span>}
+          {!bare && (L.old ? <span className="dsc-ln-old" title="How old the linked post is">{L.old}</span> : L.when && <span className="dsc-ln-when">{L.when}</span>)}
         </span>
       )}
     </>
@@ -128,5 +129,25 @@ export function SubjectLineBlock({ L, pill }: { L: SubjectLine; pill?: ReactNode
         )}
       </div>
     </details>
+  );
+}
+
+/// The origin line under a header (lib/discover.ts originParts): small and quiet, its parts joined by " · ", e.g.
+/// "From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h · 3 deployers". The post and the X account
+/// open on x.com in a new tab (links rebuilt by the page, never the server's); the wallet is shortened, its full
+/// address in the title. Nothing when there is no origin (an older server). Text nodes only.
+export function OriginLine({ parts }: { parts: readonly OriginPart[] | null }) {
+  if (!parts || !parts.length) return null;
+  return (
+    <p className="dsc-origin">
+      {parts.map((p, i) => (
+        <span key={p.key} className={`dsc-or-${p.key}`}>
+          {i > 0 && <span className="dsc-dot" aria-hidden="true"> · </span>}
+          {p.href
+            ? <a href={p.href} target="_blank" rel="noopener noreferrer" title={p.title}>{p.text}</a>
+            : <span title={p.title}>{p.text}</span>}
+        </span>
+      ))}
+    </p>
   );
 }

@@ -1,0 +1,112 @@
+// The origin line under a Discover header (web/src/lib/discover.ts originParts, originText, besideOrigin;
+// components/DiscoverLine.tsx OriginLine): where the story comes from (its post, the coin's X account, or "No post or
+// link"), who launched its lead coin (the wallet shortened, its launches in 24 h) and, on a story of several coins, how
+// many deployers. Facts only; every link rebuilt by the page and opened in a new tab; text nodes only.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { StoryOrigin } from "../src/lib/api.ts";
+const D = await import("../src/lib/discover.ts");
+const { createElement } = await import("react");
+const { renderToStaticMarkup } = await import("react-dom/server");
+const { MemoryRouter } = await import("react-router-dom");
+const { OriginLine, SubjectLineBlock, RowTags } = await import("../src/components/DiscoverLine.tsx");
+
+const NOW = 1_770_000_000, ID = "1895000000000000001";
+const WALLET = `7xQa${"B".repeat(36)}3fAb`;
+const dep = (o: Partial<NonNullable<StoryOrigin["deployer"]>> = {}) => ({ wallet: WALLET, short: "7xQa…3fAb", launches24h: 4, ...o });
+const post = (o: Record<string, unknown> = {}) => ({ kind: "post" as const, handle: "zoo", at: NOW - 7200, url: `https://x.com/i/status/${ID}`, ...o });
+const text = (o: unknown, opts: Parameters<typeof D.originParts>[2] = {}) => D.originText(D.originParts(o, NOW, opts));
+
+test("1. the source: the card's post with who and how long ago, else the coin's X account, else \"No post or link\"", () => {
+  assert.equal(text({ source: post(), deployer: dep(), deployers: 1 }), "From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text({ source: { kind: "account", handle: "moodeng_zoo", url: "https://x.com/moodeng_zoo" }, deployer: dep(), deployers: 1 }), "X account @moodeng_zoo · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text({ source: null, deployer: dep(), deployers: 1 }), "No post or link · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  // a post without a handle, a post time not known
+  assert.equal(text({ source: post({ handle: null, at: null }), deployer: null, deployers: 0 }), "From a linked post");
+  // no source from the server, but the card shows a post: still where it comes from
+  assert.equal(text({ source: null, deployer: null, deployers: 0 }, { post: { id: ID, handle: "zoo", at: NOW - 60 } }), "From @zoo's post · 1 min ago");
+  // a handle that is not one is not drawn; an account without a usable handle is no account
+  assert.equal(text({ source: post({ handle: "<b>x</b>" }), deployer: null, deployers: 0 }), "From a linked post · 2 h ago");
+  assert.equal(text({ source: { kind: "account", handle: "a b", url: "https://evil.example" }, deployer: null, deployers: 0 }), "No post or link");
+  // an older server (no origin) or a damaged one: nothing
+  for (const bad of [undefined, null, "x", 7]) assert.equal(D.originParts(bad, NOW), null);
+  assert.equal(D.originText(null), "");
+});
+
+test("2. the links are rebuilt by the page: a post from its id, an account from its handle; never the server's url as sent", () => {
+  const P = D.originParts({ source: post({ url: `https://x.com/zoo/status/${ID}?s=20` }), deployer: null, deployers: 0 }, NOW)!;
+  assert.equal(P[0].href, `https://x.com/i/status/${ID}`);
+  const odd = D.originParts({ source: post({ url: "javascript:alert(1)" }), deployer: null, deployers: 0 }, NOW)!;
+  assert.equal(odd[0].href, null, "an url that is no post: no link");
+  assert.equal(D.originParts({ source: post({ url: "javascript:alert(1)" }), deployer: null, deployers: 0 }, NOW, { post: { id: ID } })![0].href, `https://x.com/i/status/${ID}`, "the card's post id rebuilds it");
+  const A = D.originParts({ source: { kind: "account", handle: "zoo", url: "https://evil.example/zoo" }, deployer: null, deployers: 0 }, NOW)!;
+  assert.equal(A[0].href, "https://x.com/zoo");
+});
+
+test("3. the deployer: the wallet shortened by the page (full in the title), its launches in 24 h when known; a group adds its deployers", () => {
+  const parts = D.originParts({ source: null, deployer: dep({ short: "<script>" }), deployers: 3 }, NOW, { group: true })!;
+  const d = parts.find((p) => p.key === "deployer")!;
+  assert.deepEqual([d.text, d.title], ["Deployed by 7xQa…3fAb", WALLET], "shortened from the wallet, not the server's text");
+  assert.equal(D.originText(parts), "No post or link · Deployed by 7xQa…3fAb · 4 launches in 24 h · 3 deployers");
+  assert.equal(text({ source: null, deployer: dep({ launches24h: 1 }), deployers: 1 }, { group: true }), "No post or link · Deployed by 7xQa…3fAb · 1 launch in 24 h · 1 deployer");
+  assert.equal(text({ source: null, deployer: dep({ launches24h: null }), deployers: 2 }), "No post or link · Deployed by 7xQa…3fAb", "unknown count: left out; one coin: no deployers count");
+  assert.equal(text({ source: null, deployer: { wallet: "not a wallet", short: "x", launches24h: 3 }, deployers: 0 }, { group: true }), "No post or link", "no usable wallet, no deployers");
+  // facts only: no judging word anywhere
+  const all = text({ source: post(), deployer: dep({ launches24h: 40 }), deployers: 12 }, { group: true });
+  assert.ok(!/\b(good|bad|safe|risky|scam|serial|suspicious)\b/i.test(all), all);
+});
+
+test("4. drawn: small and quiet, links open on x.com in a new tab with noopener, the wallet's full address in its title, text nodes only", () => {
+  const html = renderToStaticMarkup(createElement(OriginLine, { parts: D.originParts({ source: post({ handle: "zoo" }), deployer: dep(), deployers: 2 }, NOW, { group: true }) }));
+  assert.ok(html.startsWith("<p class=\"dsc-origin\">"));
+  assert.ok(html.includes(`<a href="https://x.com/i/status/${ID}" target="_blank" rel="noopener noreferrer"`));
+  assert.ok(html.includes(`title="${WALLET}">Deployed by 7xQa…3fAb</span>`));
+  assert.ok(html.includes("2 deployers"));
+  assert.equal(renderToStaticMarkup(createElement(OriginLine, { parts: null })), "");
+});
+
+test("5. a header over an origin: who and when are not said twice, the \"no post\" chip goes; the opened post still says them", () => {
+  const card = { kind: "post" as const, key: ID, post: { id: ID, handle: "zoo", text: "Moo Deng is back", at: NOW - 60, url: "x" }, family: null, buyers5m: 0, coinsN: 2, coins: [], line: { subject: "Khao Kheow zoo", happened: "Posts a new video of Moo Deng", kind: "event" as const, by: "model" as const, chips: ["ai" as const] } };
+  const L = D.subjectLine(card, NOW)!;
+  const bare = renderToStaticMarkup(createElement(SubjectLineBlock, { L, bare: true }));
+  assert.ok(!bare.includes("dsc-ln-who") && !bare.includes("dsc-ln-when"), "the summary leaves who and when to the origin line");
+  assert.ok(bare.includes("dsc-ln-ai") && bare.includes("dsc-ln-m"), "the AI badge and the open mark stay");
+  assert.ok(renderToStaticMarkup(createElement(SubjectLineBlock, { L })).includes("dsc-ln-who"), "without an origin it is said as before");
+  // a quote line with nothing else on its right still keeps the meta that carries the open mark
+  const Q = { ...L, auto: false, badge: null, chips: [], quote: true };
+  assert.ok(renderToStaticMarkup(createElement(SubjectLineBlock, { L: Q, bare: true })).includes("dsc-ln-m"));
+  const fam = D.subjectLine({ kind: "narrative", key: "n:8", post: null, family: null, buyers5m: 0, coinsN: 3, coins: [], narrative: { id: 8, title: "turkey pardon", theme: "politics" } }, NOW)!;
+  assert.ok(fam.chips.some((c) => c.text === D.NO_POST_CHIP));
+  assert.ok(!D.besideOrigin(fam, D.originParts({ source: null, deployer: null, deployers: 0 }, NOW)).chips.some((c) => c.text === D.NO_POST_CHIP));
+  assert.equal(D.besideOrigin(fam, null), fam, "no origin: unchanged");
+});
+
+test("6. a coin row carries no story line, AI badge or theme of its own", () => {
+  const r = { mint: "M1", symbol: "MOODENG", name: "Moo Deng", narrative: { id: 8, title: "moo deng the hippo", theme: "animals" }, storyLine: { subject: "Moo Deng", happened: "Viral pygmy hippo", by: "model", source: "picture" } };
+  const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: r as never, parent: false })));
+  assert.ok(!html.includes("Viral pygmy hippo") && !html.includes("dsc-ln") && !html.includes("Theme"), html);
+});
+
+test("review: a header over one coin that is not the story's lead never shows the lead's deployer, account or line", () => {
+  const LEAD = "LEADmint", OTHER = "OTHERmint";
+  const o = { source: post(), deployer: dep(), deployers: 2, lead: LEAD };
+  // the lead coin shown, or no lead named (an older server): every fact
+  assert.equal(text(o, { row: LEAD }), "From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  assert.equal(text({ ...o, lead: undefined }, { row: OTHER }), "From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h");
+  // another coin of the card shown: the card's own post stays, the lead's deployer goes
+  assert.equal(text(o, { row: OTHER, post: { id: ID, handle: "zoo", at: NOW - 7200 } }), "From @zoo's post · 2 h ago");
+  // no card post: the lead's account (or its linked post) is not this coin's, and "No post or link" may be false: nothing
+  assert.deepEqual(D.originParts({ ...o, source: { kind: "account", handle: "moodeng_zoo", url: "https://x.com/moodeng_zoo" } }, NOW, { row: OTHER }), []);
+  assert.deepEqual(D.originParts({ ...o, source: null }, NOW, { row: OTHER }), []);
+  // the header line: another coin's own line ("coin_line" of LEAD) is not used for OTHER; its own line is
+  const sl = (h: string) => ({ subject: "Moo Deng", happened: h, keys: [], by: "model" as const, source: "description" as const });
+  const lead = { mint: LEAD, name: "Moo Deng", symbol: "HIPPO", storyLine: sl("Viral pygmy hippo at Khao Kheow zoo") };
+  const other = { mint: OTHER, name: "Moo Deng 2", symbol: "HIPPO2", storyLine: { subject: "Moo Deng 2", happened: "No story stated in its name, description or post", keys: [], by: "server" as const, source: "name" as const } };
+  const card = { kind: "post", key: ID, post: { id: ID, handle: "zoo", text: "", at: NOW - 600, url: "x" }, family: null, buyers5m: 0, coinsN: 2, coins: [lead, other],
+    line: { subject: "Moo Deng", happened: "Viral pygmy hippo at Khao Kheow zoo", kind: "event", by: "model", quote: false, chips: ["ai", "coin_line"], of: { mint: LEAD, symbol: "HIPPO" } } } as never;
+  const mine = D.soloLine(card, lead as never, NOW)!;
+  assert.equal(mine.happened, "Viral pygmy hippo at Khao Kheow zoo");
+  assert.ok(!mine.chips.some((c) => c.title === D.COIN_LINE_TITLE), "its own line: no \"from $SYM\" chip");
+  const theirs = D.soloLine(card, other as never, NOW)!;
+  assert.deepEqual([theirs.subject, theirs.happened, theirs.auto], ["Moo Deng 2", "No story stated in its name, description or post", false]);
+});

@@ -540,19 +540,20 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     const t = (await app.get("/api/trending")).body;
     const all = [...b.cards.flatMap((c) => c.coins), ...b.loose, ...b.dust];
     assert.deepEqual(all.map((r) => r.mint).sort(), t.rows.map((r) => r.mint).sort(), "under 50 candidates: the very coins trending lists, each once");
-    const tr = t.rows.find((r) => r.mint === R[2]), { storyLine, ...sr } = post.coins[2];
+    const tr = t.rows.find((r) => r.mint === R[2]), { storyLine, why, ...sr } = post.coins[2];
     assert.deepEqual(sr, tr);
+    assert.deepEqual(why, { how: "post", ref: "poster" }, "a card's coin row says why it is in the card (lib/stories.mjs)");
     assert.deepEqual([sr.parent.mint, sr.safety.state, Object.keys(b.dust[0]).filter((k) => !(k in tr))], [Q, "unknown", ["reason", "storyLine"]]);
     // every row the body lists carries its story line, never blank; with no tagger it is the server's own: here a
     // picture and a post of two words (too few to quote), neither read by a model
-    assert.deepEqual(storyLine, { subject: "R2 coin", happened: "Name only: picture and post not read yet", keys: [], by: "server", source: "name" });
+    assert.deepEqual(storyLine, { subject: "R2 coin", happened: "Not read yet: its picture and post", keys: [], by: "server", source: "name" });
     assert.ok(all.every((r) => r.storyLine && r.storyLine.subject && r.storyLine.happened), "no row without a line");
-    assert.equal(all.find((r) => r.symbol === "LOOSE").storyLine.happened, "Name only: picture not read yet");
+    assert.equal(all.find((r) => r.symbol === "LOOSE").storyLine.happened, "Not read yet: its picture");
     // the family card has no post: its coins head it; none says more than its name, so the header says that (no counted sentence)
-    assert.deepEqual(fam.line, { subject: "$PAR", happened: "Name only: these coins are not read yet", kind: "thin", by: "server", quote: false, chips: [] });
+    assert.deepEqual(fam.line, { subject: "$PAR", happened: "Not read yet: what these coins say", kind: "thin", by: "server", quote: false, chips: [] });
     // a worded post with the post lines off: never without a header. Its poster's words are too few to quote and no coin
     // says more than its name, so the coins' name-only header (the page shows the poster's words under it)
-    assert.deepEqual(post.line, { subject: "R0 coin", happened: "Name only: these coins are not read yet", kind: "thin", by: "server", quote: false, chips: [] });
+    assert.deepEqual(post.line, { subject: "R0 coin", happened: "Not read yet: what these coins say", kind: "thin", by: "server", quote: false, chips: [] });
     // the other timeframes and the 400; discover still lists the family
     assert.deepEqual([(await app.get("/api/stories?tf=1h")).body.tf, (await app.get("/api/stories?tf=1h")).body.floor5m, (await app.get("/api/stories?tf=2m")).status], ["1h", ENTER_5M, 400]);
     assert.deepEqual((await app.get("/api/discover")).body.families.map((f) => f.parent.mint), [PAR]);
@@ -643,7 +644,7 @@ test("stories with post lines: a post of a few words is not sent to a model (the
   const build = async () => { w.wk.forget(); w.rows.story.clear(); return (await w.rows.stories("1h")).cards[0]; };
   // the link is not read yet: nothing is sent, and "Sending 10%" is never shown as a story meanwhile
   // the coins' story lines head it (no counted sentence): none has more than its name, nothing is read by a model yet
-  const OWN = { subject: "$PAR", happened: "Name only: these coins are not read yet", kind: "thin", by: "server", quote: false, chips: [] };
+  const OWN = { subject: "$PAR", happened: "Not read yet: what these coins say", kind: "thin", by: "server", quote: false, chips: [] };
   let c = await build();
   assert.deepEqual([c.kind, c.coinsN, c.line, "quoted" in c, lines.pending()], ["post", 3, OWN, false, 0]);
   assert.deepEqual(asked.at(-1), [X, null], "the quoted post is asked for (lib/xposts.mjs queues the reads)");
@@ -668,8 +669,8 @@ test("stories with post lines: a post of a few words is not sent to a model (the
   // the post gets flagged: the family keeps a card without a post, headed by its coins' story lines (no counted sentence)
   records.get(X).flagged = true; records.get(X).text = "";
   c = await build();
-  assert.deepEqual([c.kind, c.post, c.line.subject, c.line.by, c.line.happened.startsWith("Name only: "), "n" in c.line, "quoted" in c], ["family", null, "$PAR", "server", true, false, false]);
-  assert.deepEqual(c.coins.slice(0, 2).map((r) => r.storyLine.happened), ["Name only: no description, picture or post", "Name only: no description, picture or post"], "a flagged post is no post of the coin's own");
+  assert.deepEqual([c.kind, c.post, c.line.subject, c.line.by, c.line.happened.match(/^(?:No story stated|Not read yet)/) != null, "n" in c.line, "quoted" in c], ["family", null, "$PAR", "server", true, false, false]);
+  assert.deepEqual(c.coins.slice(0, 2).map((r) => r.storyLine.happened), ["No story stated in its name, description or post", "No story stated in its name, description or post"], "a flagged post is no post of the coin's own");
   assert.equal(calls.length, 1, "no model call for any of the server's lines");
   lines.stop();
   w.close();
@@ -707,7 +708,7 @@ test("stories with post lines: over the real post fetcher the post's link is rea
   let c = null, own = 0;
   for (let i = 0; i < 8 && c?.line?.by !== "model"; i++) {
     c = await build();
-    if (c?.post && c.line?.by === "server") { own++; assert.deepEqual([c.line.subject, c.line.happened, c.line.chips], ["$PAR", "Name only: these coins are not read yet", []]); }
+    if (c?.post && c.line?.by === "server") { own++; assert.deepEqual([c.line.subject, c.line.happened, c.line.chips], ["$PAR", "Not read yet: what these coins say", []]); }
     await lines.pump();
   }
   assert.ok(own >= 1, "the server's own line while the link and the quoted post were read");
@@ -783,11 +784,11 @@ test("stories with post lines: a card of ONE row is a single coin, with or witho
   const shape = (c) => [c.kind, c.coins.length, c.coins[0].copies?.length ?? 0, c.coinsN];
   assert.deepEqual([noise, link, says].map((id) => shape(cards.get(id))), [["post", 1, 0, 1], ["post", 1, 0, 1], ["post", 1, 0, 1]]);
   assert.deepEqual([cNoise, cLink, cSays].map((id) => shape(cards.get(id))), [["post", 1, 1, 2], ["post", 1, 1, 2], ["post", 1, 1, 2]], "one row with a copy under it: two coins");
-  // nothing to quote: the coin's own story line heads it (here "Name only", never blank and never a counted sentence)
+  // nothing to quote: the coin's own story line heads it (here "No story stated" or "Not read yet", never blank and never a counted sentence)
   for (const id of [noise, link, cNoise, cLink]) {
     const c = cards.get(id);
     assert.deepEqual([c.line.by, c.line.quote, c.line.subject, c.line.happened], ["server", false, c.coins[0].storyLine.subject, c.coins[0].storyLine.happened], L.records.get(id).text);
-    assert.ok(c.line.happened.startsWith("Name only: "));
+    assert.ok(c.line.happened.match(/^(?:No story stated|Not read yet)/) != null);
   }
   // a quotable post keeps its quote under the coin's own name, also on a row with a copy (never "Both coins are named ...")
   assert.deepEqual(cards.get(says).line, { subject: "$SAYS", happened: "the bears are done for this week", kind: "thin", by: "server", quote: true, chips: [] });
@@ -853,7 +854,7 @@ test("stories with post lines: `chain` only for a line that took a name from it 
   assert.deepEqual([cards.get(G).line, cards.get(G).quoted.id], [VIA, qg.id]);
   // the quoted post turns 404 (or is withheld, or flagged): the read is settled without it, so the summary of a post
   // nobody can open is not shown; the server's own line takes its place (here the coins' story lines: "Sending 10%" is noise)
-  const OWN = { subject: "GONEA coin", happened: "Name only: these coins are not read yet", kind: "thin", by: "server", quote: false, chips: [] };
+  const OWN = { subject: "GONEA coin", happened: "Not read yet: what these coins say", kind: "thin", by: "server", quote: false, chips: [] };
   quotes.set(G, { state: "unread", kind: "post", host: null, quoted: null, chain: null, retry: false });
   cards = await build();
   assert.deepEqual([cards.get(G).line, "quoted" in cards.get(G)], [OWN, false]);
@@ -1010,7 +1011,7 @@ test("story lines in the stories body: a model's line rides on its row and heads
   w.clock.t += 5_000;
   b = await w.rows.stories("5m");
   const card = b.cards[0];
-  assert.deepEqual(card.coins.map((r) => [r.symbol, r.storyLine.by, r.storyLine.happened]), [["NEEDLE", "model", "The AI bubble about to pop"], ["SWAN", "server", "Name only: its description names no clear subject"]]);
+  assert.deepEqual(card.coins.map((r) => [r.symbol, r.storyLine.by, r.storyLine.happened]), [["NEEDLE", "model", "The AI bubble about to pop"], ["SWAN", "server", "No story stated in its name, description or post"]]);
   assert.deepEqual(card.line, { subject: "AI bubble", happened: "The AI bubble about to pop", kind: "event", by: "model", quote: false, chips: ["ai", "coin_line", "ai_group"], keys: ["AI bubble"], of: { mint: A, symbol: "NEEDLE" } });
   // OLDTAG kept its answer ("none": no story card), and now has its line
   assert.deepEqual([loose("OLDTAG").storyLine, w.db.tagGet(D).narrativeId, w.db.narrByKey("some other story")], [{ subject: "Zoo hippo", happened: "A hippo was born at the zoo", keys: ["hippo"], by: "model", source: "description" }, null, null]);
@@ -1060,10 +1061,10 @@ test("never a card without a header: every way #cardLine can end (post lines off
   const { w, card, build, quotes, mints, quoted } = L;
   // five cards with worded posts (longer than THIN_WORDS but "few"); "model" has a coin whose tagger line says something
   const ids = Object.fromEntries(["model", "plain", "few", "gone", "boom"].map((t) => [t, card(t, t === "few" ? "few: big wizard news" : LONG(t))]));
-  const coinLines = new Map([[mints.get("model")[0], { read: true, line: { subject: "Wizard cat", happened: "A cat in a wizard hat on a stage", keys: ["wizard hat"], source: "description" }, hadImg: false, dropped: false }]]);
+  const coinLines = new Map([[mints.get("model")[0], { read: true, line: { subject: "Wizard cat", happened: "Cat from the 2016 wizard hat stage meme", keys: ["wizard hat"], source: "description" }, hadImg: false, dropped: false }]]);
   const narr = { on: true, offer() {}, tagOf: () => null, newCoins1h: () => 0, answered: () => false, storyLineOf: (m) => coinLines.get(m) ?? null, reline() {}, pageStats: () => ({ on: true, tagged: 0, pending: 0, capped: false }) };
   w.rows.attach({ narr });
-  const COIN = { subject: "Wizard cat", happened: "A cat in a wizard hat on a stage", kind: "event", by: "model", quote: false, chips: ["ai", "coin_line"], keys: ["wizard hat"], of: { mint: mints.get("model")[0], symbol: "MODELA" } };
+  const COIN = { subject: "Wizard cat", happened: "Cat from the 2016 wizard hat stage meme", kind: "event", by: "model", quote: false, chips: ["ai", "coin_line"], keys: ["wizard hat"], of: { mint: mints.get("model")[0], symbol: "MODELA" } };
   const own = (t) => ({ subject: "$" + t.toUpperCase() + "A", happened: t + ": a cat in a wizard hat walks across a wide stage", kind: "thin", by: "server", quote: true, chips: [] });
   const POST_LINE = { subject: "Wizard cat", happened: "Poster says a wizard cat walks across a stage", kind: "claim", by: "model", quote: false, chips: ["ai"] };
   // a fake post lines object: what offer answers, what is stored, what is settled
@@ -1106,5 +1107,320 @@ test("never a card without a header: every way #cardLine can end (post lines off
   { const h = await heads(); assert.deepEqual([h.model, h.plain, h.gone], [COIN, own("plain"), own("gone")]); }
   // nothing on the page is without a header
   assert.ok([...(await build()).values()].every((c) => c.line && c.line.subject && c.line.happened));
+  L.close();
+});
+
+test("story headers' origin facts: the card's post or the coin's X account, the lead coin's deployer and its launches in 24 h, distinct deployers; every loose coin gets one header (`head`)", async () => {
+  const w = world();
+  const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
+  const meta = (mint, twitter, description = null) => w.model.setMeta(`https://ipfs.io/ipfs/${mint}`, { image: `https://ipfs.io/ipfs/img-${mint.slice(0, 4)}`, description, twitter, telegram: null, website: null, fetchedAt: 1, ok: true });
+  const T0 = K0 * B, X = idAt(T0 - 7200, 1);
+  const W1 = mintN(900, 9), W2 = mintN(901, 9), W3 = mintN(902, 9);
+  // W1 launched R0 (3 h ago), another coin an hour ago and one two days ago: 2 in the last 24 h (only coins the index holds)
+  const R0 = w.coin(mintN(300), "R0", { parent: null, createdAt: NOW - 3 * HOUR, launcher: W1 });
+  w.coin(mintN(301), "W1B", { parent: null, createdAt: NOW - HOUR, launcher: W1 });
+  w.coin(mintN(302), "W1C", { parent: null, createdAt: OLD, launcher: W1 });
+  // W1 is also the curve creator of a coin another wallet launched, and the second fee share of a coin with no known
+  // launcher: the index lists both under W1, but W1 launched neither, so neither is counted
+  const W9 = mintN(909, 9);
+  w.coin(mintN(305), "W9A", { parent: null, createdAt: NOW - HOUR, launcher: W9, extra: { creator: W1 } });
+  w.coin(mintN(306), "W9B", { parent: null, createdAt: NOW - HOUR, extra: { shares: [{ address: W9, bps: 5000 }, { address: W1, bps: 5000 }] } });
+  assert.equal(w.model.creators.get(W1)?.size, 5, "the index lists all five under W1");
+  const R1 = w.coin(mintN(303), "R1", { parent: null, launcher: W2 });
+  const R2 = w.coin(mintN(304), "R2", { parent: null, launcher: W2 });
+  for (const m of [R0, R1, R2]) meta(m, `https://x.com/anyone/status/${X}`);
+  // loose coins: an X account, a community link (no account), a post nothing is stored of and no account, nothing at all
+  const ACC = w.coin(mintN(310), "ACC", { parent: null, launcher: W3 });
+  const COM = w.coin(mintN(311), "COM", { parent: null });
+  const NONE = w.coin(mintN(312), "NONE", { parent: null });
+  meta(ACC, "https://twitter.com/Moo_Deng_Zoo", "the pygmy hippo at Khao Kheow zoo");
+  meta(COM, "https://x.com/i/communities/1987654321");
+  for (let i = 0; i < 4; i++) w.trade(R0, `r0${i}`, T0 + 60 + i, { usd: 20 });
+  for (let i = 0; i < 2; i++) w.trade(R1, `r1${i}`, T0 + 60 + i, { usd: 20 });
+  w.trade(R2, "r2", T0 + 61, { usd: 20 });
+  for (const m of [ACC, COM, NONE]) w.trade(m, `o${m.slice(0, 4)}`, T0 + 62, { usd: 30 });
+  const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "big news about the hippo", flagged: false }]]);
+  const posts = { peek: (id) => records.get(id) ?? null, canQueue: (id) => (records.has(id) ? "cached" : "ok"), want: () => "ok", state: () => "wait", snapshot: () => ({}), start() {}, stop() {} };
+  w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
+  w.clock.t = (T0 + 100) * 1000;
+  const app = await serveApp(w);
+  try {
+    const b = (await app.get("/api/stories")).body;
+    const card = b.cards.find((c) => c.kind === "post");
+    assert.deepEqual(card.coins.map((r) => r.symbol), ["R0", "R1", "R2"]);
+    assert.deepEqual(card.origin, {
+      source: { kind: "post", handle: "poster", at: T0 - 7200, url: postUrl(X) },
+      deployer: { wallet: W1, short: `${W1.slice(0, 4)}…${W1.slice(-4)}`, launches24h: 2 },
+      deployers: 2,
+      lead: R0,
+    });
+    // a loose coin is its own story: one header (its line and origin); the row keeps every row field as before
+    const loose = new Map(b.loose.map((r) => [r.symbol, r]));
+    assert.deepEqual([...loose.keys()].sort(), ["ACC", "COM", "NONE"]);
+    for (const r of b.loose) assert.deepEqual(Object.keys(r.head), ["line", "origin"]);
+    assert.deepEqual(loose.get("ACC").head, {
+      line: { subject: "ACC coin", happened: "the pygmy hippo at Khao Kheow zoo", kind: "thin", by: "server", quote: true, chips: ["coin_line"], of: { mint: ACC, symbol: "ACC" } },
+      origin: { source: { kind: "account", handle: "Moo_Deng_Zoo", url: "https://x.com/Moo_Deng_Zoo" }, deployer: { wallet: W3, short: `${W3.slice(0, 4)}…${W3.slice(-4)}`, launches24h: 0 }, deployers: 1, lead: ACC },
+    }, "launched two days ago (OLD): none in the last 24 h");
+    assert.deepEqual(loose.get("COM").head.origin, { source: null, deployer: { wallet: "CR", short: "CR", launches24h: 0 }, deployers: 1, lead: COM }, "a community link is no account; no launcher known: the curve creator stands in");
+    assert.deepEqual(loose.get("NONE").head.line, { subject: "NONE coin", happened: "Not read yet: its picture", kind: "thin", by: "server", quote: false, chips: [] });
+    // the trending rows are unchanged: no head there
+    const t = (await app.get("/api/trending")).body;
+    assert.ok(t.rows.every((r) => !("head" in r) && !("origin" in r)));
+  } finally { await app.close(); }
+  w.close();
+});
+
+test("stories with post lines: a stored post line that describes a picture never heads the card; the server's own line does", async () => {
+  const L = await lineWorld();
+  const { w, T0, card, build, mints } = L;
+  const vis = card("vis", LONG("vis"));
+  w.model.db.lineSet({ postId: vis, subject: "Wizard cat", happened: "A cat wearing a wizard hat drawn in neon pink", kind: "event", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai"], coin: mints.get("vis")[0] });
+  const c = (await build()).get(vis);
+  assert.deepEqual(c.line, { subject: "$VISA", happened: LONG("vis"), kind: "thin", by: "server", quote: true, chips: [] });
+  assert.equal(c.origin.source.kind, "post");
+  L.close();
+});
+
+// ---------------------------------------------------------------- story links (STORY_LINKS, docs/STORY-LINKS-SPEC.md P3)
+/** A world with three coins whose stored named things link two of them (entity 2, specific) and a BTC parody (entity 9, an umbrella). */
+function linkWorld() {
+  const w = world();
+  const T0 = K0 * B;
+  const A = w.coin(mintN(410), "WLFI", { parent: null }), U = w.coin(mintN(411), "USD1", { parent: null }), P = w.coin(mintN(412), "BTC", { parent: null });
+  w.model.setMint({ mint: P, decimals: 6, tokenProgram: T22, name: "Big Titty Coin", symbol: "BTC", uri: `https://ipfs.io/ipfs/${P}`, onchainAt: 1 });
+  for (const [m, n] of [[A, 14], [U, 12], [P, 11]]) for (let i = 0; i < n; i++) w.trade(m, `${m.slice(0, 4)}w${i}`, T0 + i, { usd: 20 });
+  const refs = new Map([[A, [{ id: 2, name: "World Liberty Financial", kind: "org", how: "parody" }]], [U, [{ id: 2, name: "World Liberty Financial", kind: "org", how: "parody" }]], [P, [{ id: 9, name: "Bitcoin", kind: "asset", how: "parody" }]]]);
+  const narr = {
+    on: true, entities: {}, offer() {}, tagOf: () => null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {},
+    pageStats: () => ({ on: true, tagged: 0, pending: 0, capped: false }), refsOf: (m) => refs.get(m) ?? [], specific: (id) => id !== 9, parodyOf: (m) => (m === P ? { ticker: "BTC" } : null),
+    snapshot: () => ({ refs: { stored: 3, rereadWaiting: 0, kept: 3, dropped: 0, parodies: 3, entities: 2, aliases: 2, days: 1, specificAsked: 2, umbrella: 1 } }),
+  };
+  w.clock.t = (T0 + 100) * 1000;
+  return { w, A, U, P, narr };
+}
+
+test("story links off: the stories body is exactly as without them (a named-thing tagger beside it changes nothing)", async () => {
+  const one = linkWorld(), two = linkWorld();
+  one.w.rows.attach({ narr: one.narr });
+  two.w.rows.attach({ narr: two.narr, links: { mode: "off" } });
+  const a = await one.w.rows.stories("5m"), b = await two.w.rows.stories("5m");
+  assert.deepEqual(JSON.parse(JSON.stringify(b)), JSON.parse(JSON.stringify(a)));
+  assert.equal(two.w.rows.links, null);
+  assert.deepEqual(two.w.rows.linksSnapshot(), { mode: "off" });
+  assert.ok(a.loose.every((r) => r.why === undefined && r.storyLine.happened !== "Ticker BTC re-expanded as a joke name"));
+  assert.equal(one.w.db.db.prepare("SELECT COUNT(*) AS n FROM story_link_diffs").get().n, 0);
+  one.w.close(); two.w.close();
+});
+
+test("story links shadow: the page is unchanged but for the parody line; the linked grouping is compared once a minute and its diff stored", async () => {
+  const off = linkWorld(), sh = linkWorld();
+  off.w.rows.attach({ narr: off.narr });
+  sh.w.rows.attach({ narr: sh.narr, links: { mode: "shadow", ids: null, headers: null } });
+  const a = await off.w.rows.stories("5m"), b = await sh.w.rows.stories("5m");
+  // the BTC parody's own line (and the loose header made from it) is the one difference
+  const strip = (body) => JSON.parse(JSON.stringify(body, (k, v) => (k === "storyLine" || k === "line" ? undefined : v)));
+  assert.deepEqual(strip(b), strip(a), "same cards and rows");
+  assert.equal(b.cards.length, 0, "no card on the page: the two WLFI parodies are loose");
+  assert.equal(b.loose.find((r) => r.mint === sh.P).storyLine.happened, "Ticker BTC re-expanded as a joke name");
+  const rows = sh.w.db.db.prepare("SELECT * FROM story_link_diffs").all();
+  assert.equal(rows.length, 1);
+  assert.deepEqual([rows[0].cards_now, rows[0].cards_links, rows[0].moved, rows[0].no_why], [0, 1, 2, 0]);
+  const h = sh.w.rows.linksSnapshot();
+  assert.deepEqual([h.mode, h.shadow.builds, h.shadow.written, h.labels.entity, h.labels.umbrella, h.refs.parodies], ["shadow", 1, 1, 1, 0, 3], "Bitcoin is carried by one coin only: no label, not counted");
+  // within the minute: not again
+  sh.w.clock.t += 6_000;
+  await sh.w.rows.stories("5m");
+  assert.equal(sh.w.rows.linksSnapshot().shadow.builds, 1);
+  off.w.close(); sh.w.close();
+});
+
+test("story links on: the linked card with its story id, each coin's why, the story's header (or the fallback title); ids kept in sqlite", async () => {
+  const { StoryIds } = await import("../lib/story-ids.mjs");
+  const L = linkWorld(), w = L.w;
+  const ids = new StoryIds({ db: w.db, now: w.clock.now, log: quiet });
+  let header = null;
+  const headers = { on: true, headerOf: () => header, snapshot: () => ({ on: true, waiting: 0 }) };
+  w.rows.attach({ narr: L.narr, links: { mode: "on", ids, headers } });
+  let b = await w.rows.stories("5m");
+  assert.equal(b.cards.length, 1);
+  const c = b.cards[0];
+  assert.deepEqual([c.key, c.kind, c.entity?.name, c.sid], ["e:2", "narrative", "World Liberty Financial", "s:1"]);
+  assert.deepEqual(c.coins.map((r) => r.why), [{ how: "parody", ref: "World Liberty Financial" }, { how: "parody", ref: "World Liberty Financial" }]);
+  assert.deepEqual(c.story, { id: "s:1", title: "World Liberty Financial", claim: "", by: "server" }, "no model header: the named thing's title");
+  assert.ok(b.loose.some((r) => r.mint === L.P), "the BTC parody joins no Bitcoin story");
+  assert.equal(w.db.storiesCount(), 1);
+  header = { title: "World Liberty Financial", claim: "Coins spell out its tickers as insults" };
+  w.clock.t += 6_000;
+  b = await w.rows.stories("5m");
+  assert.deepEqual(b.cards[0].line, { subject: "World Liberty Financial", happened: "Coins spell out its tickers as insults", kind: "event", by: "model", quote: false, chips: ["ai", "story"] });
+  assert.equal(b.cards[0].story.by, "model");
+  // another timeframe reads the id, never writes one
+  const b1 = await w.rows.stories("1h");
+  assert.equal(b1.cards[0]?.sid ?? "s:1", "s:1");
+  const h = w.rows.linksSnapshot();
+  assert.deepEqual([h.mode, h.ids.stories, h.headers.model >= 1, h.members.noWhy], ["on", 1, true, 0]);
+  w.close();
+});
+
+test("stories snapshot (P4 eval): the last grouping's inputs and the tagger's facts; replayed, they give the page's cards again, and with links the linked card", async () => {
+  const { groupSnapshot, linksOf, placements } = await import("../scripts/story-replay.mjs");
+  const L = linkWorld(), w = L.w;
+  w.rows.attach({ narr: { ...L.narr, describe: (m) => ({ mint: m, name: "n", symbol: "s", description: null }) }, links: { mode: "shadow", ids: null, headers: null } });
+  const b = await w.rows.stories("5m");
+  const s = JSON.parse(JSON.stringify(await w.rows.storiesSnapshot("5m")));
+  assert.deepEqual([s.v, s.tf, s.links, s.tagging], [1, "5m", "shadow", true]);
+  assert.deepEqual(s.rows.map((r) => r.mint).sort(), [L.A, L.U, L.P].sort());
+  assert.ok(s.rows.every((r) => r.storyLine === undefined), "the page's own lines are not inputs");
+  assert.deepEqual(s.refs[L.A], [{ id: 2, name: "World Liberty Financial", kind: "org", how: "parody" }]);
+  assert.deepEqual(s.specific, { 2: true, 9: false });
+  assert.deepEqual(s.parody, { [L.P]: { ticker: "BTC" } });
+  assert.equal(s.answered[L.A], true);
+  assert.equal(s.texts[L.U].mint, L.U);
+  // today's grouping replayed is the page's
+  const g = groupSnapshot(s);
+  assert.deepEqual(g.cards.map((c) => c.key), b.cards.map((c) => c.key));
+  assert.deepEqual(g.loose.map((r) => r.mint).sort(), b.loose.map((r) => r.mint).sort());
+  // with links: the two WLFI parodies in one card, the BTC parody loose
+  const p = placements(groupSnapshot(s, { links: linksOf(s) }));
+  assert.equal(p.get(L.A), "e:2");
+  assert.equal(p.get(L.U), "e:2");
+  assert.equal(p.get(L.P), null);
+  w.close();
+});
+
+test("stories snapshot: the answers, named things, specifics and starts are the build's, not what the tagger says by the time it is read", async () => {
+  const L = linkWorld(), w = L.w;
+  let settled = false, wlfiRefs = [{ id: 2, name: "World Liberty Financial", kind: "org", how: "parody" }], spec = true;
+  const narr = { ...L.narr, answered: () => settled, refsOf: (m) => (m === L.P ? [{ id: 9, name: "Bitcoin", kind: "asset", how: "parody" }] : wlfiRefs), specific: (id) => id !== 9 && spec };
+  w.rows.attach({ narr, links: { mode: "shadow", ids: null, headers: null } });
+  await w.rows.stories("5m");
+  // after the build: the tagger settles every coin, reads new refs, and the thing turns into an umbrella
+  settled = true; wlfiRefs = [{ id: 7, name: "Other", kind: "org", how: "ref" }]; spec = false;
+  const s = JSON.parse(JSON.stringify(await w.rows.storiesSnapshot("5m")));
+  assert.deepEqual(s.answered, {}, "as the build read them: none settled");
+  assert.deepEqual(s.refs[L.A], [{ id: 2, name: "World Liberty Financial", kind: "org", how: "parody" }]);
+  assert.deepEqual(s.specific, { 2: true, 9: false });
+  w.close();
+});
+
+test("stories with burst links: on, coins several deployers named for an open burst are one card headed by the burst's counts, health says so; shadow leaves the page and stores the difference", async () => {
+  const T0 = K0 * B;
+  const setup = () => {
+    const w = world();
+    const named = (i, name, symbol, launcher) => {
+      const m = w.coin(mintN(400 + i), symbol, { parent: null, createdAt: T0 - 300 + i * 10, launcher });
+      w.model.setMint({ mint: m, decimals: 6, tokenProgram: T22, name, symbol, uri: `https://ipfs.io/ipfs/${m}`, onchainAt: 1 });
+      return m;
+    };
+    const ms = [named(0, "Memestock", "MEMESTOCK", "dep0"), named(1, "Pump Stocks", "PSTOCKS", "dep1"), named(2, "Pump Stocks", "PSTOCKS", "dep2"), named(3, "Inu King", "INUK", "dep3")];
+    ms.forEach((m, k) => { for (let i = 0; i < 3; i++) w.trade(m, `b${k}w${i}`, T0 + i, { usd: 20 }); });
+    w.clock.t = (T0 + 100) * 1000;
+    const book = { cfg: { windowS: 600 }, ticks: 0, tick() { this.ticks++; return true; }, openList: () => [{ stem: "stock", since: T0 - 60, creators: 6, share: 0.0002 }], snapshot: () => ({ open: 1, top: [{ stem: "stock", creators: 6, share: 0.0002 }], tested: 3, opened: 1, ticks: 1, rejected: { stop: 1, common: 0, lift: 0, flagged: 0, noBaseline: 0 }, noBaseline: 0, lastAt: T0 }) };
+    return { w, ms, book };
+  };
+  {
+    const { w, ms, book } = setup();
+    const app = await serveApp(w, { burstLinks: { mode: "on", book, vocab: () => null } });
+    try {
+      const b = (await app.get("/api/stories")).body;
+      const card = b.cards.find((c) => c.key === "b:stock");
+      assert.ok(card, JSON.stringify(b.cards.map((c) => c.key)));
+      assert.deepEqual(card.coins.flatMap((r) => [r.mint, ...(r.copies ?? []).map((c) => c.mint)]).sort(), ms.slice(0, 3).sort());
+      // shown by the word the coins wrote: Memestock carries the stem as an affix (no vocabulary to split it), so the
+      // exact carriers' word is the Pump Stocks copies' "stocks"
+      assert.deepEqual(card.burst, { stem: "stock", word: "stocks", coinsN: 3, named: 3, deployers: 3, spanS: 20, since: T0 - 60, windowS: 600 });
+      assert.equal(card.narrative.title, "stocks");
+      assert.deepEqual(card.line, { subject: "stocks", happened: "3 new coins named for this word within 1 min, from 3 deployers", kind: "thin", by: "server", quote: false, chips: ["burst"] });
+      assert.ok(card.coins.every((r) => r.why?.how === "burst" && r.why.ref === "stocks"), "the row says the word as written, not the stem");
+      assert.deepEqual(b.loose.map((r) => r.symbol), ["INUK"]);
+      assert.ok(book.ticks >= 1, "the book is re-tested by the build");
+      const h = (await app.get("/api/health")).body.burstLinks;
+      assert.deepEqual([h.mode, h.open, h.labels, h.textJoined, h.cut, h.headers >= 1, h.shadow, h.rejected.stop], ["on", 1, 1, 0, 0, true, null, 1]);
+    } finally { await app.close(); w.close(); }
+  }
+  {
+    const { w, book } = setup();
+    const put = [];
+    w.db.storyDiffPut = (r) => put.push(r);
+    const app = await serveApp(w, { burstLinks: { mode: "shadow", book, vocab: () => null } });
+    try {
+      const b = (await app.get("/api/stories")).body;
+      assert.equal(b.cards.some((c) => c.key === "b:stock"), false, "shadow: the page is not touched");
+      assert.equal(put.length, 1);
+      assert.equal(put[0].detail.src, "burst");
+      assert.ok(put[0].hash.startsWith("b"));
+      assert.ok(put[0].moved >= 3, JSON.stringify(put[0]));
+      const h = (await app.get("/api/health")).body.burstLinks;
+      assert.deepEqual([h.mode, h.shadow.builds, h.shadow.written, h.labels], ["shadow", 1, 1, 1]);
+    } finally { await app.close(); w.close(); }
+  }
+  {
+    const { w } = setup();
+    const app = await serveApp(w);
+    try { assert.deepEqual((await app.get("/api/health")).body.burstLinks, { mode: "off" }); } finally { await app.close(); w.close(); }
+  }
+});
+
+test("burst links shadow with story links and the gate off: both groupings are whole, so coins in unlisted cards are never counted as moved", async () => {
+  const w = world();
+  const T0 = K0 * B;
+  // 22 narratives of two coins each: 22 cards, 20 listed (CARDS_MAX), 2 unlisted; no burst open
+  const tags = new Map();
+  for (let n = 0; n < 22; n++) for (let k = 0; k < 2; k++) {
+    const m = w.coin(mintN(600 + n * 2 + k), `N${n}K${k}`, { parent: null });
+    tags.set(m, { id: n + 1, title: `story ${n + 1}`, theme: "other" });
+    for (let i = 0; i < 2 + (n % 3); i++) w.trade(m, `${m.slice(0, 4)}w${i}`, T0 + i, { usd: 20 });
+  }
+  w.clock.t = (T0 + 100) * 1000;
+  const narr = { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}) };
+  const book = { cfg: { windowS: 600 }, tick() { return true; }, openList: () => [], snapshot: () => ({ open: 0, top: [], tested: 0, opened: 0, ticks: 1, rejected: { stop: 0, common: 0, lift: 0, flagged: 0, noBaseline: 0 }, noBaseline: 0, lastAt: T0 }) };
+  const put = [];
+  w.db.storyDiffPut = (r) => put.push(r);
+  w.rows.attach({ narr, bursts: { mode: "shadow", book, vocab: () => null } });
+  assert.equal(w.rows.storyGate ?? null, null, "the gate is off");
+  const b = await w.rows.stories("5m");
+  assert.equal(b.cards.length, 20);
+  assert.equal(b.hidden.cards, 2, "two cards are not listed");
+  assert.equal(b.all, undefined, "the whole grouping is never sent");
+  const sh = w.rows.burstsSnapshot().shadow;
+  assert.equal(sh.builds, 1);
+  assert.deepEqual([sh.moved, sh.differing], [0, 0], "no burst open: nothing moved");
+  assert.deepEqual(put.map((r) => [r.moved, r.merges, r.splits]), [[0, 0, 0]], "the first comparison is stored, with nothing moved");
+  w.close();
+});
+
+test("batched first reads: a card's group line heads it in place of a coin's own line, never over a post's model line; the 5m build hands the listed cards and their leads to the tagger", async () => {
+  const L = await lineWorld();
+  const { w, card, build, mints } = L;
+  const ids = { model: card("model", LONG("model")), plain: card("plain", LONG("plain")) };
+  const coinLines = new Map([[mints.get("model")[0], { read: true, line: { subject: "Wizard cat", happened: "Cat from the 2016 wizard hat stage meme", keys: ["wizard hat"], source: "description" }, hadImg: false, dropped: false }]]);
+  const GL = { subject: "Wizard cat", happened: "Wizard cat walks across a wide stage", keys: ["Wizard cat"] };
+  const handed = [];
+  const narr = { on: true, quick: {}, offer() {}, tagOf: () => null, newCoins1h: () => 0, answered: () => false, storyLineOf: (m) => coinLines.get(m) ?? null, reline() {}, pageStats: () => ({ on: true, tagged: 0, pending: 0, capped: false }),
+    groupLineOf: (key, ms) => (ms.includes(mints.get("model")[0]) ? GL : null), cards: (list) => handed.push(list) };
+  const stored = new Map();
+  const pl = { on: true, offer: () => "queued", lineOf: (id) => stored.get(id) ?? null, stateOf: (id) => (stored.has(id) ? "ok" : null), lacksQuote: () => false, refsOf: () => ({ quotedId: null, chainId: null }) };
+  w.rows.attach({ narr, lines: pl });
+  let c = await build();
+  assert.deepEqual(c.get(ids.model).line, { subject: "Wizard cat", happened: "Wizard cat walks across a wide stage", kind: "event", by: "model", quote: false, chips: ["ai", "ai_group"], keys: ["Wizard cat"] }, "the group line over the coin's own line");
+  assert.equal(c.get(ids.plain).line.by, "server", "no group line for that card");
+  assert.equal(handed.length, 0, "only the 5m build hands the cards over");
+  // the post's own model line stays
+  const POST_LINE = { subject: "Wizard cat", happened: "Poster says a wizard cat walks across a stage", kind: "claim", by: "model", quote: false, chips: ["ai"] };
+  stored.set(ids.model, POST_LINE);
+  c = await build();
+  assert.deepEqual(c.get(ids.model).line, POST_LINE);
+  // the 5m build: every listed card with its coins and lead
+  w.wk.forget(); w.rows.story.clear();
+  await w.rows.stories("5m");
+  assert.equal(handed.length, 1);
+  const got = new Map(handed[0].map((x) => [x.key, x]));
+  assert.deepEqual(got.get(ids.plain).mints, mints.get("plain"));
+  assert.ok(mints.get("plain").includes(got.get(ids.plain).lead));
+  // a tagger without batched reads (no `quick`): no group line, no cards
+  w.rows.attach({ narr: { ...narr, quick: null }, lines: null });
+  c = await build();
+  assert.notDeepEqual(c.get(ids.model).line?.chips, ["ai", "ai_group"]);
   L.close();
 });

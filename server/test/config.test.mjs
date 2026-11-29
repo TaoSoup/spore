@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { loadConfig, DEFAULT_PLATFORM_WALLET, DEFAULT_RATES } from "../lib/config.mjs";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "spore-cfg-"));
+/** The batched first reads' settings by default (NARRATIVE_BATCH off). */
+const BATCH_OFF = Object.freeze({ on: false, model: "claude-haiku-5-5", size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 });
 
 test("defaults: public RPC at 4 rps, ours mode, no launch fee, loopback trust, rate table", () => {
   const dir = tmp();
@@ -144,13 +146,13 @@ test("narrative tags config: off by default with its own names; the key only fro
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256 });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF });
     // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
     writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
     const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256 });
+    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF });
     assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
@@ -180,5 +182,59 @@ test("name waves config: off by default; shadow accepted; on refused with the re
     assert.throws(() => loadConfig({ ...base, WAVES: "on" }, { here: dir }), /WAVES="on" is not available yet/);
     assert.throws(() => loadConfig({ ...base, WAVES: "yes", WAVES_KEEP_DAYS: "6" }, { here: dir }), (e) => e.message.includes('WAVES="yes" must be one of off, shadow') && e.message.includes('WAVES_KEEP_DAYS="6" must be an integer ≥ 7 ≤ 90'));
     assert.throws(() => loadConfig({ ...base, WAVES_KEEP_DAYS: "91" }, { here: dir }), /WAVES_KEEP_DAYS/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("story links config: off by default; shadow and on need NARRATIVES=on and switch the tagger's named-things read on; any other value fails the boot", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    const c0 = loadConfig(base, { here: dir });
+    assert.deepEqual([c0.storyLinks, c0.narrTags.refs], [{ mode: "off" }, false]);
+    for (const mode of ["shadow", "on"]) {
+      const c = loadConfig({ ...base, NARRATIVES: "on", STORY_LINKS: mode }, { here: dir });
+      assert.deepEqual([c.storyLinks, c.narrTags.refs], [{ mode }, true]);
+    }
+    assert.throws(() => loadConfig({ ...base, STORY_LINKS: "shadow" }, { here: dir }), /STORY_LINKS=shadow needs NARRATIVES=on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", STORY_LINKS: "yes" }, { here: dir }), /STORY_LINKS="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("burst links config: off by default; shadow and on need WAVES=shadow; window, creators, share, hold and life parsed with bounds", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).burstLinks, { mode: "off", cfg: { windowS: 600, minCreators: 4, maxShare: 0.001, holdS: 1800, maxLifeS: 21_600 } });
+    for (const mode of ["shadow", "on"]) assert.equal(loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: mode }, { here: dir }).burstLinks.mode, mode);
+    const c = loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: "shadow", BURST_WINDOW_S: "300", BURST_MIN_CREATORS: "6", BURST_MAX_SHARE: "0.0005", BURST_HOLD_S: "900", BURST_MAX_LIFE_S: "7200" }, { here: dir });
+    assert.deepEqual(c.burstLinks.cfg, { windowS: 300, minCreators: 6, maxShare: 0.0005, holdS: 900, maxLifeS: 7200 });
+    assert.throws(() => loadConfig({ ...base, BURST_LINKS: "shadow" }, { here: dir }), /BURST_LINKS=shadow needs WAVES=shadow/);
+    assert.throws(() => loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: "yes" }, { here: dir }), /BURST_LINKS="yes" must be one of off, shadow, on/);
+    assert.throws(() => loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: "on", BURST_MIN_CREATORS: "1", BURST_WINDOW_S: "30" }, { here: dir }), (e) => e.message.includes("BURST_MIN_CREATORS") && e.message.includes("BURST_WINDOW_S"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("trend gate config: off by default; TREND_GATE_PER_HOUR defaults to 60 and takes 150; TREND_GATE_HOLD_S defaults to 600, 0 = first come; bounds reported", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    const d = loadConfig(base, { here: dir }).trendGate;
+    assert.equal(d.mode, "off"); assert.equal(d.perHour, 60); assert.equal(d.holdS, 600);
+    const on = loadConfig({ ...base, TREND_GATE: "on", TREND_GATE_PER_HOUR: "150", TREND_GATE_HOLD_S: "0" }, { here: dir }).trendGate;
+    assert.equal(on.mode, "on"); assert.equal(on.perHour, 150); assert.equal(on.holdS, 0);
+    assert.throws(() => loadConfig({ ...base, TREND_GATE_PER_HOUR: "0", TREND_GATE_HOLD_S: "3601" }, { here: dir }), (e) => e.message.includes("TREND_GATE_PER_HOUR") && e.message.includes("TREND_GATE_HOLD_S"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("batched first reads config: off by default; the batch model, size, its own price (both or neither) and the careful-read limits parsed with bounds", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags.batch, BATCH_OFF);
+    const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_BATCH_MODEL: "claude-sonnet-5-5", NARRATIVE_BATCH_SIZE: "12", NARRATIVE_BATCH_IN_USD_PER_M: "2", NARRATIVE_BATCH_OUT_USD_PER_M: "10", NARRATIVE_CAREFUL_BUYERS: "40", NARRATIVE_CAREFUL_AFTER_S: "300", NARRATIVE_CAREFUL_SHARE: "0.25", NARRATIVE_IN_USD_PER_M: "3", NARRATIVE_OUT_USD_PER_M: "15" }, { here: dir });
+    assert.deepEqual(c.narrTags.batch, { on: true, model: "claude-sonnet-5-5", size: 12, inUsdPerM: 2, outUsdPerM: 10, carefulBuyers: 40, carefulAfterS: 300, carefulShare: 0.25 });
+    assert.deepEqual([c.narrTags.inUsdPerM, c.narrTags.outUsdPerM], [3, 15], "the careful model's price stays its own");
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH: "yes" }, { here: dir }), /NARRATIVE_BATCH="yes" must be one of off, on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH_SIZE: "21", NARRATIVE_CAREFUL_SHARE: "2", NARRATIVE_BATCH_IN_USD_PER_M: "1" }, { here: dir }), (e) => ["NARRATIVE_BATCH_SIZE", "NARRATIVE_CAREFUL_SHARE", "NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M must be set together"].every((k) => e.message.includes(k)));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

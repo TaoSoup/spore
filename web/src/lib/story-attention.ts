@@ -67,9 +67,15 @@ export type Glance = {
 export const SERIES_KEYS_MAX = 24;
 /// The key a story chart reads (GET /api/story-series): a card of several stories asks for its keys, comma-separated
 /// (the server sums them per bucket), at most SERIES_KEYS_MAX of them: the first, the largest by the card's precedence;
-/// a card of one story, its own key.
-export function chartKeyOf(card: Pick<StoryCard, "key" | "keys">): string {
-  return card.keys && card.keys.length > 1 ? card.keys.slice(0, SERIES_KEYS_MAX).join(",") : card.key;
+/// a card of one story, its own key. Keys with no series of their own (a subject "t:", a story link's "e:" or "c:") are
+/// left out. null: the card has no series at all (a card led by a story link with no narrative, post or family key of
+/// its own, such as two coins that only name the same thing): it gets no chart.
+const SERIES_KEY = /^(?:n:[1-9]\d{0,11}|[1-9]\d{0,18}|[1-9A-HJ-NP-Za-km-z]{32,44})$/;
+export function chartKeyOf(card: Pick<StoryCard, "key" | "keys">): string | null {
+  const keys = (card.keys ?? []).filter((k) => typeof k === "string" && SERIES_KEY.test(k));
+  if (keys.length > 1) return keys.slice(0, SERIES_KEYS_MAX).join(",");
+  if (typeof card.key === "string" && SERIES_KEY.test(card.key)) return card.key;
+  return keys[0] ?? null;
 }
 
 /// The glance line of a story block, or null for a card without `attention` (an older server).

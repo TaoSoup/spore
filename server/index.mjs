@@ -4,6 +4,7 @@
 // Configuration is validated first (lib/config.mjs) so a bad deploy fails before it binds a port.
 import { LaunchLog } from "./lib/launch-log.mjs";
 import { WordBursts } from "./lib/word-bursts.mjs";
+import { BurstBook } from "./lib/burst-links.mjs";
 import { NameCounts } from "./lib/name-counts.mjs";
 import { NameWaves } from "./lib/waves.mjs";
 import { dirname, join } from "node:path";
@@ -30,6 +31,8 @@ import { XPosts } from "./lib/xposts.mjs";
 import { Holders } from "./lib/holders.mjs";
 import { NarrTags, applyTagRules } from "./lib/narrtags.mjs";
 import { PostLines } from "./lib/post-lines.mjs";
+import { StoryIds } from "./lib/story-ids.mjs";
+import { StoryHeaders } from "./lib/story-headers.mjs";
 import { AgentRegistry } from "./lib/agents/registry.mjs";
 import { AgentRunner } from "./lib/agents/runner.mjs";
 import { createLlm } from "./lib/agents/llm.mjs";
@@ -75,14 +78,20 @@ const images = new ImageCache(join(cfg.dataDir, "img"), { log, maxBytes: cfg.img
 // First sight: every image url the model learns (a metadata image, an asset icon) gets its 64 px thumbnail queued at once.
 model.onImage = (url) => images.enqueueThumb(url);
 const meta = new MetaFetcher(model, { log, concurrency: 6 });
-// The story gate (lib/story-gate.mjs) and the word counts it reads (every launch, lib/word-bursts.mjs): off unless STORY_GATE is set.
-const wordBursts = cfg.storyGate.mode !== "off" ? new WordBursts({ cfg: { minCreators: cfg.storyGate.cfg.minWordCreators } }) : null;
+// The story gate (lib/story-gate.mjs) and the word counts it reads (every launch, lib/word-bursts.mjs): off unless
+// STORY_GATE or BURST_LINKS is set. With BURST_LINKS it also counts every launch's name stems (with the waves' vocabulary,
+// once their baseline is read) and the launches per minute, for the burst links (lib/burst-links.mjs).
+const burstOn = cfg.burstLinks.mode !== "off";
+let nameVocab = () => null; // the waves' vocabulary, set once the name counts exist below
+const wordBursts = cfg.storyGate.mode !== "off" || burstOn
+  ? new WordBursts({ cfg: { minCreators: cfg.storyGate.cfg.minWordCreators, words: cfg.storyGate.mode !== "off", stems: burstOn ? { windowS: cfg.burstLinks.cfg.windowS, vocab: () => nameVocab() } : null } })
+  : null;
 model.wordBursts = wordBursts;
 model.coinRows?.attachStoryGate?.(cfg.storyGate.mode !== "off" ? cfg.storyGate : null);
 if (model.attention) model.attention.gate30 = cfg.storyGate.mode !== "off";
 if (cfg.storyGate.mode !== "off") log.info(`story gate: ${cfg.storyGate.mode} (${cfg.storyGate.cfg.minBuyers} counted buyers, ${cfg.storyGate.cfg.minLift}x normal, ${cfg.storyGate.cfg.minInflowSol} SOL in 30 min; 2+ coins or ${cfg.storyGate.cfg.minWordCreators} same-word creators)`);
 const launchLog = cfg.launchLog ? new LaunchLog({ ...cfg.launchLog, log }) : null;
-if (cfg.trendGate.mode !== "off") log.info(`trend gate: ${cfg.trendGate.mode} (${cfg.trendGate.cfg.minCounted} counted buyers + ${cfg.trendGate.cfg.minInflowSol} SOL in ${cfg.trendGate.cfg.windowS} s, first ${cfg.trendGate.cfg.earlyAfterS} s not counted${cfg.trendGate.mode === "on" ? `, at most ${cfg.trendGate.perHour} promoted an hour` : ""})`);
+if (cfg.trendGate.mode !== "off") log.info(`trend gate: ${cfg.trendGate.mode} (${cfg.trendGate.cfg.minCounted} counted buyers + ${cfg.trendGate.cfg.minInflowSol} SOL in ${cfg.trendGate.cfg.windowS} s, first ${cfg.trendGate.cfg.earlyAfterS} s not counted${cfg.trendGate.mode === "on" ? `, at most ${cfg.trendGate.perHour} promoted an hour (${cfg.trendGate.holdS ? `passes over it wait up to ${cfg.trendGate.holdS} s, most counted buyers first` : "first come"}), Discover-only` : ""})`);
 if (launchLog) log.info(`launch log: every curve launch and trade → ${cfg.launchLog.file} (kept ${cfg.launchLog.keepHours} h)`);
 // Name waves (lib/waves.mjs, WAVES=shadow): every launch's name features counted per hour (lib/name-counts.mjs, its
 // baseline read in a worker) and the waves they form recorded in their own tables. Nothing reaches a card, the page or a
@@ -90,6 +99,12 @@ if (launchLog) log.info(`launch log: every curve launch and trade → ${cfg.laun
 const nameCounts = cfg.waves.mode !== "off" ? new NameCounts({ db, file: join(cfg.dataDir, "spore.sqlite"), launchLogFile: cfg.waves.bootstrap ? cfg.launchLog?.file ?? null : null, keepDays: cfg.waves.keepDays, log }) : null;
 const waves = nameCounts ? new NameWaves({ db, model, counts: nameCounts, flag: (text) => flagText(text), log }) : null;
 model.waves = waves; // health
+nameVocab = () => nameCounts?.vocab?.() ?? null;
+// Burst links (lib/burst-links.mjs, BURST_LINKS=shadow|on, needs WAVES=shadow): the open bursts, memory only, re-tested
+// by the stories build (at most every 15 s) against the name baseline. off: nothing is constructed.
+const burstBook = burstOn && wordBursts ? new BurstBook({ words: wordBursts, baseline: () => nameCounts?.base ?? null, flag: (text) => flagText(text), cfg: cfg.burstLinks.cfg }) : null;
+const burstLinks = burstBook ? { mode: cfg.burstLinks.mode, book: burstBook, vocab: () => nameCounts?.vocab?.() ?? null } : null;
+if (burstLinks) log.info(`burst links: ${burstLinks.mode} (${cfg.burstLinks.cfg.minCreators}+ creators in ${cfg.burstLinks.cfg.windowS} s, share at most ${cfg.burstLinks.cfg.maxShare})`);
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.
@@ -157,6 +172,16 @@ const narrTags = cfg.narrTags.on ? new NarrTags({ model, db, cfg: cfg.narrTags, 
 // Post lines (lib/post-lines.mjs): only with POST_LINES=on beside a running tagger. One model-written "subject: what
 // happened" line per starting post on Discover, on the tagger's model, key file and day's spend (one cap for both).
 const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, log }) : null;
+// Story links (docs/STORY-LINKS-SPEC.md; STORY_LINKS=off|shadow|on, needs NARRATIVES=on): the tagger also reads each
+// coin's named things (lib/entities.mjs). shadow: Discover groups as before and a second grouping with links is
+// compared once a minute (table story_link_diffs). on: the page groups with links, each story keeps an id in sqlite
+// (lib/story-ids.mjs) and a story of 2+ coins gets a checked model header (lib/story-headers.mjs) on the tagger's
+// model, key file and day's spend. off: nothing is constructed.
+const linksMode = narrTags?.on ? cfg.storyLinks.mode : "off";
+const storyIds = linksMode === "on" ? new StoryIds({ db, log }) : null;
+const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, log }) : null;
+const storyLinks = linksMode !== "off" ? { mode: linksMode, ids: storyIds, headers: storyHeaders } : null;
+if (storyLinks) log.info(`story links: ${linksMode}${storyHeaders?.on ? " (story headers on)" : ""}`);
 // The waves' evidence reads stored data only: the quoted post (XPosts.linkOf), the tag (NarrTags.tagOf), the trend gate's
 // wallets of launches it watches. Started before the indexer, so the restored launches are in place for the first create.
 waves?.attach({ posts: narrative?.posts ?? null, narr: narrTags ?? null, gate: indexer.gate ?? null });
@@ -164,7 +189,7 @@ waves?.start();
 const app = createApp({
   model, indexer, rpc, hub, images, meta, metahost, treasury, metaDir: cfg.metaDir, platformWallet: cfg.platformWallet, splitBps: cfg.splitBps, launchFeeSol: cfg.launchFeeSol,
   distDir: cfg.distDir, origins: cfg.origins, log, rates: cfg.rates, trustProxy: cfg.trustProxy, hsts: cfg.hsts, logSample: cfg.logSample, pagesDomain: cfg.pagesDomain, cspConnect: cfg.cspConnect,
-  apiKeys, publicUrl: cfg.publicUrl, v1Limits: cfg.v1Limits, jupiter, pnl, tradeFill, chartHistory, narrative, holders, narrTags, postLines,
+  apiKeys, publicUrl: cfg.publicUrl, v1Limits: cfg.v1Limits, jupiter, pnl, tradeFill, chartHistory, narrative, holders, narrTags, postLines, storyLinks, burstLinks,
   agents: { registry: agentRegistry, runner: agentRunner, mode: cfg.agents.mode, cooldownMin: cfg.agents.cooldownMin, dataDir: cfg.dataDir, vault: agentVault, live: liveAgents, briefs: agentBriefs },
 });
 
@@ -206,6 +231,7 @@ chartHistory?.start();
 narrative?.start();
 narrTags?.start();
 postLines?.start();
+storyHeaders?.start();
 // Wake-ups (GET /api/discover, SSE `wake`): the model feeds them per trade and seeded them at load; createApp gave them
 // the hub and the linked posts. The tick closes 5-minute buckets on time when a family's next trade is late.
 model.wakeups.attach({ hub, narrative }).start();
@@ -238,7 +264,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); postLines?.stop(); storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

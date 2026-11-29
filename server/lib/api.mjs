@@ -99,6 +99,13 @@ export const RPC_ALLOW = new Set(["getLatestBlockhash", "sendTransaction", "simu
 
 export function isMint(s) { if (typeof s !== "string" || !MINT_RE.test(s)) return false; try { new PublicKey(s); return true; } catch { return false; } }
 /** If-None-Match against one ETag: a list of validators or `*`, as crawlers and the edge send it. */
+const LOOPBACK = new Set(["127.0.0.1", "::1", "::ffff:127.0.0.1"]);
+const FORWARD_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip", "cf-connecting-ip", "true-client-ip"];
+/** A request made straight from this machine: a loopback socket and no proxy's forwarding header (a local tunnel or reverse proxy that serves the public adds one). */
+export function directLoopback(req) {
+  if (!LOOPBACK.has(req.socket?.remoteAddress ?? "")) return false;
+  return !FORWARD_HEADERS.some((h) => req.headers?.[h] != null);
+}
 export function etagMatches(header, etag) {
   if (typeof header !== "string" || !etag) return false;
   if (header.trim() === "*") return true;
@@ -282,6 +289,8 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
     // The pump-amm stream (graduated coins' pool trades): its socket, and Buy/SellEvents seen, of tracked pools, stored.
     launchLog: snap.launchLog ?? null,
     trendGate: snap.trendGate ?? null,
+    // Coins the gate promoted (Discover-only, lib/model.mjs mapHidden): all time, off the map now, parents since (on the map).
+    discoverOnly: model.discoverOnlyStats?.() ?? null,
     wordBursts: model.wordBursts?.snapshot?.() ?? null,
     // Name waves (lib/waves.mjs, WAVES=shadow): counts, baseline, waves, coins, evidence pass and caps; null when off.
     waves: model.waves?.snapshot?.() ?? null,
@@ -294,7 +303,7 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
 }
 
 export function createApp({ model, indexer, rpc, hub, images, meta, metahost = null, treasury = null, metaDir = null, platformWallet, splitBps, launchFeeSol = DEFAULT_LAUNCH_FEE_SOL, distDir, origins = [], log = console,
-  rates = null, jupiter = null, trustProxy = "loopback", hsts = "auto", logSample = 0.1, pagesDomain = null, cspConnect = [], apiKeys = null, publicUrl = DEFAULT_PUBLIC_URL, v1Limits = {}, agents = null, card = null, pnl = null, tradeFill = null, chartHistory = null, narrative = null, holders = null, narrTags = null, postLines = null, now = Date.now }) {
+  rates = null, jupiter = null, trustProxy = "loopback", hsts = "auto", logSample = 0.1, pagesDomain = null, cspConnect = [], apiKeys = null, publicUrl = DEFAULT_PUBLIC_URL, v1Limits = {}, agents = null, card = null, pnl = null, tradeFill = null, chartHistory = null, narrative = null, holders = null, narrTags = null, postLines = null, storyLinks = null, burstLinks = null, now = Date.now }) {
   const app = express();
   const startedAt = nowS();
   const launchFee = launchFeeOf(launchFeeSol, platformWallet);
@@ -369,6 +378,10 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   if (narrTags) rows.attach({ narr: narrTags });
   // Post lines (lib/post-lines.mjs), when the server runs them: a listed card that shows a post then carries `line`.
   if (postLines) rows.attach({ lines: postLines });
+  // Story links (STORY_LINKS=shadow|on, docs/STORY-LINKS-SPEC.md): `{ mode, ids, headers }` from index.mjs. Off: nothing attached.
+  if (storyLinks && storyLinks.mode !== "off") rows.attach({ links: storyLinks });
+  // Burst links (BURST_LINKS=shadow|on, lib/burst-links.mjs): `{ mode, book, vocab }` from index.mjs. Off: nothing attached.
+  if (burstLinks && burstLinks.mode !== "off") rows.attach({ bursts: burstLinks });
   const spawnedCache = new Map(); // sig → { at, result }
   // Root agents (DESIGN §13): read-only views of what the runner stored; the runner itself lives in index.mjs.
   const ag = { registry: agents?.registry ?? new AgentRegistry(model.db), mode: agents?.mode ?? "off", cooldownMin: agents?.cooldownMin ?? 60, dataDir: agents?.dataDir ?? null, runner: agents?.runner ?? null, vault: agents?.vault ?? null, live: agents?.live ?? null };
@@ -411,7 +424,7 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   // Sliced (model.statsAsync): the synchronous pass held the loop ~0.5 s on the local index (Nov 13 2026).
   app.get("/api/stats", wrap(async (req, res) => sendCachedJson(req, res, await model.statsAsync(), { maxAge: 3 })));
   app.get("/api/health", (req, res) => {
-    const h = { ...healthOf({ model, indexer, hub, images, meta, metahost, treasury, rpc, startedAt, v1, agents: ag }), jupiter: jupiter ? jupiter.snapshot() : null, pnl: pnlOf.snapshot(), fill: fillOf?.snapshot() ?? null, history: histOf?.snapshot() ?? null, narrative: narrOf?.snapshot() ?? null, wakeups: wake.snapshot(), coinRows: rows.snapshot(), attention: model.attention?.snapshot?.() ?? null, checkpoint: model.db?.checkpointer?.snapshot?.() ?? null, storyGroups: model.storyGroups ? { ...model.storyGroups.stats } : null, narrTags: narrTags?.snapshot?.() ?? { on: false }, postLines: postLines?.snapshot?.() ?? { on: false } };
+    const h = { ...healthOf({ model, indexer, hub, images, meta, metahost, treasury, rpc, startedAt, v1, agents: ag }), jupiter: jupiter ? jupiter.snapshot() : null, pnl: pnlOf.snapshot(), fill: fillOf?.snapshot() ?? null, history: histOf?.snapshot() ?? null, narrative: narrOf?.snapshot() ?? null, wakeups: wake.snapshot(), coinRows: rows.snapshot(), attention: model.attention?.snapshot?.() ?? null, checkpoint: model.db?.checkpointer?.snapshot?.() ?? null, storyGroups: model.storyGroups ? { ...model.storyGroups.stats } : null, narrTags: narrTags?.snapshot?.() ?? { on: false }, postLines: postLines?.snapshot?.() ?? { on: false }, storyLinks: rows.linksSnapshot?.() ?? { mode: "off" }, burstLinks: rows.burstsSnapshot?.() ?? { mode: "off" } };
     res.status(!h.ok && req.query.strict != null ? 503 : 200).json(h);
   });
 
@@ -531,7 +544,7 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
 
   // One family's coins, biggest first, in pages (DESIGN-FAMILY-ALL §4): every coin quoted in a listed
   // asset (the full map draws a capped slice of those, ASSET_FAMILY_DRAW; the page fills the rest in from
-  // here), or the tracked direct children of any tracked coin ([] for a leaf). Always the all-scope view,
+  // here), or the tracked direct children of any tracked coin ([] for a leaf; 404 for a Discover-only coin, model.mapHidden). Always the all-scope view,
   // whatever SHOW. Rows are positional `[mint, symbol, mcapUsd, lockedUsd, createdAt, migrated, children]`
   // (model.familyEntry); `v` pins the snapshot a client pages through (held 120 s after its last read, an
   // unknown or dropped `v` gets the current one), and each (offset, limit) page is encoded once per snapshot
@@ -734,6 +747,17 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   app.get("/api/stories", wrap(async (req, res) => {
     const tf = tfOf(req, res);
     if (tf) sendCachedJson(req, res, await rows.stories(tf), WAKE_CACHE);
+  }));
+  // The inputs of the last stories grouping plus the tagger's texts (docs/STORY-LINKS-SPEC.md P4), for
+  // scripts/story-snapshot.mjs and story-replay.mjs: loopback only (a direct local connection with no forwarding header;
+  // 404 for anything else, so the public site never has it). Never cached.
+  app.get("/api/stories/snapshot", wrap(async (req, res) => {
+    if (!directLoopback(req)) return res.status(404).json({ error: "not found" });
+    const tf = req.query.tf == null || req.query.tf === "" ? "5m" : tfOf(req, res);
+    if (!tf) return;
+    const body = await rows.storiesSnapshot(tf);
+    if (!body) return res.status(503).json({ error: "no stories yet" });
+    res.set("cache-control", "no-store").json(body);
   }));
   // One story's 5-minute series (README §API, lib/attention.mjs): its stored buckets of the last 14 days (or from
   // `since`), its start and its normal. `key` is a stories card's key: "n:<id>" (the client encodes the colon), a post id

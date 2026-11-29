@@ -1,8 +1,9 @@
-// A coin's own story line on Discover (web/src/lib/discover.ts rowLine, rowLineIn and the "coin_line" header in
-// subjectLine): every row of a newer server carries `storyLine`; a model's line is marked AI with what it read, its
-// keys checked again; a quote of the coin's own text is in quote marks; "Name only: ..." is light; a row's line inside
-// a story shows only when it says something the header does not; a card headed by a coin's own line (chip
-// "coin_line", with or without a post) says whose line it is. The markup is rendered to a string: text nodes only.
+// A coin's own story line on Discover (web/src/lib/discover.ts rowLine, soloLine and the "coin_line" header in
+// subjectLine): every row of a newer server carries `storyLine`, but no row draws it: a story has one header, and a
+// coin alone is headed by soloLine (its card's line, else the server's `head.line`, else its own story line). A model's
+// line is marked AI with what it read, its keys checked again; a quote of the coin's own text is in quote marks; "No
+// story stated ..." is light; a card headed by a coin's own line (chip "coin_line", with or without a post) says whose
+// line it is. The markup is rendered to a string: text nodes only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { CoinStoryLine, StoryCard, StoryRow } from "../src/lib/api.ts";
@@ -17,7 +18,7 @@ const row = (o: Partial<StoryRow> = {}): StoryRow => ({ mint: "M1", name: "Moo D
 const card = (o: Partial<StoryCard> = {}): StoryCard => ({ kind: "family", key: "F", post: null, family: { mint: "F", symbol: "FAM", image: null, startedAt: NOW - 600 }, buyers5m: 0, coinsN: 2, coins: [row(), row({ mint: "M2" })], ...o });
 const draw = (L: NonNullable<ReturnType<typeof D.rowLine>>) => renderToStaticMarkup(createElement(SubjectLineBlock, { L }));
 
-test("1. a row's story line: a model's line is AI with what it read and its key phrases; a quote in quote marks; Name only light; nothing for an older server", () => {
+test("1. a row's story line: a model's line is AI with what it read and its key phrases; a quote in quote marks; No story stated light; nothing for an older server", () => {
   const L = D.rowLine(row())!;
   assert.deepEqual([L.subject, L.happened, L.auto, L.quote, L.tone, L.keys, L.chips, L.href], ["Moo Deng", "Baby pygmy hippo at a zoo in Thailand", true, false, "normal", ["pygmy hippo"], [], null]);
   assert.deepEqual(L.badge, { text: "AI", title: D.COIN_AI_TITLE.description });
@@ -25,9 +26,8 @@ test("1. a row's story line: a model's line is AI with what it read and its key 
   assert.deepEqual(D.rowLine(row({ storyLine: sl({ keys: ["not in it", "Thailand"] }) }))!.keys, ["Thailand"], "keys are checked again");
   const Q = D.rowLine(row({ storyLine: { subject: "Moo Deng", happened: "the hippo that bites", by: "server", source: "description", quote: true } }))!;
   assert.deepEqual([Q.auto, Q.badge, Q.quote, Q.keys, Q.tone], [false, null, true, [], "normal"]);
-  const N = D.rowLine(row({ storyLine: { subject: "Bonk Cat", happened: "Name only: no description, picture or post", keys: [], by: "server", source: "name" } }))!;
-  assert.deepEqual([N.auto, N.badge, N.quote, N.tone, N.happened], [false, null, false, "light", "Name only: no description, picture or post"]);
-  assert.equal(D.rowLineNameOnly(row({ storyLine: { subject: "B", happened: "Name only: x", by: "server", source: "name" } })), true);
+  const N = D.rowLine(row({ storyLine: { subject: "Bonk Cat", happened: "No story stated in its name, description or post", keys: [], by: "server", source: "name" } }))!;
+  assert.deepEqual([N.auto, N.badge, N.quote, N.tone, N.happened], [false, null, false, "light", "No story stated in its name, description or post"]);
   for (const bad of [undefined, null, { subject: "A" }, { subject: "", happened: "x" }, { subject: "A", happened: "  " }, "text"]) assert.equal(D.rowLine({ storyLine: bad }), null, JSON.stringify(bad));
   // drawn as the subject line: the subject, the sentence with its key marked, the AI badge; plain text, no link
   const html = draw(L);
@@ -39,27 +39,29 @@ test("1. a row's story line: a model's line is AI with what it read and its key 
   assert.ok(!evil.includes("<script>") && !evil.includes("<img"), "text nodes only");
 });
 
-test("2. a row's line under a header: only when it says something the header does not", () => {
-  const head = D.rowLine(row())!;
-  assert.equal(D.rowLineIn(row(), head, card()), null, "the header's own line");
-  assert.equal(D.rowLineIn(row({ storyLine: sl({ subject: "Other" }) }), head, card()), null, "the same sentence under another subject");
-  assert.ok(D.rowLineIn(row({ storyLine: sl({ subject: "Pesto", happened: "Baby penguin at a zoo in Australia", keys: [] }) }), head, card()), "another coin's own line");
-  assert.ok(D.rowLineIn(row(), null, card()), "no header: its own line");
-  // a quote of the very post the card shows: its words are one tap away in the header
-  const postQuote = row({ storyLine: { subject: "Moo Deng", happened: "the zoo posted a new video", by: "server", source: "post", quote: true } });
-  assert.equal(D.rowLineIn(postQuote, head, card({ post: { id: ID, handle: "zoo", text: "the zoo posted a new video", at: NOW - 60, url: "x" } })), null);
-  assert.ok(D.rowLineIn(postQuote, head, card()), "without a post on the card it is the coin's own");
-  // "Name only" under a "Name only" header says nothing more; under a real header it says this coin is not read yet
-  const nameRow = row({ storyLine: { subject: "Bonk", happened: "Name only: picture not read yet", by: "server", source: "name" } });
-  const nameHead = D.subjectLine(card({ line: { subject: "FAM", happened: "Name only: these coins are not read yet", kind: "thin", by: "server", quote: false, chips: [] } }), NOW)!;
-  assert.equal(D.rowLineIn(nameRow, nameHead, card()), null);
-  assert.equal(D.rowLineIn(nameRow, head, card())!.happened, "Name only: picture not read yet");
-  // in a story of several rows no "Name only" line under any header: not a model's, a coin's, a quote's
-  const bare = row({ storyLine: { subject: "Copy", happened: "Name only: no description, picture or post", by: "server", source: "name" } });
-  const quoteHead = D.rowLine(row({ storyLine: { subject: "Moo Deng", happened: "the hippo that bites", by: "server", source: "description", quote: true } }))!;
-  for (const h of [head, nameHead, quoteHead]) for (const r of [bare, nameRow]) assert.equal(D.rowLineIn(r, h, card(), { many: true }), null, `${h.happened} / ${r.storyLine?.happened}`);
-  assert.ok(D.rowLineIn(row({ storyLine: sl({ subject: "Pesto", happened: "Baby penguin at a zoo in Australia", keys: [] }) }), head, card(), { many: true }), "a line that says something stays");
-  assert.ok(D.rowLineIn(bare, null, card(), { many: true }), "no header: its own line, even name only");
+test("2. a coin alone has one header (soloLine): its card's line, else the server's head line, else its own story line; never the \"from $SYM\" chip", () => {
+  const coinHead = { subject: "Moo Deng", happened: "Viral pygmy hippo at a zoo in Thailand", kind: "event" as const, by: "model" as const, quote: false, chips: ["ai" as const, "coin_line" as const], keys: ["pygmy hippo"], of: { mint: "M1", symbol: "MOODENG" } };
+  // a loose row (no card): the server's head line, a model's line with its AI badge, no chip naming the one coin
+  const r = row({ head: { line: coinHead, origin: null } });
+  const L = D.soloLine(null, r, NOW)!;
+  assert.deepEqual([L.subject, L.happened, L.auto, L.keys, L.chips], ["Moo Deng", "Viral pygmy hippo at a zoo in Thailand", true, ["pygmy hippo"], []]);
+  assert.equal(L.badge?.text, "AI");
+  // "No story stated" from the server: said plainly, light, no badge
+  const none = D.soloLine(null, row({ head: { line: { subject: "Semi genius", happened: "No story stated in its name, description or post", kind: "thin", by: "server", quote: false, chips: [] }, origin: null } }), NOW)!;
+  assert.deepEqual([none.subject, none.happened, none.tone, none.auto, none.badge], ["Semi genius", "No story stated in its name, description or post", "light", false, null]);
+  // a quote of the coin's own words
+  const q = D.soloLine(null, row({ head: { line: { subject: "Moo Deng", happened: "the hippo that bites", kind: "thin", by: "server", quote: true, chips: ["coin_line"], of: { mint: "M1", symbol: "MOODENG" } }, origin: null } }), NOW)!;
+  assert.deepEqual([q.quote, q.chips], [true, []]);
+  // an older server with no head: the coin's own story line; nothing at all: null (a plain row)
+  assert.equal(D.soloLine(null, row(), NOW)!.happened, "Baby pygmy hippo at a zoo in Thailand");
+  assert.equal(D.soloLine(null, row({ storyLine: null }), NOW), null);
+  // a one-coin card: the card's own line (a post's model line), else the coin's own line
+  const P = D.soloLine(card({ kind: "post", key: ID, family: null, coinsN: 1, post: { id: ID, handle: "zoo", text: "Moo Deng is back", at: NOW - 60, url: "x" }, line: { subject: "Khao Kheow zoo", happened: "Posts a new video of Moo Deng", kind: "event", by: "model", chips: ["ai"] } }), row(), NOW)!;
+  assert.deepEqual([P.subject, P.auto, P.who], ["Khao Kheow zoo", true, "@zoo"]);
+  const S = D.soloLine(card({ coinsN: 1, line: { subject: "Bonk", happened: "No story stated in its name, description or post", kind: "thin", by: "server", quote: false, chips: [] } }), row(), NOW)!;
+  assert.equal(S.happened, "Baby pygmy hippo at a zoo in Thailand", "a one-coin card's server sentence gives way to the coin's own line");
+  const C = D.soloLine(card({ coinsN: 1, line: coinHead }), row(), NOW)!;
+  assert.deepEqual([C.happened, C.chips], ["Viral pygmy hippo at a zoo in Thailand", []]);
 });
 
 test("3. a card headed by a coin's own line: a model's line with or without a post, AI with its own badge title, the chip saying whose line it is; a quote of a coin's text the same, no AI", () => {
@@ -79,9 +81,9 @@ test("3. a card headed by a coin's own line: a model's line with or without a po
   assert.deepEqual([Q.auto, Q.quote, Q.chips.map((c) => c.text)], [false, true, ["from $MOODENG"]]);
   // a model's line without a post and without coin_line is still not used (a post line needs its post)
   assert.equal(D.subjectLine(card({ line: { ...coinHead, chips: ["ai"] } }), NOW)!.subject, "FAM");
-  // a "Name only" header over several coins: light, as written; over ONE row the page shows the row's own line instead
-  const N = D.subjectLine(card({ line: { subject: "FAM", happened: "Name only: these coins are not read yet", kind: "thin", by: "server", quote: false, chips: [] } }), NOW)!;
-  assert.deepEqual([N.happened, N.tone, N.auto], ["Name only: these coins are not read yet", "light", false]);
-  assert.equal(D.subjectLine(card({ coinsN: 1, line: { subject: "Bonk", happened: "Name only: picture not read yet", kind: "thin", by: "server", quote: false, chips: [] } }), NOW, true, { row: row() }), null);
+  // a "No story stated" header over several coins: light, as written; over ONE row the page uses soloLine instead
+  const N = D.subjectLine(card({ line: { subject: "FAM", happened: "No story stated in these coins' names, descriptions or posts", kind: "thin", by: "server", quote: false, chips: [] } }), NOW)!;
+  assert.deepEqual([N.happened, N.tone, N.auto], ["No story stated in these coins' names, descriptions or posts", "light", false]);
+  assert.equal(D.subjectLine(card({ coinsN: 1, line: { subject: "Bonk", happened: "Not read yet: its picture", kind: "thin", by: "server", quote: false, chips: [] } }), NOW, true, { row: row() }), null);
   assert.ok(D.LINE_CHIPS.includes("coin_line"));
 });

@@ -141,6 +141,24 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     imagePx: Number(oneOf("NARRATIVE_IMAGE_PX", "256", ["128", "256"])),
   };
   if ((narrTags.inUsdPerM == null) !== (narrTags.outUsdPerM == null)) errors.push("NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M must be set together");
+  // NARRATIVE_BATCH=off|on (docs/BURST-BATCH-SPEC.md P2, default off): a coin's first read goes with the coins of its
+  // Discover card (a burst, a post, a story) in one request to NARRATIVE_BATCH_MODEL, without pictures, which also writes
+  // one line for the group; the careful read (NARRATIVE_MODEL, with pictures when NARRATIVE_IMAGES=on) then only re-reads
+  // a listed card's steady lead coin and a listed coin bought by NARRATIVE_CAREFUL_BUYERS+ wallets in the 30 minutes before
+  // a check at least NARRATIVE_CAREFUL_AFTER_S (and 30 minutes) after its first read, and stops at NARRATIVE_CAREFUL_SHARE of the day's cap. One cap (NARRATIVE_DAILY_USD) for both. The batch
+  // model's price is its own (lib/narrtags.mjs PRICES, or both NARRATIVE_BATCH_*_USD_PER_M): NARRATIVE_*_USD_PER_M never
+  // prices it. Off: the requests and the queue are those without it.
+  narrTags.batch = {
+    on: oneOf("NARRATIVE_BATCH", "off", ["off", "on"]) === "on",
+    model: get("NARRATIVE_BATCH_MODEL", "claude-haiku-5-5"),
+    size: num("NARRATIVE_BATCH_SIZE", 16, { min: 4, max: 20, integer: true }),
+    inUsdPerM: get("NARRATIVE_BATCH_IN_USD_PER_M", "") ? num("NARRATIVE_BATCH_IN_USD_PER_M", 0, { min: 0, max: 10_000 }) : null,
+    outUsdPerM: get("NARRATIVE_BATCH_OUT_USD_PER_M", "") ? num("NARRATIVE_BATCH_OUT_USD_PER_M", 0, { min: 0, max: 10_000 }) : null,
+    carefulBuyers: num("NARRATIVE_CAREFUL_BUYERS", 25, { min: 1, max: 100_000, integer: true }),
+    carefulAfterS: num("NARRATIVE_CAREFUL_AFTER_S", 1800, { min: 0, max: 86_400, integer: true }),
+    carefulShare: num("NARRATIVE_CAREFUL_SHARE", 0.5, { min: 0, max: 1 }),
+  };
+  if ((narrTags.batch.inUsdPerM == null) !== (narrTags.batch.outUsdPerM == null)) errors.push("NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M must be set together");
   // The Anthropic SDK adds the headers of ANTHROPIC_CUSTOM_HEADERS to every request and no option turns that off, so
   // the tagger does not run beside it. (ANTHROPIC_BASE_URL and ANTHROPIC_LOG need no check: lib/narrtags.mjs fixes the
   // host and the logging in code.) The value is never echoed.
@@ -149,6 +167,13 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // post on Discover. It runs only when the narrative tags run too (NARRATIVES=on, the key file, a priced model): the
   // same model, the same key file and the same day's spend (NARRATIVE_DAILY_USD covers both together).
   const postLines = { on: oneOf("POST_LINES", "off", ["off", "on"]) === "on" };
+  // STORY_LINKS=off|shadow|on (docs/STORY-LINKS-SPEC.md, default off): the tagger also reads each coin's named things
+  // and joke tickers (lib/entities.mjs) in the same request, inside the same day's spend; "shadow" records the linked
+  // grouping beside the page's, "on" shows it. It needs NARRATIVES=on. Off: every request is the one without it.
+  const storyLinksRaw = oneOf("STORY_LINKS", "off", ["off", "shadow", "on"]);
+  if (storyLinksRaw !== "off" && !narrTags.on) errors.push(`STORY_LINKS=${storyLinksRaw} needs NARRATIVES=on (story links read named things with the narrative tagger)`);
+  const storyLinks = { mode: narrTags.on ? storyLinksRaw : "off" };
+  narrTags.refs = storyLinks.mode !== "off";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of
@@ -161,11 +186,14 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const launchLog = get("LAUNCH_LOG", "") ? { file: get("LAUNCH_LOG", ""), keepHours: num("LAUNCH_LOG_HOURS", 72, { min: 1 }) } : null;
   // TREND_GATE=off|shadow|on (lib/trend-gate.mjs, default off): watch the plain SOL launches the indexer drops and pass
   // those whose first minutes drew real buyers. "shadow" records each pass (table trend_gate) and changes nothing; "on"
-  // also inserts the launch into the tree (Discover and trending show it; the map does not until it has a child), at most
-  // TREND_GATE_PER_HOUR an hour. The thresholds: TREND_GATE_BUYERS counted buyers and TREND_GATE_SOL capped SOL inflow
+  // also inserts the launch into the tree as a Discover-only coin (Discover, trending, the coin page, trading and the
+  // portfolio have it; the map leaves it out until it is a parent: lib/model.mjs mapHidden), at most TREND_GATE_PER_HOUR
+  // (default 60) in any rolling hour. When the hour is spent a pass waits up to TREND_GATE_HOLD_S (default 600; 0 = first
+  // come, the rest recorded capped) and, as room frees, the waiting passes with the most counted buyers go first; one
+  // still waiting after that is recorded capped. The thresholds: TREND_GATE_BUYERS counted buyers and TREND_GATE_SOL capped SOL inflow
   // within TREND_GATE_WINDOW_S of the create; buyers whose first buy is in the create slot or the next TREND_GATE_EARLY_SLOTS
   // slots, or in the first TREND_GATE_EARLY_S seconds, are not counted.
-  const trendGate = { mode: oneOf("TREND_GATE", "off", ["off", "shadow", "on"]), perHour: num("TREND_GATE_PER_HOUR", 60, { min: 1, max: 10_000, integer: true }),
+  const trendGate = { mode: oneOf("TREND_GATE", "off", ["off", "shadow", "on"]), perHour: num("TREND_GATE_PER_HOUR", 60, { min: 1, max: 10_000, integer: true }), holdS: num("TREND_GATE_HOLD_S", 600, { min: 0, max: 3600, integer: true }),
     cfg: { minCounted: num("TREND_GATE_BUYERS", 12, { min: 1, max: 1000, integer: true }), minInflowSol: num("TREND_GATE_SOL", 3, { min: 0, max: 10_000 }), windowS: num("TREND_GATE_WINDOW_S", 600, { min: 30, max: 3600, integer: true }), earlyAfterS: num("TREND_GATE_EARLY_S", 0, { min: 0, max: 600, integer: true }), earlySlots: num("TREND_GATE_EARLY_SLOTS", 3, { min: 0, max: 150, integer: true }) } };
   // STORY_GATE=off|shadow|on (lib/story-gate.mjs, default off): which Discover stories are drawing real buyers now, over 30
   // min: STORY_GATE_BUYERS counted buyers, STORY_GATE_LIFT times their normal (the median 30-min window of the prior 24 h,
@@ -182,6 +210,18 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const wavesRaw = get("WAVES", "off");
   if (wavesRaw === "on") errors.push('WAVES="on" is not available yet: name waves are recorded in shadow only (WAVES=shadow) until their cards exist');
   const waves = { mode: wavesRaw === "on" ? "off" : oneOf("WAVES", "off", ["off", "shadow"]), keepDays: num("WAVES_KEEP_DAYS", 30, { min: 7, max: 90, integer: true }), bootstrap: bool("WAVES_BOOTSTRAP", true) };
+  // BURST_LINKS=off|shadow|on (lib/burst-links.mjs, docs/BURST-BATCH-SPEC.md P1; default off): coins several deployers named
+  // with one word that is bursting now (beyond its share of the name baseline) join one Discover card, before any model
+  // read. "shadow" groups a second time with them once a minute and stores the difference (story_link_diffs, detail
+  // src "burst"); "on" shows them. It needs WAVES=shadow (the baseline that says which words are rare). BURST_WINDOW_S
+  // (60-3600, default 600): the window creators are counted over; BURST_MIN_CREATORS (2-100, default 4); BURST_MAX_SHARE
+  // (default 0.001): a word whose forms are more than this share of the baseline's launches never links; BURST_HOLD_S
+  // (default 1800): how long a burst stays open after it last passed; BURST_MAX_LIFE_S (default 21600): at most this long.
+  const burstRaw = oneOf("BURST_LINKS", "off", ["off", "shadow", "on"]);
+  if (burstRaw !== "off" && waves.mode === "off") errors.push(`BURST_LINKS=${burstRaw} needs WAVES=shadow (the name baseline says which words are rare)`);
+  const burstLinks = { mode: waves.mode === "off" ? "off" : burstRaw,
+    cfg: { windowS: num("BURST_WINDOW_S", 600, { min: 60, max: 3600, integer: true }), minCreators: num("BURST_MIN_CREATORS", 4, { min: 2, max: 100, integer: true }), maxShare: num("BURST_MAX_SHARE", 0.001, { min: 0, max: 1 }),
+      holdS: num("BURST_HOLD_S", 1800, { min: 0, max: 86_400, integer: true }), maxLifeS: num("BURST_MAX_LIFE_S", 21_600, { min: 60, max: 7 * 86_400, integer: true }) } };
   // Jupiter /build for coins priced in a listed asset with no pump SOL pool (lib/jupiter.mjs). JUP_API_KEY is optional
   // (a free key from developers.jup.ag lifts 0.5 to 1 request/s); it is never logged or sent to the browser.
   const jupApiKey = get("JUP_API_KEY", "");
@@ -278,5 +318,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks };
 }

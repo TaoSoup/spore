@@ -843,7 +843,9 @@ export class Attention {
     const keys = !card?.subject && Array.isArray(card?.keys) ? [...new Set(card.keys)].filter((k) => parseStoryKey(k)) : [];
     const merged = keys.length > 1 ? this.#mergedOf(keys, card, nowS) : null;
     // a subject block's t: series is recorded, not shown yet (the header step will): its card reads as before
-    const S = card?.subject || merged ? null : this.stories.get(card?.key) ?? null, open = this.#openNow(nowS), nowK = Math.floor(nowS / BUCKET_S);
+    // a card led by a story link (lib/story-links.mjs "e:" / "c:", no series of its own) with one readable member key reads that one
+    const own = !parseStoryKey(card?.key) && keys.length === 1 ? keys[0] : card?.key;
+    const S = card?.subject || merged ? null : this.stories.get(own) ?? null, open = this.#openNow(nowS), nowK = Math.floor(nowS / BUCKET_S);
     const fresh = this.lastK >= nowK - 2; // the last close's per-coin counts are still the last bucket's
     let first = null, u = null, best = null, bestN = 0, total = 0;
     const each = (mint, symbol) => {
@@ -857,7 +859,7 @@ export class Attention {
     // until its tag files it, and a coin the last hour's closes filed under a story that is not one of the card's (a
     // family's parent coin, filed under no family; a coin the chaining guard kept off its narrative's card, filed under
     // that narrative while it is on) is left out too. A coin no close has filed yet counts.
-    const filed = card?.subject ? null : new Set(merged ? keys : [card?.key]);
+    const filed = card?.subject || (!merged && !parseStoryKey(own)) ? null : new Set(merged ? keys : [own]);
     const inSeries = (mint) => { const f = filed ? this.fileKey.get(mint) : null; return !f || filed.has(f.key); };
     for (const r of card?.coins ?? []) {
       if (r.byName) continue;
@@ -865,7 +867,7 @@ export class Attention {
       for (const cp of r.copies ?? []) if (inSeries(cp.mint)) each(cp.mint, r.symbol);
     }
     const att = merged ? merged.att : S?.att && S.att.k >= nowK - 2 ? S.att : null;
-    let start = merged ? merged.start : S?.start ?? (card?.subject ? null : this.starts.get(card?.key)) ?? null;
+    let start = merged ? merged.start : S?.start ?? (card?.subject ? null : this.starts.get(own)) ?? null;
     if (!start && !merged) {
       if (card?.kind === "post" && fin(card.post?.at)) start = { startAt: card.post.at, source: "post" };
       else if (card?.kind === "family" && fin(card.family?.startedAt)) start = { startAt: card.family.startedAt, source: "wake" };

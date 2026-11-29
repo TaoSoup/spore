@@ -4,6 +4,9 @@
 //   backfill  getProgramAccounts per depth (and per listed quote asset) → resolve each curve's mint → walk ancestors → mint data
 //   live      CreateEvent / TradeEvent / CompleteEvent (+ pump-amm Buy/SellEvent for graduated coins)
 //   refresh   hot coins every tick, the whole set on a rolling schedule, SOL price every minute
+//   gate      TREND_GATE (lib/trend-gate.mjs): plain SOL launches are dropped from the tree, watched, and the ones real
+//             buyers bought are promoted (at most TREND_GATE_PER_HOUR an hour, the most counted buyers first when the
+//             hour is full) as Discover-only coins: everything but the map has them until they are a parent (model.mapHidden)
 // All RPC traffic shares one budget (rpc.mjs), so the backfill never starves the live path.
 import { TrendGate } from "./trend-gate.mjs";
 import { USDC_MINT, PUMP_SDK, PUMP_PROGRAM_ID, PUMP_AMM_PROGRAM_ID, GLOBAL_PDA, QUOTE_CONTROL_PDA, PublicKey, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, NATIVE_MINT,
@@ -117,6 +120,13 @@ export class Indexer {
     const tg = opts.trendGate ?? null;
     this.gateMode = tg?.mode === "on" || tg?.mode === "shadow" ? tg.mode : "off";
     this.gatePerHour = tg?.perHour ?? 60; this.gatePromoted = [];
+    // When the hour's promotions are spent, a pass waits up to `holdS` (TREND_GATE_HOLD_S; 0 = first come, the rest capped)
+    // in `gateHeld` (mint -> { c, why, mcapUsd, heldAt }), its trades still kept; as the hour frees room the passes with the
+    // most counted buyers go first, and one still waiting after holdS is recorded capped. Under the cap nothing waits.
+    this.gateHoldS = Math.max(0, Number(tg?.holdS ?? 0) || 0); this.gateHeld = new Map(); this.gateHeldMax = 1_000;
+    // tree: a pass whose coin had already joined the tree another way (a child launched in it pulls it in): no slot used
+    this.gateCounts = { promoted: 0, capped: 0, tree: 0, held: 0, released: 0, expired: 0 }; // since start (health)
+    this.gateTotals = null; // all time per outcome, read once from trend_gate then counted on (health)
     this.wordBursts = opts.wordBursts ?? null; // lib/word-bursts.mjs: every launch's words, for the story gate
     this.waves = opts.waves ?? null; // lib/waves.mjs (WAVES=shadow): every launch's name features, recorded only
     this.gate = this.gateMode === "off" ? null : new TrendGate({ cfg: tg?.cfg ?? {}, onPass: (c, why) => this.#gatePass(c, why) }); this.stopped = false;
@@ -166,6 +176,7 @@ export class Indexer {
     this.refreshSolUsd().catch(() => {});
     this.timers.push(setInterval(() => this.refreshSolUsd().catch(() => {}), 60_000));
     if (this.gate) this.timers.push(setInterval(() => this.gate.sweep(), 60_000));
+    if (this.gate && this.gateMode === "on" && this.gateHoldS > 0) this.timers.push(setInterval(() => { try { this.gateRelease(); } catch (e) { this.log.warn(`trend gate: release: ${e.message}`); } }, 15_000));
     if (this.wordBursts) this.timers.push(setInterval(() => this.wordBursts.sweep(), 60_000));
     this.refreshQuoteUsd().catch(() => {});
     this.timers.push(setInterval(() => this.refreshQuoteUsd().catch(() => {}), QUOTE_USD_MS));
@@ -193,7 +204,13 @@ export class Indexer {
     return { resumeAt: fill?.resumeAt ?? 0, onGap: (a, b) => { fill?.addGap(a, b); this.waves?.gap(a, b); } };
   }
 
-  snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? { mode: this.gateMode, perHour: this.gatePerHour, promotedLastHour: this.gatePromoted.filter((t) => nowS() - t <= 3600).length, ...this.gate.snapshot() } : null }; }
+  snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? this.#gateSnapshot() : null }; }
+  /** Health's trendGate: the gate's counters, the hourly cap and what waits for it, decisions since start and all time. */
+  #gateSnapshot() {
+    if (!this.gateTotals) { try { this.gateTotals = this.model.db?.trendGateCounts?.() ?? {}; } catch { this.gateTotals = {}; } }
+    return { mode: this.gateMode, perHour: this.gatePerHour, holdS: this.gateHoldS, promotedLastHour: this.gatePromoted.filter((t) => nowS() - t <= 3600).length, holding: this.gateHeld.size,
+      decided: { ...this.gateCounts }, total: { shadow: this.gateTotals.shadow ?? 0, promoted: this.gateTotals.promoted ?? 0, capped: this.gateTotals.capped ?? 0, tree: this.gateTotals.tree ?? 0 }, ...this.gate.snapshot() };
+  }
 
   // ---------------------------------------------------------------- map stream (DESIGN §11.5)
   /**
@@ -234,7 +251,7 @@ export class Indexer {
     const entries = [];
     for (const mint of mints) {
       const c = this.model.get(mint);
-      if (!c || !c.tracked) continue;
+      if (!c || !c.tracked || this.model.mapHidden?.(mint)) continue; // a Discover-only coin is no map node
       const r = this.model.mapRef(c, true);
       entries.push({ mint, mcapUsd: r.mcapUsd, mcapCapUsd: r.mcapCapUsd ?? null, lockedUsd: r.lockedUsd, children: r.children, descendants: r.descendants, migrated: r.migrated, name: r.name, symbol: r.symbol, image: r.image });
     }
@@ -938,11 +955,13 @@ export class Indexer {
         else if (name === "TradeEvent") {
           // a coin held only as a cached look-up (untracked) still stores its trades as before, and stays watched by the gate
           const mint = peekMint(data), known = this.model.coins.has(mint), watched = !!this.gate?.has(mint) && !this.model.get(mint)?.tracked;
-          if (known || ll || watched) {
+          const held = this.gateHeld.size ? this.gateHeld.get(mint) : undefined; // a pass waiting for the hourly cap keeps its trades
+          if (known || ll || watched || held) {
             const e = decodeEvent(name, data);
             ll?.trade(e, signature, slot, idx);
             if (known) this.#onTrade(e, signature, slot, idx);
             if (watched && accept === LIVE_EVENT_PROGRAMS) this.gate.trade(e, signature, slot, idx);
+            if (held && accept === LIVE_EVENT_PROGRAMS) { held.c.last = e; if (held.c.trades.length < this.gate.cfg.maxTrades) held.c.trades.push({ e, sig: signature, slot: slot ?? null, idx }); }
           }
         }
         else if (name === "CompleteEvent") { const e = decodeEvent(name, data); if (this.model.coins.has(e.mint)) this.#onComplete(e); }
@@ -981,26 +1000,90 @@ export class Indexer {
   }
   /**
    * A launch the trending gate passed (lib/trend-gate.mjs): recorded in trend_gate with what it measured and its market
-   * cap at the pass; with mode "on" and under the hourly cap it is inserted from its CreateEvent and the trades the gate
-   * kept are stored in order. They are stored as read-back rows (model.storeFilled: the coin rows count them, no SSE, no
-   * wake-up, no attention bucket), each after its own reserves, so its price is right; live trades from here on take the
-   * normal path. A childless root stays off the map (roots need children) and shows in trending and on Discover.
+   * cap at the pass. With mode "on" it is promoted while the rolling hour has room (TREND_GATE_PER_HOUR); past it the pass
+   * waits up to gateHoldS (gateRelease: the most counted buyers first as room frees) or, without a hold, is recorded
+   * capped. A promoted launch is inserted from its CreateEvent and the trades the gate kept are stored in order. They are
+   * stored as read-back rows (model.storeFilled: the coin rows count them, no SSE, no wake-up, no attention bucket), each
+   * after its own reserves, so its price is right; live trades from here on take the normal path. It is Discover-only
+   * (model.markDiscoverOnly): Discover, trending, the coin page and trading have it, the map does not until it is a parent.
+   * A pass whose coin is already in the tree (a coin launched quoted in it pulled it in, ensureAncestors, during the
+   * gate's watch or the hold) is recorded "tree": it uses no slot, is not flagged, and the trades kept for it are stored.
    */
   #gatePass(c, why) {
     const last = c.last ?? null, sol = this.model.solUsd;
     const mcapUsd = last && sol && Number(last.virtualTokenReserves) > 0 ? (Number(last.virtualQuoteReserves) / 1e9) / (Number(last.virtualTokenReserves) / 1e6) * 1e9 * sol : null;
-    const nowS0 = nowS();
-    while (this.gatePromoted.length && nowS0 - this.gatePromoted[0] > 3600) this.gatePromoted.shift();
-    const outcome = this.gateMode !== "on" ? "shadow" : this.gatePromoted.length >= this.gatePerHour ? "capped" : "promoted";
-    try { this.model.db.trendGatePut({ mint: c.mint, at: why.at, createdAt: c.t, outcome, symbol: c.create.symbol || null, name: c.create.name || null, mcapUsd: mcapUsd != null ? Math.round(mcapUsd) : null, why }); }
+    const pass = { c, why, mcapUsd: mcapUsd != null ? Math.round(mcapUsd) : null };
+    if (this.gateMode !== "on") return this.#gateDecide(pass, "shadow");
+    this.gateRelease();
+    if (this.#inTree(c.mint)) return this.#gateDecide(pass, "tree");
+    if (this.#gateRoom() > 0) return this.#gateDecide(pass, "promoted");
+    if (this.gateHoldS <= 0) return this.#gateDecide(pass, "capped");
+    this.gateHeld.set(c.mint, { ...pass, heldAt: nowS() }); this.gateCounts.held++;
+    if (this.gateHeld.size > this.gateHeldMax) { const weak = this.#gateBest(-1); this.gateHeld.delete(weak.c.mint); this.gateCounts.expired++; this.#gateDecide(weak, "capped"); }
+  }
+  /** Promotions the rolling hour still allows. */
+  #gateRoom() {
+    const now = nowS();
+    while (this.gatePromoted.length && now - this.gatePromoted[0] > 3600) this.gatePromoted.shift();
+    return this.gatePerHour - this.gatePromoted.length;
+  }
+  /** The held pass with the most counted buyers (then the most capped inflow, then the longest waiting); `dir` -1: the weakest. */
+  #gateBest(dir = 1) {
+    let best = null;
+    for (const h of this.gateHeld.values()) {
+      if (!best) { best = h; continue; }
+      const d = (h.why.counted - best.why.counted) || (h.why.inflowSol - best.why.inflowSol) || (best.heldAt - h.heldAt);
+      if (d * dir > 0) best = h;
+    }
+    return best;
+  }
+  /**
+   * The held passes: one whose coin joined the tree meanwhile is recorded "tree"; one that waited past gateHoldS is
+   * recorded capped; then, while the rolling hour has room, the strongest is promoted. Called on every pass and every
+   * 15 s (start()).
+   */
+  gateRelease(now = nowS()) {
+    if (!this.gateHeld.size) return;
+    // one already in the tree leaves the hold first, before it could take a place or be recorded capped
+    for (const [m, h] of this.gateHeld) if (this.#inTree(m)) { this.gateHeld.delete(m); this.#gateDecide(h, "tree"); }
+    for (const [m, h] of this.gateHeld) if (now - h.heldAt > this.gateHoldS) { this.gateHeld.delete(m); this.gateCounts.expired++; this.#gateDecide(h, "capped"); }
+    while (this.gateHeld.size && this.#gateRoom() > 0) { const h = this.#gateBest(1); this.gateHeld.delete(h.c.mint); this.gateCounts.released++; this.#gateDecide(h, "promoted"); }
+  }
+  /** Records a pass's outcome (trend_gate; "promoted" is also the Discover-only flag model.load reads) and promotes it. */
+  #gateDecide({ c, why, mcapUsd }, outcome) {
+    try { this.model.db.trendGatePut({ mint: c.mint, at: why.at, createdAt: c.t, outcome, symbol: c.create.symbol || null, name: c.create.name || null, mcapUsd, why }); }
     catch (x) { this.log.warn(`trend gate: record ${c.mint}: ${x.message}`); }
+    if (this.gateTotals) this.gateTotals[outcome] = (this.gateTotals[outcome] ?? 0) + 1;
+    if (outcome !== "shadow") this.gateCounts[outcome]++;
     this.log.info(`trend gate: ${outcome} ${c.create.symbol ?? "?"} (${c.mint}) ${why.counted} counted buyers, ${why.inflowSol} SOL in ${why.secs} s${mcapUsd ? `, $${Math.round(mcapUsd / 1000)}k` : ""}`);
+    if (outcome === "tree") { try { this.#keepTrades(c); } catch (x) { this.log.warn(`trend gate: trades ${c.mint}: ${x.message}`); } return; }
     if (outcome !== "promoted") return;
-    this.gatePromoted.push(nowS0);
+    this.gatePromoted.push(nowS());
     try { this.#promote(c, why); } catch (x) { this.log.warn(`trend gate: promote ${c.mint}: ${x.message}`); }
+  }
+  /** Whether `mint` is in the tree (tracked), so a pass of it has nothing to promote. */
+  #inTree(mint) { return !!this.model.get(mint)?.tracked; }
+  /**
+   * The trades the gate (and the hold) kept for a coin that joined the tree another way, stored as read-back rows so the
+   * chart has its start. The coin is tracked, so its reserves stay as the live path left them: each row is priced from
+   * its own event (tradeOfEvent) at today's quote price, with no upsert. Rows the live path already stored (same sig,
+   * mint, idx) are ignored by insertTrade.
+   */
+  #keepTrades(c) {
+    const coin = this.model.get(c.mint);
+    if (!coin || !c.trades?.length) return;
+    const quoteUsd = this.#quoteUsd(coin), qd = this.model.quoteDecimals(coin);
+    const store = () => { for (const { e, sig, slot, idx } of c.trades) {
+      const t = tradeOfEvent(this.model, coin, "TradeEvent", e, { sig, slot: slot ?? 0, idx, time: e.timestamp || nowS() });
+      if (!t) continue;
+      this.model.storeFilled({ ...t, priceUsd: quoteUsd != null ? t.priceQuote * quoteUsd : null, valueUsd: quoteUsd != null ? units(t.quoteAmount, qd) * quoteUsd : null });
+    } };
+    if (typeof this.model.db?.transaction === "function") this.model.db.transaction(store); else store();
   }
   #promote(c, why = null) {
     if (this.model.get(c.mint)?.tracked) return;
+    // flagged before the insert, so the insert's own map stamp (mapdelta) already leaves it out
+    this.model.markDiscoverOnly?.(c.mint);
     this.#insertCreate(c.create, c.slot);
     // stream order is chain order; a stable sort on the slot alone keeps it (idx restarts in every transaction)
     const trades = [...c.trades].sort((a, b) => (a.slot ?? 0) - (b.slot ?? 0));
@@ -1016,8 +1099,7 @@ export class Indexer {
     // the narrative tagger (lib/narrtags.mjs), when the server runs it, reads the coin now, at the head of its line, so it
     // lands under its story within minutes; until then lib/stories.mjs places it by name (a story title that names it)
     try { this.model.coinRows?.narr?.offer?.(c.mint, why?.counted ?? 0, { hot: true }); } catch (x) { this.log.warn(`trend gate: tag offer ${c.mint}: ${x.message}`); }
-    const v = this.model.get(c.mint);
-    if (v && this.model.mode === "all") this.hub?.emit("coin", this.model.view(v, { all: true }));
+    // no SSE "coin" event: that event feeds the map, which leaves a Discover-only coin out (Discover reads its own lists)
   }
   /** The coin a CreateEvent describes, straight into the tree (no RPC): curve state at creation, mint data, metadata queued. */
   #insertCreate(e, slot, extra = {}) {
@@ -1077,7 +1159,7 @@ export class Indexer {
     const c = this.model.upsertCoin({ mint: e.mint, complete: true });
     this.hot.add(e.mint);
     this.#expectPool(c);
-    this.hub?.emit("coin", this.model.view(c, { all: true }));
+    if (!this.model.mapHidden?.(e.mint)) this.hub?.emit("coin", this.model.view(c, { all: true })); // a Discover-only coin: no map event
     this.log.info(`live: ${e.mint} completed its curve`);
   }
   /**

@@ -3,7 +3,7 @@
 // (GET /api/discover, `Discover` in lib/api.ts; SSE `wake`), as words, a sparkline and an order. Pure: no DOM, no
 // network, no storage (test/discover.test.mts). Every line says what is measured ("buying 14x its normal", "170 buyers
 // in 5 min"), never why, never what a coin will do, and a linked post is only what coincided.
-import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeRef, PostLineKind, Stories, StoryCard, StoryCopy, StoryPostLine, StoryRow, StoryTheme, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
+import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeRef, PostLineKind, Stories, StoryCard, StoryCopy, StoryOrigin, StoryPostLine, StoryRow, StoryTheme, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
 import { compact, count, plural, short, usd } from "./format";
 import { postHandle, postText, safePostUrl } from "./narrative";
 import { MAX_PRESET_COUNT } from "./trade-settings";
@@ -1043,8 +1043,26 @@ function holdThemes(fresh: StoryTheme[], shown: readonly StoryTheme[]): StoryThe
   for (const [k, t] of by) if (!kept.has(k)) out.push(t);
   return out;
 }
-/// A card's identity over reads.
-export const cardKey = (c: Pick<StoryCard, "kind" | "key">): string => `${c.kind}:${c.key}`;
+/// A card's identity over reads: its story id when the server keeps one (STORY_LINKS=on), else its kind and key.
+export const cardKey = (c: Pick<StoryCard, "kind" | "key"> & { sid?: unknown }): string => (typeof c.sid === "string" && /^s:\d{1,12}$/.test(c.sid) ? c.sid : `${c.kind}:${c.key}`);
+/// One plain sentence saying why a coin is in its story (StoryRow.why), for its row's hover text; "" without one.
+export function whyText(why: StoryWhy | null | undefined): string {
+  if (!why || typeof why !== "object") return "";
+  const ref = typeof why.ref === "string" ? plainText(why.ref).slice(0, 60) : "";
+  const tick = ref ? `$${ref.replace(/^\$+/, "")}` : "";
+  switch (why.how) {
+    case "post": return "Links the same post as this story";
+    case "family": return tick ? `Launched under ${tick}, a family waking up now` : "Launched under a family waking up now";
+    case "narrative": case "subject": return ref ? `Tagged with the same narrative: ${ref}` : "Tagged with the same narrative";
+    case "entity": return ref ? `Names ${ref}` : "Names the same thing as this story";
+    case "parody": return ref ? `Ticker re-expanded from ${ref}` : "Ticker re-expanded as a joke name";
+    case "burst": return ref ? `Named for ${ref}, launched in the same burst` : "Launched in the same burst of one word";
+    case "child": return tick ? `Priced in ${tick}, launched during this story` : "Launched during this story";
+    case "name": return "Placed by name, not read yet";
+    case "held": return ref ? `Placed earlier: ${ref}` : "Placed earlier";
+    default: return "";
+  }
+}
 /// The view after a read. Idle (`hold` false): the server's cards and lists as sent (a broken or repeated card or row
 /// is dropped; a coin shows once). In use (`hold`: a mouse over the lists, a tap in the last few seconds, keyboard
 /// focus): nothing on screen moves. Cards keep their order and their coins' order with fresh numbers, a new card or
@@ -1052,8 +1070,13 @@ export const cardKey = (c: Pick<StoryCard, "kind" | "key">): string => `${c.kind
 /// (`moved` too when its coin is still listed elsewhere: it joined a story card, say). The themes are held the same way.
 export function storiesView(fresh: Partial<Stories> | null | undefined, shown: StoriesView | null, hold = false): StoriesView {
   const seen = new Set<string>(), keys = new Set<string>(), cards: StoryCardShown[] = [];
-  for (const c of fresh && Array.isArray(fresh.cards) ? fresh.cards : []) {
-    if (!c || typeof c.key !== "string" || (c.kind !== "post" && c.kind !== "family" && c.kind !== "narrative") || keys.has(cardKey(c))) continue;
+  for (const f of fresh && Array.isArray(fresh.cards) ? fresh.cards : []) {
+    if (!f || typeof f.key !== "string" || (f.kind !== "post" && f.kind !== "family" && f.kind !== "narrative")) continue;
+    // a story id one card already took is not this card's identity (the server gives each id once): it goes by its kind
+    // and key instead, so a repeated id never drops a card and its coins
+    let c = f;
+    if (keys.has(cardKey(c)) && c.sid !== undefined) { const { sid: _sid, ...rest } = c; c = rest; }
+    if (keys.has(cardKey(c))) continue;
     // a narrative card is nothing without its narrative
     if (c.kind === "narrative" && !narrativeOf(c)) continue;
     const coins = cleanRows(c.coins, seen);
@@ -1305,11 +1328,13 @@ export const LINE_OLD_S = 7 * 86_400;
 /// A quoted post is cut to this many characters (the last one an ellipsis when it was longer).
 export const LINE_QUOTE_MAX = 80;
 export const LINE_KINDS: readonly PostLineKind[] = ["event", "claim", "pitch", "personal", "mismatch", "thin"];
-export const LINE_CHIPS: readonly LineChip[] = ["ai", "via_quoted", "names_quoted", "names_chain", "mismatch", "no_post", "ai_group", "coin_line"];
+export const LINE_CHIPS: readonly LineChip[] = ["ai", "via_quoted", "names_quoted", "names_chain", "mismatch", "no_post", "ai_group", "coin_line", "story", "burst"];
 export const AI_BADGE = "AI";
 export const AI_BADGE_TITLE = "Written by a model from the post. It can be wrong.";
 export const AI_GROUP_CHIP = "AI group";
 export const AI_GROUP_TITLE = "A model grouped these coins. It can be wrong";
+export const BURST_CHIP = "word burst";
+export const BURST_TITLE = "Grouped because several deployers launched coins named for this word within minutes. Counted, not read";
 export const NO_POST_CHIP = "no post";
 export const NO_POST_TITLE = "No coin of this story links a starting post";
 export const MISMATCH_CHIP = "post does not name this coin";
@@ -1331,6 +1356,8 @@ export const COIN_AI_TITLE: Record<CoinLineSource, string> = {
 /// The chip of a story header taken from one coin's own line (chip code "coin_line"): whose line it is.
 export const COIN_LINE_TITLE = "The line of the coin with the most buyers that says what it refers to, read from that coin's own text, picture and post";
 /// The "AI" badge of a story header that is a coin's own line written by a model.
+/// The hover text of a story's header (chip "story", STORY_LINKS=on): no chip is drawn, the AI badge carries it.
+export const STORY_HEAD_TITLE = "Written by a model from these coins' texts";
 export const COIN_HEAD_AI_TITLE = "Read from one coin's own name, description, picture and post by a model. It can be wrong.";
 export const NO_POST_TEXT = "Linked post has no text";
 
@@ -1408,6 +1435,7 @@ function lineChips(codes: readonly LineChip[], card: Pick<StoryCard, "quoted" | 
   if (age) out.push({ text: age, title: QUOTED_AGE_TITLE });
   if (has("mismatch")) out.push({ text: MISMATCH_CHIP, title: MISMATCH_TITLE });
   if (has("ai_group")) out.push({ text: AI_GROUP_CHIP, title: AI_GROUP_TITLE });
+  if (has("burst")) out.push({ text: BURST_CHIP, title: BURST_TITLE });
   if (has("no_post")) out.push({ text: NO_POST_CHIP, title: NO_POST_TITLE });
   return out;
 }
@@ -1472,7 +1500,7 @@ export function subjectLine(card: StoryCard | null | undefined, nowS: number, na
 /// A coin's own story line (StoryRow.storyLine, a newer server) as the same "Subject: what happened" line, or null (an
 /// older server, a damaged value). A model's line: the "AI" badge, its title naming what the model read (the server's
 /// `source`), its key phrases checked again (lineKeysOf); a quote of the coin's own description or post: in quote marks,
-/// no keys; "Name only: ...": light, no badge. No chips: one calm line. Every text is drawn as text.
+/// no keys; "No story stated ..." / "Not read yet: ...": light, no badge. No chips: one calm line. Every text is drawn as text.
 export function rowLine(r: { storyLine?: unknown } | null | undefined): SubjectLine | null {
   const l = r && typeof r === "object" ? (r.storyLine as Partial<CoinStoryLine> | null | undefined) : null;
   if (!l || typeof l !== "object" || typeof l.subject !== "string" || typeof l.happened !== "string") return null;
@@ -1484,28 +1512,83 @@ export function rowLine(r: { storyLine?: unknown } | null | undefined): SubjectL
   if (l.quote === true) return { ...base, quote: true };
   return { ...base, tone: "light" };
 }
-/// Whether a coin's own line says nothing beyond its name ("Name only: ..."): the server's `source` "name".
-export const rowLineNameOnly = (r: { storyLine?: unknown } | null | undefined): boolean => {
-  const l = r && typeof r === "object" ? (r.storyLine as Partial<CoinStoryLine> | null | undefined) : null;
-  return !!l && typeof l === "object" && l.source === "name";
-};
-const lineKey = (L: Pick<SubjectLine, "subject" | "happened">) => `${L.subject.toLowerCase()}\u0000${L.happened.toLowerCase()}`;
-/// A coin's own line as drawn under a story's header or a single coin's line (`head`, the line above it; null: none),
-/// or null when it would only repeat: the same subject and sentence as `head`, the same sentence under another subject,
-/// a quote of the very post the card shows (`card.post`: its words are one tap away in the header), or a "Name only"
-/// line under a header that is itself a coin's "Name only" line (no badge, no quote: it says the same of every coin).
-/// In a story of several rows (`o.many`) no "Name only" line is drawn under any header: copycat launches with nothing
-/// but a name are the common case, and the same empty sentence over every row is clutter, not context.
-export function rowLineIn(r: { storyLine?: unknown } | null | undefined, head: SubjectLine | null, card: Pick<StoryCard, "post"> | null | undefined, o: { many?: boolean } = {}): SubjectLine | null {
-  const L = rowLine(r);
-  if (!L) return null;
-  const l = (r as { storyLine: Partial<CoinStoryLine> }).storyLine;
-  if (head && (lineKey(L) === lineKey(head) || L.happened.toLowerCase() === head.happened.toLowerCase())) return null;
-  if (card?.post && l.by === "server" && l.quote === true && l.source === "post") return null;
-  if (head && rowLineNameOnly(r) && o.many) return null;
-  if (head && rowLineNameOnly(r) && !head.auto && !head.quote && head.happened.startsWith("Name only")) return null;
-  return L;
+/// The one header of a coin drawn alone (a one-coin card, or a loose row: Discover draws no line on a row, only one header
+/// per story, and a coin alone is its own story), or null when there is nothing at all to head it with (an older server).
+/// In order: the card's own line as a single coin's (subjectLine with `row`: a model's line, a quote, an undecided
+/// post's words); the loose row's `head.line` from the server (the same rules as a card's header, of that coin alone:
+/// its model line, a quote of its own words, or "No story stated ..."); the coin's own story line (rowLine). The chip
+/// naming whose line it is ("from $SYM") is dropped: there is only the one coin. The subject line of a model's line
+/// keeps its "AI" badge. A card's line that is ANOTHER coin's own line (`line.of.mint` not the shown row's: a card cut
+/// to one coin that is not its lead) is not used: that coin's line would read as this one's; the row's own is.
+export function soloLine(card: StoryCard | null | undefined, r: StoryRow | null | undefined, nowS: number, nar = true, coinsN = 1): SubjectLine | null {
+  const of = card?.line?.of && typeof card.line.of === "object" ? card.line.of.mint : null;
+  const mine = !of || !r?.mint || of === r.mint;
+  const L = (card && mine ? subjectLine(card, nowS, nar, { row: r, coinsN }) : null)
+    ?? (r?.head && typeof r.head === "object" && r.head.line ? subjectLine({ kind: "post", key: "", post: null, family: null, buyers5m: 0, coinsN: 1, coins: [], line: r.head.line }, nowS, false, { coinsN: 1 }) : null)
+    ?? rowLine(r);
+  return L ? { ...L, chips: L.chips.filter((c) => c.title !== COIN_LINE_TITLE) } : null;
 }
+
+// ---- origin: one small line of facts under a header, where the story comes from and who launched its coin
+
+const WALLET_OK = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const STATUS_ID = /^https:\/\/(?:www\.)?(?:x|twitter)\.com\/(?:[A-Za-z0-9_]{1,15}|i(?:\/web)?)\/status\/(\d{1,19})(?:[/?#]|$)/;
+export const ORIGIN_POST_TITLE = "The X post this story's coins link, picked by their creators and unchecked. Opens on x.com.";
+export const ORIGIN_ACCOUNT_TITLE = "The X account named in this coin's own metadata, set by its creator and unchecked. Opens on x.com.";
+export const ORIGIN_NONE_TITLE = "None of this story's coins links an X post, and the lead coin names no X account";
+export const LAUNCHES_TITLE = "Coins this wallet launched in the last 24 hours, counted from the coins Spore indexes (so at least this many)";
+export const DEPLOYERS_TITLE = "Distinct wallets that launched the coins of this story; the one shown launched the lead coin";
+export const NO_SOURCE_TEXT = "No post or link";
+/// One part of the origin line: its words, a link that opens on x.com in a new tab, a hover title.
+export type OriginPart = { key: "source" | "when" | "deployer" | "launches" | "deployers"; text: string; href?: string | null; title?: string };
+/// The origin line under a header (StoryCard.origin, a loose row's `head.origin`), as parts joined by " · ":
+/// - where it comes from: "From @handle's post" (a link to the post, rebuilt from its id) and how long ago ("2 h ago"),
+///   "X account @handle" (a link to the account, rebuilt from the handle), or "No post or link";
+/// - who launched the lead coin: "Deployed by 7xQa…3fAb" (the full wallet in its title) and "4 launches in 24 h";
+/// - a story of several coins (`group`): "3 deployers", the distinct launching wallets among its coins.
+/// `post`: the card's post when it has one (its id rebuilds the link when the source's url does not parse, and it is
+/// the source when the server named none). `row`: the mint of the one coin shown under the header (a card cut to one
+/// row); when the server's facts are of another coin (`lead`), the deployer parts are left out, and so is a source
+/// other than the card's own post (the lead coin's post or account is not this coin's, and "No post or link" may be
+/// false for it).
+/// Facts only: no word about what a post or a wallet means. null for an older server (no origin) or a damaged value.
+export function originParts(o: unknown, nowS: number, opts: { group?: boolean; post?: { id: string; handle?: string | null; at?: number | null } | null; row?: string | null } = {}): OriginPart[] | null {
+  if (!o || typeof o !== "object") return null;
+  const { source: source0, deployer: deployer0, deployers, lead } = o as Partial<StoryOrigin>;
+  // facts of another coin than the one shown: only the card's own post stays
+  const other = typeof lead === "string" && !!lead && typeof opts.row === "string" && !!opts.row && lead !== opts.row;
+  const source = other ? null : source0, deployer = other ? null : deployer0;
+  const parts: OriginPart[] = [];
+  // the card's own post when the server named no source (a post without a handle): still where it comes from
+  const s = source && typeof source === "object" ? source : opts.post ? { kind: "post" as const, handle: opts.post.handle ?? null, at: opts.post.at ?? null, url: "" } : null;
+  const handle = (h: unknown) => (typeof h === "string" && HANDLE_OK.test(h) ? h : null);
+  if (s?.kind === "post") {
+    const m = typeof s.url === "string" ? STATUS_ID.exec(s.url) : null;
+    const href = (m ? safePostUrl(m[1]) : null) ?? (opts.post ? safePostUrl(opts.post.id) : null);
+    const h = handle(s.handle);
+    parts.push({ key: "source", text: h ? `From @${h}'s post` : "From a linked post", href, title: ORIGIN_POST_TITLE });
+    const when = relTime(s.at, nowS);
+    if (when) parts.push({ key: "when", text: when });
+  } else if (s?.kind === "account" && handle(s.handle)) {
+    const h = handle(s.handle)!;
+    parts.push({ key: "source", text: `X account @${h}`, href: `https://x.com/${h}`, title: ORIGIN_ACCOUNT_TITLE });
+  } else if (!other) {
+    parts.push({ key: "source", text: NO_SOURCE_TEXT, title: ORIGIN_NONE_TITLE });
+  }
+  const d = deployer && typeof deployer === "object" && typeof deployer.wallet === "string" && WALLET_OK.test(deployer.wallet) ? deployer : null;
+  if (d) {
+    parts.push({ key: "deployer", text: `Deployed by ${short(d.wallet)}`, title: d.wallet });
+    if (finite(d.launches24h) && d.launches24h >= 0) parts.push({ key: "launches", text: `${plural(whole(d.launches24h), "launch", "launches")} in 24 h`, title: LAUNCHES_TITLE });
+  }
+  if (opts.group && finite(deployers) && deployers >= 1) parts.push({ key: "deployers", text: plural(whole(deployers), "deployer"), title: DEPLOYERS_TITLE });
+  return parts;
+}
+/// A header line drawn over an origin line: the "no post" chip goes (the origin says "No post or link"). Unchanged
+/// without an origin (an older server).
+export const besideOrigin = (L: SubjectLine, parts: readonly OriginPart[] | null): SubjectLine =>
+  (parts?.length ? { ...L, chips: L.chips.filter((c) => c.title !== NO_POST_TITLE) } : L);
+/// The origin line as plain text ("From @zoo's post · 2 h ago · Deployed by 7xQa…3fAb · 4 launches in 24 h"); "" for none.
+export const originText = (parts: readonly OriginPart[] | null): string => (parts ?? []).map((p) => p.text).join(" · ");
 function lineBase(card: StoryCard | null | undefined, nowS: number, nar: boolean, o: { row?: (Pick<StoryRow, "name" | "symbol"> & { narrative?: unknown }) | null; coinsN?: number }): Omit<SubjectLine, "keys"> | null {
   const row = o.row ?? card?.coins?.[0] ?? null;
   const n = card?.kind === "narrative" ? narrativeOf(card) : nar ? narrativeOf(card) ?? (card ? null : narrativeOf(row)) : null;
@@ -1520,9 +1603,9 @@ function lineBase(card: StoryCard | null | undefined, nowS: number, nar: boolean
     meta = { who: h.who.startsWith("@") ? h.who : null, when: old ? "" : h.when, old, href: h.href, words: cleanSay(h.text) ? h.text : null, quoted: quotedView(card, nowS) };
   }
   // a model's line: the post's summary, or (chip "coin_line", with or without a post) the most-bought coin's own line
-  if (l && l.by === "model" && (card?.post || l.chips.includes("coin_line"))) {
-    const own = l.chips.includes("coin_line");
-    return { ...base, ...meta, subject: l.subject, happened: l.happened, auto: true, badge: { text: AI_BADGE, title: own ? COIN_HEAD_AI_TITLE : AI_BADGE_TITLE }, tone: l.kind === "personal" ? "personal" : "normal", chips: lineChips(l.chips, card, nowS, l.of) };
+  if (l && l.by === "model" && (card?.post || l.chips.includes("coin_line") || l.chips.includes("story"))) {
+    const own = l.chips.includes("coin_line"), story = l.chips.includes("story");
+    return { ...base, ...meta, subject: l.subject, happened: l.happened, auto: true, badge: { text: AI_BADGE, title: story ? STORY_HEAD_TITLE : own ? COIN_HEAD_AI_TITLE : AI_BADGE_TITLE }, tone: l.kind === "personal" ? "personal" : "normal", chips: lineChips(l.chips, card, nowS, l.of) };
   }
   const f = card?.family && typeof card.family.mint === "string" ? card.family : null;
   // a line the server wrote itself: its own sentence, or the poster's words in quote marks

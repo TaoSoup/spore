@@ -686,3 +686,20 @@ test("rules v3, restart: launches stored before kv waveRulesAt lose their splits
   assert.equal(c.db.kvGet("waveRulesAt"), NOW, "a clean database records it too");
   db.close(); c.db.close();
 });
+
+test("launches24h: a creator's launches in the 24 h ring (the Discover deployer line), leaving as the window moves; null before start", async () => {
+  const { w, clock } = world();
+  feed(w, "Alpha one", "DEV1"); feed(w, "Beta two", "DEV1"); feed(w, "Gamma three", "DEV2");
+  await settle(w);
+  assert.equal(w.launches24h("DEV1"), 2);
+  assert.equal(w.launches24h("DEV2"), 1);
+  assert.equal(w.launches24h("NOBODY"), 0);
+  assert.equal(w.launches24h(""), null);
+  clock.s += 24 * 3600 + 5;
+  feed(w, "Delta four", "DEV2");
+  assert.equal(w.launches24h("DEV1"), 0, "launched over 24 h ago: gone from the ring");
+  assert.equal(w.launches24h("DEV2"), 1);
+  const idle = new NameWaves({ db: new Db(":memory:"), counts: fakeCounts(baseOf(clock)), now: () => clock.s * 1000, log: quiet, cfg: IDLE });
+  assert.equal(idle.launches24h("DEV1"), null, "not started: unknown");
+  w.stop?.(); 
+});

@@ -5,6 +5,9 @@
 // four demote checks). A launch that passes is handed to `onPass` with everything seen so far, so the indexer can insert
 // it as if it had been tracked from its create (its trades included). The main thresholds are settings (TREND_GATE_*,
 // lib/config.mjs), so the measured scores can set them without a code change. Facts only: passing means "real wallets bought it", never "good".
+// What happens to a pass is the indexer's (lib/indexer.mjs #gatePass): recorded, and with TREND_GATE=on promoted under the
+// hourly cap (TREND_GATE_PER_HOUR; over it, held up to TREND_GATE_HOLD_S, most counted buyers first) as a Discover-only coin,
+// which the map leaves out until it is a parent (lib/model.mjs mapHidden).
 //
 // Counted buyer, per coin, over the window from the create:
 //  - net buys of at least minNetSol (SOL);

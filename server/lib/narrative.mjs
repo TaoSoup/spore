@@ -62,6 +62,25 @@ export function parsePost(url) {
   return { id };
 }
 
+// The first path segments of x.com that are pages of X itself, not an account.
+const NOT_ACCOUNTS = new Set(["i", "home", "search", "explore", "hashtag", "intent", "share", "settings", "messages", "notifications", "compose", "login", "signup", "logout", "tos", "privacy", "communities", "jobs", "premium", "lists", "topics", "download"]);
+/**
+ * `{ handle, url }` of an X ACCOUNT link (x.com/<handle> or twitter.com/<handle>, bare or www./mobile./m.; a trailing
+ * profile tab such as /with_replies or /media is allowed), or null: a post (/status/), a community (/i/communities/...),
+ * a search, an X page, or a handle that is not [A-Za-z0-9_]{1,15}. `url` is made from the handle. The coin's metadata
+ * `twitter` field is read with it (Discover's header origin: "X account @handle").
+ */
+export function xAccountOf(url) {
+  const seg = xPath(url);
+  if (!seg) return null;
+  if (seg.length && POST_HOSTS.has(seg[0].toLowerCase())) seg.shift();
+  if (seg.length < 1 || seg.length > 2) return null;
+  if (seg.length === 2 && !["with_replies", "media", "likes", "highlights", "articles"].includes(seg[1])) return null;
+  const h = seg[0].replace(/^@/, "");
+  if (!HANDLE_RE.test(h) || NOT_ACCOUNTS.has(h.toLowerCase())) return null;
+  return { handle: h, url: `https://x.com/${h}` };
+}
+
 /** When a post was made (unix s), read from its id; null for an id that is no snowflake or says a time more than a day after `nowMs`. */
 export function postTime(id, nowMs = Date.now()) {
   if (typeof id !== "string" || !ID_RE.test(id)) return null;

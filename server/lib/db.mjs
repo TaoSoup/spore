@@ -145,7 +145,8 @@ CREATE TABLE IF NOT EXISTS post_links (
   tries INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 -- The trending gate (lib/trend-gate.mjs): every launch it passed, in shadow mode too, with what it measured (why: JSON)
--- and what was done: "shadow" (only recorded), "promoted" (inserted into the tree) or "capped" (over the hourly cap).
+-- and what was done: "shadow" (only recorded), "promoted" (inserted into the tree), "capped" (over the hourly cap) or
+-- "tree" (already in the tree another way, e.g. a child launched in it pulled it in: nothing promoted, no slot used).
 -- The story gate (lib/story-gate.mjs): a story that passed, once per story per hour (the first pass of the hour), with
 -- what it measured (why: JSON) and the mode it ran in.
 CREATE TABLE IF NOT EXISTS story_gate (story_key TEXT NOT NULL, hour INTEGER NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT, buyers INTEGER, lift REAL, inflow_sol REAL, coins5 INTEGER, word TEXT, why TEXT NOT NULL, PRIMARY KEY (story_key, hour)) WITHOUT ROWID;
@@ -181,6 +182,50 @@ CREATE INDEX IF NOT EXISTS coin_tags_narrative ON coin_tags(narrative_id);
 CREATE TABLE IF NOT EXISTS narrative_spend (
   day TEXT PRIMARY KEY, in_tokens INTEGER NOT NULL DEFAULT 0, out_tokens INTEGER NOT NULL DEFAULT 0,
   usd REAL NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+-- Named things (lib/entities.mjs, STORY_LINKS): one row per entity (its name, kind and folded key), the aliases its
+-- names are found under, per coin the entities it carries (how 'ref' or 'parody'; a parody's span is its ticker; one
+-- entity_id 0 row 'read' marks when the coin was read with refs), and per UTC day the coins that carried each entity
+-- (entity_id 0: every coin read with refs that day). coin_refs and entity_days are kept 14 days.
+CREATE TABLE IF NOT EXISTS entities (
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL,
+  created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS entities_key ON entities(key);
+CREATE INDEX IF NOT EXISTS entities_seen ON entities(last_seen_at);
+CREATE TABLE IF NOT EXISTS entity_aliases (alias TEXT PRIMARY KEY, entity_id INTEGER NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS coin_refs (
+  mint TEXT NOT NULL, entity_id INTEGER NOT NULL, how TEXT NOT NULL, span TEXT, at INTEGER NOT NULL,
+  PRIMARY KEY (mint, entity_id, how)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS coin_refs_entity ON coin_refs(entity_id, at);
+CREATE TABLE IF NOT EXISTS entity_days (
+  day TEXT NOT NULL, entity_id INTEGER NOT NULL, coins INTEGER NOT NULL,
+  PRIMARY KEY (day, entity_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS entity_days_entity ON entity_days(entity_id, day);
+-- Story identity (lib/story-ids.mjs, STORY_LINKS=on): one row per Discover story (key: its card key when last built,
+-- head: the story memory's head as JSON, merged_into: the story it was merged into; the header a model wrote for it:
+-- title, claim, the hash of what it was written from and that basis as JSON); its member coins (one story per coin;
+-- hold: the evidence the story memory checks, as JSON); which named things it carries. A shadow run's diffs against the
+-- page's grouping (story_link_diffs). Members not seen for 48 h, stories for 7 days, diffs after 14 days go.
+CREATE TABLE IF NOT EXISTS stories (
+  id INTEGER PRIMARY KEY, key TEXT NOT NULL, first_at INTEGER NOT NULL, last_at INTEGER NOT NULL, label_at INTEGER NOT NULL,
+  head TEXT, post_id TEXT, lead TEXT, merged_into INTEGER,
+  title TEXT, claim TEXT, header_hash TEXT, header_at INTEGER, header_by TEXT, header_basis TEXT
+);
+CREATE INDEX IF NOT EXISTS stories_key ON stories(key);
+CREATE INDEX IF NOT EXISTS stories_last ON stories(last_at);
+CREATE TABLE IF NOT EXISTS story_members (
+  story_id INTEGER NOT NULL, mint TEXT NOT NULL, how TEXT NOT NULL, ref TEXT, since INTEGER NOT NULL, seen INTEGER NOT NULL, hold TEXT,
+  PRIMARY KEY (mint)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS story_members_story ON story_members(story_id);
+CREATE TABLE IF NOT EXISTS story_ents (entity_id INTEGER NOT NULL, story_id INTEGER NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY (entity_id, story_id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS story_link_diffs (
+  at INTEGER NOT NULL, hash TEXT NOT NULL, cards_now INTEGER, cards_links INTEGER, merges INTEGER, splits INTEGER, moved INTEGER,
+  largest_now REAL, largest_links REAL, no_why INTEGER, detail TEXT,
+  PRIMARY KEY (at, hash)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS story_buckets (
   story_key TEXT NOT NULL, t INTEGER NOT NULL, buyers INTEGER NOT NULL, buy_usd REAL NOT NULL, sells INTEGER NOT NULL,
@@ -346,6 +391,10 @@ export class Db {
     // coin's story line, lib/coin-lines.mjs, Nov 28) came later still: the line as JSON `{ subject, happened, keys,
     // source }`, `{ dropped: true }` for one that failed the checks, NULL when the model stated nothing; `line_v` the
     // line rules it was asked under (COIN_LINE_VERSION; 0 in older rows: asked before lines, read once more for it).
+    // `coin_tags.refs_v` (the named-things rules the coin's refs were read under, lib/entities.mjs REFS_VERSION; 0 = not
+    // read for them) the same way; `coin_tags.quick` (1: the answer is a quick first read of the batched reads,
+    // NARRATIVE_BATCH, not re-read carefully yet; 0 in older rows and for every careful read) too; `entities`, `entity_aliases`, `coin_refs` and `entity_days` are new tables only, and so
+    // are `stories`, `story_members`, `story_ents` and `story_link_diffs` (story identity, lib/story-ids.mjs).
     // `story_buckets`, `story_starts`, `calib`, `coin_days` and `event_buckets` (story attention, lib/attention.mjs) are new
     // tables only too: what each story drew per 5 minutes (one row per story with a trade in it, plus one `story_key` '*'
     // row for the whole site; `t` the bucket's start, unix s; `flags` 1 = the bucket the process started in, partial),
@@ -375,7 +424,7 @@ export class Db {
     // keep their lines and simply have no keys.
     // `post_links` (what a starting post's link leads to) is a new table only.
     { const lineCols = this.db.prepare("PRAGMA table_info(post_lines)").all(); for (const c of ["source", "quoted_id", "chain_id", "chips", "keys"]) if (!lineCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE post_lines ADD COLUMN ${c} TEXT`); }
-    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); if (!tagCols.some((x) => x.name === "line")) this.db.exec("ALTER TABLE coin_tags ADD COLUMN line TEXT"); }
+    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); if (!tagCols.some((x) => x.name === "line")) this.db.exec("ALTER TABLE coin_tags ADD COLUMN line TEXT"); }
     if (!this.db.prepare("PRAGMA table_info(narratives)").all().some((c) => c.name === "retitled")) this.db.exec("ALTER TABLE narratives ADD COLUMN retitled INTEGER NOT NULL DEFAULT 0");
     const calibCols = this.db.prepare("PRAGMA table_info(calib)").all();
     for (const c of ["cov_1h", "cov_6h"]) if (!calibCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE calib ADD COLUMN ${c} INTEGER`);
@@ -448,6 +497,8 @@ export class Db {
       trendGateIn: p("SELECT mint, at, created_at, outcome, symbol, mcap_usd FROM trend_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
       trendGatePut: p("INSERT OR IGNORE INTO trend_gate (mint, at, created_at, outcome, symbol, name, mcap_usd, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
       trendGateRecent: p("SELECT mint, at, created_at, outcome, symbol, name, mcap_usd, why FROM trend_gate WHERE at >= ? ORDER BY at DESC LIMIT ?"),
+      trendGatePromoted: p("SELECT mint FROM trend_gate WHERE outcome = 'promoted'"),
+      trendGateCounts: p("SELECT outcome, count(*) n FROM trend_gate GROUP BY outcome"),
       // The first whole record wins: a late print in a coin's window seen after it was written must not replace it.
       launchFlowPut: p("INSERT OR IGNORE INTO launch_flow (mint, bought, sold, created_at, sniped) VALUES (?, ?, ?, ?, ?)"),
       vol24: p("SELECT COUNT(*) AS n, COALESCE(SUM(value_usd), 0) AS usd FROM trades WHERE mint = ? AND time >= ?"),
@@ -520,10 +571,46 @@ export class Db {
       narrTagged: p("SELECT COUNT(*) AS n FROM coin_tags WHERE narrative_id = ?"),
       narrWipe: p("DELETE FROM narratives"),
       tagWipe: p("DELETE FROM coin_tags"),
-      tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v FROM coin_tags WHERE mint = ?"),
-      tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v)
-        VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV)`),
-      tagLineSet: p("UPDATE coin_tags SET line = :line, line_v = :lineV, had_img = MAX(had_img, :hadImg) WHERE mint = :mint"),
+      tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick FROM coin_tags WHERE mint = ?"),
+      tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick)
+        VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick)`),
+      tagLineSet: p("UPDATE coin_tags SET line = :line, line_v = :lineV, had_img = MAX(had_img, :hadImg), quick = COALESCE(:quick, quick) WHERE mint = :mint"),
+      tagQuickClear: p("UPDATE coin_tags SET quick = 0 WHERE mint = ? AND quick = 1"),
+      tagRefsSet: p("UPDATE coin_tags SET refs_v = :refsV WHERE mint = :mint"),
+      tagRefsCount: p("SELECT COUNT(*) AS n FROM coin_tags WHERE refs_v >= ?"),
+      // Named things (lib/entities.mjs).
+      entByAlias: p("SELECT entity_id FROM entity_aliases WHERE alias = ?"),
+      entGet: p("SELECT id, name, kind, key FROM entities WHERE id = ?"),
+      entByKey: p("SELECT id FROM entities WHERE key = ?"),
+      entAdd: p("INSERT INTO entities (name, kind, key, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)"),
+      aliasAdd: p("INSERT OR IGNORE INTO entity_aliases (alias, entity_id) VALUES (?, ?)"),
+      entTouch: p("UPDATE entities SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1"),
+      entRecent: p("SELECT id, name, kind FROM entities ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
+      entCount: p("SELECT COUNT(*) AS n FROM entities"),
+      aliasCount: p("SELECT COUNT(*) AS n FROM entity_aliases"),
+      refsGet: p("SELECT entity_id, how, span, at FROM coin_refs WHERE mint = ?"),
+      refsDel: p("DELETE FROM coin_refs WHERE mint = ?"),
+      refsPut: p("INSERT OR REPLACE INTO coin_refs (mint, entity_id, how, span, at) VALUES (?, ?, ?, ?, ?)"),
+      refsTrim: p("DELETE FROM coin_refs WHERE (mint, entity_id, how) IN (SELECT mint, entity_id, how FROM coin_refs WHERE at < ? LIMIT ?)"),
+      entDayAdd: p("INSERT INTO entity_days (day, entity_id, coins) VALUES (?1, ?2, ?3) ON CONFLICT(day, entity_id) DO UPDATE SET coins = coins + ?3"),
+      entDaysOf: p("SELECT day, coins FROM entity_days WHERE entity_id = ? AND day >= ? ORDER BY day"),
+      entDaysTrim: p("DELETE FROM entity_days WHERE day < ?"),
+      // Story identity (lib/story-ids.mjs).
+      storiesSince: p("SELECT id, key, first_at, last_at, label_at, head, post_id, lead, merged_into, title, claim, header_hash, header_at, header_by, header_basis FROM stories WHERE last_at >= ?"),
+      storiesMaxId: p("SELECT MAX(id) AS n FROM stories"),
+      storyPut: p(`INSERT OR REPLACE INTO stories (id, key, first_at, last_at, label_at, head, post_id, lead, merged_into, title, claim, header_hash, header_at, header_by, header_basis)
+        VALUES (:id, :key, :firstAt, :lastAt, :labelAt, :head, :postId, :lead, :mergedInto, :title, :claim, :headerHash, :headerAt, :headerBy, :headerBasis)`),
+      storyMembersSince: p("SELECT story_id, mint, how, ref, since, seen, hold FROM story_members WHERE seen >= ?"),
+      storyMemberPut: p("INSERT OR REPLACE INTO story_members (story_id, mint, how, ref, since, seen, hold) VALUES (?, ?, ?, ?, ?, ?, ?)"),
+      storyEntsSince: p("SELECT entity_id, story_id, seen FROM story_ents WHERE seen >= ?"),
+      storyEntPut: p("INSERT OR REPLACE INTO story_ents (entity_id, story_id, seen) VALUES (?, ?, ?)"),
+      storiesCount: p("SELECT COUNT(*) AS n FROM stories"),
+      storyMembersTrim: p("DELETE FROM story_members WHERE seen < ?"),
+      storyEntsTrim: p("DELETE FROM story_ents WHERE seen < ?"),
+      storiesTrim: p("DELETE FROM stories WHERE last_at < ?"),
+      storyDiffPut: p(`INSERT OR REPLACE INTO story_link_diffs (at, hash, cards_now, cards_links, merges, splits, moved, largest_now, largest_links, no_why, detail)
+        VALUES (:at, :hash, :cardsNow, :cardsLinks, :merges, :splits, :moved, :largestNow, :largestLinks, :noWhy, :detail)`),
+      storyDiffsTrim: p("DELETE FROM story_link_diffs WHERE at < ?"),
       tagCounts: p("SELECT COUNT(narrative_id) AS tagged, COUNT(*) AS n FROM coin_tags"),
       tagLineCount: p("SELECT COUNT(*) AS n FROM coin_tags WHERE line IS NOT NULL AND line NOT LIKE '{\"dropped\"%'"),
       tagRecentCreated: p("SELECT c.mint AS mint, t.narrative_id AS id, c.created_at AS created_at FROM coins c JOIN coin_tags t ON t.mint = c.mint WHERE c.created_at > ? AND t.narrative_id IS NOT NULL"),
@@ -759,6 +846,10 @@ export class Db {
   /** One pass of the trending gate (lib/trend-gate.mjs); false when the mint was already recorded. */
   trendGatePut({ mint, at, createdAt = null, outcome, symbol = null, name = null, mcapUsd = null, why }) { return Number(this.q.trendGatePut.run(mint, at, createdAt, outcome, symbol, name, mcapUsd, JSON.stringify(why ?? {})).changes) > 0; }
   /** The gate's passes since `since` (unix s), newest first. */
+  /** Every mint the gate promoted (the model's Discover-only set, lib/model.mjs discoverOnly): a few thousand a day at most. */
+  trendGatePromoted() { return this.q.trendGatePromoted.all().map((x) => x.mint); }
+  /** Passes recorded per outcome, all time: `{ shadow, promoted, capped, tree }` (health; read once at boot). */
+  trendGateCounts() { const out = {}; for (const x of this.q.trendGateCounts.all()) out[x.outcome] = Number(x.n); return out; }
   trendGateRecent(since, limit = 200) { return this.q.trendGateRecent.all(since, limit).map((x) => ({ mint: x.mint, at: x.at, createdAt: x.created_at, outcome: x.outcome, symbol: x.symbol, name: x.name, mcapUsd: x.mcap_usd, why: JSON.parse(x.why) })); }
   /** Writes it unless the coin has one; returns whether it was written. */
   launchFlowPut(mint, bought, sold, createdAt, sniped = null) { return Number(this.q.launchFlowPut.run(mint, bought, sold, createdAt, sniped).changes) > 0; }
@@ -933,11 +1024,74 @@ export class Db {
     if (!r) return null;
     const o = { mint: r.mint, narrativeId: r.narrative_id == null ? null : Number(r.narrative_id), at: r.tagged_at, model: r.model, asks: r.asks, hadPost: !!r.had_post, bare: !!r.bare, hadImg: !!r.had_img };
     if (r.line_v > 0) { let line = null; try { line = r.line ? JSON.parse(r.line) : null; } catch { line = null; } o.line = line && typeof line === "object" ? line : null; o.lineV = Number(r.line_v); }
+    if (r.refs_v > 0) o.refsV = Number(r.refs_v);
+    if (r.quick) o.quick = true;
     return o;
   }
-  tagSet(t) { this.q.tagSet.run({ mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: t.hadPost ? 1 : 0, bare: t.bare ? 1 : 0, hadImg: t.hadImg ? 1 : 0, line: t.lineV && t.line ? JSON.stringify(t.line) : null, lineV: Number.isInteger(t.lineV) ? t.lineV : 0 }); }
+  tagSet(t) { this.q.tagSet.run({ mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: t.hadPost ? 1 : 0, bare: t.bare ? 1 : 0, hadImg: t.hadImg ? 1 : 0, line: t.lineV && t.line ? JSON.stringify(t.line) : null, lineV: Number.isInteger(t.lineV) ? t.lineV : 0, refsV: Number.isInteger(t.refsV) ? t.refsV : 0, quick: t.quick ? 1 : 0 }); }
+  /** Only the named-things version of a stored answer (lib/narrtags.mjs: its refs were read, lib/entities.mjs); false when the coin has no row. */
+  tagRefsSet({ mint, refsV }) { return Number(this.q.tagRefsSet.run({ mint, refsV: Number.isInteger(refsV) ? refsV : 0 }).changes) > 0; }
+  /** Coins whose refs were read under `version` or later (health; one pass, read once at start). */
+  tagRefsCount(version) { return this.q.tagRefsCount.get(version).n; }
+
+  // ---------------------------------------------------------------- named things (lib/entities.mjs EntityStore)
+  entByAlias(alias) { const r = this.q.entByAlias.get(alias); return r ? Number(r.entity_id) : null; }
+  entGet(id) { const r = this.q.entGet.get(id); return r ? { id: Number(r.id), name: r.name, kind: r.kind, key: r.key } : null; }
+  /** A new entity, or the id of the one with this key already. */
+  entAdd({ name, kind, key, at }) { const had = this.q.entByKey.get(key); return had ? Number(had.id) : Number(this.q.entAdd.run(name, kind, key, at, at).lastInsertRowid); }
+  /** False when the alias is taken. */
+  aliasAdd(alias, id) { return Number(this.q.aliasAdd.run(alias, id).changes) > 0; }
+  entTouch(id, at) { this.q.entTouch.run(at, id); }
+  entRecent(limit = 150) { return this.q.entRecent.all(limit).map((r) => ({ id: Number(r.id), name: r.name, kind: r.kind })); }
+  entCount() { return this.q.entCount.get().n; }
+  aliasCount() { return this.q.aliasCount.get().n; }
+  /** `[{ entityId, how, span, at }]` of a coin (its read marker, entity 0, included). */
+  refsGet(mint) { return this.q.refsGet.all(mint).map((r) => ({ entityId: Number(r.entity_id), how: r.how, span: r.span ?? null, at: r.at })); }
+  /** Replaces a coin's rows; call inside a transaction. */
+  refsReplace(mint, rows) { this.q.refsDel.run(mint); for (const r of rows) this.q.refsPut.run(mint, r.entityId, r.how, r.span ?? null, r.at); }
+  entDayAdd(day, entityId, n) { this.q.entDayAdd.run(day, entityId, n); }
+  /** `[{ day, coins }]` of an entity from `sinceDay` ('YYYY-MM-DD') on. */
+  entDaysOf(entityId, sinceDay) { return this.q.entDaysOf.all(entityId, sinceDay).map((r) => ({ day: r.day, coins: r.coins })); }
+  /** Rows of coin_refs older than `cutS`, in chunks of `limit`; returns rows deleted. */
+  refsTrim(cutS, limit = 5_000) { let n = 0, k; do { k = Number(this.q.refsTrim.run(cutS, limit).changes); n += k; } while (k === limit); return n; }
+  entDaysTrim(cutDay) { return Number(this.q.entDaysTrim.run(cutDay).changes); }
+  // ---------------------------------------------------------------- story identity (lib/story-ids.mjs StoryIds)
+  /** Stories seen at or after `sinceS`, as stored (JSON columns as text). */
+  storiesSince(sinceS) {
+    return this.q.storiesSince.all(sinceS).map((r) => ({ id: Number(r.id), key: r.key, firstAt: r.first_at, lastAt: r.last_at, labelAt: r.label_at, head: r.head ?? null, postId: r.post_id ?? null, lead: r.lead ?? null, mergedInto: r.merged_into == null ? null : Number(r.merged_into), title: r.title ?? null, claim: r.claim ?? null, headerHash: r.header_hash ?? null, headerAt: r.header_at ?? null, headerBy: r.header_by ?? null, headerBasis: r.header_basis ?? null }));
+  }
+  storiesMaxId() { return Number(this.q.storiesMaxId.get().n ?? 0); }
+  storiesCount() { return this.q.storiesCount.get().n; }
+  storyMembersSince(sinceS) { return this.q.storyMembersSince.all(sinceS).map((r) => ({ storyId: Number(r.story_id), mint: r.mint, how: r.how, ref: r.ref ?? null, since: r.since, seen: r.seen, hold: r.hold ?? null })); }
+  storyEntsSince(sinceS) { return this.q.storyEntsSince.all(sinceS).map((r) => ({ entityId: Number(r.entity_id), storyId: Number(r.story_id), seen: r.seen })); }
+  /** Writes dirty story rows, members and named things in one transaction (`stories` rows with JSON columns as text). */
+  storiesFlush({ stories = [], members = [], ents = [] } = {}) {
+    if (!stories.length && !members.length && !ents.length) return 0;
+    return this.transaction(() => {
+      for (const s of stories) this.q.storyPut.run({ id: s.id, key: s.key, firstAt: s.firstAt, lastAt: s.lastAt, labelAt: s.labelAt, head: s.head ?? null, postId: s.postId ?? null, lead: s.lead ?? null, mergedInto: s.mergedInto ?? null, title: s.title ?? null, claim: s.claim ?? null, headerHash: s.headerHash ?? null, headerAt: s.headerAt ?? null, headerBy: s.headerBy ?? null, headerBasis: s.headerBasis ?? null });
+      for (const m of members) this.q.storyMemberPut.run(m.storyId, m.mint, m.how, m.ref ?? null, m.since, m.seen, m.hold ?? null);
+      for (const e of ents) this.q.storyEntPut.run(e.entityId, e.storyId, e.seen);
+      return stories.length + members.length + ents.length;
+    });
+  }
+  /** Drops members not seen since `membersS`, named-thing rows and stories not seen since `storiesS`, diffs before `diffsS`. */
+  storiesTrim({ membersS, storiesS, diffsS }) {
+    return this.transaction(() => ({
+      members: Number(this.q.storyMembersTrim.run(membersS).changes), ents: Number(this.q.storyEntsTrim.run(storiesS).changes),
+      stories: Number(this.q.storiesTrim.run(storiesS).changes), diffs: Number(this.q.storyDiffsTrim.run(diffsS).changes),
+    }));
+  }
+  /** One shadow diff row (lib/story-links.mjs diffGroupings); `detail` stored as JSON. */
+  storyDiffPut(r) {
+    this.q.storyDiffPut.run({ at: r.at, hash: r.hash, cardsNow: r.cardsNow ?? null, cardsLinks: r.cardsLinks ?? null, merges: r.merges ?? null, splits: r.splits ?? null, moved: r.moved ?? null, largestNow: r.largestNow ?? null, largestLinks: r.largestLinks ?? null, noWhy: r.noWhy ?? null, detail: r.detail == null ? null : JSON.stringify(r.detail) });
+  }
+
   /** Only the story line of a stored answer (a line-only re-read, lib/narrtags.mjs reline): the tag stays; false when the coin has no row. */
-  tagLineSet({ mint, line = null, lineV, hadImg = false }) { return Number(this.q.tagLineSet.run({ mint, line: line ? JSON.stringify(line) : null, lineV: Number.isInteger(lineV) ? lineV : 0, hadImg: hadImg ? 1 : 0 }).changes) > 0; }
+  // `quick` false: a careful read (NARRATIVE_BATCH) re-read the coin, which is no longer a quick read only; null leaves it.
+  tagLineSet({ mint, line = null, lineV, hadImg = false, quick = null }) { return Number(this.q.tagLineSet.run({ mint, line: line ? JSON.stringify(line) : null, lineV: Number.isInteger(lineV) ? lineV : 0, hadImg: hadImg ? 1 : 0, quick: quick == null ? null : quick ? 1 : 0 }).changes) > 0; }
+  /** Only `quick` cleared, nothing else of the answer touched: a careful read (NARRATIVE_BATCH) that got no usable answer
+   * for the coin, which keeps its quick answer for good (not read carefully again after a restart). Whether a row changed. */
+  tagQuickClear(mint) { return Number(this.q.tagQuickClear.run(mint).changes) > 0; }
   /** `{ tagged, none }`: coins under a narrative, and coins the model answered "none" for. */
   tagCounts() { const r = this.q.tagCounts.get(); return { tagged: r.tagged, none: r.n - r.tagged }; }
   /** Coins with a story line kept (lib/coin-lines.mjs; health). One pass over the table, read once at start. */

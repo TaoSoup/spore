@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Narrative, parsePost, postTime, postUrl, groupPosts, eventsOf, parseOembed, flagText, postOf, NEW_S, FAMILY_TTL_MS, FAMILY_CACHE, EVENTS_MAX, EVENTS_KEEP, EVENTS_FIRST, TEXT_MAX } from "../lib/narrative.mjs";
+import { Narrative, parsePost, xAccountOf, postTime, postUrl, groupPosts, eventsOf, parseOembed, flagText, postOf, NEW_S, FAMILY_TTL_MS, FAMILY_CACHE, EVENTS_MAX, EVENTS_KEEP, EVENTS_FIRST, TEXT_MAX } from "../lib/narrative.mjs";
 import { XPosts, RECHECK_DENIED_S, WAIT_AHEAD } from "../lib/xposts.mjs";
 import { createApp } from "../lib/api.mjs";
 import { loadConfig, DEFAULT_RATES } from "../lib/config.mjs";
@@ -808,4 +808,17 @@ test("GET /api/post-fill: x.com / twitter.com status links only; wait, then the 
     assert.deepEqual([(await bare.get(`/api/post-fill?url=${encodeURIComponent(link(A))}`)).status], [404]);
   } finally { await bare.close(); }
   w.close();
+});
+
+test("xAccountOf: an X account link (x.com or twitter.com, a profile tab allowed) gives its handle; a post, a community, an X page or a bad handle gives null", () => {
+  for (const [url, handle] of [
+    ["https://x.com/MooDeng", "MooDeng"], ["https://twitter.com/moo_deng_zoo", "moo_deng_zoo"], ["http://www.x.com/abc123/", "abc123"],
+    ["https://mobile.twitter.com/Jensen", "Jensen"], ["https://x.com/MooDeng/media", "MooDeng"], ["https://x.com/MooDeng?s=21", "MooDeng"],
+    ["https://x.com/www.x.com/MooDeng", "MooDeng"],
+  ]) assert.deepEqual(xAccountOf(url), { handle, url: `https://x.com/${handle}` }, url);
+  for (const url of [
+    "https://x.com/MooDeng/status/1850000000000000000", "https://x.com/i/communities/1987654321", "https://x.com/i/web/status/1", "https://x.com/search?q=hippo",
+    "https://x.com/home", "https://x.com/hashtag/hippo", "https://x.com/explore", "https://x.com/", "https://x.com/abcdefghijklmnop", "https://x.com/bad-handle",
+    "https://example.com/MooDeng", "https://x.com/MooDeng/followers", "not a url", null, 42, "https://user:pw@x.com/MooDeng",
+  ]) assert.equal(xAccountOf(url), null, String(url));
 });

@@ -47,14 +47,20 @@ import { MIN_USD, EXISTING_S, r1, r2, byMint } from "./rowshared.mjs";
 import { units } from "./pricing.mjs";
 import { SOL_MINT } from "./jupiter.mjs";
 import { imageProxyUrl } from "./meta.mjs";
-import { postOf, postUrl } from "./narrative.mjs";
+import { postOf, postUrl, postTime, xAccountOf } from "./narrative.mjs";
 import { serverLine, wordCount, THIN_WORDS, CAPS as LINE_CAPS } from "./post-lines.mjs";
 import { groupStories, listCards } from "./stories.mjs";
 import { StoryMemory } from "./story-memory.mjs";
 import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
-import { coinStoryLine, headerLine } from "./coin-lines.mjs";
+import { coinStoryLine, headerLine, lineVisual, burstHeader } from "./coin-lines.mjs";
+import { burstStems, nameWords, textStems } from "./burst-links.mjs";
+import { diffGroupings } from "./story-links.mjs";
+import { headerInput, fallbackTitle } from "./story-headers.mjs";
+// A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
+// is the post's event (lib/coin-lines.mjs lineVisual).
+const POST_VISUAL = Object.freeze({ figure: false });
 
 /** The timeframes a list can be asked over (s), in the order the snapshot keeps them. */
 export const TF_S = Object.freeze({ "1m": 60, "5m": 300, "30m": 1800, "1h": 3600 });
@@ -81,11 +87,15 @@ export const ENTER_5M = 3, STAY_5M = 1, STAY_MS = 120_000;
 export const THIN_MCAP_USD = 1_000_000, THIN_RATIO = 100;
 /** First stored trade times remembered for undated coins, at most. */
 export const FIRST_MAX = 20_000;
+/** A header's deployer: launches counted over this many seconds back; a creator's count is kept LAUNCH_TTL_MS (and while its set of coins keeps its size), at most LAUNCH_MAX creators. */
+export const LAUNCH_S = 86_400, LAUNCH_TTL_MS = 60_000, LAUNCH_MAX = 2_000;
 /** A wallet's packed times (tfAgg): seconds past the window start, capped under OFF_N (the longest window is 3 600 s plus block-time slack). */
 const OFF_N = 8192;
 /** sqlite prices memoized per snapshot, at most. */
 const MEMO_MAX = 4_096;
 const NF = TF_KEYS.length;
+/** The 30-minute window's place in a coin's counters (the tagger's careful reads count a coin's recent buyers there). */
+const I30 = TF_KEYS.indexOf("30m");
 
 const sig6 = (x) => Number(x.toPrecision(6));
 const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
@@ -118,16 +128,36 @@ export class CoinRows {
     this.story = new Map(); this.storyJobs = new Map(); // the same for the stories body
     this.listed = new Map();  // tf (30m, 1h), and "story:" + tf → { at, set }: the mints that list last showed (the stay rule)
     this.firstSeen = new Map(); // undated coin mint → its first stored trade's time (null when none), oldest first
+    this.launchCount = new Map(); // creator key → { at (ms), size, n }: its launches of the last LAUNCH_S (#launches24h)
     // tf → lib/story-memory.mjs: where the grouping placed each coin, each card's key, story, shown post and header coin
     // (sticky groups; memory only, empty after a restart)
     this.memory = new Map();
+    // Story links (STORY_LINKS, docs/STORY-LINKS-SPEC.md; attach({ links })): `{ mode, ids, headers }` or null (off).
+    // shadow: a second grouping with links once a minute on the 5m build, its own memory, diffs stored; on: the page's.
+    this.links = null;
+    this.linkStats = { builds: 0, labels: { entity: 0, child: 0, cut: 0, umbrella: 0 }, members: { byName: 0, released: 0, noWhy: 0 }, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 }, headers: { model: 0, fallback: 0 }, errors: 0 };
+    this.shadow = { mem: null, at: 0, hash: null };
+    // Burst links (BURST_LINKS, lib/burst-links.mjs; attach({ bursts })): `{ mode, book, vocab }` or null (off). shadow: a
+    // second grouping with bursts once a minute on the 5m build, its own memory, diffs stored (detail src "burst"); on: the page's.
+    this.bursts = null;
+    this.burstStats = { builds: 0, labels: 0, textJoined: 0, cut: 0, headers: 0, errors: 0, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 } };
+    this.burstShadow = { mem: null, at: 0, hash: null };
+    this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
     // lastTrendMs / trendMaxSliceMs: a trending build's CPU and its longest share of one event-loop turn; lastTrendWaitMs:
     // what the last uncached request waited for, wall clock ({ snap, build, total }). Health had no figure for trending.
     this.stats = { trades: 0, seedRows: 0, capped: 0, snaps: 0, lastSnapMs: null, maxSliceMs: 0, snapCoins: 0, trendBuilt: 0, lastTrendMs: null, trendMaxSliceMs: 0, lastTrendWaitMs: null, storiesBuilt: 0, lastStoriesMs: null, storiesMaxSliceMs: 0, served: 0, dbReads: 0, firstReads: 0 };
   }
   /** `narr`: the narrative tagger (lib/narrtags.mjs) or null: the stories body then has narrative cards and the snapshot offers it the coins with buyers. */
   /** `lines`: the post lines (lib/post-lines.mjs) or null: the listed cards that show a post then offer it and carry `line` once it is written. */
-  attach({ holders, narr, lines } = {}) { if (holders !== undefined) this.holders = holders; if (narr !== undefined) this.narr = narr; if (lines !== undefined) this.lines = lines; return this; }
+  /** `links`: story links (lib/config.mjs storyLinks) `{ mode: "off" | "shadow" | "on", ids (lib/story-ids.mjs, on), headers (lib/story-headers.mjs, on) }`, or null. */
+  attach({ holders, narr, lines, links, bursts } = {}) {
+    if (holders !== undefined) this.holders = holders;
+    if (narr !== undefined) this.narr = narr;
+    if (lines !== undefined) this.lines = lines;
+    if (links !== undefined) this.links = links && (links.mode === "shadow" || links.mode === "on") ? links : null;
+    if (bursts !== undefined) this.bursts = bursts && (bursts.mode === "shadow" || bursts.mode === "on") && bursts.book ? bursts : null;
+    return this;
+  }
   /**
    * The story gate (lib/story-gate.mjs; STORY_GATE in lib/config.mjs): `{ mode: "shadow" | "on", cfg }`. While it runs the
    * stories view is also built once a minute with nobody asking, so the record (table story_gate) has no holes.
@@ -156,6 +186,175 @@ export class CoinRows {
     } finally { this.gateBusy = false; }
   }
   snapshot() { return { held: this.a.length - this.h, ...this.stats, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null }; }
+  /**
+   * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
+   * shadow, headers, ids }`; `{ mode: "off" }` when off.
+   */
+  linksSnapshot() {
+    const L = this.links;
+    if (!L) return { mode: "off" };
+    let r = null;
+    try { r = this.narr?.snapshot?.()?.refs ?? null; } catch { r = null; }
+    const st = this.linkStats;
+    return {
+      mode: L.mode, entities: r?.entities ?? null, aliases: r?.aliases ?? null,
+      refs: r ? { stored: r.stored, rereadWaiting: r.rereadWaiting, kept: r.kept, dropped: r.dropped, parodies: r.parodies } : null,
+      // df: entities asked about (memoised 10 min each) and how many of those answers were umbrellas
+      df: r ? { days: r.days ?? null, asked: r.specificAsked ?? null, specific: Number.isFinite(r.specificAsked) && Number.isFinite(r.umbrella) ? r.specificAsked - r.umbrella : null, umbrella: r.umbrella ?? null } : null,
+      labels: { ...st.labels }, members: { ...st.members }, builds: st.builds, errors: st.errors,
+      shadow: L.mode === "shadow" ? { ...st.shadow } : null,
+      headers: L.headers ? { ...L.headers.snapshot(), ...st.headers } : { on: false, ...st.headers },
+      ids: L.ids ? L.ids.snapshot() : null,
+    };
+  }
+  /**
+   * Health of the burst links (GET /api/health `burstLinks`): `{ mode, open, top: [{ stem, word, creators, share }], tested,
+   * opened, rejected: { stop, affix, split, short, common, lift, flagged, sub, noBaseline } (the last test's), labels, textJoined, cut, headers,
+   * builds, errors, shadow }`; `{ mode: "off" }` when off.
+   */
+  burstsSnapshot() {
+    const B = this.bursts;
+    if (!B) return { mode: "off" };
+    let b = null;
+    try { b = B.book.snapshot(); } catch { b = null; }
+    const st = this.burstStats;
+    return { mode: B.mode, ...(b ?? { open: null }), labels: st.labels, textJoined: st.textJoined, cut: st.cut, headers: st.headers, builds: st.builds, errors: st.errors, shadow: B.mode === "shadow" ? { ...st.shadow } : null };
+  }
+  /**
+   * The look-ups lib/stories.mjs groupStories takes as `bursts` (lib/burst-links.mjs), memoized per build: the book is
+   * re-tested first (at most every 15 s); every row's name stems (with the waves' vocabulary), name words, description
+   * stems and deployer. The post a coin links is read by the grouping itself.
+   */
+  #burstFns(nowS) {
+    const B = this.bursts, model = this.model;
+    try { B.book.tick(nowS); } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst book: ${e?.code ?? e?.name ?? "error"}`); }
+    let open = [];
+    try { open = B.book.openList(nowS); } catch { open = []; }
+    let vocab = null;
+    try { vocab = B.vocab?.() ?? null; } catch { vocab = null; }
+    const memo = new Map();
+    const of = (row) => {
+      let m = memo.get(row.mint);
+      if (m) return m;
+      const c = model.coins.get(row.mint);
+      let desc = null, creator = null;
+      try { desc = c ? model.metaFor(c)?.description ?? null : null; } catch { desc = null; }
+      try { creator = c ? model.creatorKey?.(c) ?? c.creator ?? null : null; } catch { creator = null; }
+      m = { stems: burstStems(row.name, row.symbol, vocab), words: nameWords(row.name, row.symbol), text: textStems(desc), creator: typeof creator === "string" && creator ? creator : null };
+      memo.set(row.mint, m);
+      return m;
+    };
+    return {
+      open, windowS: B.book.cfg?.windowS,
+      stemsOf: (row) => of(row).stems, wordsOf: (row) => of(row).words, textStemsOf: (row) => of(row).text, creatorOf: (row) => of(row).creator,
+      known: (w) => { try { return !!vocab?.known?.(w); } catch { return false; } },
+    };
+  }
+  /**
+   * Shadow mode: the 5m grouping again with bursts, at most once a minute, with its own memory; the diff against the
+   * page's grouping is stored when it changed (table story_link_diffs, `detail: { src: "burst", moves }`). The page is
+   * not touched.
+   */
+  #burstShadowRun(args, g, bf, nowS) {
+    if (nowS - this.burstShadow.at < 60) return;
+    this.burstShadow.at = nowS;
+    const sh = this.burstStats.shadow;
+    try {
+      const mem = (this.burstShadow.mem ??= new StoryMemory());
+      const g2 = groupStories({ ...args, keepAll: true, bursts: bf, sticky: mem.view(nowS) });
+      mem.record(g2, nowS);
+      const d = diffGroupings(g, g2);
+      sh.builds++; sh.lastAt = nowS; sh.merges = d.merges; sh.splits = d.splits; sh.moved = d.moved;
+      const b = g2.stats?.bursts;
+      if (b) { this.burstStats.labels = b.labels; this.burstStats.textJoined = b.textJoined; this.burstStats.cut = b.cut; }
+      if (d.merges || d.splits || d.moved) sh.differing++;
+      if (d.hash !== this.burstShadow.hash) {
+        this.burstShadow.hash = d.hash;
+        try { this.model.db?.storyDiffPut?.({ at: nowS, ...d, hash: `b${d.hash}`, detail: { src: "burst", moves: d.detail } }); sh.written++; } catch (e) { sh.errors++; this.log.warn?.(`coinrows: burst diff not stored (${e?.code ?? e?.message ?? "error"})`); }
+      }
+    } catch (e) { sh.errors++; this.log.warn?.(`coinrows: burst links shadow: ${e?.code ?? e?.name ?? "error"}`); }
+  }
+  /** The look-ups lib/stories.mjs groupStories takes as `links`, over the tagger's stored named things, memoized per build. */
+  #linkFns(nt, nowS) {
+    const refs = new Map(), spec = new Map(), started = new Map(), ids = this.links?.ids ?? null;
+    const refsOfMint = (m) => { if (!refs.has(m)) { let v = []; try { v = nt?.refsOf?.(m) ?? []; } catch { v = []; } refs.set(m, v); } return refs.get(m); };
+    return {
+      // the memos (one build's answers, read once each): GET /api/stories/snapshot gives exactly what the build used
+      memo: { refs, spec, started },
+      refsOfMint,
+      refsOf: (row) => refsOfMint(row.mint),
+      specific: (id) => { if (!spec.has(id)) { let v = false; try { v = !!nt?.specific?.(id); } catch { v = false; } spec.set(id, v); } return spec.get(id); },
+      startedOf: (mint) => { if (!started.has(mint)) { let v = null; try { v = ids?.startedOf?.(mint, nowS) ?? null; } catch { v = null; } started.set(mint, Number.isFinite(v) ? v : null); } return started.get(mint); },
+    };
+  }
+  /** The specific named things a card's coins carry (guests by name aside), as entity ids. */
+  static entsOf(card, lf) {
+    const out = new Set();
+    for (const r of card.coins ?? []) {
+      if (r.byName) continue;
+      for (const m of [r.mint, ...(r.copies ?? []).map((c) => c.mint)]) for (const x of lf.refsOfMint(m)) if (Number.isInteger(x?.id) && lf.specific(x.id)) out.add(x.id);
+    }
+    return [...out].sort((a, b) => a - b);
+  }
+  /**
+   * Shadow mode: the 5m grouping again with links, at most once a minute, with its own memory; the diff against the
+   * page's grouping (lib/story-links.mjs diffGroupings) is stored when it changed (table story_link_diffs). The page is
+   * not touched.
+   */
+  #shadowRun(args, g, lf, nowS) {
+    if (nowS - this.shadow.at < 60) return;
+    this.shadow.at = nowS;
+    const sh = this.linkStats.shadow;
+    try {
+      const mem = (this.shadow.mem ??= new StoryMemory());
+      const g2 = groupStories({ ...args, keepAll: true, links: lf, sticky: mem.view(nowS) });
+      mem.record(g2, nowS);
+      const d = diffGroupings(g, g2);
+      sh.builds++; sh.lastAt = nowS; sh.merges = d.merges; sh.splits = d.splits; sh.moved = d.moved;
+      const l = g2.stats?.links;
+      if (l) this.linkStats.labels = { entity: l.entity, child: l.child, cut: l.cut, umbrella: l.umbrella };
+      if (d.merges || d.splits || d.moved) sh.differing++;
+      if (d.hash !== this.shadow.hash) {
+        this.shadow.hash = d.hash;
+        try { this.model.db?.storyDiffPut?.({ at: nowS, ...d }); sh.written++; } catch (e) { sh.errors++; this.log.warn?.(`coinrows: story link diff not stored (${e?.code ?? e?.message ?? "error"})`); }
+      }
+    } catch (e) { sh.errors++; this.log.warn?.(`coinrows: story links shadow: ${e?.code ?? e?.name ?? "error"}`); }
+  }
+  /**
+   * STORY_LINKS=on: a card of 2+ coins with a story id gets the story's checked header (lib/story-headers.mjs) as its
+   * line (`chips` "ai", "story") and `story`; without one, a line whose subject is a handle of a post the story links
+   * takes fallbackTitle as its subject, and `story` says so (`by` "server").
+   */
+  #storyHeader(card, ids, lf, { offer }) {
+    if (!card.sid || (card.coinsN ?? 0) < 2) return;
+    const xp = this.model.wakeups?.narrative?.posts ?? null;
+    const postsOf = (c) => {
+      const out = [], seen = new Set();
+      if (c.post?.id && typeof c.post.text === "string") { out.push({ handle: c.post.handle, text: c.post.text }); seen.add(c.post.id); }
+      for (const r of c.coins ?? []) {
+        const id = ids.get(r.mint);
+        if (!id || seen.has(id) || !xp?.peek) continue;
+        seen.add(id);
+        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push({ handle: p.handle ?? null, text: p.text }); } catch { /* not stored */ }
+      }
+      return out;
+    };
+    const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf });
+    const H = this.links.headers;
+    const h = H?.on ? H.headerOf(card, input, { offer }) : null;
+    if (h) {
+      card.line = { subject: h.title, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
+      card.story = { id: card.sid, title: h.title, claim: h.claim, by: "model" };
+      this.linkStats.headers.model++;
+      return;
+    }
+    const hk = (s) => String(s ?? "").trim().replace(/^@+/, "").toLowerCase();
+    const handles = new Set(input.handles);
+    const title = fallbackTitle(card, { handles: [...handles], things: input.data.things });
+    if (card.line && handles.has(hk(card.line.subject)) && title) card.line = { ...card.line, subject: title };
+    card.story = { id: card.sid, title: title ?? null, claim: "", by: "server" };
+    this.linkStats.headers.fallback++;
+  }
 
   // ---------------------------------------------------------------- the feed
   /** One trade `{ mint, time, isBuy, valueUsd, user, priceUsd }` (live or the boot seed's): O(1) amortized. `seed`: counted apart. */
@@ -487,6 +686,58 @@ export class CoinRows {
   }
 
   /**
+   * GET /api/stories/snapshot (loopback only; docs/STORY-LINKS-SPEC.md P4): the inputs of the last stories grouping of
+   * `tf` (lib/stories.mjs groupStories) and the tagger's texts, for scripts/story-snapshot.mjs and story-replay.mjs, so
+   * a grouping can be replayed and labelled without reading the database. Builds the view first when it never was.
+   * Read from memory and stored rows only: no post fetch, no tagger offer, nothing queued. `{ v, at (ms), nowS, tf,
+   * links (the mode), tagging (the tagger was on), rows, ids: mint → post id, posts: post id → { handle, text, quotes? } | null, wakes: parent mint →
+   * wake, tags: mint → { id, title, theme }, answered: mint → true, subjects: narrative id → { key, title, quiet } |
+   * null, newCoins1h: narrative id → n, texts: mint → NarrTags.describe (no picture), refs: mint → [{ id, name, kind,
+   * how }], specific: entity id → bool, parody: mint → { ticker }, started: mint → unix s }`; null when there are no stories.
+   */
+  async storiesSnapshot(tf) {
+    if (!this.storyIn.has(tf)) await this.stories(tf);
+    const s = this.storyIn.get(tf);
+    if (!s) return null;
+    const nt = s.nt?.on ? s.nt : null;
+    const rows = s.rows.map(({ storyLine, ...r }) => r);
+    const ids = {}, posts = {}, wakes = {}, tags = {}, answered = {}, subjects = {}, newCoins1h = {}, texts = {}, refs = {}, specific = {}, parody = {}, started = {};
+    const post = (id) => { if (id != null && !(id in posts)) posts[id] = this.#storyPost(id, { queue: false }); };
+    for (const [m, id] of s.ids) { ids[m] = id; post(id); }
+    for (const [m, w] of s.wakes ?? new Map()) { wakes[m] = w; post(w?.postId ?? null); }
+    for (const [m, t] of s.tags) tags[m] = { id: t.id, title: t.title, theme: t.theme };
+    const ask = (f, fb) => { try { return f(); } catch { return fb; } };
+    // As of the build (#storyGen): the answers, the named things and whether each is specific, the story starts, the
+    // subjects and the new-coin counts are that build's memos, so a replay groups exactly what the page grouped. Read
+    // now, for reading only: the coins' texts, joke tickers and posts (they do not change the grouping), and, with links off
+    // (no memos), the named things (a counterfactual for the links replay, which a sidecar can override).
+    const memo = s.lf?.memo ?? null, sid = this.links?.ids ?? null, page = new Set(), mints = new Set();
+    for (const r of rows) { page.add(r.mint); for (const c of r.copies ?? []) page.add(c.mint); }
+    for (const m of page) mints.add(m);
+    for (const r of rows) if (r.parent?.mint) mints.add(r.parent.mint);
+    for (const m of mints) {
+      const st = memo ? memo.started.get(m) ?? null : sid?.startedOf ? ask(() => sid.startedOf(m, s.nowS), null) : null;
+      if (Number.isFinite(st)) started[m] = st;
+      if (!nt || !page.has(m)) continue;
+      if (s.answered?.has(m)) answered[m] = true;
+      const d = ask(() => nt.describe?.(m) ?? null, null);
+      if (d) texts[m] = d;
+      const rf = memo ? memo.refs.get(m) ?? [] : ask(() => nt.refsOf(m), []);
+      if (rf.length) { refs[m] = rf; for (const x of rf) if (Number.isInteger(x.id) && !(x.id in specific)) specific[x.id] = memo?.spec.has(x.id) ? memo.spec.get(x.id) : ask(() => nt.specific(x.id), false); }
+      // the joke ticker (for reading: the grouping goes by the refs), when the build's refs carry a parody
+      const pd = rf.some((x) => x.how === "parody") ? ask(() => nt.parodyOf?.(m) ?? null, null) : null;
+      if (pd) parody[m] = pd;
+    }
+    if (nt) for (const t of s.tags.values()) {
+      if (t.id in subjects) continue;
+      const sj = s.subj?.has(t.id) ? s.subj.get(t.id) : this.subjects ? ask(() => this.subjects(t) ?? null, null) : null;
+      subjects[t.id] = sj && typeof sj.key === "string" ? { key: sj.key, title: sj.title, quiet: !!sj.quiet } : null;
+      newCoins1h[t.id] = s.nc1h?.has(t.id) ? s.nc1h.get(t.id) : ask(() => nt.newCoins1h(t.id, s.nowS), 0);
+    }
+    return { v: 1, at: s.at, nowS: s.nowS, tf, links: s.links, tagging: !!nt, rows, ids, posts, wakes, tags, answered, subjects, newCoins1h, texts, refs, specific, parody, started };
+  }
+
+  /**
    * `{ handle, text }` of post `id` when both are stored and may be shown, else null (not fetched yet, gone, refused,
    * flagged). Asking queues the text's fetch at low priority (lib/xposts.mjs: such asks stop at half its line and half
    * its day), so a post nobody opened a coin page for still gets its card a little later.
@@ -637,9 +888,80 @@ export class CoinRows {
       const { ordered, all } = this.#cardCoins(card, ids, post);
       const title = card.subject?.title ?? card.narrative?.title ?? null;
       const l = serverLine({ post, coins: all, rows: ordered.length, title, titleAi: !!title && !card.subject, grouped: card.kind === "narrative" && !card.subject });
-      if (l) return l;
+      if (l && !lineVisual(l, POST_VISUAL)) return l;
     }
     return this.#coinHead(card, tf);
+  }
+
+  /**
+   * The origin facts under a story's header (GET /api/stories `card.origin`, a loose row's `head.origin`): `{ source,
+   * deployer, deployers }`. `rows`: the story's coin rows; `lead`: the header's coin (else the coin that links the
+   * card's post, else the most bought: the timeframe's buyers, then the last 5 minutes'); `post`: the card's post.
+   * - `source`: `{ kind: "post", handle, at, url }` for the card's post, else the post the lead coin links when its
+   *   handle is stored (never fetched here); else `{ kind: "account", handle, url }` when the lead coin's metadata
+   *   `twitter` link is an X account (lib/narrative.mjs xAccountOf: not a post, not a community); else null.
+   * - `deployer`: the lead coin's launching wallet (lib/model.mjs creatorKey: the CreateEvent's wallet, else the first
+   *   fee-share wallet) `{ wallet, short (first 4 … last 4), launches24h }`, null when no wallet is known.
+   * - `deployers`: the distinct launching wallets among the story's coins, copies included (coins with none known
+   *   are not counted).
+   * - `lead`: the mint the source and deployer facts are of, so a page that shows one coin of the story only can tell
+   *   whether those facts are that coin's (null when the story has no rows).
+   * Memory only (the index, the stored posts and metadata); see #launches24h.
+   */
+  #originOf(rows, { lead = null, post = null, ids, nowS }) {
+    const model = this.model;
+    const bought = (r) => (Number(r.tf?.buyers) || 0) * 1e6 + (Number(r.buyers5m) || 0);
+    const linking = post ? rows.find((r) => ids?.get(r.mint) === post.id) : null;
+    const top = rows.reduce((b, r) => (!b || bought(r) > bought(b) ? r : b), null);
+    const L = (lead && rows.find((r) => r.mint === lead)) ?? linking ?? top;
+    const c = L ? model.coins.get(L.mint) : null;
+    let source = null;
+    if (post?.handle) source = { kind: "post", handle: post.handle, at: post.at ?? null, url: post.url ?? postUrl(post.id) };
+    if (!source && L) {
+      const id = ids?.get(L.mint), xp = model.wakeups?.narrative?.posts;
+      if (id && xp?.peek) { try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && p.handle) source = { kind: "post", handle: p.handle, at: postTime(id, nowS * 1000), url: postUrl(id) }; } catch { /* no source */ } }
+    }
+    if (!source && c) {
+      let meta = null;
+      try { meta = model.metaFor(c); } catch { meta = null; }
+      const a = xAccountOf(meta?.twitter);
+      if (a) source = { kind: "account", handle: a.handle, url: a.url };
+    }
+    let deployer = null;
+    const key = c ? model.creatorKey?.(c) ?? c.creator ?? null : null;
+    if (typeof key === "string" && key) deployer = { wallet: key, short: key.length > 10 ? `${key.slice(0, 4)}…${key.slice(-4)}` : key, launches24h: this.#launches24h(key, nowS) };
+    const ws = new Set();
+    for (const r of rows) for (const m of [r.mint, ...(r.copies ?? []).map((x) => x.mint)]) {
+      const x = model.coins.get(m), k = x ? model.creatorKey?.(x) ?? x.creator ?? null : null;
+      if (k) ws.add(k);
+    }
+    return { source, deployer, deployers: ws.size, lead: L?.mint ?? null };
+  }
+
+  /**
+   * How many coins wallet `key` launched in the last LAUNCH_S (by their creation time), or null when unknown. From the
+   * index's own wallet → coins map (model.creators, the one the "spree" creator fact reads), counting only the coins
+   * whose launching wallet (model.creatorKey) is `key`, not those it is only a later fee share or curve creator of: only coins the index holds,
+   * and a coin with no known creation time is not counted, so it is a lower bound. Kept LAUNCH_TTL_MS per wallet (and
+   * while its set keeps its size); one pass over that wallet's set otherwise. No sqlite read, no network.
+   */
+  #launches24h(key, nowS) {
+    // the name waves' 24 h ring holds every launch with its creator (most coins have no stored creation time: the
+    // index skips that read, CREATED_AT_PROBE=0), so it is the count when it is there
+    try { const w = this.model.waves?.launches24h?.(key); if (Number.isInteger(w)) return w; } catch { /* the index's own map below */ }
+    const set = this.model.creators?.get?.(key);
+    if (!set) return null;
+    const at = this.now(), hit = this.launchCount.get(key);
+    if (hit && hit.size === set.size && at - hit.at < LAUNCH_TTL_MS) return hit.n;
+    const from = nowS - LAUNCH_S, coins = this.model.coins;
+    let n = 0;
+    // the index also lists a coin under its curve creator and, without a known launcher, under every fee-share wallet:
+    // only the coins this wallet stands as the launcher of (creatorKey, else the curve creator for a coin whose CreateEvent
+    // this process never saw, as the origin line names it) are counted
+    for (const m of set) { const c = coins.get(m), t = c?.createdAt; if (t != null && t > from && t <= nowS + 60 && (this.model.creatorKey?.(c) ?? c.creator) === key) n++; }
+    this.launchCount.delete(key); this.launchCount.set(key, { at, size: set.size, n });
+    while (this.launchCount.size > LAUNCH_MAX) this.launchCount.delete(this.launchCount.keys().next().value);
+    return n;
   }
 
   /**
@@ -666,7 +988,10 @@ export class CoinRows {
     if (id && posts?.peek) { try { const p = posts.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") post = p.text; } catch { post = null; } }
     let m = null;
     try { m = nt ? nt.storyLineOf(r.mint) : null; } catch { m = null; }
-    return coinStoryLine(m, { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image) });
+    // a coin whose name spells out a known ticker as a joke (story links shadow or on: parody_of, lib/entities.mjs): that fact, not "No story"
+    let parody = null;
+    try { parody = this.links ? nt?.parodyOf?.(r.mint) ?? null : null; } catch { parody = null; }
+    return coinStoryLine(m, { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image), ...(parody ? { parody } : null) });
   }
 
   /**
@@ -685,7 +1010,7 @@ export class CoinRows {
     const { lead, ordered, all } = this.#cardCoins(card, ids, post);
     const title = card.subject?.title ?? card.narrative?.title ?? null;
     // The server's own line: the poster's words in quote marks, else the coins' story lines.
-    const own = () => serverLine({ post, coins: all, rows: ordered.length, title, titleAi: !!title && !card.subject, grouped: card.kind === "narrative" && !card.subject }) ?? this.#coinHead(card, tf);
+    const own = () => { const s = serverLine({ post, coins: all, rows: ordered.length, title, titleAi: !!title && !card.subject, grouped: card.kind === "narrative" && !card.subject }); return s && !lineVisual(s, POST_VISUAL) ? s : this.#coinHead(card, tf); };
     const q = xp?.quoteOf ? xp.quoteOf(post.id) : null;
     if (q?.quoted) card.quoted = { id: q.quoted.id, handle: q.quoted.handle, text: q.quoted.text, at: q.quoted.at ?? null, url: postUrl(q.quoted.id) };
     const offer = () => {
@@ -704,7 +1029,9 @@ export class CoinRows {
     // the read is settled without it (deleted, withheld, flagged), or it is another post than the one the line was
     // written with, a summary of a post nobody can open is not shown and the server's own line takes its place.
     const gone = !!line && line.chips.includes("via_quoted") && !!q && q.state !== "wait" && (!q.quoted || q.quoted.id !== pl.refsOf(post.id).quotedId);
-    if (line && !gone) {
+    // A post's line that describes a picture instead of the story (lib/coin-lines.mjs lineVisual) never heads the card.
+    const visual = !!line && lineVisual(line, POST_VISUAL);
+    if (line && !gone && !visual) {
       card.line = line;
       // the post two hops away, when the line took a name from it and it is the one the line was written with
       if (line.chips.includes("names_chain") && q?.chain && pl.refsOf(post.id).chainId === q.chain.id) card.chain = { id: q.chain.id, handle: q.chain.handle, at: q.chain.at ?? null, url: postUrl(q.chain.id) };
@@ -712,7 +1039,7 @@ export class CoinRows {
     }
     // Settled without a line this card may carry (the model found nothing stated, the line failed the checks, no
     // usable answer, a "mismatch" line written for another coin, or a line whose quoted post is gone): the server's own line.
-    let mine = gone || pl.stateOf(post.id) != null;
+    let mine = gone || visual || pl.stateOf(post.id) != null;
     if (!mine) {
       const r = offer();
       // No model call, or a post of a few words still waiting (for its link, or for the model with its quoted post):
@@ -739,28 +1066,97 @@ export class CoinRows {
     yield;
     // Narrative tags (lib/narrtags.mjs), when the server runs them: the page's coins go to the head of the tagger's
     // line, and each row's stored tag is read (memory, else one indexed read the first time: a yield every 32).
-    const nt = this.narr?.on ? this.narr : null, tags = new Map();
+    // Whether the tagger has settled each row is read here too, once, beside its tag: the grouping and the snapshot of
+    // its inputs (storiesSnapshot) see the same answers, not ones the tagger gave in the seconds after.
+    const nt = this.narr?.on ? this.narr : null, tags = new Map(), answered = new Set();
     if (nt) {
       n = 0;
       for (const r of p.rows) {
         if ((++n & 31) === 0) yield;
         try {
-          if (!background) nt.offer(r.mint, snap.per.get(r.mint)?.tf[NF - 1].buyers ?? 0, { hot: true });
+          // `recent`: its buyers in the last 30 minutes, which say whether it is still bought for its careful read
+          if (!background) { const A = snap.per.get(r.mint); nt.offer(r.mint, A?.tf[NF - 1].buyers ?? 0, { hot: true, recent: A?.tf[I30].buyers ?? 0 }); }
           const t = nt.tagOf(r.mint);
           if (t) tags.set(r.mint, t);
+          if (nt.answered(r.mint)) answered.add(r.mint);
         } catch (e) { this.log.warn?.(`coinrows: narrative tag ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
       }
       yield;
     }
+    // Story links (STORY_LINKS, lib/story-links.mjs): only with the tagger's named things on.
+    const LK = this.links && nt?.entities ? this.links : null, linkMode = LK?.mode ?? "off";
+    const lf = LK ? this.#linkFns(nt, snap.nowS) : null;
+    // With links on or in shadow, every row's named things, whether each is specific, and every row's (and its
+    // parent's) story start are read now, as of this build (memory reads: the refs LRU, the 10-minute df memo, the
+    // story ids), so the shadow run and a snapshot use this build's values.
+    if (lf) {
+      n = 0;
+      for (const r of p.rows) {
+        if ((++n & 31) === 0) yield;
+        for (const x of lf.refsOfMint(r.mint)) if (Number.isInteger(x?.id)) lf.specific(x.id);
+        lf.startedOf(r.mint);
+        if (r.parent?.mint) lf.startedOf(r.parent.mint);
+      }
+    }
+    // the narrative look-ups the grouping makes, memoised for this build (the snapshot gives the same)
+    const subjOf = nt ? (this.subjects ??= loadSubjects(TABLE_URL, this.log) ?? (() => null)) : null, subj = new Map(), nc1h = new Map();
+    const subjectOf = subjOf ? (t) => { if (!t || t.id == null) return subjOf(t); if (!subj.has(t.id)) { let v = null; try { v = subjOf(t) ?? null; } catch { v = null; } subj.set(t.id, v); } return subj.get(t.id); } : null;
+    const newCoins1hOf = nt ? (id) => { if (!nc1h.has(id)) { let v = 0; try { v = nt.newCoins1h(id, snap.nowS); } catch { v = 0; } nc1h.set(id, v); } return nc1h.get(id); } : undefined;
+    if (nt) for (const t of tags.values()) { subjectOf(t); newCoins1hOf(t.id); }
     let mem = this.memory.get(tf);
-    if (!mem) this.memory.set(tf, mem = new StoryMemory());
-    const g = groupStories({ rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background }), wakes, nowMs: p.at,
-      tagOf: nt ? (r) => tags.get(r.mint) ?? null : null, newCoins1hOf: nt ? (id) => nt.newCoins1h(id, snap.nowS) : undefined,
-      subjectOf: nt ? (this.subjects ??= loadSubjects(TABLE_URL, this.log) ?? (() => null)) : null, keepAll: !!this.storyGate,
-      answeredOf: nt ? (r) => nt.answered(r.mint) : undefined, sticky: mem.view(snap.nowS) });
+    if (!mem) {
+      this.memory.set(tf, mem = new StoryMemory());
+      // on: the memory starts where the persisted stories left it (a restart keeps cards, heads, shown posts and holds)
+      if (linkMode === "on" && LK.ids) { try { mem.load(LK.ids.memoryRows(snap.nowS), snap.nowS); } catch (e) { this.log.warn?.(`coinrows: story memory not loaded (${e?.code ?? e?.message ?? "error"})`); } }
+    }
+    const args = { rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background }), wakes, nowMs: p.at,
+      tagOf: nt ? (r) => tags.get(r.mint) ?? null : null, newCoins1hOf,
+      // keepAll: every card and loose row, not only the listed ones, when something reads the whole grouping (the gate)
+      // or compares it with a shadow grouping (STORY_LINKS, BURST_LINKS shadow: both sides must be whole, else every
+      // unlisted coin would count as moved)
+      subjectOf, keepAll: !!this.storyGate || linkMode !== "off" || this.bursts?.mode === "shadow",
+      answeredOf: nt ? (r) => answered.has(r.mint) : undefined };
+    // what this grouping was given, as of this build, kept by reference for GET /api/stories/snapshot (storiesSnapshot;
+    // eval tooling): the answers, named things, starts, subjects and new-coin counts are this build's memos
+    this.storyIn.set(tf, { at: p.at, nowS: snap.nowS, rows: p.rows, ids, tags, wakes, nt, links: linkMode, answered, lf, subj, nc1h });
+    // Burst links (BURST_LINKS, lib/burst-links.mjs): the open bursts and each row's stems, as of this build.
+    const BM = this.bursts?.mode ?? "off";
+    let bf = null;
+    if (BM !== "off") { try { bf = this.#burstFns(snap.nowS); } catch (e) { bf = null; this.burstStats.errors++; this.log.warn?.(`coinrows: bursts: ${e?.code ?? e?.name ?? "error"}`); } }
+    const g = groupStories({ ...args, sticky: mem.view(snap.nowS), ...(linkMode === "on" ? { links: lf } : null), ...(BM === "on" && bf ? { bursts: bf } : null) });
     // Sticky groups (lib/stories.mjs head 6): what this build placed where is kept for the next one (the gate's
     // background build of 5m too: it groups the same rows, and keeps the memory going while nobody looks).
     mem.record(g, snap.nowS);
+    if (LK) {
+      const st = this.linkStats;
+      st.builds++;
+      if (g.stats) st.members = { byName: g.stats.byName, released: g.stats.released, noWhy: g.stats.noWhy };
+      if (g.stats?.links) st.labels = { entity: g.stats.links.entity, child: g.stats.links.child, cut: g.stats.links.cut, umbrella: g.stats.links.umbrella };
+      // on: each card's story id (the 5m build assigns and writes; another timeframe reads); shadow: the diff, once a minute
+      if (linkMode === "on" && LK.ids) {
+        try {
+          if (tf === TF_DEFAULT) {
+            LK.ids.assign(g.all ?? g.cards, snap.nowS, {
+              entsOf: (card) => CoinRows.entsOf(card, lf), cardMemo: (k) => mem.cards.get(k) ?? null,
+              coinMemo: (m) => { const c = mem.coins.get(m); return c ? { how: c.how, ref: c.ref, nid: c.nid, postId: c.postId, parent: c.parent, ...(c.nids ? { nids: c.nids } : null), ...(Number.isInteger(c.eid) ? { eid: c.eid } : null) } : null; },
+            });
+          } else {
+            // read only, over every card of this build at once (g.all: the unlisted ones too), so no two cards share an id
+            const list = g.all ?? g.cards, sids = LK.ids.peekAll(list, snap.nowS, { entsOf: (card) => CoinRows.entsOf(card, lf) });
+            list.forEach((card, i) => { if (sids[i]) card.sid = sids[i]; });
+          }
+        } catch (e) { st.errors++; this.log.warn?.(`coinrows: story ids: ${e?.code ?? e?.message ?? "error"}`); }
+      }
+      if (linkMode === "shadow" && tf === TF_DEFAULT) this.#shadowRun(args, g, lf, snap.nowS);
+    }
+    if (bf) {
+      const st = this.burstStats;
+      st.builds++;
+      const b = g.stats?.bursts;
+      if (BM === "on" && b) { st.labels = b.labels; st.textJoined = b.textJoined; st.cut = b.cut; }
+      // shadow: against the page as it is (with the story links when they are on)
+      if (BM === "shadow" && tf === TF_DEFAULT) this.#burstShadowRun(linkMode === "on" ? { ...args, links: lf } : args, g, bf, snap.nowS);
+    }
     if (this.storyGate) yield* this.#storyGateGen(snap, tf, g);
     // Each card's buyers counted once: the distinct wallets with a $1+ buy in the timeframe (the snapshot's window) over
     // all its coins, copies included. A wallet in three Jensen coins is one buyer of the Jensen block, not three. One
@@ -799,7 +1195,7 @@ export class CoinRows {
     // - A card without a post, or whose post has no words (only a link or a picture; with the post lines on, one whose
     //   quoted post gave no line either): the story line of its most-bought coin that says more than its name
     //   (lib/coin-lines.mjs headerLine: a model's line marked "ai" and "coin_line", else a quote), else its coins'
-    //   shared name with "Name only: ...". The coin it came from is chosen once per card key and
+    //   shared name with "No story stated ..." / "Not read yet ...". The coin it came from is chosen once per card key and
     //   kept while it is in the card with such a line (#coinHead, the story memory). There is no counted sentence.
     // - Any card still without `line` (its post's line not stored yet, waiting or not offered, the post lines off, a
     //   failure): a coin's own line that says more than its name, else the server's own line (the poster's words in
@@ -812,6 +1208,40 @@ export class CoinRows {
         yield;
         try { this.#cardLine(pl, xp, card, ids, tf, snap.nowS); }
         catch (e) { this.log.warn?.(`coinrows: post line ${card.post?.id ?? card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+        // Batched first reads (NARRATIVE_BATCH): the group line a batched read wrote for this card's coins (checked
+        // against their own texts, lib/coin-lines.mjs checkGroupLine) heads it while half of those coins are still on it,
+        // in place of a header that is not a model's or is one coin's own line; a post's line and a story header stay.
+        if (nt?.quick && (!card.line || card.line.by !== "model" || card.line.chips?.includes("coin_line"))) {
+          try {
+            const gl = nt.groupLineOf(card.key, (card.coins ?? []).map((r) => r.mint));
+            if (gl) card.line = { subject: gl.subject, happened: gl.happened, kind: "event", by: "model", quote: false, chips: ["ai", "ai_group"], ...(gl.keys?.length ? { keys: gl.keys } : null) };
+          } catch (e) { this.log.warn?.(`coinrows: group line ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+        }
+        // A card led by a burst (BURST_LINKS=on) whose header is not a model's: the burst's counts (lib/coin-lines.mjs
+        // burstHeader); the card's post still shows the poster's words. A model's line replaces it once stored.
+        if (card.burst && card.line?.by !== "model") { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: card.post?.id ? card.post : null, ids, nowS: snap.nowS }); }
+        catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+      }
+      // Batched first reads: the listed cards go to the tagger (5m build only, so timeframes do not take turns): each coin's
+      // card (its first read goes with its card's coins), the cards' titles (<page_stories>), and each card's lead coin
+      // (the coin its header is from, else its first) with the card's buyers in the last 5 minutes, for a careful read.
+      if (nt?.quick && tf === TF_DEFAULT) {
+        try {
+          nt.cards(g.cards.map((card) => ({ key: card.key, mints: (card.coins ?? []).map((r) => r.mint), lead: card.line?.of?.mint ?? card.coins?.[0]?.mint ?? null, burst: card.burst ?? null, buyers: card.buyers ?? null,
+            title: card.story?.title ?? card.subject?.title ?? (card.burst ? null : card.narrative?.title) ?? null })));
+        } catch (e) { this.log.warn?.(`coinrows: tagger cards: ${e?.code ?? e?.name ?? "error"}`); }
+      }
+      // A coin of no card is its own story: one header per loose row (`head`, the same line rules and origin facts as a
+      // card's, of that coin alone; the row stays a row so the body's shape is unchanged).
+      n = 0;
+      for (const r of g.loose) {
+        if ((++n & 15) === 0) yield;
+        let line = null, origin = { source: null, deployer: null, deployers: 0, lead: r.mint };
+        try { line = headerLine([r]).line; } catch (e) { this.log.warn?.(`coinrows: loose head ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
+        try { origin = this.#originOf([r], { lead: r.mint, post: null, ids, nowS: snap.nowS }); } catch (e) { this.log.warn?.(`coinrows: origin ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
+        r.head = { line, origin };
       }
     }
     let tagging = { on: false, tagged: 0, pending: 0, capped: false };

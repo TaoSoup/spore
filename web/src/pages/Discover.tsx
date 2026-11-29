@@ -9,18 +9,20 @@
 //   to the post on x.com, rebuilt from the id), a post story's words after it, or a family's "waking up · 12 min"
 //   (lib/discover.ts storyHeader). The three coins with the most buyers show; the rest wait behind "+N more coins", which opens in place. A
 //   narrative story lists its new coins (created in the last hour, a small "new" pill) first, then the older ones.
-// - The subject line (lib/discover.ts subjectLine, components/DiscoverLine.tsx SubjectLineBlock) leads every story header and every single
-//   coin that has a story: "Subject: what happened", the subject in the accent, the sentence in ink. With a server
-//   that writes post lines (POST_LINES=on) it is a language model's summary of the starting post, marked "AI"; the
-//   poster's own words are its hover title and open under it on a click or tap, with a link to the post. Without one
-//   it falls back to the poster's words in quote marks, a narrative's title, or the family.
-// - A post or family card of one coin, and a loose coin with a story's tag while narratives are shown, is a slim card:
-//   the subject line on top, the coin's usual row under it (the theme as one small tag). A coin with nothing else to
-//   say shows its own story line there (a newer server: StoryRow.storyLine, lib/discover.ts rowLine; "Name only: ..."
-//   when that is all there is); only a coin from an older server without one is a plain row.
-// - Inside a story every row shows its own story line above it, in the same calm style, when it says something the
-//   header does not (lib/discover.ts rowLineIn: never the header's sentence again, never a quote of the post the
-//   header already opens, never "Name only" under a "Name only" header).
+// - ONE HEADER PER STORY, nothing on the rows. The header's line is the story's NARRATIVE (lib/discover.ts subjectLine,
+//   components/DiscoverLine.tsx SubjectLineBlock): "Subject: what happened", the subject in the accent, the sentence in
+//   ink with its key phrases brighter: what the coins refer to and why they exist, or plainly "No story stated ...".
+//   With a server that writes post lines (POST_LINES=on) it is a language model's summary of the starting post, marked
+//   "AI"; the poster's own words open under it on a click or tap, with a link to the post. Without one it falls back to
+//   the poster's words in quote marks, a narrative's title, or the family.
+// - Under the line, one small quiet origin line of facts (lib/discover.ts originParts, DiscoverLine.tsx OriginLine):
+//   "From @handle's post · 2 h ago" / "X account @handle" / "No post or link", then "Deployed by 7xQa…3fAb · 4 launches
+//   in 24 h", and on a story of several coins "· 3 deployers" (a newer server's StoryCard.origin / loose `head.origin`).
+// - A coin alone (a one-coin card, or a loose coin) is its own story: one slim header (lib/discover.ts soloLine: the
+//   card's line, else the server's `head.line`, else the coin's own story line; and its origin) above its usual row;
+//   the attention figure and chart only when it has an attention record. Only a coin from an older server with no line
+//   at all is a plain row.
+// - Rows are plain coin rows: no line, AI badge, picture description or theme under them.
 // - The first 20 entries (a story or a single coin), then "Show 20 more" until all are shown.
 // - "N hidden as bot dust · Show": coins left out of the list (a market cap over 100 times the liquidity, or under $5
 //   bought a buyer), each with a "Paper cap" or "Tiny buys" chip once shown.
@@ -61,13 +63,13 @@ import {
   SIZES, SIZE_KEY, SLOT_KEY, STORIES_SUB, TAG_NOTE, TAG_TITLE_QUIET, TFS, TF_KEY, TF_TITLE, THEME_KEY, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   activeTheme, angleLine, buyLabel, shareOf, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, coinTag, copiesOf, copyFacts, dustLine, emptyFiltered, emptyTrending, filterStories,
   listStatus, liveStories, mintPrefix, moreCoins, nameIfDiffers, newRowPill, narrativeOf, narrativesOn, normSym, oneList, pageEntries, parseSize, parseSlot, parseTf, parseTheme, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  closeShrunk, rowLine, rowLineIn, showMore, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, themeLabel, themePills, tfWords, tradesByMint, txns, urlPrefs, writePref,
-  type LiveTrade, type OneEntry, type OneOrder, type SizeKey, type StoriesView, type StoryShown, type SubjectLine,
+  besideOrigin, closeShrunk, originParts, showMore, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, themeLabel, themePills, tfWords, tradesByMint, txns, urlPrefs, whyText, writePref,
+  type LiveTrade, type OneEntry, type OneOrder, type SizeKey, type StoriesView, type StoryShown,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
 import StoryChart from "../components/StoryChart";
-import { RowTags, SubjectLineBlock, plainRowSub } from "../components/DiscoverLine";
+import { OriginLine, RowTags, SubjectLineBlock, plainRowSub } from "../components/DiscoverLine";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
 import { useStats, useTick } from "../lib/hooks";
@@ -145,7 +147,7 @@ function CoinRow({ c, t, tf, now, extra, dup }: { c: StoryShown; t: TradeCtl; tf
     </>
   );
   return (
-    <li className={`dsc-coin${c.left ? " left" : ""}`}>
+    <li className={`dsc-coin${c.left ? " left" : ""}`} title={whyText(c.why) || undefined}>
       <div className="dsc-coin-main">
         <Link to={coinLink(c.mint)} className="dsc-coin-name" title={nameOf(c)}>
           <Logo src={c.image} label={c.symbol} size={36} />
@@ -202,13 +204,12 @@ function Cols({ tf }: { tf: Tf }) {
 }
 
 type RowOpts = { t: TradeCtl; tf: Tf; now: number; dups: ReadonlySet<string>; site: number | null };
-/// One coin row and, under it, the coins folded into it (same ticker and image), one line each. `line`: the coin's own
-/// story line, drawn above its row (rowLineIn decided it says something the header does not).
-function RowAndCopies({ r, o, parent, story, fresh, sub, theme, line }: { r: StoryShown; o: RowOpts; parent: boolean; story?: boolean; fresh?: boolean; sub?: { text: string; href: string | null } | null; theme?: string; line?: SubjectLine | null }) {
+/// One coin row and, under it, the coins folded into it (same ticker and image), one line each. A plain row: the story
+/// is said once, in its header.
+function RowAndCopies({ r, o, parent, story, fresh, sub }: { r: StoryShown; o: RowOpts; parent: boolean; story?: boolean; fresh?: boolean; sub?: { text: string; href: string | null } | null }) {
   return (
     <>
-      {line && <li className="dsc-rowln"><SubjectLineBlock L={line} /></li>}
-      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} extra={<RowTags r={r} parent={parent} story={story} fresh={fresh} sub={sub} theme={theme} />} />
+      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} extra={<RowTags r={r} parent={parent} story={story} fresh={fresh} sub={sub} />} />
       {copiesOf(r).map((k) => (
         <li key={k.mint} className="dsc-copyrow" title={COPIES_TITLE}>
           <span className="dsc-vh">Same ticker and image: </span>
@@ -228,10 +229,29 @@ function Rows({ rows, o, parent }: { rows: readonly StoryShown[]; o: RowOpts; pa
 /// The header sparkline's drawing box (CSS stretches it).
 const SPARK_W = 128, SPARK_H = 32;
 
-/// One entry of the list. A single coin with a story (a one-coin post or family card, or a loose coin with a story's
-/// tag while narratives are shown): a slim card, the subject line on top and the coin's usual row under it, its copies
-/// folded under that as ever; a loose coin with no story is a plain row. A story: a block with a header (not a
-/// control), its first three rows, and "+N more coins", which opens the rest in place.
+/// The attention figure at a header's right: the buyers of the last 5 minutes (a story with an attention record) or of
+/// the timeframe, big, and the story's last 3 hours as a small shape.
+function HeadAtt({ five, g, total, unit, distinct, tf, sp }: { five: boolean; g: ReturnType<typeof glance>; total: string; unit: string; distinct?: boolean; tf: Tf; sp: ReturnType<typeof sparkGeo> }) {
+  return (
+    <div className="dsc-hx-att">
+      <div className="dsc-hx-num" title={five ? g!.buyersTitle : distinct ? `Wallets that bought over ${tfWords(tf)}, each counted once across the coins of this story` : `Buyers over ${tfWords(tf)}, added up over the coins of this story`}>
+        <b>{five ? g!.buyers : total}</b><span>{five ? g!.buyersLabel : `${unit} · ${tfWords(tf)}`}</span>
+      </div>
+      {sp && (
+        <div className="dsc-hx-sp" aria-hidden="true">
+          <svg viewBox={`0 0 ${SPARK_W} ${SPARK_H}`} preserveAspectRatio="none"><path className="a" d={sp.area} /><path className="l" d={sp.line} vectorEffect="non-scaling-stroke" /></svg>
+          <span><em>3 h ago</em><em>now</em></span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/// One entry of the list: a story, with one header and its coin rows under it. A coin alone (a one-coin card or a loose
+/// row) is its own story: a slim header (its narrative line, soloLine, and its origin) above its usual row, its copies
+/// folded under that as ever; the attention figure and chart only when it has an attention record. A coin with no line
+/// at all (an older server) is a plain row. A story of several coins: a block with a header (not a control), its first
+/// three rows, and "+N more coins", which opens the rest in place. Rows carry no line of their own.
 /// `nar`: narratives are shown.
 function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void }) {
   const id = useId(), chartId = useId();
@@ -241,23 +261,34 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: 
     if (!r) return null;
     // a one-coin card the read no longer has: its row says so, as a row would
     const row = e.left && !r.left ? { ...r, left: true, moved: e.moved } : r;
-    const cardSL = subjectLine(e.card, o.now, nar, { row: r, coinsN: e.card ? e.coinsN : 1 });
-    // nothing else to say about a single coin: its own story line heads it (the card's post, when it has one, stays a
-    // small link on the row); a coin without one (an older server) is a plain row, which keeps its "under $PARENT" mark
-    // (a family's coin too: no header names the family now) and, when the coin links a post, a small link to it
-    const SL = cardSL ?? rowLine(r);
-    if (!SL) {
-      return <RowAndCopies r={row} o={o} parent sub={plainRowSub(e.card)} />;
-    }
-    // under a card's own line, the coin's line when it says something more (one calm line otherwise)
-    const own = cardSL ? rowLineIn(r, cardSL, e.card) : null;
-    // the theme as one small tag in the row: the line above already names the story
-    const theme = nar ? themeLabel((narrativeOf(e.card) ?? narrativeOf(r))?.theme) : "";
+    const origin = originParts(e.card ? e.card.origin : r.head?.origin, o.now, { post: e.card?.post ?? null, row: r.mint });
+    const L = soloLine(e.card, r, o.now, nar, e.card ? e.coinsN : 1);
+    // nothing at all to head it with (an older server): a plain row, which keeps its "under $PARENT" mark and, when the
+    // coin links a post, a small link to it
+    if (!L) return <RowAndCopies r={row} o={o} parent sub={plainRowSub(e.card)} />;
+    // the attention figure and the chart only for a coin with an attention record (a one-coin card; never a loose row)
+    const g = e.card && !e.card.subject ? glance(e.card.attention, o.now) : null;
+    const ck = e.card ? chartKeyOf(e.card) : null; // null: no series to chart
+    const sp = g ? sparkGeo(e.card?.attention?.spark, SPARK_W, SPARK_H) : null;
+    const label = `${L.subject}: ${sym(r)}`;
     return (
       <li className="dsc-solo">
-        <SubjectLineBlock L={SL} />
-        <ul className="dsc-st-rows" aria-label={`${SL.subject}: ${sym(r)}`}>
-          <RowAndCopies r={row} o={o} parent={parent} theme={theme || undefined} line={own} sub={cardSL ? undefined : plainRowSub(e.card)} />
+        <div className={`dsc-solo-hx${g ? " att" : ""}`}>
+          <div className="dsc-hx-main">
+            <SubjectLineBlock L={besideOrigin(L, origin)} bare={!!origin?.length} />
+            <OriginLine parts={origin} />
+          </div>
+          {g && <HeadAtt five g={g} total="" unit="" tf={o.tf} sp={sp} />}
+          {g && (
+            <div className="dsc-hx-facts">
+              <span className={`dsc-ph${g.muted ? " mute" : ""}`} title={g.phaseTitle}><span className="dsc-vh">Attention: </span>{g.phase}</span>
+              {ck && <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>}
+            </div>
+          )}
+        </div>
+        {g && chart && ck && e.card && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card.post?.at ?? null} label={label} /></div>}
+        <ul className="dsc-st-rows" aria-label={label}>
+          <RowAndCopies r={row} o={o} parent={parent} />
         </ul>
       </li>
     );
@@ -273,31 +304,28 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: 
   const share = e.distinct ? shareOf(e.buyers, o.site, tfWords(o.tf)) : null;
   // a subject block has no attention record of its own yet: no phase, no 5-minute count, no chart; its leading coin stays
   const subj = !!e.card?.subject;
-  // the header's parts: the subject line (subjectLine), the 5-minute figure when the story has an attention record, its sparkline
-  const SL = subjectLine(e.card, o.now, nar, { coinsN: e.coinsN });
+  // the header's parts: the narrative line (subjectLine), its origin, the 5-minute figure when the story has an
+  // attention record, its sparkline
+  const origin = originParts(e.card?.origin, o.now, { group: true, post: e.card?.post ?? null });
+  const SL0 = subjectLine(e.card, o.now, nar, { coinsN: e.coinsN });
+  const SL = SL0 ? besideOrigin(SL0, origin) : null;
   const theme = nar ? themeLabel(narrativeOf(e.card)?.theme) : "";
   const five = !!(g && e.card && !subj);
+  // the chart reads the card's series; a card with none (led by a story link alone) has no chart to open
+  const ck = five && e.card ? chartKeyOf(e.card) : null;
   const sp = sparkGeo(e.card?.attention?.spark, SPARK_W, SPARK_H);
   return (
     <li className={`dsc-story${e.left ? " left" : ""}`}>
-      {/* the header: the subject line (who or what, and what happened: a model's summary of the starting post, the
-          poster's own words one tap away; SubjectLineBlock); on the right the buyers of the last 5 minutes, big, and the
-          story's last 3 hours as a small shape; one line of facts under a hairline. */}
+      {/* the header: the narrative line (who or what, and why the coins exist: a model's summary of the starting post,
+          the poster's own words one tap away; SubjectLineBlock) and under it the origin (post or account, deployer); on
+          the right the buyers of the last 5 minutes, big, and the story's last 3 hours as a small shape; one line of
+          facts under a hairline. */}
       <div className="dsc-hx">
         <div className="dsc-hx-main">
-          {SL && <SubjectLineBlock L={SL} pill={e.left ? <span className="dsc-pill sm st-left" title={e.moved ? REGROUPED_TITLE : "The server stopped listing this story; it goes once the page is idle"}>{e.moved ? REGROUPED_PILL : LEFT_PILL}</span> : undefined} />}
+          {SL && <SubjectLineBlock L={SL} bare={!!origin?.length} pill={e.left ? <span className="dsc-pill sm st-left" title={e.moved ? REGROUPED_TITLE : "The server stopped listing this story; it goes once the page is idle"}>{e.moved ? REGROUPED_PILL : LEFT_PILL}</span> : undefined} />}
+          <OriginLine parts={origin} />
         </div>
-        <div className="dsc-hx-att">
-          <div className="dsc-hx-num" title={five ? g!.buyersTitle : e.distinct ? `Wallets that bought over ${tfWords(o.tf)}, each counted once across the coins of this story` : `Buyers over ${tfWords(o.tf)}, added up over the coins of this story`}>
-            <b>{five ? g!.buyers : h.total}</b><span>{five ? g!.buyersLabel : `${h.unit} · ${tfWords(o.tf)}`}</span>
-          </div>
-          {sp && (
-            <div className="dsc-hx-sp" aria-hidden="true">
-              <svg viewBox={`0 0 ${SPARK_W} ${SPARK_H}`} preserveAspectRatio="none"><path className="a" d={sp.area} /><path className="l" d={sp.line} vectorEffect="non-scaling-stroke" /></svg>
-              <span><em>3 h ago</em><em>now</em></span>
-            </div>
-          )}
-        </div>
+        <HeadAtt five={five} g={g} total={h.total} unit={h.unit} distinct={e.distinct} tf={o.tf} sp={sp} />
         <div className="dsc-hx-facts">
           {five && <span className={`dsc-ph${g!.muted ? " mute" : ""}`} title={g!.phaseTitle}><span className="dsc-vh">Attention: </span>{g!.phase}</span>}
           {five && g!.start && <span>{g!.start}</span>}
@@ -310,12 +338,12 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: 
           {ang && <span className="dsc-hx-ang" title={ang.title}>{ang.text}</span>}
           {/* the theme, a model's word: one small muted word on the facts line (not drawn on a phone) */}
           {theme && <span className="dsc-hx-th" title={TAG_NOTE}><span className="dsc-vh">Theme: </span>{theme}</span>}
-          {five && <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>}
+          {ck && <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>}
         </div>
       </div>
-      {five && chart && e.card && <div id={chartId}><StoryChart storyKey={chartKeyOf(e.card)} postAt={e.card.post?.at ?? null} label={label} /></div>}
+      {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} /></div>}
       <ul id={id} className="dsc-st-rows" aria-label={`Coins of ${label}`}>
-        {shown.map((r) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} parent={parent} fresh={newRowPill(r, isNar)} line={rowLineIn(r, SL, e.card, { many: e.rows.length > 1 })} /></Fragment>)}
+        {shown.map((r) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} parent={parent} fresh={newRowPill(r, isNar)} /></Fragment>)}
       </ul>
       {more > 0 && (
         <p className="dsc-st-more">

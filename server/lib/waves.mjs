@@ -163,6 +163,7 @@ export class NameWaves {
     this.posts = null; this.narr = null; this.gate = null;
     this.a = []; this.c6 = 0; this.c24 = 0; this.seq = 0;   // the ring of launches (24 h), arrival order, and the two window cursors
     this.byMint = new Map();                                 // mint → launch in the ring
+    this.byCreator = new Map();                              // creator wallet → launches in the ring (24 h): Discover's deployer line reads it
     this.feats = new Map();                                  // feature → { f, list, lh, cr: [6 h, 24 h], cx, n, s, wave }
     this.open = new Map();                                   // feature → open wave
     this.waves = new Map();                                  // key → wave (open, or ended within the reuse period)
@@ -191,6 +192,17 @@ export class NameWaves {
 
   /** The stored-data readers for evidence: `posts` (lib/xposts.mjs: linkOf only), `narr` (lib/narrtags.mjs: tagOf only), `gate` (the trend gate's watched launches). */
   attach({ posts, narr, gate } = {}) { if (posts !== undefined) this.posts = posts; if (narr !== undefined) this.narr = narr; if (gate !== undefined) this.gate = gate; return this; }
+
+  /**
+   * How many coins `creator` launched in the last 24 h, from the ring every launch passes through (restored from
+   * wave_launches at a restart), or null when this process records no launches (waves off, or the rules reset failed).
+   * Not a rule input: the Discover deployer line reads it (lib/coinrows.mjs).
+   */
+  launches24h(creator) {
+    if (!this.started || this.off || typeof creator !== "string" || !creator) return null;
+    this.#advance(Math.floor(this.now() / 1000));
+    return this.byCreator.get(creator) ?? 0;
+  }
 
   // ---------------------------------------------------------------- lifecycle
   start() {
@@ -307,6 +319,7 @@ export class NameWaves {
     while (this.a.length - this.c24 >= this.cfg.ringMax) { this.stats.caps.ring++; this.#evict(); }
     L.i = ++this.seq;
     this.a.push(L); this.byMint.set(L.mint, L);
+    if (L.creator) inc(this.byCreator, L.creator);
     for (const x of L.feats) {
       let F = this.feats.get(x.f);
       if (!F) {
@@ -333,6 +346,7 @@ export class NameWaves {
     if (this.c6 === this.c24) { this.#leave(L, 0); this.c6++; }
     this.#leave(L, 1); this.c24++;
     L.gone = true;
+    if (L.creator) dec(this.byCreator, L.creator);
     if (this.byMint.get(L.mint) === L) this.byMint.delete(L.mint);
     for (const x of L.feats) {
       if (x.skip) continue;
