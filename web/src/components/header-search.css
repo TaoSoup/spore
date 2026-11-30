@@ -1,0 +1,52 @@
+/* The header's token search (components/HeaderSearch.tsx). A 36 px glass pill beside the Launch pill, the same
+   height and line as the nav capsule; its list is opaque raised glass under the bar, right-aligned. On a phone the
+   field is a round icon (the burger's size) that opens a full-width field over the bar, the list below it. */
+.hs { position: relative; flex: none; }
+.hs-field { position: relative; display: flex; align-items: center; width: clamp(170px, 15vw, 230px); height: 36px; }
+.hs-icon { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--muted); pointer-events: none; transition: color var(--dur-2); }
+.hs-input { width: 100%; height: 100%; padding: 0 34px 0 36px; border-radius: 999px; border: 1px solid var(--line-soft); background: linear-gradient(180deg, rgba(255,255,255,.05), rgba(255,255,255,.025)); box-shadow: var(--edge);
+  color: var(--ink); font: 400 var(--fs-sm)/1 var(--sans); transition: border-color var(--dur-2), background var(--dur-2), box-shadow var(--dur-2); }
+.hs-input::placeholder { color: var(--muted); }
+.hs-input:hover { border-color: var(--line-2); }
+.hs-input:focus { outline: none; border-color: var(--accent); background: rgba(0,0,0,.4); box-shadow: 0 0 0 2px rgba(182,255,92,.25); }
+.hs-field:focus-within .hs-icon { color: var(--accent); }
+.hs-kbd { position: absolute; right: 9px; top: 50%; transform: translateY(-50%); min-width: 18px; height: 18px; padding: 0 4px; display: inline-grid; place-items: center; border-radius: 5px; border: 1px solid var(--line-soft); background: var(--glass);
+  font: 500 var(--fs-2xs)/1 var(--mono); color: var(--faint); pointer-events: none; }
+.hs-busy { position: absolute; right: 12px; top: 50%; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%; border: 2px solid var(--line-2); border-top-color: var(--accent); animation: spin .8s linear infinite; }
+
+.hs-pop { position: absolute; z-index: var(--z-pop); top: calc(100% + 10px); right: 0; width: min(440px, calc(100vw - 16px)); max-height: min(440px, 64vh); overflow: auto; overscroll-behavior: contain; padding: 6px;
+  background: linear-gradient(180deg, #0d1c13, #08130c); border: 1px solid var(--line-2); border-radius: var(--radius-lg); box-shadow: var(--edge), var(--shadow-pop), 0 0 0 1px rgba(0,0,0,.4);
+  animation: hs-in var(--dur-3) var(--ease-expo); transform-origin: top right; }
+@keyframes hs-in { from { opacity: 0; transform: translateY(-6px) scale(.985); } }
+
+/* logo | $TICKER name / mint · mcap | Chart Map */
+.hs-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 10px; min-height: 50px; padding: 6px 8px; border-radius: var(--radius); cursor: pointer; transition: background var(--dur-1); }
+.hs-row.active { background: var(--glass-2); box-shadow: inset 0 0 0 1px var(--line); }
+.hs-opt { display: grid; grid-template-columns: 28px minmax(0, 1fr); align-items: center; column-gap: 10px; min-width: 0; }
+.hs-main { display: grid; gap: 3px; min-width: 0; }
+.hs-l1 { display: flex; align-items: baseline; gap: 7px; min-width: 0; white-space: nowrap; overflow: hidden; }
+.hs-sym { flex: none; font: 600 var(--fs-sm)/1.2 var(--mono); color: var(--ink); }
+.hs-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-sm); color: var(--ink-2); }
+.hs-l2 { font: 400 var(--fs-2xs)/1.2 var(--mono); color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.hs-acts { display: inline-flex; gap: 6px; }
+.hs-act { display: inline-flex; align-items: center; height: 28px; padding: 0 11px; border-radius: 999px; border: 1px solid var(--line-soft); background: var(--glass); font: 500 var(--fs-xs)/1 var(--sans); color: var(--ink-2); white-space: nowrap;
+  transition: color var(--dur-2), border-color var(--dur-2), background var(--dur-2); }
+.hs-act:hover { color: var(--accent); border-color: var(--line-2); background: var(--accent-soft); text-decoration: none; }
+.hs-act.off { color: var(--faint); border-style: dashed; background: transparent; cursor: not-allowed; }
+.hs-act.off:hover { color: var(--faint); border-color: var(--line-soft); background: transparent; }
+@media (pointer: coarse) { .hs-act { height: 36px; padding: 0 14px; } }
+.hs-note { padding: 14px 12px; font-size: var(--fs-sm); color: var(--muted); }
+.hs-keys { position: sticky; bottom: -6px; display: flex; gap: 14px; justify-content: flex-end; margin: 4px -6px -6px; padding: 8px 14px; border-top: 1px solid var(--line-soft); background: #08130c; font: 400 var(--fs-2xs)/1 var(--mono); color: var(--faint); }
+.hs-keys span { display: inline-flex; align-items: center; gap: 4px; }
+.hs-keys kbd { min-width: 18px; height: 18px; padding: 0 4px; display: inline-grid; place-items: center; border-radius: 5px; border: 1px solid var(--line-soft); background: var(--glass); font: 500 var(--fs-2xs)/1 var(--mono); color: var(--muted); }
+@media (pointer: coarse) { .hs-keys { display: none; } }
+
+/* phone: a round icon in the bar; open, a full-width field over the bar and the list below it */
+.hs-trigger { display: grid; place-items: center; width: 42px; height: 42px; padding: 0; border-radius: 999px; border: 1px solid var(--line-soft); background: var(--glass); box-shadow: var(--edge); color: var(--ink); transition: border-color var(--dur-1), background var(--dur-1); }
+.hs-trigger:hover { border-color: var(--line-2); }
+@media (pointer: coarse) { .hs-trigger { width: var(--tap); height: var(--tap); } }
+.hs.expanded { position: fixed; z-index: calc(var(--z-nav) + 1); top: 0; left: 0; right: 0; height: var(--nav-h); display: flex; align-items: center; gap: 8px; padding: 0 var(--gutter); background: var(--bg-00); border-bottom: 1px solid var(--rule); }
+.hs.expanded .hs-field { flex: 1; width: auto; height: 42px; }
+.hs.expanded .hs-input { font-size: var(--fs-md); /* 16 px: iOS does not zoom on focus */ }
+.hs-cancel { flex: none; height: 42px; padding: 0 4px; border: 0; background: transparent; color: var(--ink-2); font-size: var(--fs-sm); }
+.hs.expanded .hs-pop { position: fixed; top: calc(var(--nav-h) + 8px); left: 8px; right: 8px; width: auto; max-height: calc(100dvh - var(--nav-h) - 24px); transform-origin: top center; }

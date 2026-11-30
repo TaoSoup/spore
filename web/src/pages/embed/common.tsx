@@ -1,6 +1,5 @@
 // Shared pieces of the embeddable pages (DESIGN §12 "Partner API & embeds"): /embed/tree/:mint and
-// /embed/map are rendered by App.tsx outside the site shell (no nav, footer, official strip or
-// background), so a partner can drop one iframe into a coin page. Query params: ?theme=dark|light
+// /embed/map are rendered by App.tsx outside the site shell (no nav, footer or background), so a partner can drop one iframe into a coin page. Query params: ?theme=dark|light
 // (default dark), ?hideHeader=1. Every link leaves the iframe for the site in a new tab; nothing here
 // navigates the frame or its parent, and nothing signs or sends anything.
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";

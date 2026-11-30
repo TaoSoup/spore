@@ -847,13 +847,15 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   // An exact mint that the index does not know (any pump.fun coin: the parent picker and the search
   // box accept all of pump.fun, DESIGN §11.1) is looked up live, like /api/coin/:mint does; the
   // verdict is cached per mint there, so a repeated paste costs no RPC.
+  // `onMap`: whether the map draws the coin (model.onMap), so the header search shows its Map action or "Not on the map yet".
+  const searchView = (c) => ({ ...model.view(c, { all: true }), onMap: model.onMap?.(c.mint) ?? false });
   app.get("/api/search", wrap(async (req, res) => {
     const q = String(req.query.q ?? "").trim().slice(0, 64);
     if (!q) return res.json({ coins: [] });
     if (isMint(q)) {
       let c = model.get(q);
       if (!c) { try { c = await indexer.fetchCoin(q, { rpc: apiRpc }); } catch (e) { log.warn(`search ${q}: live lookup failed: ${e.message}`); } }
-      return res.json({ coins: c ? [model.view(c, { all: true })] : [] });
+      return res.json({ coins: c ? [searchView(c)] : [] });
     }
     const needle = q.toLowerCase().replace(/^\$/, "");
     const d = model.computed();
@@ -865,7 +867,7 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
       if (score) scored.push({ c, score, locked: d.get(c.mint)?.lockedUsd ?? -1, children: d.get(c.mint)?.children ?? 0 });
     }
     scored.sort((a, b) => b.score - a.score || b.locked - a.locked || b.children - a.children);
-    res.json({ coins: scored.slice(0, 20).map((s) => model.view(s.c, { all: true })) }); // all-scope numbers, like the coin page
+    res.json({ coins: scored.slice(0, 20).map((s) => searchView(s.c)) }); // all-scope numbers, like the coin page
   }));
 
   app.get("/api/eligibility/:mint", wrap(async (req, res) => {

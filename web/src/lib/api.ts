@@ -20,6 +20,8 @@ export type Coin = {
   ours?: boolean; oursPending?: boolean;
   /// pump's mayhem mode: such a coin can never be a parent, so the launch button on its card is off.
   mayhem?: boolean;
+  /// `tracked`: in the index's tree. `onMap` (/api/search only): the map draws the coin (server model.onMap). An older server leaves them out.
+  tracked?: boolean; onMap?: boolean;
 };
 export type Stats = {
   coins: number; roots: number; byDepth: number[]; lockedUsd: number; volume24hUsd: number; solUsd: number | null; maxDepth: number;

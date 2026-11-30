@@ -100,6 +100,14 @@ test("GET /api/search: prefix on symbol/name, exact mint, empty", async () => {
   assert.equal((await get("/api/search?q=9CuFcRfiqEsBEQUCPTTVHaruQU7n9N7HKNSEk5VEivu")).body.coins.length, 0);
 });
 
+test("GET /api/search: onMap says whether the map draws the coin (the header search's Map action)", async () => {
+  const on = async (q) => (await get(`/api/search?q=${q}`)).body.coins.map((c) => [c.mint, c.onMap]);
+  assert.deepEqual(await on(K.ROOT), [[K.ROOT, true]], "a root with children");
+  assert.deepEqual(await on(K.A), [[K.A, true]], "a child under a tracked root");
+  assert.deepEqual(await on(K.G), [[K.G, true]], "a grandchild within the map depth");
+  assert.equal(model.onMap("9CuFcRfiqEsBEQUCPTTVHaruQU7n9N7HKNSEk5VEivu"), false, "an unknown mint");
+});
+
 test("GET /api/eligibility/:mint for an unknown coin has every field and ok=false", async () => {
   const { status, body } = await get("/api/eligibility/9CuFcRfiqEsBEQUCPTTVHaruQU7n9N7HKNSEk5VEivu");
   assert.equal(status, 200);

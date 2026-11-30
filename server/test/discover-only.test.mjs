@@ -85,7 +85,9 @@ test("a promoted coin is Discover-only: in the coin endpoints, trending and stor
     assert.equal(coin.status, 200); assert.equal(coin.body.coin.mint, ROOT); assert.ok(coin.body.coin.priceUsd > 0);
     assert.ok(coin.body.trades.length >= 7, "kept and live trades on the coin page");
     assert.equal((await app.get(`/api/candles/${ROOT}?tf=1m&scope=all`)).status, 200);
-    assert.ok((await app.get("/api/search?q=GATE")).body.coins.some((c) => c.mint === ROOT), "the site search finds it (it opens the coin page)");
+    const found = (await app.get("/api/search?q=GATE")).body.coins.find((c) => c.mint === ROOT);
+    assert.ok(found, "the site search finds it (it opens the coin page)");
+    assert.equal(found.onMap, false, "the search says it is not on the map (the header search's Map action is off)");
     assert.ok((await app.get("/api/trending")).text.includes(ROOT), "in trending");
     const st = await app.get("/api/stories");
     assert.ok(JSON.stringify(st.body.loose).includes(ROOT) && !JSON.stringify(st.body.dust).includes(ROOT), "a Discover row (no story yet: the loose list), not dust");
@@ -121,6 +123,7 @@ test("the flag survives a model reload, and the coin shows on the map once it is
   ix2.onCreate({ mint: KID, bondingCurve: key(232), depth: 1, quoteMint: ROOT, creator: CREATOR, timestamp: T + 200, name: "Kid", symbol: "KID", uri: "", tokenProgram: null,
     virtualTokenReserves: "1073000000000000", virtualQuoteReserves: "30000000000000", virtualSolReserves: "0", realTokenReserves: "793100000000000", tokenTotalSupply: "1000000000000000", creatorFeeBps: 0 }, 9000);
   assert.equal(m2.mapHidden(ROOT), false);
+  assert.equal(m2.onMap(ROOT), true, "a parent now: on the map");
   clock.t += 11_000; // past the map cache (MAP_CACHE_MS)
   const pair = events.find(([n]) => n === "pair");
   assert.ok(pair, "a pair event brings both to an open map");

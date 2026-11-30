@@ -7,7 +7,8 @@ import { TradingWalletHost } from "./components/TradingWallet";
 import { TradeSettingsHost } from "./components/TradeSettings";
 import WakeAlerts from "./components/WakeAlerts";
 import WalletMenu from "./components/WalletMenu";
-import OfficialCoin from "./components/OfficialCoin";
+import HeaderSearch from "./components/HeaderSearch";
+import { openHeaderSearch } from "./lib/header-search";
 import LiveNumber from "./components/LiveNumber";
 import { Sprout } from "./components/LaunchButton";
 import { LiveDot } from "./components/SpawnFeed";
@@ -65,9 +66,10 @@ const MORE: readonly (readonly [string, string])[] = [["/fees", "Fees & rules"],
 /// The footer's own list: the pages that left the header, then MORE.
 const FOOTER_LINKS: readonly (readonly [string, string])[] = [["/explore", "Coins"], ["/agents", "Agents"], ["/how", "How it works"], ...MORE];
 
-/// Finds a search box on the current page and focuses it. The pages own their search components;
-/// this only knows their markup (the shared Search box and the map's find box).
+/// Opens the header's search (components/HeaderSearch); without it, finds a search box on the current page and focuses
+/// it (the shared Search box and the map's find box).
 function focusSearch(): boolean {
+  if (openHeaderSearch()) return true;
   const el = document.querySelector<HTMLInputElement>('.search input, .map-search input, input[type="search"]');
   if (!el) return false;
   el.focus(); el.select();
@@ -95,7 +97,7 @@ function useScrollRestoration(loc: Location) {
   }, [loc.key, loc.hash, type]);
 }
 
-/// `/` focuses search (jumping to Explore when the page has none), `L` opens the launch page.
+/// `/` opens the header search (a page's own box, or Explore, if the header has none mounted), `L` opens the launch page.
 /// Nothing fires while typing or with a modifier held, so browser shortcuts keep working.
 function useShortcuts(loc: Location) {
   const nav = useNavigate();
@@ -327,13 +329,13 @@ function Shell() {
           <div className="nav-right">
             {/* the API's state: only when it is down (the footer, and the map's panel, carry the live counts and indexing) */}
             {down && <span ref={pillRef} className="api-pill down" title={pillTitle}><LiveDot short /><span aria-hidden="true">{pillBody}</span><span className="sr-only">{pillTitle}</span></span>}
+            <HeaderSearch phone={phone} />
             <NavLink to="/launch" className="btn sm accent nav-launch" title="Launch a coin (shortcut: L)"><Sprout />Launch</NavLink>
             {!phone && <WalletMenu onOpen={closeMenu} />}
             <button ref={burgerRef} type="button" className="burger" aria-label={menu ? "Close menu" : "Open menu"} aria-expanded={menu} aria-controls="primary-nav" onClick={() => setMenu((m) => !m)}><i /><i /><i /></button>
           </div>
         </div>
       </header>
-      {!isMap && <OfficialCoin />}
       <main id="main" tabIndex={-1} className={isMap ? "map-main" : undefined}>
         {/* Keyed by path so a page change plays the transition; search-param changes (the launch form's parent) keep the page mounted. */}
         <div className={`route ${leaving ? "leaving" : ""}`} key={shown.pathname}>
@@ -402,7 +404,7 @@ function Shell() {
   );
 }
 
-/// Embeds (DESIGN §12) render outside the site shell: no nav, footer, official strip, toasts or
+/// Embeds (DESIGN §12) render outside the site shell: no nav, footer, toasts or
 /// shortcuts, just the widget filling a partner's iframe. Any other /embed/ path is a small 404.
 function Embeds() {
   return (

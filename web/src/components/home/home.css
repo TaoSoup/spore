@@ -81,13 +81,13 @@
 .more-link:hover svg { transform: translateX(3px); }
 
 /* ---------- the colony's place */
-.home-colony { position: absolute; z-index: 0; top: calc(-1 * (var(--nav-h) + var(--strip-h) + 10px)); right: 0; width: 64%; height: calc(100svh + 10px); min-height: 700px; }
+.home-colony { position: absolute; z-index: 0; top: calc(-1 * (var(--nav-h) + 10px)); right: 0; width: 64%; height: calc(100svh + 10px); min-height: 700px; }
 .home-colony .colony-cap { right: max(var(--gutter), calc((100vw - var(--content)) / 2)); bottom: 104px; max-width: 460px; }
 @media (min-width: 1600px) { .home-colony { width: 58%; } }
 
 /* ---------- the arrival copy */
 .arrive { position: relative; z-index: 1; width: 100%; max-width: var(--content); margin: 0 auto; display: grid; align-content: center;
-  min-height: calc(100svh - var(--nav-h) - var(--strip-h) - 3px - 92px); padding: 36px 0 24px; pointer-events: none; }
+  min-height: calc(100svh - var(--nav-h) - 3px - 92px); padding: 36px 0 24px; pointer-events: none; }
 .arrive-copy { pointer-events: auto; width: min(100%, 600px); display: grid; gap: 18px; justify-items: start; }
 .arrive-eyebrow { flex-wrap: wrap; gap: 2px 6px; line-height: 1.4; }
 .arrive-eyebrow > span { white-space: nowrap; }

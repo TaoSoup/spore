@@ -54,7 +54,6 @@ export const TRUST_POINTS = ["No launch fee", "You sign every transaction", "Fee
 export const NON_CUSTODIAL = "Nothing custodial: every transaction is built in your browser and signed by your wallet.";
 
 export const OFFICIAL_CA = SPORE_COIN;
-export const OFFICIAL_NOTE = `Spore's share of every creator fee (${ROOT_PCT.spore} of root trades, half of child fees) is collected, swapped into $SPORE and locked.`;
 
 /// Footer and meta copy (index.html cannot import this; test/copy.test.mts checks it agrees).
 export const FOOTER_ABOUT = `A pump.fun launchpad for coin family trees. Launch a root with SOL; coins grow under it. Root fee: ${ROOT_SPLIT_LINE}. Child fee: ${CHILD_SPLIT_LINE}. ${SPORE_BUYBACK} ${LISTS_SCOPE}`;

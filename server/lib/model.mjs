@@ -921,6 +921,19 @@ export class Model {
   /** Whether the map leaves this coin out now: Discover-only and not (yet) a parent. */
   mapHidden(mint) { return this.discoverOnly.size > 0 && this.discoverOnly.has(mint) && !this.hasTrackedChild(mint); }
   /**
+   * Whether the map draws this coin (the site search's Map action, /api/search `onMap`): the rule of #onMapIn for the
+   * all-scope map, without its walk. Tracked and not Discover-only-hidden; a root needs a tracked child (a SOL root is drawn
+   * only with one) unless it is quoted in a listed asset; a child sits within the map's depth under a tracked root chain.
+   */
+  onMap(mint) {
+    const c = this.coins.get(mint);
+    if (!c?.tracked || this.mapHidden(mint)) return false;
+    if (c.depth === 0) return this.hasTrackedChild(mint) || (!!c.quoteMint && c.quoteMint !== SOL_MINT);
+    if (c.depth > this.mapDepth()) return false;
+    const anc = this.ancestors(mint);
+    return anc.length > 0 && anc[anc.length - 1].depth === 0 && anc.every((a) => a.tracked);
+  }
+  /**
    * Health: `flagged` (every coin the gate promoted, all time), `hidden` (tracked, off the map now), `parents` (tracked and
    * a parent since: on the map), `untracked` (flagged, not in the tree: a promotion that failed). Cached per structure.
    */

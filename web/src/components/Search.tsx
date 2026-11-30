@@ -5,6 +5,7 @@ import { useDebounced } from "../lib/hooks";
 import { age, short, usdCard } from "../lib/format";
 import { SPORE_COIN } from "../lib/policy";
 import { agentProvenance, useAgentIndex, type AgentIndex } from "../lib/agent-index";
+import { orderResults } from "../lib/header-search";
 import { AgentChip, Logo, nameOf, sym, useTint } from "./Bits";
 import "./search.css";
 
@@ -85,10 +86,7 @@ export default function Search({ onPick, placeholder = "Search name, ticker or m
   }, []);
 
   // The official coin first, whatever the server's order; tickers that appear more than once.
-  const rows = useMemo(() => {
-    const official = results.filter((c) => c.mint === SPORE_COIN);
-    return official.length ? [...official, ...results.filter((c) => c.mint !== SPORE_COIN)] : results;
-  }, [results]);
+  const rows = useMemo(() => orderResults(results), [results]);
   const dupes = useMemo(() => {
     const n = new Map<string, number>();
     for (const c of rows) { const k = (c.symbol ?? "").toLowerCase(); if (k) n.set(k, (n.get(k) ?? 0) + 1); }

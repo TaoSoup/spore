@@ -20,8 +20,8 @@
                 Controls --h-xs 28 · --h-sm 32 · --h-md 40 · --h-lg 48; --tap 44 on coarse pointers.
                 Spacing --s1 4 · --s2 8 · --s3 12 · --s4 16 · --s5 24 · --s6 32 · --s7 48 · --s8 72 · --s9 112 (new)
      layout     --content 1200 · --content-wide 1440 · --gutter · --shell-box (content + both gutters: the one
-                column the nav, the $SPORE strip, the page and the footer share) · --nav-h 62 (+ a 1 px border: the map page
-                computes calc(100dvh - 63px)) · --strip-h 40 (the official $SPORE strip)
+                column the nav, the page and the footer share) · --nav-h 62 (+ a 1 px border: the map page
+                computes calc(100dvh - 63px))
      depth      --shadow · --shadow-pop · --glow (= --glow-lime) · --glow-teal · --glow-violet (new)
                 --z-sticky 20 · --z-nav 30 · --z-pop 40 · --z-bar 45 · --z-overlay 50 · --z-tip 55 · --z-toast 60
      motion     --ease · --ease-out · --ease-inout · --ease-expo · --ease-spring (new) · --dur-1 120 · --dur-2 200 ·
@@ -99,7 +99,7 @@
   --h-xs: 28px; --h-sm: 32px; --h-md: 40px; --h-lg: 48px; --tap: 44px;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px; --s8: 72px; --s9: 112px; /* --s9 new */
   /* layout */
-  --content: 1200px; --content-wide: 1440px; --gutter: clamp(16px, 4vw, 40px); --shell-box: calc(var(--content) + 2 * var(--gutter)); --nav-h: 62px; --strip-h: 40px;
+  --content: 1200px; --content-wide: 1440px; --gutter: clamp(16px, 4vw, 40px); --shell-box: calc(var(--content) + 2 * var(--gutter)); --nav-h: 62px;
   /* depth */
   --shadow: inset 0 1px 0 rgba(255,255,255,.06), 0 24px 60px -30px rgba(0,0,0,.9);
   --shadow-pop: 0 30px 70px -20px rgba(0,0,0,.92), 0 0 0 1px rgba(182,255,92,.06);
@@ -213,8 +213,8 @@ html[data-motion="paused"] [data-reveal] { opacity: 1; transform: none; transiti
    computes calc(100dvh - 63px) from it. Wordmark · the link capsule (centred, a sliding pill under the
    active or hovered link) · api pill · Launch pill · wallet. At the top of a page the bar is clear; once
    the page scrolls it gains blur, a tint and a hairline (.nav.scrolled, set by the shell). */
-.shell { min-height: 100dvh; display: grid; grid-template-rows: auto auto 1fr auto; position: relative; isolation: isolate; }
-.shell > .nav { grid-row: 1; min-width: 0; /* a bar wider than the screen overflows itself (and folds: App.tsx useNavFits), never widens the page */ } .shell > .official { grid-row: 2; } .shell > main { grid-row: 3; } .shell > .footer { grid-row: 4; }
+.shell { min-height: 100dvh; display: grid; grid-template-rows: auto 1fr auto; position: relative; isolation: isolate; }
+.shell > .nav { grid-row: 1; min-width: 0; /* a bar wider than the screen overflows itself (and folds: App.tsx useNavFits), never widens the page */ } .shell > main { grid-row: 2; } .shell > .footer { grid-row: 3; }
 .nav { position: sticky; top: 0; z-index: var(--z-nav); border-bottom: 1px solid transparent; background: linear-gradient(180deg, rgba(3,7,4,.72), rgba(3,7,4,0));
   transition: background-color var(--dur-3) var(--ease-out), border-color var(--dur-3) var(--ease-out); }
 .nav::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; background: linear-gradient(90deg, transparent, rgba(182,255,92,.4) 30%, rgba(92,224,200,.28) 60%, transparent); pointer-events: none; opacity: 0; transition: opacity var(--dur-3) var(--ease-out); }
@@ -352,7 +352,7 @@ main { padding: 40px var(--gutter) 110px; }
 .btn .arrow { transition: transform var(--dur-2) var(--ease-out); }
 .btn:hover .arrow { transform: translateX(3px); }
 /* Touch: small controls grow to a 44 px target without changing their look on a mouse. */
-@media (pointer: coarse) { .btn.sm, .seg button, .official-copy { min-height: var(--tap); } }
+@media (pointer: coarse) { .btn.sm, .seg button { min-height: var(--tap); } }
 .linkish { background: none; border: 0; padding: 0; color: var(--muted); font-size: 13px; font-weight: 500; text-align: left; }
 .linkish:hover { color: var(--ink); }
 .field { position: relative; display: grid; gap: 6px; min-width: 0; }
@@ -790,54 +790,6 @@ a:hover .logo.ring, .lift:hover .logo.ring, .coin-card:hover .logo.ring, button:
 .wallet-adapter-modal-list .wallet-adapter-button:hover { background: var(--glass-2) !important; }
 .wallet-adapter-modal-button-close { background: var(--glass-2) !important; }
 .wallet-adapter-modal-overlay { background: rgba(3,7,4,.72) !important; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
-
-/* ---------- official $SPORE strip: under the nav on every page but the map. A 40 px glass line with the
-   full contract address in mono (never middle-truncated) and a copy button whose icon morphs into a
-   check while "copied" flashes beside it; two rows (≤ 76 px) on phones. Not sticky, no pulse: it is a
-   reference, not an alert. */
-.official { position: relative; z-index: 2; border-top: 1px solid transparent; border-bottom: 1px solid var(--line-soft); background: linear-gradient(90deg, rgba(182,255,92,.055), rgba(92,224,200,.03) 45%, rgba(176,140,255,.035) 80%, transparent), rgba(255,255,255,.012); box-shadow: inset 0 1px 0 rgba(255,255,255,.04); }
-.official-inner { max-width: var(--shell-box); margin: 0 auto; min-height: var(--strip-h); padding: 5px var(--gutter); display: flex; align-items: center; gap: 14px; font-size: var(--fs-sm); }
-.official-badge { display: inline-flex; align-items: center; gap: 8px; flex: none; font-family: var(--mono); font-size: var(--fs-2xs); font-weight: 500; letter-spacing: .1em; text-transform: uppercase; color: var(--accent); white-space: nowrap; }
-.official-badge i { position: relative; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 8px rgba(182,255,92,.7); }
-.official-ca-pill { position: relative; display: inline-flex; align-items: center; flex: none; height: 28px; padding-left: 10px; border-radius: 999px; border: 1px solid var(--line-soft); background: var(--surface-sunken); box-shadow: inset 0 1px 2px rgba(0,0,0,.35); overflow: hidden; transition: border-color var(--dur-2); }
-.official-ca-pill:hover { border-color: var(--line-2); }
-.official-ca { font-family: var(--mono); font-size: var(--fs-xs); color: var(--ink); letter-spacing: -0.01em; white-space: nowrap; user-select: all; -webkit-user-select: all; transition: color var(--dur-3); }
-.official-copy { position: relative; display: inline-grid; place-items: center; flex: none; width: 32px; height: 28px; margin-left: 8px; padding: 0; border: 0; border-left: 1px solid var(--line-soft); background: transparent; color: var(--muted); cursor: pointer; transition: background var(--dur-1), color var(--dur-2); }
-.official-copy:hover { background: var(--accent-soft); color: var(--accent); }
-.official-copy:focus-visible { outline-offset: -2px; }
-.official-copy svg { grid-area: 1 / 1; width: 14px; height: 14px; transition: transform var(--dur-3) var(--ease-spring), opacity var(--dur-2); }
-.official-copy .ic-check { opacity: 0; transform: scale(.4) rotate(-30deg); }
-.official-copy.done { color: var(--good); }
-.official-copy.done .ic-copy { opacity: 0; transform: scale(.4) rotate(30deg); }
-.official-copy.done .ic-check { opacity: 1; transform: none; }
-.official-ca-pill.done { border-color: color-mix(in srgb, var(--good) 45%, transparent); }
-.official-ca-pill.done .official-ca { color: var(--good); }
-/* The "copied" word flashes inside the pill, over the start of the address. */
-.official-copied { position: absolute; left: 4px; top: 50%; padding: 0 8px; height: 20px; line-height: 20px; border-radius: 999px; background: var(--bg-1); color: var(--good); font-family: var(--mono); font-size: var(--fs-2xs); letter-spacing: .08em; text-transform: uppercase; transform: translateY(-50%); opacity: 0; pointer-events: none; }
-.official-ca-pill.done .official-copied { animation: copied-flash 1.6s var(--ease-out) both; }
-@keyframes copied-flash { 0% { opacity: 0; transform: translate(-4px, -50%); } 12% { opacity: 1; transform: translate(0, -50%); } 80% { opacity: 1; } 100% { opacity: 0; } }
-html[data-motion="paused"] .official-ca-pill.done .official-copied { opacity: 1; }
-@media (prefers-reduced-motion: reduce) { .official-ca-pill.done .official-copied { opacity: 1; } }
-.official-link { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; font-family: var(--mono); font-size: var(--fs-xs); color: var(--muted); white-space: nowrap; transition: color var(--dur-2); }
-.official-link:hover { color: var(--accent); text-decoration: none; }
-@media (pointer: coarse) { .official-link { min-height: var(--tap); margin: -8px 0; } }
-.official-right { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; min-width: 0; flex: 0 1 auto; }
-.official-fees { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-sm); color: var(--ink-2); white-space: nowrap; }
-.official-fees:hover { color: var(--accent); }
-@media (max-width: 1000px) { .official-fees { display: none; } }
-@media (max-width: 900px) { .official-link.ext { display: none; } }
-@media (max-width: 759.98px) {
-  /* Row 1 is 28 px tall: the copy button keeps a 44 px target by overhanging the row (negative margins). */
-  .official-inner { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; grid-template-areas: "badge copy link term" "ca ca ca ca"; grid-template-rows: 28px auto; align-items: center; gap: 0 6px; min-height: 0; padding: 4px var(--gutter) 7px; }
-  .official-badge { grid-area: badge; }
-  .official-ca-pill { display: contents; }
-  .official-ca { grid-area: ca; font-size: var(--fs-2xs); letter-spacing: -.02em; line-height: 16px; }
-  .official-copied { display: none; }
-  .official-copy { grid-area: copy; width: var(--tap); height: var(--tap); min-height: 0; margin: -8px 0; border: 0; border-radius: var(--radius-sm); color: var(--ink-2); }
-  .official-link { grid-area: link; justify-self: end; }
-  .official-right { grid-area: term; margin: 0; }
-}
-@media (max-width: 340px) { .official-ca { white-space: normal; word-break: break-all; } .official-badge { letter-spacing: .04em; } }
 
 /* ---- Claim page ---- */
 .claim-page { display: grid; gap: 22px; padding-bottom: 60px; }
