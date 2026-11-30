@@ -1,22 +1,21 @@
 // The pieces of a Discover entry that say what it is about (pages/Discover.tsx draws them): the "Subject: what
-// happened" line with its chips and its opened body (SubjectLineBlock), the small origin line under a header (OriginLine:
-// the post or X account, the deployer), and a coin row's own chips and its one muted line (RowTags: the "Open post" link
-// of a coin with no header, its "under $PARENT" mark). Kept apart from
+// happened" line with its chips and its opened body (SubjectLineBlock), the kind chip and "about ..." beside it
+// (KindTag), the small origin line under a header (OriginLine: the post or X account, the deployer), a single coin's
+// one compact line (SoloLine), and a coin row's own chips and its one muted line (RowTags: its deployer, the "Open post"
+// link of a coin with nothing to say). Kept apart from
 // the page so they can be rendered on their own (test/discover-line.test.mts): no stylesheet, no wallet, no trade.
 // Every class starts with "dsc-" (components/dsc.css, loaded by the page). Every text is a stranger's or a model's:
 // React text nodes only. The pragma gives tsx (the tests, which read the root tsconfig without `jsx`) the build's JSX runtime.
 /** @jsxRuntime automatic */
 import type { ReactNode } from "react";
-import { Link } from "react-router-dom";
 import {
-  COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NEW_ROW_PILL, NEW_ROW_TITLE, NO_POST_TEXT, TAG_NOTE,
-  cardPostHref, copiesMark, dustChip, keySpans, narrativeOf, narrativeTitle, parentTag,
-  type OriginPart, type StoryShown, type SubjectLine,
+  COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NO_POST_TEXT,
+  aboutBeside, cardPostHref, copiesMark, dustChip, keySpans, rowDeployer,
+  type KindView, type OriginPart, type StoryShown, type SubjectLine,
 } from "../lib/discover";
 import type { StoryCard } from "../lib/api";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 
-const mapLink = (mint: string) => `/map?focus=${encodeURIComponent(mint)}`;
 /// What the link to a post says, on a plain row and in an opened line.
 export const OPEN_POST = "Open post";
 /// A single coin with nothing to say (no subject line): what its plain row shows under the name (RowTags `sub`), a
@@ -28,37 +27,70 @@ export const plainRowSub = (card: Pick<StoryCard, "post"> | null | undefined): {
 
 export const XIcon = <svg className="dsc-x" width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17.8 3h3.1l-6.8 7.8 8 10.2h-6.3l-4.9-6.4L5.3 21H2.2l7.3-8.3L1.8 3h6.4l4.4 5.9L17.8 3Zm-1.1 16.2h1.7L7.4 4.7H5.6l11.1 14.5Z" /></svg>;
 
-/// A row's own chips: "No longer listed" for a row kept only while the page is in use (the dimming alone says nothing
-/// to a screen reader; "Moved to another story" when the coin is still listed elsewhere), "this hour" on a narrative
-/// story's coin created 30-60 minutes ago (newRowPill; a younger one's "new" tag already says it), "×3 copies" on a row others are folded under, why a dust row is dust, and
-/// its parent (on the map) where the list mixes parents.
-/// `story`: the row also names its narrative (a single coin while narratives are shown): the title as a small muted
-/// tag, a text node cut to one line. `sub`: a single coin's post or family, one muted line under its name.
-/// No story line, AI badge or theme on a row: the story is said once, in its header.
-export function RowTags({ r, parent, story, fresh, sub }: { r: StoryShown; parent: boolean; story?: boolean; fresh?: boolean; sub?: { text: string; href: string | null } | null }) {
-  const tag = parent ? parentTag(r) : null, copies = copiesMark(r), dust = dustChip(r.reason), nar = story ? narrativeOf(r) : null;
-  const line = sub && sub.text ? (
+/// A row's own chips, on one small line under its name: who launched it ("by 7xQa…3fAb · 4 in 24 h", the full wallet in
+/// its title), "No longer listed" for a row kept only while the page is in use (the dimming alone says nothing to a
+/// screen reader; "Moved to another story" when the coin is still listed elsewhere), why a dust row is dust, and "×3
+/// copies" on a row others are folded under. `sub`: a single coin's post link, one muted line under its name; `line`:
+/// a single coin's compact story line (SoloLine), drawn first. No story line, AI badge or theme otherwise: the story is
+/// said once, in its header.
+export function RowTags({ r, sub, line }: { r: StoryShown; sub?: { text: string; href: string | null } | null; line?: ReactNode }) {
+  const copies = copiesMark(r), dust = dustChip(r.reason), dep = rowDeployer(r);
+  const link = sub && sub.text ? (
     <span className="dsc-csub">
       {sub.href
         ? <a href={sub.href} target="_blank" rel="noopener noreferrer" title={`Open the post on X. ${NARRATIVE_FOOT}`}>{XIcon}<span>{sub.text}</span></a>
         : <span>{sub.text}</span>}
     </span>
   ) : null;
-  if (!tag && !copies && !dust && !r.left && !nar && !fresh) return line;
+  if (!copies && !dust && !r.left && !dep) return <>{line}{link}</>;
   return (
     <>
       {line}
+      {link}
       <span className="dsc-ptags">
-        {fresh && <span className="dsc-pill sm dsc-newp" title={NEW_ROW_TITLE}>{NEW_ROW_PILL}</span>}
-        {nar && <span className="dsc-st-ntag" title={TAG_NOTE}><span className="dsc-vh">Story: </span>{narrativeTitle(nar.title)}</span>}
+        {dep && (
+          <span className="dsc-dep" title={dep.title}>
+            <span className="dsc-dep-w">{dep.text}</span>
+            {dep.launches && <><span className="dsc-dot" aria-hidden="true"> · </span><span>{dep.launches}</span></>}
+          </span>
+        )}
         {r.left && (r.moved
           ? <span className="dsc-pill sm st-left" title={MOVED_TITLE}>{MOVED_PILL}</span>
           : <span className="dsc-pill sm st-left" title="The server stopped listing this coin; the row goes once the page is idle">{LEFT_PILL}</span>)}
         {dust && <span className="dsc-chip" title={dust.title}>{dust.text}</span>}
         {copies && <span className="dsc-chip" title={COPIES_TITLE}>{copies}</span>}
-        {tag && r.parent && <Link className="dsc-ptag" to={mapLink(r.parent.mint)} title={`${tag.replace(/^under /, "")} and the coins under it on the map`}>{tag}</Link>}
       </span>
     </>
+  );
+}
+
+/// What a story is about, beside its header line: a small chip ("News", "Meme", "Person", ...; lib/discover.ts
+/// kindView) and "about Elon Musk" in plain words when the subject does not already say it. Nothing without a kind.
+export function KindTag({ k, subject }: { k: KindView | null; subject?: string | null }) {
+  if (!k) return null;
+  const about = aboutBeside(k, subject);
+  return (
+    <span className="dsc-kindt">
+      <span className="dsc-kind" title={k.title}>{k.text}</span>
+      {about && <span className="dsc-about">about {about}</span>}
+    </span>
+  );
+}
+
+/// A single coin's one compact line under its name: its kind and "about ...", then its story line cut to one line
+/// (the whole of it in the title), the "AI" mark of a model's line, and a link to its post on X. Nothing when it has
+/// neither a kind nor a line. Text nodes only.
+export function SoloLine({ L, k }: { L: SubjectLine | null; k: KindView | null }) {
+  if (!L && !k) return null;
+  const said = L ? (L.quote ? `“${L.happened}”` : L.happened) : "";
+  const title = [k?.title, L ? `${L.subject}: ${said}` : "", L?.badge?.title].filter(Boolean).join(" · ");
+  return (
+    <span className="dsc-csub dsc-solo-ln" title={title}>
+      <KindTag k={k} subject={L?.subject} />
+      {L && <span className="dsc-solo-t"><b>{L.subject}:</b> {said}</span>}
+      {L?.badge && <span className="dsc-ln-ai" aria-hidden="true">{L.badge.text}</span>}
+      {L?.href && <a className="dsc-solo-x" href={L.href} target="_blank" rel="noopener noreferrer" title={`Open the post on X. ${NARRATIVE_FOOT}`}>{XIcon}<span className="dsc-vh">Open the post on X</span></a>}
+    </span>
   );
 }
 

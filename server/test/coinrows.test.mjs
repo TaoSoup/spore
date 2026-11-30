@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { CoinRows, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, ENTER_5M, STAY_MS, STALE_MS, STALE_SNAP_MAX_MS, parseTf, isDust } from "../lib/coinrows.mjs";
+import { CoinRows, SPEND_CARDS, SPEND_LOOSE, STORY_ROWS, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, STALE_MS, STALE_SNAP_MAX_MS, parseTf, isDust } from "../lib/coinrows.mjs";
 import { BUCKET_S, BASE_BUCKETS, GRACE_S, DEAD_SOLD_S, SNIPE_S } from "../lib/wakeups.mjs";
 import { Holders } from "../lib/holders.mjs";
 import { Narrative, postUrl } from "../lib/narrative.mjs";
@@ -422,28 +422,19 @@ test("holding goes by the trades' own times: rows read back from the chain arriv
   w.close();
 });
 
-test("trending over 30m and 1h: a coin enters with 3+ buyers in the last 5 minutes and stays while it has 1+; 5m has no such rule", async () => {
+test("trending over 30m and 1h: every coin with a $1+ buyer in that window, ranked by its buyers who have not sold in it; no 5-minute rule", async () => {
   const w = world();
-  const done = w.coin(mintN(510), "DONE"), on = w.coin(mintN(511), "ON"), two = w.coin(mintN(512), "TWO");
-  for (const m of [done, on, two]) for (let i = 0; i < 10; i++) w.trade(m, `x${i}`, NOW - 1200 + i); // a burst 20 min ago
+  const done = w.coin(mintN(510), "DONE"), on = w.coin(mintN(511), "ON"), two = w.coin(mintN(512), "TWO"), old = w.coin(mintN(513), "OLD");
+  for (const m of [done, on]) for (let i = 0; i < 10; i++) w.trade(m, `${m.slice(0, 3)}x${i}`, NOW - 1200 + i); // a burst 20 min ago
   for (const [u, s] of [["o1", -290], ["o2", -280], ["o3", -20]]) w.trade(on, u, NOW + s);
   w.trade(two, "t1", NOW - 30); w.trade(two, "t2", NOW - 25);
-  const at = async (s, tf = "30m") => { w.clock.t = s * 1000; const b = await w.rows.trending(tf); return [b.rows.map((r) => r.symbol), b.candidates]; };
-  assert.deepEqual(await at(NOW), [["ON"], 1], "DONE has 10 buyers in the 30 min and none now; TWO has 2 in the 5 min");
+  for (let i = 0; i < 20; i++) w.trade(old, `old${i}`, NOW - 2400 + i); // 40 min ago: in the hour, not in the 30 minutes
+  const at = async (tf) => { const b = await w.rows.trending(tf); return [b.rows.map((r) => r.symbol), b.candidates, b.floor5m]; };
+  assert.deepEqual(await at("30m"), [["ON", "DONE", "TWO"], 3, 0], "DONE is listed by its 10 buyers of the 30 min although nobody bought it in the last 5");
   const b = await w.rows.trending("30m");
-  assert.deepEqual([b.floor, b.floor5m, b.rows[0].tf.buyers, b.rows[0].buyers5m], [0, ENTER_5M, 13, 3]);
-  assert.deepEqual(await at(NOW, "1h"), [["ON"], 1]);
-  assert.deepEqual((await at(NOW, "5m"))[0], ["ON", "TWO"], "the 5m list is every coin bought in it");
-  assert.deepEqual(await at(NOW + 60), [["ON"], 1], "one buyer left in its 5 minutes: it stays (it was in the list a minute ago)");
-  assert.deepEqual(await at(NOW + 110), [["ON"], 1]);
-  assert.deepEqual(await at(NOW + 110 + STAY_MS / 1000 + 1), [[], 0], "the list was not asked for 2 minutes: nothing stays on a list nobody saw, and 1 buyer does not enter");
-  // TWO gets its third buyer: it enters; ON's last buyer has left its 5 minutes
-  w.trade(two, "t3", NOW + 240);
-  assert.deepEqual(await at(NOW + 250), [["TWO"], 1], "t1, t2 and t3 are inside the 5 minutes");
-  assert.deepEqual(await at(NOW + 300), [["TWO"], 1], "t3 alone: it stays");
-  assert.deepEqual(await at(NOW + 541), [[], 0], "no buyer in the 5 minutes: gone");
-  w.trade(two, "t4", NOW + 545);
-  assert.deepEqual(await at(NOW + 550), [[], 0], "and one buyer does not bring it back");
+  assert.deepEqual([b.floor, b.rows[0].tf.buyers, b.rows[0].buyers5m], [0, 13, 3]);
+  assert.deepEqual(await at("1h"), [["OLD", "ON", "DONE", "TWO"], 4, 0], "the hour's list ranks OLD's 20 buyers first");
+  assert.deepEqual((await at("5m"))[0], ["ON", "TWO"], "the 5m list is every coin bought in it");
   w.close();
 });
 
@@ -522,7 +513,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     assert.deepEqual([b.tagging, b.themes], [{ on: false, tagged: 0, pending: 0, capped: false }, []]);
     assert.ok(!JSON.stringify(b).includes('"narrative"') && !JSON.stringify(b).includes('"isNew"'));
     assert.deepEqual((await app.get("/api/health")).body.narrTags, { on: false });
-    assert.deepEqual([b.asOf, b.tf, b.floor, b.floor5m, b.candidates, b.hidden], [T0 + 100, "5m", 0, 0, 10, { dust: 1, cards: 0, loose: 0 }]);
+    assert.deepEqual([b.asOf, b.tf, b.floor, b.floor5m, b.candidates, b.hidden], [T0 + 100, "5m", 0, 0, 10, { dust: 1, cards: 0, loose: 0, rows: 0 }]);
     assert.deepEqual(b.cards.map((c) => [c.kind, c.key, c.buyers5m, c.coinsN, c.coins.map((r) => r.symbol)]), [
       ["family", PAR, 50, 3, ["E0", "E1", "E2"]],
       ["post", X, 8, 3, ["R0", "R1", "R2"]],
@@ -540,10 +531,12 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     const t = (await app.get("/api/trending")).body;
     const all = [...b.cards.flatMap((c) => c.coins), ...b.loose, ...b.dust];
     assert.deepEqual(all.map((r) => r.mint).sort(), t.rows.map((r) => r.mint).sort(), "under 50 candidates: the very coins trending lists, each once");
-    const tr = t.rows.find((r) => r.mint === R[2]), { storyLine, why, ...sr } = post.coins[2];
+    const tr = t.rows.find((r) => r.mint === R[2]), { storyLine, why, deployer, ...sr } = post.coins[2];
     assert.deepEqual(sr, tr);
     assert.deepEqual(why, { how: "post", ref: "poster" }, "a card's coin row says why it is in the card (lib/stories.mjs)");
-    assert.deepEqual([sr.parent.mint, sr.safety.state, Object.keys(b.dust[0]).filter((k) => !(k in tr))], [Q, "unknown", ["reason", "storyLine"]]);
+    assert.deepEqual([sr.parent.mint, sr.safety.state, Object.keys(b.dust[0]).filter((k) => !(k in tr))], [Q, "unknown", ["reason", "storyLine", "deployer"]]);
+    assert.deepEqual(deployer, { wallet: "CR", short: "CR", launches24h: 0 }, "each row names its launching wallet (the test coins' creator)");
+    assert.deepEqual([b.cards.map((c) => c.rank), b.loose.map((r) => r.rank).sort()], [[0, 1], [2, 3, 4]], "cards and single coins ranked on one list (the family's 50 buyers, the post's 7, then the loose coins)");
     // every row the body lists carries its story line, never blank; with no tagger it is the server's own: here a
     // picture and a post of two words (too few to quote), neither read by a model
     assert.deepEqual(storyLine, { subject: "R2 coin", happened: "Not read yet: its picture and post", keys: [], by: "server", source: "name" });
@@ -555,14 +548,14 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     // says more than its name, so the coins' name-only header (the page shows the poster's words under it)
     assert.deepEqual(post.line, { subject: "R0 coin", happened: "Not read yet: what these coins say", kind: "thin", by: "server", quote: false, chips: [] });
     // the other timeframes and the 400; discover still lists the family
-    assert.deepEqual([(await app.get("/api/stories?tf=1h")).body.tf, (await app.get("/api/stories?tf=1h")).body.floor5m, (await app.get("/api/stories?tf=2m")).status], ["1h", ENTER_5M, 400]);
+    assert.deepEqual([(await app.get("/api/stories?tf=1h")).body.tf, (await app.get("/api/stories?tf=1h")).body.floor5m, (await app.get("/api/stories?tf=2m")).status], ["1h", 0, 400]);
     assert.deepEqual((await app.get("/api/discover")).body.families.map((f) => f.parent.mint), [PAR]);
     assert.equal((await app.get("/api/health")).body.coinRows.storiesBuilt, 2);
   } finally { await app.close(); }
   w.close();
 });
 
-test("stories: a waking family whose chosen post may be shown joins that post's card; the 1 h list keeps its own stay set, apart from trending's", async () => {
+test("stories: a waking family whose chosen post may be shown joins that post's card (over 1 h too)", async () => {
   const w = world();
   const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
   const T0 = K0 * B, X = idAt(T0 - 600, 1);
@@ -575,7 +568,6 @@ test("stories: a waking family whose chosen post may be shown joins that post's 
   w.clock.t = (T0 + 100) * 1000;
   let b = await w.rows.stories("1h");
   assert.deepEqual(b.cards.map((c) => [c.kind, c.key, c.post.handle, c.family.mint, c.buyers5m, c.coinsN]), [["post", X, "poster", PAR, 51, 3]], "E2 links nothing: it comes with its family");
-  assert.deepEqual([[...w.rows.listed.keys()], w.rows.listed.get("story:1h").set.size], [["story:1h"], 3], "trending's own stay set is not written");
   assert.equal(await w.rows.stories("1h"), b, "served while the snapshot is current");
   // the post gets flagged: the family keeps a card, without the post
   records.get(X).flagged = true; records.get(X).text = "";
@@ -1169,11 +1161,14 @@ test("story headers' origin facts: the card's post or the coin's X account, the 
     // a loose coin is its own story: one header (its line and origin); the row keeps every row field as before
     const loose = new Map(b.loose.map((r) => [r.symbol, r]));
     assert.deepEqual([...loose.keys()].sort(), ["ACC", "COM", "NONE"]);
-    for (const r of b.loose) assert.deepEqual(Object.keys(r.head), ["line", "origin"]);
+    for (const r of b.loose) assert.deepEqual(Object.keys(r.head), ["line", "origin", "storyKind"]);
     assert.deepEqual(loose.get("ACC").head, {
       line: { subject: "ACC coin", happened: "the pygmy hippo at Khao Kheow zoo", kind: "thin", by: "server", quote: true, chips: ["coin_line"], of: { mint: ACC, symbol: "ACC" } },
       origin: { source: { kind: "account", handle: "Moo_Deng_Zoo", url: "https://x.com/Moo_Deng_Zoo" }, deployer: { wallet: W3, short: `${W3.slice(0, 4)}…${W3.slice(-4)}`, launches24h: 0 }, deployers: 1, lead: ACC },
+      storyKind: null,
     }, "launched two days ago (OLD): none in the last 24 h");
+    // every row carries its own deployer (the same facts as an origin line names), so a card shows who launched each coin
+    assert.deepEqual(loose.get("ACC").deployer, { wallet: W3, short: `${W3.slice(0, 4)}…${W3.slice(-4)}`, launches24h: 0 });
     assert.deepEqual(loose.get("COM").head.origin, { source: null, deployer: { wallet: "CR", short: "CR", launches24h: 0 }, deployers: 1, lead: COM }, "a community link is no account; no launcher known: the curve creator stands in");
     assert.deepEqual(loose.get("NONE").head.line, { subject: "NONE coin", happened: "Not read yet: its picture", kind: "thin", by: "server", quote: false, chips: [] });
     // the trending rows are unchanged: no head there
@@ -1392,14 +1387,113 @@ test("burst links shadow with story links and the gate off: both groupings are w
   w.rows.attach({ narr, bursts: { mode: "shadow", book, vocab: () => null } });
   assert.equal(w.rows.storyGate ?? null, null, "the gate is off");
   const b = await w.rows.stories("5m");
-  assert.equal(b.cards.length, 20);
-  assert.equal(b.hidden.cards, 2, "two cards are not listed");
+  assert.equal(b.cards.length, 22, "every card is listed (the page pages them)");
+  assert.equal(b.hidden.cards, 0);
   assert.equal(b.all, undefined, "the whole grouping is never sent");
   const sh = w.rows.burstsSnapshot().shadow;
   assert.equal(sh.builds, 1);
   assert.deepEqual([sh.moved, sh.differing], [0, 0], "no burst open: nothing moved");
   assert.deepEqual(put.map((r) => [r.moved, r.merges, r.splits]), [[0, 0, 0]], "the first comparison is stored, with nothing moved");
   w.close();
+});
+
+test("the one list (Nov 30 2026): every card and every single coin is sent, ranked together by buyers over the timeframe (`rank`); only the head of it spends; tagging.paused passes through", async () => {
+  const w = world();
+  const T0 = K0 * B, tags = new Map(), mints = [];
+  // 30 narratives of two coins each (2-4 buyers a coin, 4-8 a card), 40 single coins (1-8 buyers): more than the 20 cards and 30
+  // single coins a body used to carry
+  for (let n = 0; n < 30; n++) for (let k = 0; k < 2; k++) {
+    const m = w.coin(mintN(700 + n * 2 + k), `N${n}K${k}`, { parent: null });
+    tags.set(m, { id: n + 1, title: `story ${n + 1}`, theme: "other", ...(n === 0 ? { kind: "meme_character", about: "Pepe" } : null) });
+    for (let i = 0; i < 2 + (n % 3); i++) w.trade(m, `${m}w${i}`, T0 + i, { usd: 20 });
+    mints.push(m);
+  }
+  for (let j = 0; j < 40; j++) {
+    const m = w.coin(mintN(800 + j), `L${j}`, { parent: null });
+    for (let i = 0; i < 1 + (j % 8); i++) w.trade(m, `${m.slice(0, 5)}l${i}`, T0 + i, { usd: 20 });
+    mints.push(m);
+  }
+  w.clock.t = (T0 + 100) * 1000;
+  const relined = [], hot = [];
+  const narr = { on: true, offer: (m, _n, o) => { if (o?.hot) hot.push(m); }, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline: (m) => relined.push(m),
+    pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false, paused: { reason: "billing", since: T0 - 600 } }), snapshot: () => ({}) };
+  w.rows.attach({ narr });
+  const b = await w.rows.stories("5m");
+  assert.deepEqual([b.cards.length, b.loose.length, b.hidden], [30, 40, { dust: 0, cards: 0, loose: 0, rows: 0 }]);
+  assert.equal(hot.length, 100, "under HOT_ROWS rows: every row goes to the head of the tagger's line");
+  // one ranked list: ranks 0..69, each entry's buyers (a card's distinct wallets, a coin's own) never above the one before
+  const entries = [...b.cards.map((c) => ({ rank: c.rank, n: c.buyers, key: c.key })), ...b.loose.map((r) => ({ rank: r.rank, n: r.tf.buyers, key: r.mint }))].sort((x, y) => x.rank - y.rank);
+  assert.deepEqual(entries.map((e) => e.rank), Array.from({ length: 70 }, (_, i) => i));
+  for (let i = 1; i < entries.length; i++) assert.ok(entries[i - 1].n >= entries[i].n, `rank ${i}`);
+  assert.ok(b.loose[0].rank < b.cards[b.cards.length - 1].rank, "a single coin with 8 buyers ranks above a story with 4");
+  assert.deepEqual([b.cards.map((c) => c.rank), b.loose.map((r) => r.rank)].map((a) => a.every((x, i) => i === 0 || a[i - 1] < x)), [true, true], "each list is in rank order");
+  // only the head of the list is read again for its line: the first SPEND_CARDS cards and SPEND_LOOSE single coins in
+  // rank order (so the paid per-card work stays at 20 cards however many cards fill the top of the one list)
+  const head = new Set();
+  b.cards.slice(0, SPEND_CARDS).forEach((c) => c.coins.forEach((r) => head.add(r.mint)));
+  b.loose.slice(0, SPEND_LOOSE).forEach((r) => head.add(r.mint));
+  assert.deepEqual([SPEND_CARDS, SPEND_LOOSE], [20, 30]);
+  assert.deepEqual([...relined].sort(), [...head].sort());
+  assert.ok(b.cards.filter((c) => c.rank < 50).length > SPEND_CARDS, "more than 20 cards are in the first 50 entries, and still only 20 cards spend");
+  // the kind of a story: its narrative's
+  assert.deepEqual(b.cards.find((c) => c.key === "n:1").storyKind, { value: "meme_character", about: "Pepe" });
+  assert.equal(b.cards.find((c) => c.key === "n:2").storyKind, null);
+  assert.deepEqual(b.tagging.paused, { reason: "billing", since: T0 - 600 }, "the tagger's pause rides in `tagging`");
+  w.close();
+});
+
+test("stories take candidates most buyers over the timeframe first (Nov 30 2026): past STORY_ROWS only the least-bought are left out, never a coin whose buyers have sold", async () => {
+  const w = world();
+  const T0 = K0 * B;
+  for (let i = 0; i < STORY_ROWS + 5; i++) w.trade(w.coin(mintN(20_000 + i), `Q${i}`, { parent: null }), `q${i}`, T0 - 1200 + (i % 600), { usd: 20 });
+  // three buyers, all sold since: no holder left, the most buyers of the hour
+  const x = w.coin(mintN(30_000), "SOLD", { parent: null });
+  for (let i = 0; i < 3; i++) { w.trade(x, `x${i}`, T0 - 900 + i, { usd: 20 }); w.trade(x, `x${i}`, T0 - 600 + i, { usd: 20, isBuy: false }); }
+  w.clock.t = (T0 + 100) * 1000;
+  const b = await w.rows.stories("1h");
+  assert.equal(b.candidates, STORY_ROWS + 6);
+  assert.equal(b.hidden.rows, 6, "past the cap: counted");
+  assert.ok([...b.loose, ...b.cards.flatMap((c) => c.coins)].some((r) => r.mint === x), "the coin whose buyers sold is listed");
+  assert.equal(b.loose[0].mint, x, "and ranks first, by its buyers");
+  w.close();
+});
+
+test("a dust copy folded into a card (Nov 30 2026) is shown only: its bot-dust buyers count in neither the card's buyers nor its rank", async () => {
+  const w = world();
+  const T0 = K0 * B, tags = new Map();
+  const a = w.coin(mintN(900), "FOO", { parent: null }), b = w.coin(mintN(901), "BAR", { parent: null });
+  for (const m of [a, b]) { tags.set(m, { id: 1, title: "foo story", theme: "other" }); for (let i = 0; i < 4; i++) w.trade(m, `${m}w${i}`, T0 + i, { usd: 20 }); }
+  // the same ticker and image as FOO, bought by 40 wallets for $2 each: "tiny" dust
+  const d = w.coin(mintN(902), "FOO", { parent: null });
+  for (let i = 0; i < 40; i++) w.trade(d, `spray${i}`, T0 + i, { usd: 2 });
+  // a single coin with 10 real buyers
+  const s = w.coin(mintN(903), "SOLO", { parent: null });
+  for (let i = 0; i < 10; i++) w.trade(s, `${s}s${i}`, T0 + i, { usd: 20 });
+  w.clock.t = (T0 + 100) * 1000;
+  const narr = { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}) };
+  w.rows.attach({ narr });
+  const body = await w.rows.stories("5m");
+  assert.equal(body.cards.length, 1);
+  const card = body.cards[0], foo = card.coins.find((r) => r.mint === a);
+  assert.deepEqual(foo.copies.map((c) => [c.mint, c.dust ?? null]), [[d, "tiny"]], "the dust coin is folded under FOO, marked");
+  assert.deepEqual([card.buyers, card.coinsN, card.buyers5m], [8, 2, 8], "its 40 spray wallets are no buyers of the card, and it is no coin of the count");
+  assert.deepEqual([body.loose[0].mint, body.loose[0].rank, card.rank], [s, 0, 1], "the single coin with 10 real buyers ranks above the card of 8");
+  w.close();
+});
+
+test("storyKind: the card's narrative's kind, else its runner's (largest market cap), else the most-bought coin's that has one; a guest by name has none", () => {
+  const k = (kind, about = null) => ({ id: 1, title: "t", theme: "other", kind, about });
+  const r = (mint, mcapUsd, buyers, narrative = null, o = {}) => ({ mint, mcapUsd, tf: { buyers }, buyers5m: buyers, narrative, ...o });
+  assert.deepEqual(CoinRows.storyKindOf({ narrative: k("news_event", "Fed"), coins: [r("a", 9, 9, k("person", "X"))] }), { value: "news_event", about: "Fed" });
+  assert.deepEqual(CoinRows.storyKindOf({ narrative: null, coins: [r("a", 5, 9, k("animal", "Moo Deng")), r("b", 50, 1, k("person", "Elon Musk"))] }), { value: "person", about: "Elon Musk" }, "the runner's");
+  assert.deepEqual(CoinRows.storyKindOf({ coins: [r("a", 5, 2, k("animal")), r("b", 50, 1), r("c", 7, 6, k("person", "Elon Musk"))] }), { value: "person", about: "Elon Musk" }, "the most bought with one");
+  assert.equal(CoinRows.storyKindOf({ coins: [r("a", 5, 2, k("animal"), { byName: true })] }), null);
+  assert.equal(CoinRows.storyKindOf({ coins: [] }), null);
+  // kind "other" (no fitting kind) counts as none at every step
+  assert.deepEqual(CoinRows.storyKindOf({ narrative: k("other"), coins: [r("a", 50, 1, k("meme_character", "Elon Musk"))] }), { value: "meme_character", about: "Elon Musk" }, "the card's other gives way to the runner's");
+  assert.deepEqual(CoinRows.storyKindOf({ narrative: k("other"), coins: [r("a", 50, 1, k("other", "x")), r("b", 5, 9, k("news_event", "Fed"))] }), { value: "news_event", about: "Fed" }, "the runner's other gives way to the most bought with one");
+  assert.equal(CoinRows.storyKindOf({ narrative: k("other"), coins: [r("a", 50, 1, k("other"))] }), null);
+  assert.equal(CoinRows.kindOfRow(r("a", 1, 1, k("other", "x"))), null);
 });
 
 test("batched first reads: a card's group line heads it in place of a coin's own line, never over a post's model line; the 5m build hands the listed cards and their leads to the tagger", async () => {

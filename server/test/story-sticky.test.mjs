@@ -121,9 +121,10 @@ test("two cards joined by a new link merge under the older key; keys still list 
   assert.deepEqual(shape(g), [[X, ["a1", "a2", "b1", "b2"], [X, "n:13", Y]]], "X was placed first: its key leads, toad and Y are parts");
   const c = g.cards[0];
   assert.deepEqual([c.kind, c.post.handle, c.parts.map((p) => [p.key, p.coinsN])], ["post", "x", [[X, 2], ["n:13", 4], [Y, 2]]]);
-  // and it stays merged when the tags go away again
+  // the tags go away again: the memory alone never bridges two posts (lib/stories.mjs 3b), Y's coins are let go from X
   g = build(mem, NOW_S + 180, [...A, ...B], { links });
-  assert.deepEqual(shape(g), [[X, ["a1", "a2", "b1", "b2"], [X, Y]]]);
+  assert.deepEqual(shape(g), [[X, ["a1", "a2"], null], [Y, ["b1", "b2"], null]]);
+  assert.deepEqual(g.stats.bridges, { cut: 0, held: 2 });
 });
 
 test("a lone new link does not glue a coin's prior card to another story (the bridge is cut, nobody moves)", () => {

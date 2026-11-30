@@ -188,7 +188,7 @@ test("8. a post whose line is not decided yet: the title or the coin's name as t
   assert.deepEqual([bare.happened, bare.quote, bare.tone], ["Linked post has no text", false, "light"]);
 });
 
-test("9. a counted sentence never disagrees with the coins shown beside it: under a size pill the page counts what it shows; one row is a plain row", () => {
+test("9. a counted sentence never disagrees with the coins shown beside it: with rows left the page counts what it shows; one row is a plain row", () => {
   const SENT = "3 of 4 coins are named Ansem; 2 launched under $Slingoor";
   const ansem = card({ kind: "narrative", key: "n:1144", coinsN: 4, narrative: { id: 1144, title: "ansem hacked black bull rug", theme: "crypto native" }, line: own({ subject: "Ansem", happened: SENT, chips: ["ai_group", "no_post"], n: 4 }) });
   assert.equal(D.lineOf(ansem)!.n, 4);
@@ -219,11 +219,11 @@ test("9. a counted sentence never disagrees with the coins shown beside it: unde
   assert.deepEqual([D.subjectLine(q, NOW, true, { row: row(), coinsN: 2 })!.happened, D.subjectLine(q, NOW, true, { row: row(), coinsN: 2 })!.quote], ["the bears are done for this week", true]);
   // `n` is only a counted server line's, and only a whole positive number
   assert.deepEqual([D.lineOf({ line: line({ n: 4 }) })!.n, D.lineOf({ line: own({ n: 2.5 }) })!.n, D.lineOf({ line: own({ n: 0 }) })!.n, D.lineOf({ line: own({ n: "4" as never }) })!.n, D.lineOf({ line: own() })!.n], [null, null, null, null, null]);
-  // the whole way: the size pill (filterStories) cuts the 4-coin card to 2 rows, then to 1 (oneList makes the entries)
+  // the whole way: a held read where 2 of the 4 coins left the card (they are still drawn, dimmed, and not counted)
   const rows = [row({ mint: "A1", symbol: "ANSEM", mcapUsd: 50_000 }), row({ mint: "A2", symbol: "ANSEM2", mcapUsd: 60_000 }), row({ mint: "A3", symbol: "HACKED", mcapUsd: 900_000 }), row({ mint: "A4", symbol: "ANSEM4", mcapUsd: 9_000_000 })];
-  const view = { cards: [{ ...ansem, coins: rows }], loose: [], dust: [], hiddenDust: 0, hiddenCards: 0, hiddenLoose: 0, tagging: true, themes: [], siteBuyers: null } as never;
-  const shown = (size: "all" | "small" | "mid") => { const [e] = D.oneList(D.filterStories(view, size), NOW).entries; const L = D.subjectLine(e.card, NOW, true, e.head ? { coinsN: e.coinsN } : { row: e.rows[0], coinsN: e.coinsN }); return [e.coinsN, e.head, L ? L.happened : null]; };
-  assert.deepEqual([shown("all"), shown("small"), shown("mid")], [[4, true, SENT], [2, true, "2 coins"], [1, false, null]]);
+  const view = (coins: typeof rows) => ({ cards: [{ ...ansem, coins }], loose: [], dust: [], hiddenDust: 0, hiddenRows: 0, tagging: true, paused: null }) as never;
+  const shown = (coins: typeof rows) => { const [e] = D.oneList(D.shownStories(view(coins)), NOW).entries; const L = D.subjectLine(e.card, NOW, true, e.head ? { coinsN: e.coinsN } : { row: e.rows[0], coinsN: e.coinsN }); return [e.coinsN, e.head, L ? L.happened : null]; };
+  assert.deepEqual([shown(rows), shown([rows[0], rows[1], { ...rows[2], left: true }, { ...rows[3], left: true }] as never), shown([rows[0]])], [[4, true, SENT], [2, true, "2 coins"], [1, false, null]]);
 });
 
 test("10. one row is a single coin, with or without copies folded under it: no header from the page either", () => {
@@ -282,23 +282,26 @@ test("11. the line as drawn: the AI badge and the chips, the opened body with bo
   assert.equal(/<img|<script|<b>X/.test(html), false);
 });
 
-test("12. a single coin with nothing to say (`line: null`) is a plain row: its Open post link and its \"under $PARENT\" mark, no line", () => {
-  const r = row({ mint: "W1", name: "The White Bull", symbol: "Slingoor", parent: { mint: "ParentMint1111111111111111111111111111111111", symbol: "Slingoor" } as never });
+test("12. a single coin with nothing to say (`line: null`) is a plain row: its Open post link and its deployer, no line, no parent mark", () => {
+  const r = row({ mint: "W1", name: "The White Bull", symbol: "Slingoor", parent: { mint: "ParentMint1111111111111111111111111111111111", symbol: "Slingoor" } as never, deployer: { wallet: "7xQaBcDeFgHiJkLmNoPqRsTuVwXyZ123456789ab3fAb", short: "7xQa…3fAb", launches24h: 4 } });
   const c = card({ post: post({ text: "SENDING 5%https://t.co/9IXTi6yoBB" }), line: null, coins: [r] });
   assert.equal(D.subjectLine(c, NOW, true, { row: r, coinsN: 1 }), null, "no subject line: the page draws the row alone");
-  const tags = (sub: ReturnType<typeof plainRowSub>) => renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: r as never, parent: true, sub })));
+  const tags = (sub: ReturnType<typeof plainRowSub>) => renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: r as never, sub })));
   let html = tags(plainRowSub(c));
   assert.deepEqual(plainRowSub(c), { text: "Open post", href: `https://x.com/i/status/${ID}` });
   assert.ok(html.includes(`<span class="dsc-csub"><a href="https://x.com/i/status/${ID}" target="_blank" rel="noopener noreferrer"`) && html.includes("<span>Open post</span></a>"), html);
-  assert.ok(html.includes("class=\"dsc-ptag\"") && html.includes(">under $Slingoor</a>") && html.includes("href=\"/map?focus=ParentMint1111111111111111111111111111111111\""), "the parent's mark, a link to it on the map");
+  assert.ok(!html.includes("under $Slingoor") && !html.includes("/map?focus="), "no parent mark (trimmed, Nov 30)");
+  assert.ok(html.includes("<span class=\"dsc-dep-w\">by 7xQa…3fAb</span>") && html.includes("<span>4 in 24 h</span>") && html.includes("title=\"The wallet that launched this coin: 7xQaBcDeFgHiJkLmNoPqRsTuVwXyZ123456789ab3fAb"), "who launched it, the full wallet in the title");
   assert.equal(/dsc-ln|SENDING/.test(html), false, "no line, and the fee line is not shown");
-  // without a post (a family's single coin): only the parent's mark
+  // without a post (a family's single coin): only the deployer
   const bare = card({ kind: "family", key: "F", family: { mint: "F", symbol: "Slingoor", image: null, startedAt: NOW - 720 }, coins: [r] });
   assert.equal(plainRowSub(bare), undefined);
   html = tags(plainRowSub(bare));
-  assert.deepEqual([html.includes("Open post"), html.includes(">under $Slingoor</a>")], [false, true]);
+  assert.deepEqual([html.includes("Open post"), html.includes("by 7xQa…3fAb")], [false, true]);
+  // an older server: no deployer, nothing to draw
+  assert.equal(renderToStaticMarkup(createElement(RowTags, { r: { ...r, deployer: undefined } as never })), "");
   // a row with a copy folded under it says so on the row
-  assert.ok(renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: { ...r, copies: [{ mint: "W2", createdAt: null, firstSeenAt: null, liqUsd: null, buyers5m: 1, buyers: 1 }] } as never, parent: true, sub: plainRowSub(c) }))).includes("class=\"dsc-chip\""));
+  assert.ok(renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: { ...r, copies: [{ mint: "W2", createdAt: null, firstSeenAt: null, liqUsd: null, buyers5m: 1, buyers: 1 }] } as never, sub: plainRowSub(c) }))).includes("class=\"dsc-chip\""));
 });
 
 test("sentence case: the first letter a capital, the rest as written; a few short words always in capitals", () => {

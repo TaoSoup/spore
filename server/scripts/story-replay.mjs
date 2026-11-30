@@ -109,7 +109,7 @@ const cardsOf = (g) => g?.all ?? g?.cards ?? [];
 /** A card's identity across builds: its story id when it has one, else its key. */
 export const cardId = (c) => (typeof c?.sid === "string" && c.sid ? c.sid : c?.key ?? null);
 
-/** mint → card identity (null: loose) for every coin on the page, copies included (every loose coin, past the page's LOOSE_MAX too: `looseAll`); dust is not on the page. */
+/** mint → card identity (null: loose) for every coin on the page, copies included (every loose coin: `looseAll`, the same as `loose` since nothing is cut); dust is not on the page. */
 export function placements(g) {
   const m = new Map();
   for (const c of cardsOf(g)) for (const r of c.coins ?? []) { m.set(r.mint, cardId(c)); for (const cp of r.copies ?? []) m.set(cp.mint, cardId(c)); }

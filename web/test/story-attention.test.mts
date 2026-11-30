@@ -128,7 +128,7 @@ test("the card's attention rides through the page's view, filters and one list u
     { kind: "post" as const, key: "1895000000000000002", post: { id: "1895000000000000002", handle: "p", text: "t", at: T - 600, url: "" }, family: null, buyers5m: 0, coinsN: 2, coins: [row("C", 9), row("D", 4)] },
   ];
   const v = D.storiesView({ asOf: T, tf: "5m", cards, loose: [], dust: [], hidden: { dust: 0 } }, null);
-  const r = D.oneList(D.filterStories(v, "all"), T);
+  const r = D.oneList(D.shownStories(v), T);
   assert.deepEqual(r.entries.map((e) => [e.key, e.card?.attention ?? null]), [["post:1895000000000000001", a], ["post:1895000000000000002", null]]);
   assert.equal(glance(r.entries[1].card?.attention, T), null);
 });

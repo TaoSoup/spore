@@ -294,11 +294,10 @@ test("15. row identity: the mint's start on a repeated ticker, the name only whe
   assert.equal(D.rowAge({ createdAt: NOW - 60, firstSeenAt: NOW - 9000 }, NOW).text, "1m", "a known launch wins");
 });
 
-test("16. Buyers shows who has not sold; Trending says what it is ranked by and the 1m floor", () => {
+test("16. Buyers is one figure (no \"not sold\"); Trending says what it is ranked by and the 1m floor", () => {
   const t = { p0: 1, chg: 0, volUsd: 1, buys: 200, sells: 90, buyers: 151 };
-  assert.deepEqual(D.buyersCell({ ...t, holding: 96 }, "5m"), { n: "151", sub: "96 not sold", title: "Wallets that bought $1 or more over 5m; 96 of them have not sold it since their first buy in that time" });
-  assert.deepEqual(D.buyersCell({ ...t, holding: 0 }, "1h").sub, "0 not sold");
-  assert.deepEqual(D.buyersCell(t, "5m"), { n: "151", sub: null, title: "Wallets that bought $1 or more over 5m" }, "an older server");
+  assert.deepEqual(D.buyersCell({ ...t, holding: 96 }, "5m"), { n: "151", title: "Wallets that bought $1 or more over 5m" });
+  assert.deepEqual(D.buyersCell(t, "5m"), { n: "151", title: "Wallets that bought $1 or more over 5m" });
   assert.deepEqual(D.buyersCell(undefined, "5m").n, "—");
   assert.equal(D.trendingSub("5m", true), "Coins by wallets that bought in the last 5 min and have not sold since");
   assert.equal(D.trendingSub("5m"), "Coins by how many wallets bought them in the last 5 min");
@@ -333,10 +332,10 @@ test("16b. the 1m count and the rows listed are both said when they differ; an e
   assert.doesNotMatch(empty, /^No coin/);
   assert.equal(D.emptyTrending("1m", 5, 1), "1 coin had 5 or more buyers in the last minute; none is listed (left out by the creator checks or under a $1,000 market cap).");
   assert.equal(D.emptyTrending("1m", 5, 0), "No coin had 5 or more buyers in the last minute.");
-  // 30m / 1h: empty because of the entry rule (3+ buyers in the last 5 min), not because nothing was bought in the hour
-  assert.equal(D.emptyTrending("1h", 0, 0, 3), "No coin had 3 or more buyers in the last 5 min.");
-  assert.equal(D.emptyTrending("30m", 0, 4, 3), "4 coins met the list's buyer count for the last 30 min; none is listed (left out by the creator checks or under a $1,000 market cap).");
-  assert.equal(D.emptyTrending("5m", 0, 0, 0), "Nothing is being bought in the last 5 min.");
+  // 30m / 1h list the coins bought in the window: empty only when nothing was
+  assert.equal(D.emptyTrending("1h", 0, 0), "Nothing is being bought in the last hour.");
+  assert.equal(D.emptyTrending("30m", 0, 4), "4 coins met the list's buyer count for the last 30 min; none is listed (left out by the creator checks or under a $1,000 market cap).");
+  assert.equal(D.emptyTrending("5m", 0, 0), "Nothing is being bought in the last 5 min.");
 });
 
 test("16c. a cooling card at its own peak does not say \"down from\"; the pill's text; the address keeps its other keys", () => {
@@ -369,7 +368,7 @@ test("17. the new words stay neutral: counts and dates, never advice, a post nev
     D.breadthLine({ ...f, state: "live" }) ?? "", D.breadthLine({ ...f, state: "live", coins5: 1 }) ?? "", D.flowLine(f) ?? "", D.FLOW_TITLE, D.SILENT_TITLE, D.ratioLine({ ...f, state: "live", buyers5m: 99 }),
     D.coolingLine(f, NOW), D.coolingLine({ ...f, ratio: 0, buyers5m: 0 }, NOW), D.chartAxis(true), D.chartAxis(false), D.sparkLabel({ ...f, sparkEx: [1, 2] }), ...D.markLegend({ start: 1, post: 1 }).map((l) => l.text),
     D.postLead(post({ lead: 9 * 3600 }), null, NOW), D.postLead(post({ lead: 90 * 86400, at: NOW - 90 * 86400, newCoins: 3 }), NOW, NOW), D.newsText([{ key: "a", label: "$A" }]) ?? "", D.PAUSED_TEXT,
-    D.listStatus({ error: "x", hasRows: true, paused: false }), D.buyersCell({ p0: 1, chg: 0, volUsd: 1, buys: 1, sells: 1, buyers: 9, holding: 4 }, "5m").sub ?? "", D.buyersCell({ p0: 1, chg: 0, volUsd: 1, buys: 1, sells: 1, buyers: 9, holding: 4 }, "5m").title,
+    D.listStatus({ error: "x", hasRows: true, paused: false }), D.buyersCell({ p0: 1, chg: 0, volUsd: 1, buys: 1, sells: 1, buyers: 9, holding: 4 }, "5m").title,
     D.rowAge({ createdAt: null, firstSeenAt: NOW - 99 }, NOW).text, D.rowAge({ createdAt: null, firstSeenAt: NOW - 99 }, NOW).title, D.rowAge({ createdAt: null }, NOW).title, D.GRAD_TITLE, D.LIQ_TITLE, D.THIN_TEXT, D.THIN_TITLE,
     D.MINT_PREFIX_TITLE, D.GROUP_TITLE, D.groupChip({ key: "k", n: 2, largest: 5e6, open: false }), D.groupChip({ key: "k", n: 2, largest: null, open: true }), D.floorLine({ floor: 5, candidates: 3 }, "1m") ?? "",
     D.emptyTrending("1m", 5), D.trendingSub("1h", true),

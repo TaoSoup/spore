@@ -277,14 +277,16 @@ export const nameOnly = (l) => !l || l.source === "name";
  * own "No story stated" / "Not read yet" line; several get their shared name (sharedWord, else the title, the family's
  * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else NO_STORY_MANY. A line
  * that describes a picture (lineVisual) is never chosen. "ai_group" is added for a grouping
- * a model made (`grouped`). Returns `{ line, mint }` (`mint` null for a name-only header).
+ * a model made (`grouped`). `from` (a Set of mints, or null for every row): only those rows' lines may head the card
+ * (lib/coinrows.mjs passes the runner's story: a minor member's line never does); with none of them saying more than
+ * its name the card gets the shared-name header. Returns `{ line, mint }` (`mint` null for a name-only header).
  */
-export function headerLine(rows, { keep = null, title = null, familySymbol = null, grouped = false, flag = flagText } = {}) {
+export function headerLine(rows, { keep = null, title = null, familySymbol = null, grouped = false, from = null, flag = flagText } = {}) {
   const list = (rows ?? []).filter((r) => r?.storyLine);
   const g = grouped ? ["ai_group"] : [];
   const bought = (r) => [Number(r.tf?.buyers) || 0, Number(r.buyers5m) || 0];
   const ownOf = (r) => `${r.name ?? ""} ${r.symbol ?? ""}`;
-  const rank = [...list].filter((r) => !nameOnly(r.storyLine) && !lineVisual(r.storyLine, { own: ownOf(r) })).sort((a, b) => {
+  const rank = [...list].filter((r) => (!from || from.has(r.mint)) && !nameOnly(r.storyLine) && !lineVisual(r.storyLine, { own: ownOf(r) })).sort((a, b) => {
     const ma = a.storyLine.by === "model" ? 1 : 0, mb = b.storyLine.by === "model" ? 1 : 0;
     const [ba, fa] = bought(a), [bb, fb] = bought(b);
     return mb - ma || bb - ba || fb - fa;

@@ -209,6 +209,9 @@ export const shareDayKey = (day) => `${day}:careful`;
 export const MAX_INPUT_TOKENS = 40_000;
 /** After a failed request nothing is sent for PAUSE_MS, doubling up to PAUSE_MAX_MS; a refused key or request waits PAUSE_CONFIG_MS. */
 export const PAUSE_MS = 30_000, PAUSE_MAX_MS = 900_000, PAUSE_CONFIG_MS = 1_800_000;
+/** The stories body says the tagger is paused (`tagging.paused`) at once for these failures, after PAUSE_SHOWN_MS of pauses in a row for any other. */
+export const PAUSE_SHOWN_MS = 300_000;
+const SETTING_PAUSES = new Set(["billing", "auth", "model_not_found", "no_client"]);
 /** Caps on what one coin contributes (characters). */
 export const CAPS = Object.freeze({ name: 60, symbol: 20, description: 280, site: 80, x: 60, postBy: 20, postText: 280, pair: 80, pairNarrative: 40, coin: 1_000 });
 export const TITLE_MAX = 40, TITLE_WORDS = 5;
@@ -216,6 +219,13 @@ export const TITLE_MAX = 40, TITLE_WORDS = 5;
 export const GAVE_UP = "gave-up", GAVE_UP_S = 86_400;
 /** NarrTags: coins waiting at most; how often it looks for work; how long a batch of non-page coins may wait to fill; how long a coin waits for its metadata. */
 export const MAX_WAITING = 2_000, TICK_MS = 5_000, FILL_WAIT_MS = 120_000, META_WAIT_MS = 120_000;
+/**
+ * A run of pauses (pauseInfo's `since`) ends when a reply comes back (usable or not, unless it pauses again), or when
+ * the next request is sent more than RUN_GAP_MS after the last pause ended (an idle queue, the day's cap, a quiet
+ * stretch; a request after a pause otherwise goes out within a tick and the rate limit's wait): a later pause starts a
+ * new run, with its own `since`.
+ */
+export const RUN_GAP_MS = 60_000 + TICK_MS;
 /** NarrTags: page coins waiting at most (the oldest then joins the others); a page coin not offered again for this long joins the others too. */
 export const HOT_MAX = 600, HOT_STALE_MS = 300_000;
 /** NarrTags: page coins waiting to be read once more for their story line alone, at most (the oldest offer leaves first). */
@@ -424,15 +434,31 @@ export function saysSubject(d) {
  * text stays "none".
  */
 export function titleFitsName(title, d) {
-  const own = [...wordsOf(d?.name), ...wordsOf(d?.symbol)], whole = new Set(own.map(stemWord));
-  const joined = [wordsOf(d?.name).join(""), wordsOf(d?.symbol).join("")].filter(Boolean);
+  return fitsPrepared(fitTitle(title), fitName(d));
+}
+
+/**
+ * titleFitsName in two halves, for one title tried against many coins or one coin against many titles (lib/stories.mjs
+ * by name): `fitsPrepared(fitTitle(title), fitName(d))` is `titleFitsName(title, d)`.
+ */
+export function fitName(d) {
+  const own = [...wordsOf(d?.name), ...wordsOf(d?.symbol)];
+  return { whole: new Set(own.map(stemWord)), joined: [wordsOf(d?.name).join(""), wordsOf(d?.symbol).join("")].filter(Boolean) };
+}
+export function fitTitle(title) {
   const tw = wordsOf(title);
   const carries = (w) => meaningful(w) || /^\d{2,}$/.test(w) || (/^[a-z]{2}$/.test(w) && !SHORT_STOP.has(w));
   const carrying = tw.filter(carries), notKind = carrying.filter((w) => !KIND.has(stemWord(w))), distinct = notKind.filter((w) => !COMMON.has(stemWord(w)));
-  const inside = (j, w) => { const i = j.indexOf(w); return i >= 0 && BESIDE.test(j.slice(0, i)) && BESIDE.test(j.slice(i + w.length).replace(/^s/, "")); };
-  if ((distinct.length ? distinct : notKind.length ? notKind : carrying).some((w) => whole.has(stemWord(w)) || (meaningful(w) && [...w].length >= 4 && joined.some((j) => inside(j, w))))) return true;
+  const words = (distinct.length ? distinct : notKind.length ? notKind : carrying).map((w) => ({ w, stem: stemWord(w), long: meaningful(w) && [...w].length >= 4 }));
   const key = tw.filter((w) => !FILLER.has(w) && !SHORT_STOP.has(w)).join(""), n = [...key].length;
-  if (n < (/^\d+$/.test(key) ? 2 : 3)) return false;
+  return { words, key, n, short: n < (/^\d+$/.test(key) ? 2 : 3) };
+}
+export function fitsPrepared(T, D) {
+  const { whole, joined } = D;
+  const inside = (j, w) => { const i = j.indexOf(w); return i >= 0 && BESIDE.test(j.slice(0, i)) && BESIDE.test(j.slice(i + w.length).replace(/^s/, "")); };
+  if (T.words.some(({ w, stem, long }) => whole.has(stem) || (long && joined.some((j) => inside(j, w))))) return true;
+  if (T.short) return false;
+  const { key, n } = T;
   return joined.some((j) => j === key || (n >= 4 && (j.startsWith(key) || j.endsWith(key))));
 }
 
@@ -960,6 +986,7 @@ export class TagEngine {
     this.price = priceOf(model, price);
     this.client = null; this.sent = []; // when the last `perMin` requests went out (ms)
     this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
+    this.pauseSince = null; // when the current run of pauses began (ms; null: no run, see RUN_GAP_MS), see pauseInfo
     this.badRun = 0; // unusable replies in a row
     this.ac = new AbortController();
     this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, usd: 0, lastError: null, lastMs: null,
@@ -982,6 +1009,17 @@ export class TagEngine {
   /** A request was refused for the cap today: nothing more is sent until the next UTC day. */
   capped() { return this.cappedDay === this.day(); }
   pausedMs() { return Math.max(0, this.pausedUntil - this.now()); }
+  /**
+   * `{ reason, since }` while sending is paused for a setting's fault (billing, auth, a missing model or client: the
+   * long pause) or has been paused for PAUSE_SHOWN_MS or more in a row (repeated failures), else null. `reason`: the
+   * last failure's class name (never the provider's words); `since`: when the run of pauses began (unix s).
+   */
+  pauseInfo() {
+    if (this.pausedMs() <= 0 || this.pauseSince == null) return null;
+    const reason = this.stats.lastError ?? null, t = this.now();
+    if (!SETTING_PAUSES.has(reason) && t - this.pauseSince < PAUSE_SHOWN_MS) return null;
+    return { reason, since: Math.floor(this.pauseSince / 1000) };
+  }
   stop() { this.ac.abort(new Error("stopping")); }
   /** ms until the per-minute limit allows another request (0: now). */
   rateWaitMs() {
@@ -995,6 +1033,7 @@ export class TagEngine {
   #pause(ms = null) {
     if (ms == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, PAUSE_MAX_MS) : PAUSE_MS; ms = this.backoffMs; }
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + ms);
+    this.pauseSince ??= this.now();
     return ms;
   }
 
@@ -1065,6 +1104,7 @@ export class TagEngine {
     if (wait > 0) return { ok: false, why: "rate", waitMs: wait };
     try { this.#spendAdd(day, { usd: worst, requests: 1 }); } catch { return { ok: false, why: "store" }; }
     const t0 = this.now();
+    if (this.pauseSince != null && t0 - this.pausedUntil > RUN_GAP_MS) this.pauseSince = null; // a new run (RUN_GAP_MS)
     this.sent.push(t0); this.stats.requests++;
     const pics = this.pictures ? coins.filter(hasPicture).length : 0;
     this.stats.imagesSent += pics;
@@ -1099,13 +1139,14 @@ export class TagEngine {
       this.stats.malformed++; this.stats.lastError = cls; this.badRun++;
       if (cls === "refusal") this.stats.refusals++; else if (cls === "cut_off") this.stats.cutOff++;
       const setting = cls === "cut_off" && coins.length === 1;
+      if (!setting && this.badRun < this.badRunPause) this.pauseSince = null; // a reply came back and nothing pauses: the run ends
       if (setting || this.badRun >= this.badRunPause) {
         const paused = this.#pause(setting ? PAUSE_CONFIG_MS : null);
         this.log.warn?.(`narrtags: ${setting ? "the reply for one coin was cut off at max_tokens (a model that thinks by default does this; the default model does not)" : `${this.badRun} unusable replies in a row (${cls})`}; nothing is sent for ${Math.round(paused / 1000)} s and no coin is given up`);
       }
       return { ok: false, why: "malformed", cls, systemic: setting || this.badRun >= this.badRunPause };
     }
-    this.backoffMs = 0; this.badRun = 0; this.stats.ok++;
+    this.backoffMs = 0; this.badRun = 0; this.pauseSince = null; this.stats.ok++;
     const done = new Map(), lines = new Map(), relined = new Set(), refsRead = new Set(), missed = [], retitled = [], nowS = Math.floor(this.now() / 1000);
     const votes = new Map(), pended = new Map(); // the quorum: a second read's outcomes; a first read's pending outcomes
     const lineCount = { kept: 0, empty: 0, dropped: 0, last: null };
@@ -1548,8 +1589,17 @@ export class NarrTags {
     // named things: rows older than lib/entities.mjs KEEP_DAYS go, at most once an hour
     if (this.entities && t - this.trimmedAt >= TRIM_MS) { this.trimmedAt = t; this.entities.trim(Math.floor(t / 1000)); }
   }
-  /** `tagging` of the stories body. */
-  pageStats() { return this.on ? { on: true, tagged: this.counts.tagged, pending: this.pending(), capped: this.#first.capped() } : { on: false, tagged: 0, pending: 0, capped: false }; }
+  /**
+   * `tagging` of the stories body; with `paused: { reason, since }` while the first reads are paused (TagEngine
+   * pauseInfo: a setting's fault such as "billing", or minutes of failures in a row), so the page can say new coins
+   * show without a story meanwhile.
+   */
+  pageStats() {
+    if (!this.on) return { on: false, tagged: 0, pending: 0, capped: false };
+    let paused = null;
+    try { paused = this.#first.pauseInfo(); } catch { paused = null; }
+    return { on: true, tagged: this.counts.tagged, pending: this.pending(), capped: this.#first.capped(), ...(paused ? { paused } : null) };
+  }
   pending() { return this.hot.size + this.wait.size + this.relines.size + this.flight.size + this.careQ.size + this.bQ.size; }
   /** The engine that makes first reads: the quick one with NARRATIVE_BATCH on, else the one engine. */
   get #first() { return this.quick ?? this.engine; }

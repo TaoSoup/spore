@@ -9,7 +9,7 @@ const D = await import("../src/lib/discover.ts");
 const { createElement } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { MemoryRouter } = await import("react-router-dom");
-const { OriginLine, SubjectLineBlock, RowTags } = await import("../src/components/DiscoverLine.tsx");
+const { KindTag, OriginLine, SoloLine, SubjectLineBlock, RowTags } = await import("../src/components/DiscoverLine.tsx");
 
 const NOW = 1_770_000_000, ID = "1895000000000000001";
 const WALLET = `7xQa${"B".repeat(36)}3fAb`;
@@ -83,7 +83,7 @@ test("5. a header over an origin: who and when are not said twice, the \"no post
 
 test("6. a coin row carries no story line, AI badge or theme of its own", () => {
   const r = { mint: "M1", symbol: "MOODENG", name: "Moo Deng", narrative: { id: 8, title: "moo deng the hippo", theme: "animals" }, storyLine: { subject: "Moo Deng", happened: "Viral pygmy hippo", by: "model", source: "picture" } };
-  const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: r as never, parent: false })));
+  const html = renderToStaticMarkup(createElement(MemoryRouter, null, createElement(RowTags, { r: r as never })));
   assert.ok(!html.includes("Viral pygmy hippo") && !html.includes("dsc-ln") && !html.includes("Theme"), html);
 });
 
@@ -143,21 +143,49 @@ test("profiles 2. the poster parts go with the source when the facts are another
   assert.ok(html.replaceAll("&#x27;", "'").includes(`<span class="dsc-or-label"><span class="dsc-dot" aria-hidden="true"> · </span><span title="${D.posterLabelTitle("zoo")}">Elon Musk</span></span>`), html);
 });
 
-test("profiles 3. the kind chip: one small chip before the header's others, its about in the title; none for other or unknown", () => {
-  assert.deepEqual(D.kindChip("person", "Elon Musk"), { text: "Person", title: `About: Elon Musk. ${D.KIND_CHIP_NOTE}` });
-  assert.deepEqual(["meme_character", "news_event", "product_company", "crypto_internal", "animal"].map((k) => D.kindChip(k)!.text), ["Meme", "News", "Product", "Crypto", "Animal"]);
-  assert.equal(D.kindChip("animal", null)!.title, D.KIND_CHIP_NOTE);
-  for (const k of ["other", null, undefined, "toString", "Person", 3]) assert.equal(D.kindChip(k, "x"), null, String(k));
+test("profiles 3. the kind: News for a news event, Meme for a meme character or an animal, the other kinds as their word; none for other or unknown", () => {
+  assert.deepEqual(D.kindView("person", "Elon Musk"), { text: "Person", about: "Elon Musk", title: `About Elon Musk. ${D.KIND_NOTE}` });
+  assert.deepEqual(["news_event", "meme_character", "animal", "product_company", "crypto_internal"].map((k) => D.kindView(k)!.text), ["News", "Meme", "Meme", "Product", "Crypto"]);
+  assert.deepEqual(D.kindView("animal", null), { text: "Meme", about: null, title: D.KIND_NOTE });
+  for (const k of ["other", null, undefined, "toString", "Person", 3]) assert.equal(D.kindView(k, "x"), null, String(k));
+  assert.equal(D.kindView("person", "x".repeat(90))!.about!.length, D.KIND_ABOUT_MAX);
   // narrativeOf: kind and about only when known, so an older narrative reads exactly as before
   assert.deepEqual(D.narrativeOf({ narrative: { id: 8, title: "t", theme: "x" } }), { id: 8, title: "t", theme: "x" });
   assert.deepEqual(D.narrativeOf({ narrative: { id: 8, title: "t", theme: "x", kind: "person", about: " Elon​Musk " } }), { id: 8, title: "t", theme: "x", kind: "person", about: "Elon Musk" });
   assert.deepEqual(D.narrativeOf({ narrative: { id: 8, title: "t", theme: "x", kind: "valueOf", about: "x" } }), { id: 8, title: "t", theme: "x" });
-  const card = (n: Record<string, unknown>) => ({ kind: "narrative" as const, key: "n:8", post: null, family: null, buyers5m: 0, coinsN: 3, coins: [], narrative: { id: 8, title: "elon pfp", theme: "people", ...n } });
+  // the kind is drawn beside the line (KindTag), no longer as one of the line's chips
+  const card = (n: Record<string, unknown>, o: Record<string, unknown> = {}) => ({ kind: "narrative" as const, key: "n:8", post: null, family: null, buyers5m: 0, coinsN: 3, coins: [], narrative: { id: 8, title: "elon pfp", theme: "people", ...n }, ...o });
   const L = D.subjectLine(card({ kind: "person", about: "Elon Musk" }) as never, NOW)!;
-  assert.equal(L.chips[0].text, "Person");
-  assert.ok(L.chips.some((c) => c.text === D.NO_POST_CHIP), "the other chips stay after it");
-  assert.ok(!D.subjectLine(card({}) as never, NOW)!.chips.some((c) => c.text === "Person"));
-  assert.ok(!D.subjectLine(card({ kind: "other", about: "" }) as never, NOW)!.chips.some((c) => /^(Person|Meme|News|Product|Crypto|Animal)$/.test(c.text)));
-  const html = renderToStaticMarkup(createElement(SubjectLineBlock, { L }));
-  assert.ok(html.replaceAll("&#x27;", "'").includes(`<span class="dsc-ln-chip" title="About: Elon Musk. ${D.KIND_CHIP_NOTE}">Person`), html);
+  assert.ok(!L.chips.some((c) => c.text === "Person"));
+  assert.ok(L.chips.some((c) => c.text === D.NO_POST_CHIP));
+});
+
+test("profiles 3b. an entry's kind: the card's storyKind from the server, else its own narrative's; a coin alone: its head's, else its own narrative's (never a coin placed by name)", () => {
+  const n = { id: 8, title: "t", theme: "x", kind: "news_event" as const, about: "Fed" };
+  assert.deepEqual(D.entryKind({ storyKind: { value: "meme_character", about: "Pepe" }, narrative: n }), { text: "Meme", about: "Pepe", title: `About Pepe. ${D.KIND_NOTE}` }, "the server's pick wins");
+  assert.equal(D.entryKind({ storyKind: null, narrative: n })!.text, "News");
+  assert.equal(D.entryKind({ storyKind: { value: "other", about: null }, narrative: null }), null);
+  assert.equal(D.entryKind({ storyKind: undefined, narrative: null }), null);
+  assert.equal(D.entryKind(null, { head: { line: null, origin: null, storyKind: { value: "person", about: "Trump" } }, narrative: null })!.about, "Trump");
+  assert.equal(D.entryKind(null, { head: null, narrative: n })!.text, "News");
+  assert.equal(D.entryKind(null, { head: null, narrative: n, byName: true }), null, "placed by name: not its own");
+  assert.equal(D.entryKind({ storyKind: null, narrative: null }, { head: null, narrative: n })!.text, "News", "a one-coin card without a kind of its own: its coin's");
+  // "about" only when the subject does not already say it
+  const k = D.kindView("person", "Elon Musk");
+  assert.equal(D.aboutBeside(k, "Elon Musk"), null);
+  assert.equal(D.aboutBeside(k, "elon musk's dog"), null);
+  assert.equal(D.aboutBeside(k, "Musk"), null);
+  assert.equal(D.aboutBeside(k, "Profile picture"), "Elon Musk");
+  assert.equal(D.aboutBeside(k, null), "Elon Musk");
+  assert.equal(D.aboutBeside(D.kindView("animal"), "x"), null);
+  // drawn: a small chip and "about ..." in plain words, text only; a coin alone's one compact line
+  let html = renderToStaticMarkup(createElement(KindTag, { k, subject: "Profile picture" })).replaceAll("&#x27;", "'");
+  assert.ok(html.includes(`<span class="dsc-kind" title="About Elon Musk. ${D.KIND_NOTE}">Person</span><span class="dsc-about">about Elon Musk</span>`), html);
+  assert.equal(renderToStaticMarkup(createElement(KindTag, { k: null })), "");
+  const L = { subject: "<b>Pepe</b>", happened: "frog <i>meme</i>", auto: true, badge: { text: "AI", title: "x" }, tone: "normal", quote: false, chips: [], who: null, when: "", old: null, href: `https://x.com/i/status/${ID}`, words: null, quoted: null, keys: [] };
+  html = renderToStaticMarkup(createElement(SoloLine, { L: L as never, k: D.kindView("meme_character", "Pepe") }));
+  assert.ok(html.startsWith("<span class=\"dsc-csub dsc-solo-ln\""), html);
+  assert.ok(html.includes("<b>&lt;b&gt;Pepe&lt;/b&gt;:</b> frog &lt;i&gt;meme&lt;/i&gt;") && !html.includes("<i>"), "a model's text is text");
+  assert.ok(html.includes(">Meme</span>") && html.includes("class=\"dsc-ln-ai\"") && html.includes(`href="https://x.com/i/status/${ID}"`));
+  assert.equal(renderToStaticMarkup(createElement(SoloLine, { L: null, k: null })), "");
 });

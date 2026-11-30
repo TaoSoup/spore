@@ -864,7 +864,7 @@ export class Attention {
     for (const r of card?.coins ?? []) {
       if (r.byName) continue;
       if (inSeries(r.mint)) each(r.mint, r.symbol);
-      for (const cp of r.copies ?? []) if (inSeries(cp.mint)) each(cp.mint, r.symbol);
+      for (const cp of r.copies ?? []) if (!cp.dust && inSeries(cp.mint)) each(cp.mint, r.symbol); // a dust copy is shown only
     }
     const att = merged ? merged.att : S?.att && S.att.k >= nowK - 2 ? S.att : null;
     let start = merged ? merged.start : S?.start ?? (card?.subject ? null : this.starts.get(own)) ?? null;

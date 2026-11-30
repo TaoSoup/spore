@@ -3,10 +3,9 @@
 // (GET /api/discover, `Discover` in lib/api.ts; SSE `wake`), as words, a sparkline and an order. Pure: no DOM, no
 // network, no storage (test/discover.test.mts). Every line says what is measured ("buying 14x its normal", "170 buyers
 // in 5 min"), never why, never what a coin will do, and a linked post is only what coincided.
-import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryCard, StoryCopy, StoryOrigin, StoryPostLine, StoryRow, StoryTheme, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
+import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryCard, StoryCopy, StoryDeployer, StoryKind, StoryOrigin, StoryPostLine, StoryRow, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
 import { compact, count, plural, short, usd } from "./format";
 import { postHandle, postText, safePostUrl } from "./narrative";
-import { MAX_PRESET_COUNT } from "./trade-settings";
 
 /// How often the page reads the list while its tab is visible (the server caches it 5 s). A wake-up is measured per
 /// 5-minute bucket, so a read every 10 s shows a closed bucket within seconds of the server.
@@ -246,13 +245,6 @@ export const LEFT_PILL = "No longer listed";
 /// (a coin joined a story card, or a card was regrouped): still listed, so it is not called dropped.
 export const MOVED_PILL = "Moved to another story";
 export const MOVED_TITLE = "This coin is now listed in another story or as a row of its own; this row goes once the page is idle";
-/// The small pill on a narrative story's coin that the server marks `isNew` (created in the last 60 minutes) while its
-/// row's own tag already reads "existing" (over 30 minutes): the 30-60 minute band. Under 30 minutes the row's "new"
-/// tag says it, so one row never shows "new" twice, nor "existing" beside "new".
-export const NEW_ROW_PILL = "this hour";
-export const NEW_ROW_TITLE = "Created 30-60 minutes ago";
-/// Whether a story row carries NEW_ROW_PILL (`nar`: the row is in a narrative story).
-export const newRowPill = (r: Pick<StoryShown, "isNew" | "existing">, nar: boolean): boolean => nar && r.isNew === true && r.existing === true;
 export const REGROUPED_PILL = "Regrouped";
 export const REGROUPED_TITLE = "The coins of this story are now listed in other stories or as rows of their own; this story goes once the page is idle";
 
@@ -313,9 +305,6 @@ export const TFS: readonly Tf[] = ["1m", "5m", "30m", "1h"];
 export const DEFAULT_TF: Tf = "5m";
 export const TF_KEY = "spore:dsc-tf";
 export const TAB_KEY = "spore:dsc-tab";
-/// Which of the trade settings' three buy presets (P1, P2, P3) the rows' Buy uses. Only the index is kept here: the
-/// amounts stay in the trade settings (lib/trader.ts useTradeSettings), edited in their own dialog.
-export const SLOT_KEY = "spore:dsc-slot";
 export type DscTab = "waking" | "trending";
 export const parseTf = (raw: unknown): Tf => ((TFS as readonly unknown[]).includes(raw) ? (raw as Tf) : DEFAULT_TF);
 export const parseTab = (raw: unknown): DscTab => (raw === "trending" ? "trending" : "waking");
@@ -333,11 +322,6 @@ export function prefsUrl(loc: { pathname: string; search?: string | null; hash?:
   q.set(k, v);
   return `${loc.pathname}?${q.toString()}${loc.hash ?? ""}`;
 }
-export function parseSlot(raw: unknown): number {
-  if (typeof raw !== "string" || !/^\d$/.test(raw)) return 0;
-  const n = Number(raw);
-  return n < MAX_PRESET_COUNT ? n : 0;
-}
 /// Storage is reached through a thunk: reading `localStorage` itself throws where site data is blocked.
 type Store = { getItem(k: string): string | null; setItem(k: string, v: string): void };
 export function readPref<T>(store: () => Store | null | undefined, key: string, parse: (raw: string | null) => T): T {
@@ -354,14 +338,14 @@ export const TF_TITLE: Record<Tf, string> = { "1m": "Numbers over the last minut
 /// can be short or empty, and the page says how many met it.
 /// `candidates` is counted before the creator checks, the $1,000 floor and the cap of 50, so it can be above the rows
 /// listed (relaunches and dust are the coins that get 5 buyers in a minute): both numbers are said when they differ,
-/// and an empty list says the coins were left out, not that there were none. `floor5m`: on 30m / 1h the list is empty
-/// when no coin had that many buyers in the last 5 min, whatever was bought earlier in the hour.
+/// and an empty list says the coins were left out, not that there were none. Every other timeframe lists the coins
+/// bought in it.
 export const LEFT_OUT_WHY = "left out by the creator checks or under a $1,000 market cap";
-export function emptyTrending(tf: Tf, floor?: number | null, candidates?: number | null, floor5m?: number | null): string {
-  const n = whole(candidates), f = whole(floor), f5 = whole(floor5m);
+export function emptyTrending(tf: Tf, floor?: number | null, candidates?: number | null): string {
+  const n = whole(candidates), f = whole(floor);
   if (tf === "1m" && f > 1) return n > 0 ? `${plural(n, "coin")} had ${f} or more buyers in the last minute; none is listed (${LEFT_OUT_WHY}).` : `No coin had ${f} or more buyers in the last minute.`;
   if (n > 0) return `${plural(n, "coin")} met the list's buyer count for ${tfWords(tf)}; none is listed (${LEFT_OUT_WHY}).`;
-  return f5 > 1 ? `No coin had ${f5} or more buyers in the last 5 min.` : `Nothing is being bought in ${tfWords(tf)}.`;
+  return `Nothing is being bought in ${tfWords(tf)}.`;
 }
 /// `listed`: the rows the server sent.
 export function floorLine(b: { floor?: number | null; candidates?: number | null } | null | undefined, tf: Tf, listed?: number | null): string | null {
@@ -394,14 +378,9 @@ export function txns(tf: CoinRow["tf"]): { total: string; buys: string; sells: s
   const b = whole(tf?.buys), s = whole(tf?.sells);
   return tf ? { total: count(b + s), buys: compact(b), sells: compact(s) } : { total: "—", buys: "—", sells: "—" };
 }
-/// The Buyers cell: the count, and under it how many of them have not sold ("96 not sold": wallets with no sell of the
-/// coin after their first buy in the window) when the server sends it. Never the bare word "holding".
-export function buyersCell(t: CoinRow["tf"], tf: Tf): { n: string; sub: string | null; title: string } {
-  const title = `Wallets that bought $1 or more over ${tf}`;
-  if (!t) return { n: "—", sub: null, title };
-  const h = t.holding;
-  if (!finite(h) || h < 0) return { n: count(t.buyers), sub: null, title };
-  return { n: count(t.buyers), sub: `${count(whole(h))} not sold`, title: `${title}; ${count(whole(h))} of them have not sold it since their first buy in that time` };
+/// The Buyers cell: the count of wallets that bought over the timeframe, one figure.
+export function buyersCell(t: CoinRow["tf"], tf: Tf): { n: string; title: string } {
+  return { n: t ? count(t.buyers) : "—", title: `Wallets that bought $1 or more over ${tf}` };
 }
 /// Tickers repeat down a list (5-8 a snapshot), so two rows could look the same. A ticker is compared as the server's
 /// normSym does: trimmed, lowercase.
@@ -447,24 +426,22 @@ export function pctText(n: number | null | undefined): string {
 }
 
 /// The safety chips: measured shares of supply, neutral, amber at or above a stated threshold (named in the title).
-/// "…" for the two chain figures (dev, top 10) while the server is still reading them ("pending" is about those reads;
-/// the sniper share comes from the recorded launch, known or not at once); a figure that is not known is not shown.
-/// A known figure shows whatever the state: the sniper share stays when the chain read failed ("unknown").
-export const SAFETY_AMBER = { dev: 10, top10: 50, snipers: 20 } as const;
+/// "…" while the server is still reading them from the chain; a figure that is not known is not shown. A known figure
+/// shows whatever the state. The sniper share the server also sends is not drawn (trimmed from the rows, Nov 30).
+export const SAFETY_AMBER = { dev: 10, top10: 50 } as const;
 export type SafetyChip = { key: keyof typeof SAFETY_AMBER; text: string; amber: boolean; pending: boolean; title: string };
 const SAFETY_WORDS = {
   dev: { label: "Dev", title: (p: string) => `The creator's wallet holds ${p} of the supply now. Amber at ${SAFETY_AMBER.dev}% or more.`, wait: "Reading the creator's holding from the chain" },
   top10: { label: "Top 10", title: (p: string) => `The 10 largest holders hold ${p} of the supply, not counting the bonding curve or pool. Amber at ${SAFETY_AMBER.top10}% or more.`, wait: "Reading the largest holders from the chain" },
-  snipers: { label: "Snipers", title: (p: string) => `Wallets other than the creator bought ${p} of the supply in the launch block or the first 3 seconds. Amber at ${SAFETY_AMBER.snipers}% or more.`, wait: "Reading the launch buys" },
 } as const;
 export function safetyChips(s: CoinSafety | null | undefined): SafetyChip[] {
   if (!s || typeof s !== "object") return [];
-  const vals = { dev: s.devPct, top10: s.top10Pct, snipers: s.sniperPct };
+  const vals = { dev: s.devPct, top10: s.top10Pct };
   const out: SafetyChip[] = [];
-  for (const key of ["dev", "top10", "snipers"] as const) {
+  for (const key of ["dev", "top10"] as const) {
     const v = vals[key], w = SAFETY_WORDS[key];
     if (finite(v) && v >= 0) out.push({ key, text: `${w.label} ${pctText(v)}`, amber: shownPct(v) >= SAFETY_AMBER[key], pending: false, title: w.title(pctText(v)) });
-    else if (s.state === "pending" && key !== "snipers") out.push({ key, text: `${w.label} …`, amber: false, pending: true, title: w.wait });
+    else if (s.state === "pending") out.push({ key, text: `${w.label} …`, amber: false, pending: true, title: w.wait });
   }
   return out;
 }
@@ -776,41 +753,20 @@ export const familyPill = (r: Pick<TrendRow, "family">): string | null => (r.fam
 
 /// A coin row of the page (`left`: the server stopped listing it here while the page was in use; dimmed, gone once idle.
 /// `moved`, on a `left` row or card: the read still lists the coin, or every coin of the card, somewhere else).
-/// `size`: the size pill the row is under, set from the market cap of the read that put it on screen and kept while
-/// the page is in use. A live trade moves the market cap shown, never the pill: a coin crossing $100K under a resting
-/// pointer would take its row out and move every Buy under it.
-export type StoryShown = StoryRow & Live & { left?: boolean; moved?: boolean; reason?: DustReason; size?: Exclude<SizeKey, "all"> | null };
+export type StoryShown = StoryRow & Live & { left?: boolean; moved?: boolean; reason?: DustReason };
 export type StoryCardShown = Omit<StoryCard, "coins"> & { coins: StoryShown[]; left?: boolean; moved?: boolean };
 /// What the page holds between reads. `hiddenDust`: every dust coin the server counted (`dust` lists at most 30).
-/// `hiddenLoose`: the coins of no card past the loose rows sent.
-/// `tagging`: the server tags narratives (`tagging.on`); `themes`: the themes of its narrative cards, most cards first
-/// (while the page is in use: in the order shown, a theme the read no longer has kept with its last count).
-export type StoriesView = { cards: StoryCardShown[]; loose: StoryShown[]; dust: StoryShown[]; hiddenDust: number; hiddenCards: number; hiddenLoose: number; tagging: boolean; themes: StoryTheme[]; siteBuyers: number | null };
-
-/// The size pills, by market cap: small under $100K, mid $100K to $5M, large over $5M. A coin without a known market
-/// cap is only under "All".
-export type SizeKey = "all" | "small" | "mid" | "large";
-export const SIZE_KEY = "spore:dsc-size";
-export const SMALL_MAX_USD = 100_000;
-export const LARGE_MIN_USD = 5_000_000;
-export const SIZES: readonly { key: SizeKey; text: string; title: string }[] = [
-  { key: "all", text: "All", title: "Coins of every market cap" },
-  { key: "small", text: "Small", title: "Market cap under $100K" },
-  { key: "mid", text: "Mid", title: "Market cap $100K to $5M" },
-  { key: "large", text: "Large", title: "Market cap over $5M" },
-];
-export const parseSize = (raw: unknown): SizeKey => (raw === "small" || raw === "mid" || raw === "large" ? raw : "all");
-export function sizeOf(mcapUsd: number | null | undefined): Exclude<SizeKey, "all"> | null {
-  if (!finite(mcapUsd) || mcapUsd < 0) return null;
-  return mcapUsd < SMALL_MAX_USD ? "small" : mcapUsd <= LARGE_MIN_USD ? "mid" : "large";
-}
-/// A row of the view is under the pill it was read into (`size`); anything else is sized by its market cap.
-export const inSize = (r: { mcapUsd?: number | null; size?: Exclude<SizeKey, "all"> | null }, size: SizeKey): boolean =>
-  size === "all" || (r.size !== undefined ? r.size : sizeOf(r.mcapUsd)) === size;
+/// `hiddenRows`: coins bought over the timeframe that the server never grouped (past its cap; a newer server).
+/// `tagging`: the server tags narratives (`tagging.on`); `paused`: the tagger is paused (TagPause), else null.
+export type StoriesView = { cards: StoryCardShown[]; loose: StoryShown[]; dust: StoryShown[]; hiddenDust: number; hiddenRows: number; tagging: boolean; paused: TagPause | null };
+export type TagPause = { reason: string | null; since: number | null };
 
 /// The copies folded under a row (same ticker and image; the row shown has the most liquidity). A broken entry is dropped.
 export const copiesOf = (r: { copies?: unknown } | null | undefined): StoryCopy[] =>
   (r && Array.isArray(r.copies) ? (r.copies as StoryCopy[]).filter((c) => c && typeof c.mint === "string") : []);
+/// The copies that count in a row's sums: a dust copy (`dust`, the server's fold of a dust coin into a card) is shown
+/// only, never counted in buyers, coins or new coins (its bot-dust buyers stay out of every figure, as on the server).
+const countedCopies = (r: { copies?: unknown } | null | undefined): StoryCopy[] => copiesOf(r).filter((c) => !c.dust);
 /// A card's two numbers from the rows it shows: buyers in 5 min and coins, each counting a row and its copies. A row
 /// the server stopped listing (kept dimmed while the page is in use) is not counted.
 export function cardTotals(coins: readonly (Pick<StoryShown, "buyers5m" | "left"> & { copies?: unknown })[]): { buyers5m: number; coinsN: number } {
@@ -818,55 +774,31 @@ export function cardTotals(coins: readonly (Pick<StoryShown, "buyers5m" | "left"
   for (const c of coins) {
     if (!c || c.left) continue;
     buyers5m += whole(c.buyers5m); coinsN += 1;
-    for (const k of copiesOf(c)) { buyers5m += whole(k.buyers5m); coinsN += 1; }
+    for (const k of countedCopies(c)) { buyers5m += whole(k.buyers5m); coinsN += 1; }
   }
   return { buyers5m, coinsN };
 }
-/// The view under a size pill: each list keeps the rows of that size (a folded copy has no market cap of its own and
-/// goes with the row it is under), a card left without a coin is gone, and a card's two numbers count what it still
-/// shows. The order is the one received: a card does not move when the pill changes its numbers. A row's size is the
-/// one of its read (see StoryShown `size`), so a live trade never adds or removes a row or a card.
-/// `dustN`: "N hidden as bot dust". Under "All" the server's count of every dust coin; under a size only the dust
-/// rows received can be told apart, so it counts those.
+/// The view as the list draws it: a card's two numbers count the rows it still shows (a held card keeps its last
+/// numbers), in the order received. `dustN`: "N hidden as bot dust", the server's count of every dust coin.
 export type StoriesShown = { cards: StoryCardShown[]; loose: StoryShown[]; dust: StoryShown[]; dustN: number; total: number };
-/// `theme` (a theme pill, "all" for none) combines with the size: only the cards whose narrative has that theme, and
-/// the loose and dust rows tagged with it. A card is of its own narrative's theme, whatever its coins carry.
-export function filterStories(v: StoriesView, size: SizeKey, theme: string = ALL_THEMES): StoriesShown {
-  const any = theme === ALL_THEMES, unfiltered = size === "all" && any, cards: StoryCardShown[] = [];
-  const rowOk = (r: StoryShown) => inSize(r, size) && (any || themeOf(r.narrative) === theme);
-  for (const c of v.cards) {
-    if (!any && themeOf(c.narrative) !== theme) continue;
-    const coins = size === "all" ? c.coins : c.coins.filter((r) => inSize(r, size));
-    if (!coins.length) continue;
-    // a card kept after the server dropped it shows its last numbers
-    // a card cut by the size pill draws part of its coins: the server's distinct count (over all of them) no longer fits
-    const part = coins.length !== c.coins.length ? { buyers: null } : null;
-    cards.push(c.left ? { ...c, coins, ...part } : { ...c, coins, ...cardTotals(coins), ...part });
-  }
-  const loose = unfiltered ? v.loose : v.loose.filter(rowOk);
-  const dust = unfiltered ? v.dust : v.dust.filter(rowOk);
-  return { cards, loose, dust, dustN: unfiltered ? Math.max(whole(v.hiddenDust), dust.length) : dust.length, total: cards.length + loose.length };
+export function shownStories(v: StoriesView): StoriesShown {
+  const cards = v.cards.map((c) => (c.left ? c : { ...c, ...cardTotals(c.coins) }));
+  return { cards, loose: v.loose, dust: v.dust, dustN: Math.max(whole(v.hiddenDust), v.dust.length), total: cards.length + v.loose.length };
 }
 
 // ---- narrative tags (a server with NARRATIVES=on): stories named by a language model from each coin's public text.
 // Context only: a title says what the coins are about, never what they will do.
 
-/// The theme pills' "no filter" key and where the choice is kept.
-export const ALL_THEMES = "all";
-export const THEME_KEY = "spore:dsc-theme";
 /// Model-written text made plain: control, zero-width and direction-override characters dropped, blank runs cut to one space.
 function plainText(raw: string): string {
   return raw.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/\s+/g, " ").trim();
 }
-/// A theme as a key: trimmed, lower case; null for anything that is not a short piece of text (or is the "all" key).
+/// A theme as a key: trimmed, lower case; null for anything that is not a short piece of text.
 const themeKey = (raw: unknown): string | null => {
   if (typeof raw !== "string") return null;
   const t = plainText(raw).toLowerCase();
-  return t && t.length <= 40 && t !== ALL_THEMES ? t : null;
+  return t && t.length <= 40 ? t : null;
 };
-export const themeOf = (n: { theme?: unknown } | null | undefined): string | null => (n && typeof n === "object" ? themeKey(n.theme) : null);
-/// The stored pill: a theme key, else "all". Whether that theme is on the page now is `activeTheme`'s question.
-export const parseTheme = (raw: unknown): string => themeKey(raw) ?? ALL_THEMES;
 /// A theme as words: "ai" reads "AI", anything else takes a capital first letter ("Market crash", "Tech & products").
 const THEME_WORDS: Record<string, string> = { ai: "AI" };
 export function themeLabel(theme: unknown): string {
@@ -897,48 +829,44 @@ export function narrativeOf(x: { narrative?: unknown } | null | undefined): Narr
   }
   return ref;
 }
-// ---- the kind of a narrative (a newer server, NARRATIVE_KIND): what its story is about, as a model read the coins'
-// own words. One small chip before the header's other chips; no colour meaning, no judgement.
+// ---- the kind of a story (a newer server, NARRATIVE_KIND): what it is about, as a model read the coins' own words.
+// The owner asked "news or meme": a news event reads "News", a meme character or an animal "Meme", and the other kinds
+// their plain word; "other" and an unknown kind show nothing. One small chip and "about Elon Musk", no colour meaning.
 export const KIND_WORDS: Record<NarrativeKind, string> = {
-  person: "Person", meme_character: "Meme", news_event: "News", product_company: "Product", crypto_internal: "Crypto", animal: "Animal", other: "",
+  person: "Person", meme_character: "Meme", news_event: "News", product_company: "Product", crypto_internal: "Crypto", animal: "Meme", other: "",
 };
 export const KIND_ABOUT_MAX = 40;
-export const KIND_CHIP_NOTE = "What this story is about, as a model read its coins' own words; it can be wrong";
-/// The kind chip of a narrative: "Person" (title "About: Elon Musk. …"), "Meme", "News", "Product", "Crypto", "Animal";
-/// null for "other", an unknown or missing kind.
-export function kindChip(kind: unknown, about?: unknown): LineChipView | null {
+export const KIND_NOTE = "What this story is about, as a model read its coins' own words; it can be wrong";
+/// A kind as the page draws it: `text` "Meme", `about` "Elon Musk" (null when none), `title` the hover note; null for
+/// "other", an unknown or missing kind.
+export type KindView = { text: string; about: string | null; title: string };
+export function kindView(kind: unknown, about?: unknown): KindView | null {
   const text = typeof kind === "string" && Object.prototype.hasOwnProperty.call(KIND_WORDS, kind) ? KIND_WORDS[kind as NarrativeKind] : "";
   if (!text) return null;
   const a = typeof about === "string" ? plainText(about).slice(0, KIND_ABOUT_MAX) : "";
-  return { text, title: a ? `About: ${a}. ${KIND_CHIP_NOTE}` : KIND_CHIP_NOTE };
+  return { text, about: a || null, title: a ? `About ${a}. ${KIND_NOTE}` : KIND_NOTE };
 }
+const kindOfValue = (k: StoryKind | null | undefined): KindView | null => (k && typeof k === "object" ? kindView(k.value, k.about) : null);
+/// The kind of an entry: a card's `storyKind` (the server picks it: the card's narrative, else its runner's, else its
+/// most-bought coin's that has one), else the card's own narrative's; a coin alone: its `head.storyKind`, else its own
+/// narrative's (a coin placed by name has none of its own).
+export function entryKind(card: Pick<StoryCard, "storyKind" | "narrative"> | null | undefined, row?: Pick<StoryRow, "head" | "narrative" | "byName"> | null): KindView | null {
+  const n = card ? narrativeOf(card) : null;
+  const k = kindOfValue(card?.storyKind) ?? (n ? kindView(n.kind, n.about) : null);
+  if (k || !row) return k;
+  const own = row.byName ? null : narrativeOf(row);
+  return kindOfValue(row.head?.storyKind) ?? (own ? kindView(own.kind, own.about) : null);
+}
+/// The "about" words beside a header's subject, only when the subject does not already say them ("Elon Musk: ..."
+/// needs no "about Elon Musk").
+export const aboutBeside = (k: KindView | null, subject: string | null | undefined): string | null => {
+  if (!k?.about) return null;
+  const a = k.about.toLowerCase(), s = String(subject ?? "").toLowerCase();
+  return s && (s.includes(a) || a.includes(s)) ? null : k.about;
+};
 /// Whether the page shows anything of the narratives: the server tags them and at least one narrative card is listed.
-/// Without that the page is the one without tagging: no theme pills, no theme on a card, no tag on a loose row, no note.
+/// Without that the page is the one without tagging: no narrative title on a header, no model note.
 export const narrativesOn = (v: Pick<StoriesView, "tagging" | "cards"> | null | undefined): boolean => !!v && v.tagging === true && v.cards.some((c) => c.kind === "narrative");
-/// The theme pills: "All themes", then every theme with a narrative card (the server's list, a broken or repeated
-/// entry dropped; counted from the cards on screen when the server sent no list) and every theme of `keep` (the pills
-/// this page has shown before and the reader's stored choice: a pill does not vanish, and the choice stays in force,
-/// when its last card drops out). The order is fixed, by name with "other" last, never by the counts: a pill does not
-/// change places between reads. The count is in the title only.
-export type ThemePill = { key: string; text: string; title: string };
-const byThemeName = (a: string, b: string): number => (a === "other" ? 1 : 0) - (b === "other" ? 1 : 0) || (a < b ? -1 : a > b ? 1 : 0);
-export function themePills(v: Pick<StoriesView, "themes" | "cards">, keep: Iterable<string> = []): ThemePill[] {
-  const n = new Map<string, number>();
-  for (const t of Array.isArray(v.themes) ? v.themes : []) { const k = themeOf(t); if (k && !n.has(k) && whole(t.cards) > 0) n.set(k, whole(t.cards)); }
-  if (!n.size) for (const c of v.cards) { const k = c.kind === "narrative" && !c.left ? themeOf(c.narrative) : null; if (k) n.set(k, (n.get(k) ?? 0) + 1); }
-  for (const raw of keep) { const k = themeKey(raw); if (k && !n.has(k)) n.set(k, 0); }
-  if (!n.size) return [];
-  const keys = [...n.keys()].sort(byThemeName);
-  return [{ key: ALL_THEMES, text: "All themes", title: "Stories of every theme" }, ...keys.map((k) => ({ key: k, text: themeLabel(k), title: `Only stories tagged ${themeLabel(k)}: ${n.get(k) ? `${count(n.get(k) ?? 0)} now` : "none right now"}` }))];
-}
-/// The theme in force: the stored one while it has a pill, else "all" (an unknown theme filters nothing).
-export const activeTheme = (stored: string, pills: readonly ThemePill[]): string => (stored !== ALL_THEMES && pills.some((p) => p.key === stored) ? stored : ALL_THEMES);
-/// A narrative card's coins in two runs, each in the order received: created in the last hour (`isNew`), and older.
-export function splitNew<R extends { isNew?: boolean }>(coins: readonly R[]): { fresh: R[]; older: R[] } {
-  const fresh: R[] = [], older: R[] = [];
-  for (const c of coins) (c && c.isNew === true ? fresh : older).push(c);
-  return { fresh, older };
-}
 /// A narrative card's head: the title, its theme as words ("" when unknown), the second number (`newCoins`: coins of
 /// the story created in the last 60 min, as the server counted them over every tagged coin) and, when the card has a
 /// post, one quiet line "@handle · 6 min ago" with the post's address rebuilt from its id (null for a bad id).
@@ -954,34 +882,6 @@ export function narrativeHead(c: Pick<StoryCard, "narrative" | "post">, nowS: nu
 }
 /// Added to the page's note while narratives are shown.
 export const MODEL_NOTE = "Stories are grouped by a language model reading each coin's public text. It can be wrong.";
-export const TAG_NOTE = "The story a language model read in this coin's public text. It can be wrong.";
-/// A subject block's angle line: "3 angles: white leather jacket, reinstates ceo +1" (the two with the most buyers,
-/// titles as the tagger wrote them), with every angle and its buyers in `title`. null for any other card.
-export function angleLine(c: Pick<StoryCard, "subject"> | null | undefined): { text: string; title: string } | null {
-  const a = Array.isArray(c?.subject?.angles) ? c.subject.angles.filter((x) => x && typeof x.title === "string" && x.title) : [];
-  if (a.length < 2) return null;
-  const top = a.slice(0, 2).map((x) => x.title).join(", "), more = a.length - 2;
-  return {
-    text: `${a.length} angles: ${top}${more > 0 ? ` +${more}` : ""}`,
-    title: `One story told through ${a.length} narratives: ${a.map((x) => `${x.title} (${whole(x.buyers5m)} buyers, 5 min)`).join("; ")}`,
-  };
-}
-/// Below this many tracked buyers in the window a share is left out: a few dozen wallets make a percentage jump around.
-export const SHARE_MIN_SITE = 50;
-/// A story's share of all tracked buyers: "57%", "<1%" (null when either count is unknown, the site count is under
-/// SHARE_MIN_SITE, or the count is not a distinct one). Tracked buyers: every wallet with an on-chain $1+ buy of a coin
-/// Spore tracks in the timeframe, from any app, counted once.
-export function shareOf(buyers: number | null | undefined, site: number | null | undefined, tfWords: string): { text: string; title: string } | null {
-  if (typeof buyers !== "number" || typeof site !== "number" || !Number.isFinite(buyers) || !Number.isFinite(site) || site < SHARE_MIN_SITE || buyers < 0) return null;
-  const p = Math.min(1, buyers / site) * 100;
-  const text = buyers > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
-  return { text, title: `${count(buyers)} of the ${count(site)} wallets that bought a tracked coin over ${tfWords} (on-chain, from any app, each counted once). Only this story's coins listed here are counted, so its whole share can be higher.` };
-}
-/// The empty line under a filter names the filters that are on.
-export function emptyFiltered(size: SizeKey, theme: string = ALL_THEMES): string {
-  return theme !== ALL_THEMES ? `No ${themeLabel(theme)} story${size !== "all" ? " of this size" : ""} is being bought right now.` : "No coin of this size is being bought right now.";
-}
-
 /// How long ago, for a post that can be minutes or years old: "just now", "6 min ago", "5 h ago", "3 d ago", then the
 /// date ("Nov 12", "May 2024"). "" when the time is not known (a post id from before X's timed ids).
 export function relTime(at: number | null | undefined, nowS: number): string {
@@ -1021,7 +921,8 @@ export const COPIES_TITLE = "Coins with the same ticker and image, folded into o
 export function copyFacts(c: StoryCopy, nowS: number, tf?: Tf): string {
   const seen = finite(c.createdAt) && c.createdAt > 0 ? `launched ${relTime(c.createdAt, nowS)}` : finite(c.firstSeenAt) && c.firstSeenAt > 0 ? `first seen ${relTime(c.firstSeenAt, nowS)}` : "";
   const buyers = tf && finite(c.buyers) ? `${plural(whole(c.buyers), "buyer")} in ${tfWords(tf)}` : `${plural(whole(c.buyers5m), "buyer")} in 5 min`;
-  return [seen, finite(c.liqUsd) ? `${usd(c.liqUsd)} liquidity` : "", buyers].filter(Boolean).join(" · ");
+  const dust = c.dust === "paper" || c.dust === "tiny" ? DUST_CHIP[c.dust].text.toLowerCase() : "";
+  return [seen, finite(c.liqUsd) ? `${usd(c.liqUsd)} liquidity` : "", buyers, dust].filter(Boolean).join(" · ");
 }
 /// The words around the lists.
 export const STORIES_SUB = "What is being bought now, grouped by the post or family behind it";
@@ -1033,24 +934,21 @@ export const DUST_CHIP: Record<DustReason, { text: string; title: string }> = {
 };
 export const dustChip = (reason: unknown): { text: string; title: string } | null => (reason === "paper" || reason === "tiny" ? DUST_CHIP[reason] : null);
 
-/// The rows of a read, each under the size pill of its market cap in that read.
+/// The rows of a read: a broken or repeated one dropped (a coin shows once).
 const cleanRows = (rows: unknown, seen: Set<string>): StoryShown[] => {
   const out: StoryShown[] = [];
-  for (const r of Array.isArray(rows) ? (rows as StoryShown[]) : []) if (r && typeof r.mint === "string" && !seen.has(r.mint)) { seen.add(r.mint); out.push({ ...r, size: sizeOf(r.mcapUsd) }); }
+  for (const r of Array.isArray(rows) ? (rows as StoryShown[]) : []) if (r && typeof r.mint === "string" && !seen.has(r.mint)) { seen.add(r.mint); out.push(r); }
   return out;
 };
-/// Held rows: the ones on screen keep their places and their size pill with the fresh numbers, a new one goes last,
-/// and one the server dropped stays, marked `left`.
+/// Held rows: the ones on screen keep their places with the fresh numbers, a new one goes last, and one the server
+/// dropped stays, marked `left`.
 function holdRows(fresh: StoryShown[], shown: readonly StoryShown[]): StoryShown[] {
   const by = new Map(fresh.map((r) => [r.mint, r] as const)), kept = new Set<string>(), out: StoryShown[] = [];
   for (const r of shown) {
     if (kept.has(r.mint)) continue;
     kept.add(r.mint);
     const f = by.get(r.mint);
-    if (!f) { out.push(r.left ? r : { ...r, left: true }); continue; }
-    // a held row also stays in its run of a narrative card (new this hour / older): turning an hour old must not move it
-    const keepSize = r.size !== undefined && r.size !== f.size, keepNew = r.isNew !== undefined && r.isNew !== f.isNew;
-    out.push(keepSize || keepNew ? { ...f, size: keepSize ? r.size : f.size, isNew: keepNew ? r.isNew : f.isNew } : f);
+    out.push(f ?? (r.left ? r : { ...r, left: true }));
   }
   for (const [m, r] of by) if (!kept.has(m)) out.push(r);
   return out;
@@ -1059,13 +957,6 @@ function holdRows(fresh: StoryShown[], shown: readonly StoryShown[]): StoryShown
 /// `left` again when the coin later drops out altogether. Checked on every read.
 const markMoved = (rows: StoryShown[], listed: ReadonlySet<string>): StoryShown[] =>
   rows.map((r) => (r.left && (r.moved === true) !== listed.has(r.mint) ? { ...r, moved: listed.has(r.mint) } : r));
-/// Held themes: the ones shown keep their order (fresh counts; the last count for one the read no longer has), a new one goes last.
-function holdThemes(fresh: StoryTheme[], shown: readonly StoryTheme[]): StoryTheme[] {
-  const by = new Map(fresh.map((t) => [themeOf(t), t] as const)), kept = new Set<string | null>(), out: StoryTheme[] = [];
-  for (const t of shown) { const k = themeOf(t); if (kept.has(k)) continue; kept.add(k); out.push(by.get(k) ?? t); }
-  for (const [k, t] of by) if (!kept.has(k)) out.push(t);
-  return out;
-}
 /// A card's identity over reads: its story id when the server keeps one (STORY_LINKS=on), else its kind and key.
 export const cardKey = (c: Pick<StoryCard, "kind" | "key"> & { sid?: unknown }): string => (typeof c.sid === "string" && /^s:\d{1,12}$/.test(c.sid) ? c.sid : `${c.kind}:${c.key}`);
 /// One plain sentence saying why a coin is in its story (StoryRow.why), for its row's hover text; "" without one.
@@ -1090,7 +981,7 @@ export function whyText(why: StoryWhy | null | undefined): string {
 /// is dropped; a coin shows once). In use (`hold`: a mouse over the lists, a tap in the last few seconds, keyboard
 /// focus): nothing on screen moves. Cards keep their order and their coins' order with fresh numbers, a new card or
 /// row goes last, and one the server dropped stays with its last numbers, marked `left`, until the page is idle
-/// (`moved` too when its coin is still listed elsewhere: it joined a story card, say). The themes are held the same way.
+/// (`moved` too when its coin is still listed elsewhere: it joined a story card, say).
 export function storiesView(fresh: Partial<Stories> | null | undefined, shown: StoriesView | null, hold = false): StoriesView {
   const seen = new Set<string>(), keys = new Set<string>(), cards: StoryCardShown[] = [];
   for (const f of fresh && Array.isArray(fresh.cards) ? fresh.cards : []) {
@@ -1108,9 +999,7 @@ export function storiesView(fresh: Partial<Stories> | null | undefined, shown: S
     cards.push({ ...c, post: c.post ?? null, family: c.family ?? null, coins });
   }
   const loose = cleanRows(fresh?.loose, seen), dust = cleanRows(fresh?.dust, seen);
-  const themes = (fresh && Array.isArray(fresh.themes) ? fresh.themes : []).filter((t) => t && typeof t.theme === "string");
-  const next: StoriesView = { cards, loose, dust, hiddenDust: whole(fresh?.hidden?.dust), hiddenCards: whole(fresh?.hidden?.cards), hiddenLoose: whole(fresh?.hidden?.loose), tagging: fresh?.tagging?.on === true, themes,
-    siteBuyers: typeof fresh?.siteBuyers === "number" && Number.isFinite(fresh.siteBuyers) && fresh.siteBuyers >= 0 ? Math.round(fresh.siteBuyers) : null };
+  const next: StoriesView = { cards, loose, dust, hiddenDust: whole(fresh?.hidden?.dust), hiddenRows: whole(fresh?.hidden?.rows), tagging: fresh?.tagging?.on === true, paused: tagPause(fresh?.tagging) };
   if (!hold || !shown) return next;
   const by = new Map(cards.map((c) => [cardKey(c), c] as const)), kept = new Set<string>(), held: StoryCardShown[] = [];
   for (const c of shown.cards) {
@@ -1124,7 +1013,7 @@ export function storiesView(fresh: Partial<Stories> | null | undefined, shown: S
     held.push(c.left && (c.moved === true) === moved ? c : { ...c, left: true, moved });
   }
   for (const [k, c] of by) if (!kept.has(k)) held.push(c);
-  return { ...next, themes: holdThemes(themes, shown.themes), cards: held, loose: markMoved(holdRows(loose, shown.loose), seen), dust: markMoved(holdRows(dust, shown.dust), seen) };
+  return { ...next, cards: held, loose: markMoved(holdRows(loose, shown.loose), seen), dust: markMoved(holdRows(dust, shown.dust), seen) };
 }
 /// Live trades over the whole view; the same object when none applied.
 export function liveStories(v: StoriesView, by: Map<string, LiveTrade[]>): StoriesView {
@@ -1151,9 +1040,9 @@ export function storyMints(v: StoriesView | null, withDust = false): Set<string>
 
 // ---- one list: stories and single coins ranked together, every coin drawn as the same row
 
-/// An entry of the list: a story of two or more coin rows (`head`: drawn under a slim header line), or one coin (a
-/// loose row, or a post / family card of one row, drawn as a plain row with its story under its name). `card` is null
-/// for a loose row. `rows` are in the order drawn. `buyers`, `coinsN`, `newN`: over the rows shown (copies counted,
+/// An entry of the list: a story of two or more coin rows (`head`: drawn under a header), or one coin (a loose row, or
+/// a card of one row, drawn as a plain row with one compact line of its story under its name). `card` is null for a
+/// loose row. `rows` are in the order drawn. `buyers`, `coinsN`, `newN`: over the rows shown (copies counted,
 /// a row kept dimmed after it left not counted), `buyers` over the page's timeframe (each row's `tf.buyers`).
 /// `movedN`, `goneN`: the rows drawn dimmed (left, and listed elsewhere now or not at all), said on the header line.
 export type OneEntry = { key: string; card: StoryCardShown | null; rows: StoryShown[]; head: boolean; buyers: number; distinct?: boolean; coinsN: number; newN: number; movedN: number; goneN: number; left: boolean; moved: boolean };
@@ -1163,12 +1052,22 @@ export type OneOrder = { keys: string[]; rows: Map<string, string[]>; heads: Map
 /// Rows a story shows before "+N more coins"; entries a page shows before "Show 20 more".
 export const STORY_ROWS_SHOWN = 3;
 export const PAGE_ENTRIES = 20;
+/// The order of a story's rows, one choice for the page (kept in this browser): market cap (the default) or volume over
+/// the timeframe, largest first. The top row is the story's runner.
+export type RowSort = "mcap" | "vol";
+export const ROW_SORT_KEY = "spore:dsc-rowsort";
+export const parseRowSort = (raw: unknown): RowSort => (raw === "vol" ? "vol" : "mcap");
+export const ROW_SORTS: readonly { key: RowSort; text: string; title: string }[] = [
+  { key: "mcap", text: "Mcap", title: "A story's coins by market cap, largest first" },
+  { key: "vol", text: "Volume", title: "A story's coins by volume over the timeframe, largest first" },
+];
+export const RUNNER_TITLE: Record<RowSort, string> = { mcap: "The largest market cap of this story", vol: "The most volume of this story over the timeframe" };
 /// A coin counts as new for this long after its launch (the server's NEW_S): a folded copy's share of "· 1 new".
 export const NEW_COIN_S = 3600;
 
-/// A row's buyers over the page's timeframe, its folded copies included (a copy without the figure counts 0).
+/// A row's buyers over the page's timeframe, its folded copies included (a copy without the figure counts 0; a dust copy not at all).
 export const rowBuyers = (r: Pick<StoryShown, "tf"> & { copies?: unknown }): number =>
-  whole(r.tf?.buyers) + copiesOf(r).reduce((n, k) => n + whole(k.buyers), 0);
+  whole(r.tf?.buyers) + countedCopies(r).reduce((n, k) => n + whole(k.buyers), 0);
 /// The numbers of a run of rows over the page's timeframe: buyers, coins (copies counted) and how many of them are new
 /// (a row the server marked `isNew`; on such a row, a copy launched within the last hour). A row that left is not counted
 /// there: it is counted apart, as moved (still listed elsewhere) or gone.
@@ -1178,17 +1077,15 @@ export function tfTotals(rows: readonly StoryShown[], nowS: number): { buyers: n
     if (!r) continue;
     if (r.left) { if (r.moved === true) movedN++; else goneN++; continue; }
     buyers += rowBuyers(r); coinsN += 1; if (r.isNew === true) newN++;
-    for (const k of copiesOf(r)) { coinsN++; if (r.isNew !== undefined && finite(k.createdAt) && k.createdAt > nowS - NEW_COIN_S) newN++; }
+    for (const k of countedCopies(r)) { coinsN++; if (r.isNew !== undefined && finite(k.createdAt) && k.createdAt > nowS - NEW_COIN_S) newN++; }
   }
   return { buyers, coinsN, newN, movedN, goneN };
 }
-/// A story's rows in the order drawn: most buyers over the timeframe first (ties in the order received); a narrative
-/// story's new coins first, then the older ones, each run so ordered.
-export function storyRows(rows: readonly StoryShown[], narrative = false): StoryShown[] {
-  const by = rows.map((r, i) => ({ r, i, b: rowBuyers(r) })).sort((x, y) => y.b - x.b || x.i - y.i).map((x) => x.r);
-  if (!narrative) return by;
-  const { fresh, older } = splitNew(by);
-  return [...fresh, ...older];
+/// A story's rows in the order drawn: largest market cap first (`sort` "vol": most volume over the timeframe), an
+/// unknown figure last; ties by buyers over the timeframe, then the order received.
+export function storyRows(rows: readonly StoryShown[], sort: RowSort = "mcap"): StoryShown[] {
+  const val = (r: StoryShown): number => { const v = sort === "vol" ? r.tf?.volUsd : r.mcapUsd; return finite(v) && v >= 0 ? v : -1; };
+  return rows.map((r, i) => ({ r, i, v: val(r), b: rowBuyers(r) })).sort((x, y) => y.v - x.v || y.b - x.b || x.i - y.i).map((x) => x.r);
 }
 /// Held: the items keep the order they were drawn in (`was`: their keys), one new to the list goes last.
 function keepOrder<T>(items: readonly T[], key: (t: T) => string, was: readonly string[] | undefined): T[] {
@@ -1196,16 +1093,20 @@ function keepOrder<T>(items: readonly T[], key: (t: T) => string, was: readonly 
   const at = new Map(was.map((k, i) => [k, i] as const));
   return items.map((t, i) => ({ t, i, p: at.get(key(t)) ?? Infinity })).sort((x, y) => (x.p === y.p ? x.i - y.i : x.p < y.p ? -1 : 1)).map((x) => x.t);
 }
-/// The list after the filters (filterStories): every card and every loose row as one entry, ranked together by buyers
-/// over the timeframe (a story by the sum over its rows, copies included; a single coin by its own, with its copies),
-/// then more coins, then the order received (the cards in the server's order, then the loose rows). `hold` (the page
-/// is in use) with `prev`: the entries and their rows keep the order on screen with fresh numbers, a new one goes last.
-export function oneList(shown: Pick<StoriesShown, "cards" | "loose">, nowS: number, prev: OneOrder | null = null, hold = false): { entries: OneEntry[]; order: OneOrder } {
+/// The list (shownStories): every card and every loose row as one entry, ranked together. A newer server ranks them
+/// itself on one list (`rank` on every card and loose row: buyers over the timeframe, passing stories of the story gate
+/// first); that order is kept. Without it (an older server): by buyers over the timeframe (a story by the sum over its
+/// rows, copies included, or its distinct buyers; a single coin by its own, with its copies), then more coins, then the
+/// order received. `sort`: the order of a story's rows (storyRows). `hold` (the page is in use) with `prev`: the
+/// entries and their rows keep the order on screen with fresh numbers, a new one goes last.
+export function oneList(shown: Pick<StoriesShown, "cards" | "loose">, nowS: number, prev: OneOrder | null = null, hold = false, sort: RowSort = "mcap"): { entries: OneEntry[]; order: OneOrder } {
   const raw: OneEntry[] = [];
+  const ranks: (number | null)[] = [];
+  const rankOf = (x: { rank?: unknown }) => (finite(x.rank) && x.rank >= 0 ? x.rank : null);
   for (const c of shown.cards) {
     const key = cardKey(c);
     const was = hold ? prev?.rows.get(key) : undefined;
-    let rows = was ? keepOrder(c.coins, (r) => r.mint, was) : storyRows(c.coins, c.kind === "narrative");
+    let rows = was ? keepOrder(c.coins, (r) => r.mint, was) : storyRows(c.coins, sort);
     // held, an entry drawn as a plain row stays one: a coin the read added to its card waits until the page is idle
     // (a header growing above it would move the row, and its Buy button, from under the pointer). It ranks and counts
     // by the row it draws.
@@ -1218,12 +1119,20 @@ export function oneList(shown: Pick<StoriesShown, "cards" | "loose">, nowS: numb
     const t = tfTotals(rows, nowS), whole1 = c.left !== true && rows.length >= 2 && rows.length === c.coins.length && !t.movedN && !t.goneN;
     const d = whole1 && typeof c.buyers === "number" && Number.isFinite(c.buyers) && c.buyers >= 0 ? Math.round(c.buyers) : null;
     raw.push({ key, card: c, rows, head: rows.length >= 2, ...t, ...(d != null ? { buyers: d, distinct: true } : null), left: c.left === true, moved: c.moved === true });
+    ranks.push(rankOf(c));
   }
-  for (const r of shown.loose) raw.push({ key: `loose:${r.mint}`, card: null, rows: [r], head: false, ...tfTotals([r], nowS), left: r.left === true, moved: r.moved === true });
-  // a server with the story gate on (STORY_GATE=on) marks the stories drawing real buyers far above their normal: those
-  // come first, by the gate's score; everything else ranks as before
+  for (const r of shown.loose) {
+    raw.push({ key: `loose:${r.mint}`, card: null, rows: [r], head: false, ...tfTotals([r], nowS), left: r.left === true, moved: r.moved === true });
+    ranks.push(rankOf(r));
+  }
+  // the server's one list when every entry carries its place; else a server with the story gate on (STORY_GATE=on)
+  // marks the stories drawing real buyers far above their normal: those come first, by the gate's score; everything
+  // else by buyers
+  const byServer = raw.length > 0 && ranks.every((k) => k !== null);
   const gateOf = (e: OneEntry) => (e.card?.gate?.pass && Number.isFinite(e.card.gate.score) ? e.card.gate.score : null);
-  const ranked = raw.map((e, i) => ({ e, i, g: gateOf(e) })).sort((x, y) => (y.g != null ? 1 : 0) - (x.g != null ? 1 : 0) || (x.g != null && y.g != null ? y.g - x.g : 0) || y.e.buyers - x.e.buyers || y.e.coinsN - x.e.coinsN || x.i - y.i).map((x) => x.e);
+  const ranked = byServer
+    ? raw.map((e, i) => ({ e, i, k: ranks[i] as number })).sort((x, y) => x.k - y.k || x.i - y.i).map((x) => x.e)
+    : raw.map((e, i) => ({ e, i, g: gateOf(e) })).sort((x, y) => (y.g != null ? 1 : 0) - (x.g != null ? 1 : 0) || (x.g != null && y.g != null ? y.g - x.g : 0) || y.e.buyers - x.e.buyers || y.e.coinsN - x.e.coinsN || x.i - y.i).map((x) => x.e);
   const entries = hold && prev ? keepOrder(ranked, (e) => e.key, prev.keys) : ranked;
   return {
     entries,
@@ -1251,6 +1160,50 @@ export function pageEntries<E>(entries: readonly E[], limit: number): { shown: E
   return { shown: entries.slice(0, n), rest: Math.max(0, entries.length - n) };
 }
 export const showMore = (rest: number): string => `Show ${count(Math.min(PAGE_ENTRIES, whole(rest)))} more`;
+/// What waits behind "Show 20 more", counted honestly: "12 more stories · 40 more coins" (a story: an entry of two or
+/// more rows; a coin: a single coin), each part only when not 0; "" for nothing.
+export function moreCounts(rest: readonly Pick<OneEntry, "head">[]): string {
+  let stories = 0, coins = 0;
+  for (const e of rest) if (e.head) stories++; else coins++;
+  return [stories ? `${count(stories)} more ${stories === 1 ? "story" : "stories"}` : "", coins ? `${plural(coins, "more coin")}` : ""].filter(Boolean).join(" · ");
+}
+/// Coins the server never grouped (past its cap, `hidden.rows`): said under the list, never left out silently.
+export const ungroupedLine = (n: number, tf: Tf): string | null =>
+  (whole(n) > 0 ? `${plural(whole(n), "more coin")} bought in ${tfWords(tf)}, with the fewest buyers, ${whole(n) === 1 ? "is" : "are"} past the list's limit and not shown.` : null);
+
+/// The tagger's pause (a newer server's `tagging.paused`), made safe: a short known reason or none; null when not paused.
+export function tagPause(t: unknown): TagPause | null {
+  const p = t && typeof t === "object" ? (t as { paused?: unknown }).paused : null;
+  if (!p || typeof p !== "object") return null;
+  const { reason, since } = p as { reason?: unknown; since?: unknown };
+  return { reason: typeof reason === "string" && /^[a-z_]{1,32}$/.test(reason) ? reason : null, since: finite(since) && since > 0 ? since : null };
+}
+/// The calm line while the tagger is paused: "Story reading is paused (billing); new coins show without a story". The
+/// reason in a word when it is one a reader can act on (a setting), else none.
+const PAUSE_WORDS: Record<string, string> = { billing: "billing", auth: "API key", model_not_found: "model setting", no_client: "not set up" };
+export function pausedLine(p: TagPause | null | undefined, nowS: number): { text: string; title: string } | null {
+  if (!p) return null;
+  const why = p.reason ? PAUSE_WORDS[p.reason] : undefined;
+  const since = relTime(p.since, nowS);
+  return {
+    text: `Story reading is paused${why ? ` (${why})` : ""}; new coins show without a story`,
+    title: `The model that reads new coins' text is not being asked${since ? `; the pause began ${since}` : ""}. Stories already read stay as they are.`,
+  };
+}
+
+/// A row's deployer, compactly: "by 7xQa…3fAb", "4 in 24 h" (coins that wallet launched in the last 24 hours, a lower
+/// bound), the full wallet in `title`; null when the server names none (or an older server).
+export const DEPLOYER_TITLE = "The wallet that launched this coin";
+export function rowDeployer(r: { deployer?: StoryDeployer | null } | null | undefined): { text: string; launches: string | null; title: string } | null {
+  const d = r?.deployer;
+  if (!d || typeof d !== "object" || typeof d.wallet !== "string" || !WALLET_OK.test(d.wallet)) return null;
+  const n = finite(d.launches24h) && d.launches24h >= 0 ? whole(d.launches24h) : null;
+  return {
+    text: `by ${short(d.wallet)}`,
+    launches: n !== null ? `${count(n)} in 24 h` : null,
+    title: `${DEPLOYER_TITLE}: ${d.wallet}${n !== null ? `. It launched ${plural(n, "coin")} in the last 24 hours (coins Spore indexes, so at least this many).` : ""}`,
+  };
+}
 /// A story's header line. `title`: the narrative's title (title-cased), "@handle · 27 min ago" for a post story, or the
 /// family as its card names it ("$SYM family · waking up · 12 min"). `theme`: its theme as words ("" for none, or when
 /// narratives are not shown). `post`: a narrative story's "@handle · 6 min ago" (muted, after the pill), with `href`;
@@ -1518,10 +1471,7 @@ export function subjectLine(card: StoryCard | null | undefined, nowS: number, na
   if (!L) return null;
   // only a model's line (`auto`) carries its own keys; an empty list from the model means "nothing to mark", not "pick"
   const own = L.auto ? lineKeysOf(card, L.happened) : null;
-  // the narrative's kind (a newer server), one chip before the others
-  const n = lineNarrative(card, nar, o.row ?? card?.coins?.[0] ?? null);
-  const k = n ? kindChip(n.kind, n.about) : null;
-  return { ...L, chips: k ? [k, ...L.chips] : L.chips, keys: L.quote ? [] : own ?? fallbackKeys(L.happened) };
+  return { ...L, keys: L.quote ? [] : own ?? fallbackKeys(L.happened) };
 }
 /// The narrative a header names: a narrative card's own; else, while narratives are shown, the card's, or (no card)
 /// the row's.

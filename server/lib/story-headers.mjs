@@ -104,6 +104,13 @@ export function headerHash(basis) {
   return createHash("sha1").update(`${(basis?.ents ?? []).join(",")}|${(basis?.nids ?? []).join(",")}|${(basis?.mints ?? []).join(",")}`).digest("hex").slice(0, 20);
 }
 
+/** Whether a current basis shares anything with the basis a header was written from (a top coin, a named thing, a narrative); no stored basis: yes. */
+export function basisShared(prev, next) {
+  if (!prev) return true;
+  const any = (a, b) => { const s = new Set(a ?? []); return (b ?? []).some((x) => s.has(x)); };
+  return any(prev.mints, next?.mints) || any(prev.ents, next?.ents) || any(prev.nids, next?.nids);
+}
+
 /** Whether `next` differs materially from `prev` (no prev: yes): named things or narratives changed, or MATERIAL_N+ and MATERIAL_SHARE+ of the top coins. */
 export function materialChange(prev, next) {
   if (!prev) return true;
@@ -192,7 +199,7 @@ export class StoryHeaders {
     this.queue = new Map(); // story id → { sid, input, hash }
     this.sent = []; this.client = null; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
     this.running = false; this.stopped = false; this.timer = null; this.idleWaiters = [];
-    this.stats = { offered: 0, requests: 0, written: 0, kept: 0, dropped: 0, lastDrop: null, failed: 0, malformed: 0, refusedCap: 0, usd: 0, lastError: null };
+    this.stats = { offered: 0, requests: 0, written: 0, kept: 0, unsupported: 0, dropped: 0, lastDrop: null, failed: 0, malformed: 0, refusedCap: 0, usd: 0, lastError: null };
     this.on = false; this.price = null; this.clientFactory = null;
     if (!on || !cfg.on || !ids) return;
     let why = null;
@@ -227,8 +234,11 @@ export class StoryHeaders {
     const s = this.ids.story(card.sid);
     if (!s) return null;
     const hash = headerHash(input.basis), nowS = Math.floor(this.now() / 1000);
-    const have = s.title && s.claim && s.headerBy === "model" ? { title: s.title, claim: s.claim } : null;
+    // a stored header is served only while a member of the card now still carries what it was written from (a coin of
+    // its basis, one of its named things or narratives): a story whose coins all moved on never keeps the old header
+    const have = s.title && s.claim && s.headerBy === "model" && basisShared(s.headerBasis, input.basis) ? { title: s.title, claim: s.claim } : null;
     if (have) this.stats.kept++;
+    else if (s.title && s.claim && s.headerBy === "model") this.stats.unsupported++;
     if (offer && s.headerHash !== hash && (s.headerAt == null || nowS - s.headerAt >= MIN_GAP_S) && (!s.headerHash || materialChange(s.headerBasis, input.basis))) {
       if (!this.queue.has(s.id) && this.queue.size < MAX_WAITING) { this.queue.set(s.id, { sid: s.id, input, hash }); this.stats.offered++; }
       else if (this.queue.has(s.id)) this.queue.set(s.id, { sid: s.id, input, hash });

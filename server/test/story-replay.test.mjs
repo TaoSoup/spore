@@ -147,13 +147,13 @@ test("pairs: sides resolve by mint, list and selector; only coins on the page co
   assert.equal(r.must.n, 0);
 });
 
-test("every loose coin is scored, past the page's 30-row loose cap too: a must-link left loose far down is a miss, and the largest share counts it", () => {
+test("every loose coin is scored, however far down the list: a must-link left loose far down is a miss, and the largest share counts it", () => {
   const s = snap(T0);
-  // 40 loose coins listed ahead of them push the USD1 parodies past the cap (loose rows keep the page's order)
+  // 40 loose coins listed ahead of them push the USD1 parodies far down (every loose row is on the page since Nov 30 2026)
   s.rows = [...Array.from({ length: 40 }, (_, i) => row(`z${i}`, { name: `filler ${i}`, symbol: `Z${i}`, buyers5m: 500 - i })), ...s.rows];
   s.answered = Object.fromEntries(s.rows.map((r) => [r.mint, true]));
   const g = groupSnapshot(s);
-  assert.ok(g.loose.length <= 30 && !g.loose.some((r) => r.mint === "usd1a"), "past the page's cap");
+  assert.ok(g.loose.length > 30 && g.loose.some((r) => r.mint === "usd1a"), "no loose cap");
   const where = placements(g);
   assert.equal(where.get("usd1a"), null, "still placed (loose)");
   assert.equal(where.size, s.rows.length);

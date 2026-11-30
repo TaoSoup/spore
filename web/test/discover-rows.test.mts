@@ -53,17 +53,17 @@ test("2. change and txns words", () => {
   assert.equal(D.buyLabel(1), "Buy 1 SOL");
 });
 
-test("3. safety chips: measured numbers, amber at or above the stated threshold, … while the chain read is pending, unknown figures hidden", () => {
+test("3. safety chips: measured numbers, amber at or above the stated threshold, … while the chain read is pending, unknown figures hidden; the sniper share is not drawn", () => {
   const ok = D.safetyChips({ devPct: 4, top10Pct: 31.2, sniperPct: 2.5, state: "ok" });
-  assert.deepEqual(ok.map((c) => c.text), ["Dev 4%", "Top 10 31%", "Snipers 2.5%"]);
-  assert.deepEqual(ok.map((c) => c.amber), [false, false, false]);
+  assert.deepEqual(ok.map((c) => c.text), ["Dev 4%", "Top 10 31%"]);
+  assert.deepEqual(ok.map((c) => c.amber), [false, false]);
   const edge = D.safetyChips({ devPct: 10, top10Pct: 50, sniperPct: 20, state: "ok" });
-  assert.deepEqual(edge.map((c) => c.amber), [true, true, true], "the thresholds are inclusive");
+  assert.deepEqual(edge.map((c) => c.amber), [true, true], "the thresholds are inclusive");
   const under = D.safetyChips({ devPct: 9.9, top10Pct: 49.4, sniperPct: 19.4, state: "ok" });
-  assert.deepEqual(under.map((c) => [c.text, c.amber]), [["Dev 9.9%", false], ["Top 10 49%", false], ["Snipers 19%", false]]);
+  assert.deepEqual(under.map((c) => [c.text, c.amber]), [["Dev 9.9%", false], ["Top 10 49%", false]]);
   // amber follows the number shown: 49.6 reads "50%", so it is amber, as its title says ("Amber at 50% or more")
   const shown = D.safetyChips({ devPct: 9.96, top10Pct: 49.6, sniperPct: 19.5, state: "ok" });
-  assert.deepEqual(shown.map((c) => [c.text, c.amber]), [["Dev 10%", true], ["Top 10 50%", true], ["Snipers 20%", true]]);
+  assert.deepEqual(shown.map((c) => [c.text, c.amber]), [["Dev 10%", true], ["Top 10 50%", true]]);
   for (const v of [0.04, 0.44, 4.94, 4.96, 9.94, 9.95, 19.49, 19.5, 49.49, 49.5, 99.5]) {
     for (const c of D.safetyChips({ devPct: v, top10Pct: v, sniperPct: v, state: "ok" })) {
       const n = Number(c.text.split(" ").pop()!.replace(/%$/, ""));
@@ -72,14 +72,12 @@ test("3. safety chips: measured numbers, amber at or above the stated threshold,
   }
   for (const c of edge) assert.match(c.title, /Amber at \d+% or more\.$/, "the threshold is in the title");
   assert.match(edge[0].title, /^The creator's wallet holds 10% of the supply now/);
-  assert.match(edge[2].title, /launch block or the first 3 seconds/);
   const pend = D.safetyChips({ devPct: null, top10Pct: null, sniperPct: 22, state: "pending" });
-  assert.deepEqual(pend.map((c) => [c.text, c.pending, c.amber]), [["Dev …", true, false], ["Top 10 …", true, false], ["Snipers 22%", false, true]]);
+  assert.deepEqual(pend.map((c) => [c.text, c.pending, c.amber]), [["Dev …", true, false], ["Top 10 …", true, false]]);
   assert.deepEqual(D.safetyChips({ devPct: 3, top10Pct: null, sniperPct: null, state: "ok" }).map((c) => c.text), ["Dev 3%"], "a figure not known once read is left out");
-  assert.deepEqual(D.safetyChips({ devPct: null, top10Pct: null, sniperPct: null, state: "pending" }).map((c) => c.text), ["Dev …", "Top 10 …"], "the sniper share is not a chain read: no … for it");
-  assert.deepEqual(D.safetyChips({ devPct: null, top10Pct: null, sniperPct: 7, state: "unknown" }).map((c) => c.text), ["Snipers 7%"], "a failed chain read keeps the recorded sniper share");
+  assert.deepEqual(D.safetyChips({ devPct: null, top10Pct: null, sniperPct: 7, state: "unknown" }), [], "the recorded sniper share alone draws nothing");
   for (const s of [{ devPct: null, top10Pct: null, sniperPct: null, state: "unknown" as const }, null, undefined]) assert.deepEqual(D.safetyChips(s), []);
-  assert.deepEqual(D.SAFETY_AMBER, { dev: 10, top10: 50, snipers: 20 });
+  assert.deepEqual(D.SAFETY_AMBER, { dev: 10, top10: 50 });
 });
 
 test("4. the foot line: more, hidden, dust, each only when not 0; the two-argument form is unchanged", () => {
@@ -230,10 +228,9 @@ test("10. Trending: held like the families; the parent tag and the family pill",
   assert.equal(D.emptyTrending("1m"), "Nothing is being bought in the last minute.");
 });
 
-test("11. the stored timeframe, tab and buy slot: defaults, bad values and blocked storage", () => {
+test("11. the stored timeframe, tab and story row order: defaults, bad values and blocked storage", () => {
   assert.deepEqual(["1m", "5m", "30m", "1h", "15m", null, "", 5].map(D.parseTf), ["1m", "5m", "30m", "1h", "5m", "5m", "5m", "5m"]);
   assert.deepEqual(["trending", "waking", "x", null].map(D.parseTab), ["trending", "waking", "waking", "waking"]);
-  assert.deepEqual(["0", "1", "2", "3", "4", "-1", "1.5", "", null, 2].map(D.parseSlot), [0, 1, 2, 3, 0, 0, 0, 0, 0, 0]);
   const mem = new Map<string, string>();
   const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => { mem.set(k, v); } };
   assert.equal(D.readPref(() => store, D.TF_KEY, D.parseTf), "5m");
@@ -244,10 +241,10 @@ test("11. the stored timeframe, tab and buy slot: defaults, bad values and block
   assert.equal(D.readPref(boom, D.TAB_KEY, D.parseTab), "waking");
   assert.doesNotThrow(() => D.writePref(boom, D.TAB_KEY, "trending"));
   const bad = { getItem: boom, setItem: boom };
-  assert.equal(D.readPref(() => bad, D.SLOT_KEY, D.parseSlot), 0);
-  assert.doesNotThrow(() => D.writePref(() => bad, D.SLOT_KEY, "2"));
+  assert.equal(D.readPref(() => bad, D.ROW_SORT_KEY, D.parseRowSort), "mcap");
+  assert.doesNotThrow(() => D.writePref(() => bad, D.ROW_SORT_KEY, "vol"));
   assert.equal(D.readPref(() => null, D.TF_KEY, D.parseTf), "5m");
-  assert.deepEqual([D.TF_KEY, D.TAB_KEY, D.SLOT_KEY], ["spore:dsc-tf", "spore:dsc-tab", "spore:dsc-slot"]);
+  assert.deepEqual([D.TF_KEY, D.TAB_KEY, D.ROW_SORT_KEY], ["spore:dsc-tf", "spore:dsc-tab", "spore:dsc-rowsort"]);
   assert.deepEqual(D.TFS, ["1m", "5m", "30m", "1h"]);
 });
 

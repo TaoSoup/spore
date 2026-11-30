@@ -1,5 +1,4 @@
-// The Discover page's story view (web/src/lib/discover.ts, GET /api/stories): the size pills, a card's numbers after
-// the filter, the relative time, the story head words, the folded copies, the dust words, the
+// The Discover page's story view (web/src/lib/discover.ts, GET /api/stories): a card's numbers, the relative time, the story head words, the folded copies, the dust words, the
 // held order, live prices over the view, and the read's URL. No DOM, no network (a fake fetch for the read).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -24,32 +23,6 @@ const body = (o: Partial<Stories> = {}): Stories => ({
   hidden: { dust: 44, cards: 2, loose: 95 }, ...o,
 });
 
-test("1. the size pills: small under $100K, mid $100K to $5M, large over $5M; an unknown market cap only under All", () => {
-  assert.deepEqual(D.SIZES.map((s) => s.text), ["All", "Small", "Mid", "Large"]);
-  assert.equal(D.sizeOf(0), "small");
-  assert.equal(D.sizeOf(99_999.99), "small");
-  assert.equal(D.sizeOf(100_000), "mid");
-  assert.equal(D.sizeOf(5_000_000), "mid");
-  assert.equal(D.sizeOf(5_000_000.01), "large");
-  for (const none of [null, undefined, NaN, -1, Infinity]) assert.equal(D.sizeOf(none), null);
-  assert.equal(D.inSize({ mcapUsd: null }, "all"), true);
-  for (const k of ["small", "mid", "large"] as const) assert.equal(D.inSize({ mcapUsd: null }, k), false);
-  assert.equal(D.inSize({ mcapUsd: 41_000 }, "small"), true);
-  assert.equal(D.inSize({ mcapUsd: 41_000 }, "mid"), false);
-});
-
-test("2. the stored pill: a known key, else All; blocked storage reads as All and a write there does not throw", () => {
-  for (const k of ["small", "mid", "large", "all"]) assert.equal(D.parseSize(k), k);
-  for (const bad of [null, undefined, "", "huge", "Small", 3]) assert.equal(D.parseSize(bad), "all");
-  const mem = new Map<string, string>();
-  const ok = () => ({ getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => { mem.set(k, v); } });
-  D.writePref(ok, D.SIZE_KEY, "mid");
-  assert.equal(D.readPref(ok, D.SIZE_KEY, D.parseSize), "mid");
-  const blocked = () => { throw new Error("SecurityError"); };
-  assert.equal(D.readPref(blocked, D.SIZE_KEY, D.parseSize), "all");
-  assert.doesNotThrow(() => D.writePref(blocked, D.SIZE_KEY, "mid"));
-});
-
 test("3. a card's numbers: buyers and coins over its rows and their folded copies; a row that left is not counted", () => {
   assert.deepEqual(D.cardTotals(card().coins), { buyers5m: 40 + 9 + 20 + 0, coinsN: 4 }, "as the server counts them");
   assert.deepEqual(D.cardTotals([]), { buyers5m: 0, coinsN: 0 });
@@ -58,30 +31,17 @@ test("3. a card's numbers: buyers and coins over its rows and their folded copie
   assert.deepEqual(D.cardTotals([row("A", { buyers5m: NaN, copies: "x" as never }), row("B", { buyers5m: 2.9, copies: [null as never, copy("B2", { buyers5m: -4 })] })]), { buyers5m: 2, coinsN: 3 });
 });
 
-test("4. the filter: a card without a coin of the size is gone, the others count what they still show, order kept", () => {
+test("4. the list as drawn: every card and loose row in the order received, a card counting what it shows, every dust coin counted", () => {
   const v = D.storiesView(body(), null);
-  const all = D.filterStories(v, "all");
+  const all = D.shownStories(v);
   assert.deepEqual(all.cards.map((c) => [c.key, c.buyers5m, c.coinsN]), [[POST.id, 69, 4], ["ParentMint222", 120, 3]]);
   assert.equal(all.loose.length, 1);
-  assert.equal(all.dustN, 44, "under All: every dust coin the server counted");
+  assert.equal(all.dustN, 44, "every dust coin the server counted");
   assert.equal(all.total, 3);
 
-  const large = D.filterStories(v, "large");
-  assert.deepEqual(large.cards.map((c) => [c.key, c.buyers5m, c.coinsN, c.coins.map((r) => r.mint)]), [["ParentMint222", 40, 1, ["E0"]]], "the post card has no large coin");
-  assert.equal(large.loose.length, 0);
-  assert.deepEqual(large.dust.map((r) => r.mint), ["P"]);
-  assert.equal(large.dustN, 1, "under a size: the dust rows received of that size");
-  assert.equal(large.total, 1);
-
-  const small = D.filterStories(v, "small");
-  assert.deepEqual(small.cards.map((c) => [c.key, c.buyers5m, c.coinsN]), [[POST.id, 69, 4], ["ParentMint222", 40, 1]], "a folded copy goes with the row it is under; the order is the one received");
-  const mid = D.filterStories(v, "mid");
-  assert.deepEqual(mid.cards.map((c) => c.key), ["ParentMint222"]);
-  assert.deepEqual(mid.loose.map((r) => r.mint), ["L"]);
   // the view itself is not changed
   assert.equal(v.cards[0].coins.length, 3);
-  // nothing of a size: an empty view, no throw
-  assert.deepEqual(D.filterStories(D.storiesView(body({ cards: [], loose: [], dust: [], hidden: { dust: 0 } }), null), "mid"), { cards: [], loose: [], dust: [], dustN: 0, total: 0 });
+  assert.deepEqual(D.shownStories(D.storiesView(body({ cards: [], loose: [], dust: [], hidden: { dust: 0 } }), null)), { cards: [], loose: [], dust: [], dustN: 0, total: 0 });
 });
 
 test("5. relative time: minutes, hours, days, then the date; unknown is empty", () => {
@@ -131,6 +91,10 @@ test("9. a folded copy's line: when it launched or was first seen, its liquidity
   assert.equal(D.copyFacts(copy("A2", { createdAt: null, liqUsd: null, buyers: 31 }), NOW, "1h"), "31 buyers in the last hour");
   assert.equal(D.copyFacts(copy("A2", { createdAt: null, liqUsd: null, buyers: 1 }), NOW, "1m"), "1 buyer in the last minute");
   assert.equal(D.copyFacts(copy("A2", { createdAt: null, liqUsd: null }), NOW, "1h"), "9 buyers in 5 min");
+  // a dust coin of the story's name, folded under its coin by the server: said on its line
+  assert.equal(D.copyFacts(copy("A2", { createdAt: null, liqUsd: null, buyers: 2, dust: "paper" }), NOW, "5m"), "2 buyers in the last 5 min · paper cap");
+  assert.equal(D.copyFacts(copy("A2", { createdAt: null, liqUsd: null, buyers: 2, dust: "tiny" }), NOW, "5m"), "2 buyers in the last 5 min · tiny buys");
+  assert.equal(D.copyFacts(copy("A2", { createdAt: null, liqUsd: null, buyers: 2, dust: "x" as never }), NOW, "5m"), "2 buyers in the last 5 min");
   assert.deepEqual(D.copiesOf(row("A", { copies: [null as never, copy("A2"), { mint: 5 } as never] })).map((c) => c.mint), ["A2"]);
   assert.deepEqual(D.copiesOf(null), []);
 });
@@ -152,10 +116,10 @@ test("11. the view after a read: broken and repeated entries dropped, a coin sho
   }), null);
   assert.deepEqual(v.cards.map((c) => [c.key, c.coins.map((r) => r.mint)]), [[POST.id, ["A", "B", "X"]], ["k2", ["Z"]]]);
   assert.deepEqual(v.loose.map((r) => r.mint), ["L"]);
-  assert.deepEqual([v.dust, v.hiddenDust, v.hiddenCards, v.hiddenLoose], [[], 0, 0, 0]);
-  for (const none of [null, undefined, {}]) assert.deepEqual(D.storiesView(none, null), { cards: [], loose: [], dust: [], hiddenDust: 0, hiddenCards: 0, hiddenLoose: 0, tagging: false, themes: [], siteBuyers: null });
-  const full = D.storiesView(body(), null);
-  assert.deepEqual([full.hiddenDust, full.hiddenCards, full.hiddenLoose, full.dust.map((r) => r.reason)], [44, 2, 95, ["tiny", "paper"]]);
+  assert.deepEqual([v.dust, v.hiddenDust, v.hiddenRows], [[], 0, 0]);
+  for (const none of [null, undefined, {}]) assert.deepEqual(D.storiesView(none, null), { cards: [], loose: [], dust: [], hiddenDust: 0, hiddenRows: 0, tagging: false, paused: null });
+  const full = D.storiesView(body({ hidden: { dust: 44, cards: 0, loose: 0, rows: 979 } }), null);
+  assert.deepEqual([full.hiddenDust, full.hiddenRows, full.dust.map((r) => r.reason)], [44, 979, ["tiny", "paper"]]);
   assert.equal(D.cardKey(full.cards[0]), `post:${POST.id}`);
   assert.equal(D.cardKey(full.cards[1]), "family:ParentMint222");
 });
@@ -174,8 +138,8 @@ test("12. held: cards and rows keep their places with fresh numbers, new ones go
   assert.deepEqual(held.cards[0].coins.map((r) => [r.mint, r.buyers5m, !!r.left]), [["A", 41, false], ["B", 99, false], ["X", 0, true], ["C", 40, false]]);
   assert.deepEqual(held.loose.map((r) => [r.mint, r.buyers5m]), [["L", 5], ["M", 40]]);
   assert.deepEqual(held.dust.map((r) => [r.mint, r.left]), [["T", true], ["P", true]]);
-  // a card that left keeps its last numbers under the filter; a held card counts only the rows still listed
-  const f = D.filterStories(held, "all");
+  // a card that left keeps its last numbers; a held card counts only the rows still listed
+  const f = D.shownStories(held);
   assert.deepEqual(f.cards.map((c) => [c.key, c.buyers5m, c.coinsN]), [[POST.id, 41 + 99 + 40, 3], ["ParentMint222", 50, 3], ["ParentMint333", 40, 1]]);
   // held again: what was marked stays marked once (the same object), nothing doubles
   const again = D.storiesView(fresh, held, true);
@@ -215,30 +179,6 @@ test("13. live prices: a trade moves its coin wherever it is; a read keeps a new
   assert.equal(D.carryLiveStories(moved, live, at + 60_000).loose[0].mcapUsd, 41_000);
   assert.equal(D.carryLiveStories(moved, null, at), moved);
   assert.equal(D.carryLiveStories(moved, v, at), moved, "nothing live on screen: the read as it is");
-});
-
-test("13b. the size pill under live trades and held reads: a row stays under the pill of its read, so no row or card comes or goes under the pointer", () => {
-  const near = body({
-    cards: [card({ coins: [row("A", { mcapUsd: 99_000, priceUsd: 0.000099 }), row("B", { symbol: "CAT", buyers5m: 20 })] }), card({ kind: "family", key: "ParentMint222", post: null, coins: [row("E", { mcapUsd: 99_500, priceUsd: 0.0000995 })] })],
-    loose: [row("L", { mcapUsd: 99_000, priceUsd: 0.000099 }), row("M", { mcapUsd: 101_000, priceUsd: 0.000101 })], dust: [],
-  });
-  const v = D.storiesView(near, null);
-  const shape = (s: ReturnType<typeof D.filterStories>) => [s.cards.map((c) => [c.key, c.buyers5m, c.coinsN, c.coins.map((r) => r.mint)]), s.loose.map((r) => r.mint)];
-  const before = shape(D.filterStories(v, "small"));
-  assert.deepEqual(before, [[[POST.id, 60, 2, ["A", "B"]], ["ParentMint222", 40, 1, ["E"]]], ["L"]]);
-  // trades lift A, E and L over $100K and drop M under it
-  const at = Date.now();
-  const live = D.liveStories(v, D.tradesByMint([{ mint: "A", time: NOW + 1, priceUsd: 0.000101, at }, { mint: "E", time: NOW + 1, priceUsd: 0.000102, at }, { mint: "L", time: NOW + 1, priceUsd: 0.000101, at }, { mint: "M", time: NOW + 1, priceUsd: 0.000099, at }]));
-  assert.equal(Math.round(live.cards[0].coins[0].mcapUsd as number), 101_000, "the number shown moves");
-  assert.deepEqual(shape(D.filterStories(live, "small")), before, "the rows and cards do not");
-  assert.deepEqual(D.filterStories(live, "mid").loose.map((r) => r.mint), ["M"]);
-  // a held read with the new market caps: still the same rows, with the fresh numbers
-  const over = body({ ...near, cards: [card({ coins: [row("A", { mcapUsd: 101_000, buyers5m: 41 }), row("B", { symbol: "CAT", buyers5m: 20 })] }), near.cards[1]], loose: [row("L", { mcapUsd: 101_000 }), row("M", { mcapUsd: 99_000 })] });
-  const held = D.filterStories(D.storiesView(over, live, true), "small");
-  assert.deepEqual(shape(held), [[[POST.id, 61, 2, ["A", "B"]], ["ParentMint222", 40, 1, ["E"]]], ["L"]]);
-  assert.equal(held.cards[0].coins[0].mcapUsd, 101_000);
-  // idle: each row goes under the pill of the read's market cap
-  assert.deepEqual(shape(D.filterStories(D.storiesView(over, live, false), "small")), [[[POST.id, 20, 1, ["B"]], ["ParentMint222", 40, 1, ["E"]]], ["M"]]);
 });
 
 test("14. api.stories: tf in the URL only when given", async () => {

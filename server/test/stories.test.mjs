@@ -3,7 +3,7 @@
 // (lead by liquidity), the card totals, order and caps. Plain rows and look-ups: no index, no sqlite, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupStories, dustWhy, foldCopies, copyKey, totals, CARDS_MAX, LOOSE_MAX, DUST_MAX, NEW_S } from "../lib/stories.mjs";
+import { groupStories, dustWhy, foldCopies, copyKey, totals, DUST_MAX, NEW_S } from "../lib/stories.mjs";
 import { PAPER_RATIO, TINY_USD } from "../lib/rowshared.mjs";
 import { BurstBook, burstStems, nameWords, textStems } from "../lib/burst-links.mjs";
 import { WordBursts } from "../lib/word-bursts.mjs";
@@ -106,19 +106,21 @@ test("a family card: coins under a waking family with no post of their own; a fa
   assert.deepEqual([alone.cards.length, mints(alone.loose)], [0, ["P1", "q"]]);
 });
 
-// Changed with the linking step: y (family P1, linking post 8) used to be split off into a post-8 card; it now joins its
-// family's card, and post 8 is one of that card's stories.
+// Changed with the linking step: y (family P1, linking post 8) joined its family's card, post 8 one of its stories. Changed
+// again with the identities (lib/stories.mjs 3b): a family is a weaker link and y has a post of its own, so y is post 8's card.
 test("merge: a waking family whose chosen post may be shown has no card of its own; the post's card carries the family", () => {
   const wake = { mint: "P1", symbol: "PONE", image: "img-P1", startedAt: 500, postId: "7" };
   const rows = [row("a", { parent: under("P1"), buyers5m: 40 }), row("b", { parent: under("P1"), buyers5m: 20 }), row("x", { parent: under("P9"), buyers5m: 9 }), row("y", { parent: under("P1"), buyers5m: 3 })];
   const links = { a: "7", x: "7", y: "8" };
   const posts = { 7: { handle: "h", text: "t" }, 8: { handle: "other", text: "t8" } };
   const g = group(rows, { links, posts, wakes: [wake] });
-  // b links nothing: it comes with its family; x is under another parent; y links another post, a story of the same card.
+  // b links nothing: it comes with its family; x is under another parent; y links another post: a story of its own.
   // The family's coins are post 7's story (the series files them there): P1 is no key of its own.
   assert.deepEqual(g.cards.map((c) => [c.kind, c.key, c.buyers5m, c.coinsN, mints(c.coins), c.family?.mint ?? null, c.post?.handle ?? null, c.keys]), [
-    ["post", "7", 72, 4, ["a", "b", "x", "y"], "P1", "h", ["7", "8"]],
+    ["post", "7", 69, 3, ["a", "b", "x"], "P1", "h", undefined],
+    ["post", "8", 3, 1, ["y"], "P1", "other", undefined],
   ]);
+  assert.deepEqual(g.stats.bridges, { cut: 1, held: 0 });
   // a family and its shown post alone, the parent coin on the page too: one story, a card of one key as before
   const solo = group([row("a", { parent: under("P1"), buyers5m: 4 }), row("b", { parent: under("P1"), buyers5m: 2 }), row("P1", { buyers5m: 40 })], { posts, wakes: [wake] });
   assert.deepEqual(solo.cards.map((c) => [c.kind, c.key, mints(c.coins), c.family?.mint, "keys" in c, "parts" in c]), [["post", "7", ["a", "b", "P1"], "P1", false, false]]);
@@ -154,26 +156,35 @@ test("copies: same ticker (any case) and same image fold into the row with the m
   assert.deepEqual([tie[0].mint, mints(tie[0].copies)], ["m3", ["m1", "m2"]]);
 });
 
-test("copies fold inside a card and inside the loose list, never across them; a card's numbers count its copies", () => {
+test("copies fold inside a card and inside the loose list; a loose or dust copy of a card's coin joins that card under it; a card's numbers count its copies", () => {
   const dog = (m, o) => row(m, { symbol: "DOG", image: "i", ...o });
   const rows = [dog("a", { liqUsd: 500, buyers5m: 7 }), dog("b", { liqUsd: 600, buyers5m: 2 }), dog("c", { liqUsd: 700, buyers5m: 1 }), dog("d", { liqUsd: 800, buyers5m: 1 })];
   const g = group(rows, { links: { a: "7", b: "7" }, posts: { 7: { handle: "h", text: "t" } } });
-  assert.deepEqual([g.cards[0].coins.length, g.cards[0].coins[0].mint, mints(g.cards[0].coins[0].copies), g.cards[0].buyers5m, g.cards[0].coinsN], [1, "b", ["a"], 9, 2]);
-  assert.deepEqual([g.loose.length, g.loose[0].mint, mints(g.loose[0].copies)], [1, "d", ["c"]]);
+  // the card's coin b keeps leading (it is the story's coin); the loose copies c and d (folded under d) join it, deepest first
+  assert.deepEqual([g.cards[0].coins.length, g.cards[0].coins[0].mint, mints(g.cards[0].coins[0].copies), g.cards[0].buyers5m, g.cards[0].coinsN], [1, "b", ["d", "c", "a"], 11, 4]);
+  assert.deepEqual(g.loose, []);
+  // without a card the loose copies stay one loose row
+  const solo = group(rows.slice(2));
+  assert.deepEqual([solo.cards, solo.loose.length, solo.loose[0].mint, mints(solo.loose[0].copies)], [[], 1, "d", ["c"]]);
+  // a dust copy (a $1e9 cap on $10 of liquidity) joins the card marked with its reason; other dust stays dust. It is
+  // shown only: its 40 bot-dust buyers and the coin itself count in neither the card's buyers5m nor its coinsN
+  const dusty = group([...rows.slice(0, 2), dog("p", { mcapUsd: 1e9, liqUsd: 10, buyers5m: 40 }), row("q", { mcapUsd: 1e9, liqUsd: 10 })], { links: { a: "7", b: "7" }, posts: { 7: { handle: "h", text: "t" } } });
+  assert.deepEqual(dusty.cards[0].coins[0].copies.map((c) => [c.mint, c.dust ?? null]), [["a", null], ["p", "paper"]]);
+  assert.deepEqual([mints(dusty.dust), dusty.hidden.dust, dusty.cards[0].coinsN, dusty.cards[0].buyers5m], [["q"], 1, 2, 9]);
+  assert.deepEqual(totals([{ buyers5m: 1, copies: [{ mint: "x", buyers5m: 5 }, { mint: "y", buyers5m: 50, dust: "tiny" }] }]), { buyers5m: 6, coinsN: 2 });
 });
 
-test("cards: most 5-minute buyers first, then most coins, then the key; at most 20 cards and 30 loose rows", () => {
+test("cards: most 5-minute buyers first, then most coins, then the key; every card and every loose row is listed", () => {
   const posts = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [String(100 + i), { handle: `h${i}`, text: "t" }]));
   const rows = [row("a", { buyers5m: 5 }), row("b1", { buyers5m: 3 }), row("b2", { buyers5m: 2 }), row("c", { buyers5m: 5 }), row("d", { buyers5m: 50 })];
   const g = group(rows, { links: { a: "102", b1: "101", b2: "101", c: "100", d: "103" }, posts });
   assert.deepEqual(g.cards.map((c) => c.key), ["103", "101", "100", "102"], "50; then 5 buyers over 2 coins; then 5 over 1 coin, by key");
   const many = group(Array.from({ length: 25 }, (_, i) => row(`m${i}`, { buyers5m: 100 - i })), { links: Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`m${i}`, String(100 + i)])), posts });
-  assert.deepEqual([many.cards.length, many.hidden.cards, many.cards[0].key, many.cards[CARDS_MAX - 1].key], [CARDS_MAX, 5, "100", "119"]);
-  const loose = group(Array.from({ length: LOOSE_MAX + 4 }, (_, i) => row(`l${i}`)));
-  assert.deepEqual([loose.loose.length, loose.loose[0].mint, loose.hidden], [LOOSE_MAX, "l0", { dust: 0, cards: 0, loose: 4 }]);
-  // the loose rows past the cap are counted as coins: a copy folded under a row that is sent is on the page, not hidden
-  const folded = group([row("x1", { symbol: "X", image: "i" }), row("x2", { symbol: "x", image: "i" }), ...Array.from({ length: LOOSE_MAX + 1 }, (_, i) => row(`l${i}`))]);
-  assert.deepEqual([folded.loose.length, folded.loose[0].copies.length, folded.hidden.loose], [LOOSE_MAX, 1, 2]);
+  assert.deepEqual([many.cards.length, many.hidden.cards, many.cards[0].key, many.cards[24].key], [25, 0, "100", "124"]);
+  const loose = group(Array.from({ length: 34 }, (_, i) => row(`l${i}`)));
+  assert.deepEqual([loose.loose.length, loose.loose[0].mint, loose.hidden], [34, "l0", { dust: 0, cards: 0, loose: 0 }]);
+  const folded = group([row("x1", { symbol: "X", image: "i" }), row("x2", { symbol: "x", image: "i" }), ...Array.from({ length: 31 }, (_, i) => row(`l${i}`))]);
+  assert.deepEqual([folded.loose.length, folded.loose[0].copies.length, folded.hidden.loose], [32, 1, 0]);
   assert.deepEqual(groupStories(), { cards: [], loose: [], dust: [], themes: [], hidden: { dust: 0, cards: 0, loose: 0 }, stats: { byName: 0, released: 0, noWhy: 0 } });
 });
 
@@ -261,14 +272,14 @@ test("narrative cards: a narrative and the post its coins link are one card; a l
   assert.deepEqual(bare.cards.map((c) => [c.kind, c.key, "keys" in c]), [["family", "P", false], ["narrative", "n:7", false]]);
 });
 
-test("narrative cards sort and cap with the others; themes count the narrative cards listed; a broken tag look-up tags nothing", () => {
+test("narrative cards sort with the others; themes count every narrative card; a broken tag look-up tags nothing", () => {
   const rows = [], tags = {};
-  for (let i = 0; i < CARDS_MAX + 2; i++) {
+  for (let i = 0; i < 22; i++) {
     for (const s of ["x", "y"]) { const m = `${s}${String(i).padStart(2, "0")}`; rows.push(row(m, { buyers5m: 100 - i })); tags[m] = { id: i + 1, title: `story ${i}`, theme: i % 3 === 0 ? "ai" : i % 3 === 1 ? "animals" : "politics" }; }
   }
   const g = groupStories({ rows, nowMs: NOW_MS, tagOf: tagsOf(tags) });
-  assert.deepEqual([g.cards.length, g.hidden.cards, g.cards[0].key, g.cards[0].buyers5m, g.cards[CARDS_MAX - 1].key], [CARDS_MAX, 2, "n:1", 200, `n:${CARDS_MAX}`]);
-  assert.deepEqual(g.themes, [{ theme: "ai", cards: 7 }, { theme: "animals", cards: 7 }, { theme: "politics", cards: 6 }]);
+  assert.deepEqual([g.cards.length, g.hidden.cards, g.cards[0].key, g.cards[0].buyers5m, g.cards[21].key], [22, 0, "n:1", 200, "n:22"]);
+  assert.deepEqual(g.themes, [{ theme: "ai", cards: 8 }, { theme: "animals", cards: 7 }, { theme: "politics", cards: 7 }]);
   const broken = groupStories({ rows: rows.slice(0, 4), nowMs: NOW_MS, tagOf: () => { throw new Error("store down"); } });
   assert.deepEqual([broken.cards.length, broken.loose.length, broken.themes], [0, 4, []]);
   const odd = groupStories({ rows: rows.slice(0, 2), nowMs: NOW_MS, tagOf: () => ({ id: "7", title: 5 }) });
@@ -428,13 +439,13 @@ test("linking: the chaining guard — one tagged coin does not glue two stories 
   assert.deepEqual(g.cards.map((c) => [c.key, mints(c.coins)]).sort(), [["n:12", ["a1", "a2", "a3", "a4", "b1"]], ["n:13", ["b2", "b3", "b4"]]].sort());
 });
 
-test("linking: a card of one story is what it was (no keys, no parts); dust never links; the caps hold", () => {
+test("linking: a card of one story is what it was (no keys, no parts); dust never links; the dust cap holds", () => {
   const X = idAt(1_769_999_000);
   const posts = { [X]: { handle: "h", text: "t" } };
   const g = group([row("a"), row("b"), row("d", { mcapUsd: 1e9, liqUsd: 10, parent: under("P") })], { links: { a: X, d: X }, posts, wakes: [{ mint: "P", symbol: "P", image: null, startedAt: 1, postId: null }] });
   assert.deepEqual(g.cards.map((c) => [c.kind, Object.keys(c), mints(c.coins)]), [["post", ["kind", "key", "post", "family", "buyers5m", "coinsN", "coins"], ["a"]]], "the dust coin brings no family label");
   assert.deepEqual([mints(g.loose), mints(g.dust)], [["b"], ["d"]]);
-  assert.deepEqual([CARDS_MAX, LOOSE_MAX, DUST_MAX], [20, 30, 30]);
+  assert.equal(DUST_MAX, 30);
 });
 
 // ---------------------------------------------------------------- burst links (BURST_LINKS, lib/burst-links.mjs)
@@ -473,24 +484,27 @@ const bGroup = (rows, { bursts = null, links = { memestock: BX, memeinu: BY }, t
   rows, postIdOf: (r) => links[r.mint] ?? null, postOf: (id) => B_POSTS[id] ?? null, nowMs: NOW_MS, ...(tags ? { tagOf: (r) => tags[r.mint] ?? null } : null), ...(bursts ? { bursts } : null), ...(sticky ? { sticky } : null),
 });
 
-test("burst links, the stock scenario: Memestock, the Pump Stocks copies and Meme Inu (by its post's STOCKS) are one card; 'inu' links nothing", () => {
+// Changed with the identities (lib/stories.mjs 3b): Meme Inu has a post of its own and carries the word by that post's text
+// only, so the burst (a weaker link) stays with Memestock, named for it; Meme Inu is its own post's card.
+test("burst links, the stock scenario: Memestock and the Pump Stocks copies are one card; Meme Inu (its own post) is not glued to it; 'inu' links nothing", () => {
   const rows = stockRows(), book = bookOf(rows);
   assert.deepEqual(book.openList(B_NOW).map((b) => b.stem), ["stock"], "8 deployers named coins for stock in 10 min; inu, meme and pump are stop words");
   const before = bGroup(rows);
   assert.deepEqual(before.cards.map((c) => c.key).sort(), [BX, BY].sort(), "without bursts: two post cards, the copies loose");
   const g = bGroup(rows, { bursts: burstsOf(book) });
-  assert.equal(g.cards.length, 1);
-  const [card] = g.cards;
-  assert.equal(card.key, "b:stock");
+  assert.deepEqual(g.cards.map((c) => c.key).sort(), ["b:stock", BY].sort());
+  const card = g.cards.find((c) => c.key === "b:stock");
   assert.equal(card.kind, "narrative");
   assert.deepEqual(card.narrative, { id: 0, title: "stock", theme: "other", newCoins1h: 0 });
-  assert.deepEqual(card.burst, { stem: "stock", word: "stock", coinsN: 9, named: 8, deployers: 8, spanS: 180, since: B_NOW, windowS: 600 });
-  assert.deepEqual(card.keys, ["b:stock", BX, BY]);
-  assert.deepEqual(card.coins.map((r) => [r.mint, r.why]), [["memestock", { how: "burst", ref: "stock" }], ["ps0", { how: "burst", ref: "stock" }], ["memeinu", { how: "burst", ref: "stock" }]]);
+  assert.deepEqual(card.burst, { stem: "stock", word: "stock", coinsN: 8, named: 8, deployers: 8, spanS: 180, since: B_NOW, windowS: 600 });
+  assert.deepEqual(card.keys, ["b:stock", BX]);
+  assert.deepEqual(card.coins.map((r) => [r.mint, r.why]), [["memestock", { how: "burst", ref: "stock" }], ["ps0", { how: "burst", ref: "stock" }]]);
   assert.equal(card.coins.find((r) => r.mint === "ps0").copies.length, 6, "the seven copies fold into one row");
-  assert.equal(card.post.handle, "BoolishOnChain", "the most-bought coin's worded post shows");
+  assert.equal(card.post.handle, "BoolishOnChain", "the runner's worded post shows");
+  assert.deepEqual(mints(g.cards.find((c) => c.key === BY).coins), ["memeinu"], "Meme Inu: its own post's card");
   assert.deepEqual(mints(g.loose).sort(), ["inuking", "other"], "Inu King shares only 'inu' with Meme Inu: no link");
   assert.deepEqual(g.stats.bursts, { labels: 1, textJoined: 1, cut: 0 });
+  assert.deepEqual(g.stats.bridges, { cut: 1, held: 0 });
 });
 
 test("burst links: a week-common word never links; all carriers from one deployer, or text carriers without two name carriers, make no label", () => {
@@ -516,7 +530,7 @@ test("burst links: one carrier between the burst and another story of 2+ coins g
   const N = { id: 7, title: "frog", theme: "animals" };
   const g = bGroup(rows, { bursts: burstsOf(bookOf(rows)), tags: { frogstock: N, f1: N, f2: N } });
   const by = new Map(g.cards.map((c) => [c.key, mints(c.coins).sort()]));
-  assert.deepEqual(by.get("b:stock"), ["memeinu", "memestock", "ps0"]);
+  assert.deepEqual(by.get("b:stock"), ["memestock", "ps0"]);
   assert.deepEqual(by.get("n:7"), ["f1", "f2"], "the two stories are not glued: read against the same uncut labels, the bridge leaves both");
   assert.ok(mints(g.loose).includes("frogstock"));
   assert.equal(g.stats.bursts.cut, 1);
@@ -540,12 +554,12 @@ test("burst links, sticky: a burst card holds its coins while the burst is open 
   assert.deepEqual(mem.cards.get("b:stock").head.b, { stem: "stock", since: B_NOW, word: "stock" }, "the shown word is remembered with the stem");
   // still open: held, the card keeps its key
   const g2 = bGroup(rows, { bursts, sticky: mem.view(B_NOW + 60) });
-  assert.equal(g2.cards.find((c) => c.key === "b:stock")?.coins.length, 3);
+  assert.equal(g2.cards.find((c) => c.key === "b:stock")?.coins.length, 2);
   mem.record(g2, B_NOW + 60);
   // closed: the coins are placed afresh (their posts' cards; the copies loose)
   const g3 = bGroup(rows, { bursts: { ...bursts, open: [] }, sticky: mem.view(B_NOW + 120) });
   assert.equal(g3.cards.some((c) => c.key === "b:stock"), false);
-  assert.ok(g3.stats.released >= 9, `${g3.stats.released} released`);
+  assert.ok(g3.stats.released >= 8, `${g3.stats.released} released`);
   assert.deepEqual(g3.cards.map((c) => c.key).sort(), [BX, BY].sort());
   assert.ok(mints(g3.loose).includes("ps0"));
 });

@@ -34,6 +34,18 @@
 //    glues neither to it. One shared name or one child likewise never glues two stories; two independent links do. Such
 //    a label with fewer than two coins left is dropped. Every label is read
 //    against the same uncut labels, so the result does not depend on their order. (2d runs after it.)
+// 3b. Identities (Nov 30). A story has an identity when one of its coins links an X post of its own (that may be shown)
+//    or it is a narrative or subject label (two or more coins share the tag). Those strong links (and copies, which are
+//    one coin; and a child or waking-family coin whose own post names its parent coin, by its ticker as a word or its
+//    whole name: that post is about the parent's story) make the identities. Every weaker link (a waking family's post,
+//    a family, a child, a named thing, a burst word, and a prior card of the memory with its key's live label) is then
+//    read in order (prior cards, families, children, named things, bursts; most coins first, then the key) and may join
+//    the coins it holds only while they hold one identity at most: when they hold two or more, the link stays with one
+//    side (its own posts' identity; else the parent's, for a family or a child; else the side holding most of its coins,
+//    for a burst the most coins named for the word; a tie: none), and each coin of another identity loses that link (a
+//    prior card lets it go). Coins of no identity always go with the link. So two stories that each have their own post
+//    or confirmed narrative are never glued by a weaker link; the coin cut stays with its own story, or is loose when it
+//    has none left. `stats.bridges: { cut, held }` (present when any): links cut, prior-card holds let go.
 // 4. Linking: coins that share any label are joined (union-find); each connected group with a label is one card, the
 //    coins of no label are the loose list. The card's primary story (its kind, key and title fields) is chosen by a fixed
 //    precedence: subject > narrative > named thing > burst > post > family > child (KIND_RANK); among labels of one kind, the one carried by the most
@@ -50,7 +62,12 @@
 //    or rates it.
 // 5. Inside a card and inside the loose list, coins with the same ticker and the same image fold into one row: the one
 //    with the most liquidity leads and lists the others as `copies`. Nothing here says which one came first or which
-//    one is "the" coin: the lead is only the deepest pool.
+//    one is "the" coin: the lead is only the deepest pool. 5b. A loose or dust coin with the ticker and image of a card's
+//    coin (copyKey) is folded under that coin as a copy (a dust one marked `dust` with its reason), in the first card
+//    that has one in the order the cards are returned (most 5-minute buyers before the fold, then coins, then the key;
+//    the final rank, lib/coinrows.mjs rankOne, reads the folded cards, so it cannot pick): a copy of a story's coin
+//    belongs to that story, not to the list of single coins. A dust copy is shown only: it adds nothing to the card's
+//    buyers, coins or new / older counts (the dust floor keeps bot-dust buyers out of every rank).
 // 6. Sticky groups (`sticky`, lib/story-memory.mjs; lib/coinrows.mjs keeps one memory per timeframe, in memory only, so
 //    a restart starts empty and the first build groups afresh). Only coins with a firm reason are remembered, with that
 //    reason (how, the post it linked, its family's parent, its narrative tag); a guest by name never is. Each coin
@@ -63,8 +80,17 @@
 //    chaining guard (3) the prior cards are groups of their own, and a coin held in one is a bridge candidate on ANY label
 //    of another key (a post or family too): one coin's new link does not glue its card to another story, and the guard
 //    never cuts a coin from a label of its own card's key. A card holding coins of prior cards keeps the key of the
-//    oldest of them (first placed, then the key) whatever the precedence; that story leads it (its live label, else the
-//    story as the memory has it, `head`, e.g. a narrative whose other coins were re-read) and the other stories follow
+//    oldest of them whose story still stands (first placed, then the key) whatever the precedence; that story leads it
+//    (its live label, else the story as the memory has it, `head`, e.g. a narrative whose other coins were re-read).
+//    A remembered story stands only while a coin of the card carries its evidence now (the post it links, or its waking
+//    family's post; the family's parent; its tag, or for an unread coin the tag it is held for; the named thing; the
+//    bursting word): a head no coin carries never heads a card (`stats.headsDropped`). Its coins still keep together;
+//    the card's key and head then come from its own labels by the precedence, else (held coins only) from the reason
+//    the runner (largest market cap, then buyers, then mint) was held for: those coins join that reason's live label
+//    (or its prior card, or the other dropped cards with the same reason) in step 3, else lead a card under the
+//    reason's own key. A dropped story's key never names a card of another head (a key is its story: the series, the
+//    join with its label when it comes back); a key another card has passes to the next coin's reason, and a card
+//    whose coins' holds say nothing usable leaves them loose. The other stories follow
 //    in `keys` / `parts`, so the 5-minute series still sums every member story (lib/attention.mjs cardAttention reads
 //    `keys`; a coin held only by its prior card counts there when the series files it under one of them). A narrative
 //    card keeps the post it shows while a coin of the card still links it. Stickiness ends when a coin has not been in
@@ -75,13 +101,15 @@
 // bought two of them counts twice), copies included; `coinsN` counts every coin of the card, copies included.
 import { PAPER_RATIO, TINY_USD, byMint } from "./rowshared.mjs";
 import { postTime, postUrl } from "./narrative.mjs";
-import { titleFitsName } from "./narrtags.mjs";
+import { fitTitle, fitName, fitsPrepared } from "./narrtags.mjs";
 import { wordCount } from "./post-lines.mjs";
 import { linkLabels } from "./story-links.mjs";
 import { burstLabels, textStems, affixCarrier, BURST_LINK_DEFAULTS } from "./burst-links.mjs";
+import { performance } from "node:perf_hooks";
+import { drain } from "./sliced.mjs";
 
-/** Cards, loose rows and dust rows a body lists at most. */
-export const CARDS_MAX = 20, LOOSE_MAX = 30, DUST_MAX = 30;
+/** Dust rows a body lists at most (every card and every loose row is listed: the page pages them). */
+export const DUST_MAX = 30;
 
 /** A coin counts as new for this long after its creation (s): a narrative card's `isNew`, `newN` and `olderN`. */
 export const NEW_S = 3_600;
@@ -154,6 +182,8 @@ export function copyKey(row) {
 }
 
 const liq = (r) => (pos(r.liqUsd) ? r.liqUsd : 0);
+/** A row's market cap, 0 when unknown: the card's runner is the coin with the largest. */
+const mcapOf = (r) => (pos(r.mcapUsd) ? r.mcapUsd : 0);
 /** Deepest pool first, then most 5-minute buyers, then the mint. */
 const byDepth = (a, b) => liq(b) - liq(a) || (b.buyers5m ?? 0) - (a.buyers5m ?? 0) || byMint(a.mint, b.mint);
 
@@ -176,12 +206,12 @@ export function foldCopies(rows) {
   });
 }
 
-/** The 5-minute buyers of folded rows, copies included, and how many coins they are. */
+/** The 5-minute buyers of folded rows, copies included, and how many coins they are. A dust copy (5b, `dust`) is shown only: it counts in neither. */
 export function totals(rows) {
   let buyers5m = 0, coinsN = 0;
   for (const r of rows) {
     buyers5m += r.buyers5m ?? 0; coinsN++;
-    for (const c of r.copies ?? []) { buyers5m += c.buyers5m ?? 0; coinsN++; }
+    for (const c of r.copies ?? []) if (!c.dust) { buyers5m += c.buyers5m ?? 0; coinsN++; }
   }
   return { buyers5m, coinsN };
 }
@@ -198,15 +228,15 @@ const GUARDED = new Set(["narrative", "subject", "entity", "burst", "child"]);
  * `{ mint, symbol, image, startedAt, postId }` for the families waking up now (live, not silent; `postId`: the post the
  * family's card shows, or null). `nowMs`: the clock a post's time is checked against.
  *
- * Returns `{ cards, loose, dust, hidden: { dust, cards, loose } }`:
+ * Returns `{ cards, loose, dust, hidden: { dust, cards: 0, loose: 0 } }`:
  * - `cards`: `{ kind: "post" | "family", key, post: { id, handle, text, at, url } | null, family: { mint, symbol, image,
- *   startedAt } | null, buyers5m, coinsN, coins }`, most `buyers5m` first, then `coinsN`, then `key`; at most
- *   CARDS_MAX (`hidden.cards`: how many more there were). `key` is the post id or the family's mint; `post.at` is
+ *   startedAt } | null, buyers5m, coinsN, coins }`, every card, most `buyers5m` first, then `coinsN`, then `key` (the
+ *   caller ranks them again with the loose rows on one list). `key` is the post id or the family's mint; `post.at` is
  *   when the post was made (unix s, from its id; null when the id carries no time).
- * - `loose`: the folded rows of no card, at most LOOSE_MAX (`hidden.loose`: the coins of no card that are not in it,
- *   copies counted). With `keepAll`, also `all` (every card, the unlisted ones too) and `looseAll` (every folded loose
- *   row, past the cap too), for callers that score or compare the whole page. `dust`: the dust rows with `reason`, at most DUST_MAX;
- *   `hidden.dust` counts all of them.
+ * - `loose`: every folded row of no card. `hidden.cards` and `hidden.loose` are 0 (kept for older pages: nothing is cut).
+ *   With `keepAll`, also `all` (the same cards) and `looseAll` (the same loose rows), for callers that read those names.
+ *   `dust`: the dust rows with `reason`, at most DUST_MAX; `hidden.dust` counts all of them. A loose or dust coin with
+ *   a card coin's ticker and image is a copy in that card (5b), in neither list.
  * - A card made of two or more stories (the linking step, head of the file) also has `keys`: every member story's key,
  *   the primary's (`key`) first, then by the same precedence; and `parts: [{ kind: "subject" | "narrative" | "post" |
  *   "family", key, title, coinsN, buyers5m }]` in the same order (`title`: the narrative's or subject's title, the
@@ -222,14 +252,15 @@ const GUARDED = new Set(["narrative", "subject", "entity", "burst", "child"]);
  * }, ... }` (`angles`: over the card's coins that carry the subject).
  * `cards` may hold `{ kind: "narrative", key: "n:<id>", narrative: { id, title, theme, newCoins1h, kind?, about? }, post, family,
  * buyers5m, coinsN, newN, olderN, coins }` (a card led by a narrative; each coin row has `isNew`; `newN` / `olderN`
- * count every coin, copies included, an unknown creation time as older; `post`: the post of its most-bought coin that
+ * count every coin, copies included, an unknown creation time as older; `post`: the post of its runner (largest market cap, then most bought) that
  * links one that may be shown and has words, else null; `family`: the waking family on the card, else null;
  * `newCoins1hOf(id)` gives `newCoins1h`); a post or family card has `narrative`: the one all its coins share, else
  * null. `themes`: `[{ theme, cards }]` of the narrative cards listed, most cards first.
  *
  * Every card coin row has `why: { how: "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "child" |
- * "name" | "held", ref }` (head of the file, 4b). The result has `stats: { byName, released, noWhy, links? }` (counters,
- * not part of the body; `links: { entity, child, umbrella, cut }` with `links`).
+ * "name" | "held", ref }` (head of the file, 4b). The result has `stats: { byName, released, noWhy, bridges?, links? }`
+ * (counters, not part of the body; `bridges: { cut, held }` when 3b cut any weaker link or let go any prior-card hold;
+ * `links: { entity, child, umbrella, cut }` with `links`).
  *
  * `links` (null: none; lib/story-links.mjs): `{ refsOf(row) → [{ id, name, kind, how }], specific(id) → bool,
  * startedOf(mint) → unix s | null }`. A card led by a named thing is `{ kind: "narrative", key: "e:<id>", narrative: {
@@ -252,8 +283,25 @@ const GUARDED = new Set(["narrative", "subject", "entity", "burst", "child"]);
  * firm reason, copies included, guests never; a held coin keeps the reason it was remembered for), `kept` (card key →
  * { head, postId }) and `liveKeys` (the keys of the labels that carry a coin now), for the caller's memory; they are
  * not part of the body.
+ *
+ * Runs in one go; groupStoriesGen is the same work in steps.
  */
-export function groupStories({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null } = {}) {
+export function groupStories(opts = {}) {
+  return drain(groupStoriesGen(opts));
+}
+
+/** Longest stretch (ms) groupStoriesGen runs before it yields, checked between items (one item is never split). */
+export const GROUP_STEP_MS = 4;
+
+/**
+ * groupStories as a generator for lib/sliced.mjs runSliced: it yields a label ("group:<phase>") at least every
+ * GROUP_STEP_MS between items, and returns exactly what groupStories returns (groupStories drains it). The memory
+ * (`sticky`) is read for every row in the first step, so a build that records into the same memory while this one is
+ * paused changes nothing here.
+ */
+export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null } = {}) {
+  let t0 = performance.now();
+  const due = () => performance.now() - t0 >= GROUP_STEP_MS;
   const posts = new Map(); // post id → { handle, text } | null, asked once
   const post = (id) => {
     if (id == null) return null;
@@ -263,8 +311,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     posts.set(id, p);
     return p;
   };
-  const dust = [];
-  let dustN = 0;
+  const dust = []; // every dust row: the ones a card takes as copies leave it (5b), the first DUST_MAX of the rest are sent
   // Narrative tags, asked once per row; a tagged row is listed as a copy that carries its narrative. A tag marked
   // `unsure` (lib/narrtags.mjs NARRATIVE_QUORUM: its two cheap reads disagreed, or the second is not in yet) links
   // nothing: no narrative or subject label, no by-name target, no sticky hold by narrative, and the row does not carry
@@ -272,6 +319,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   // still applies to it. (The tagger's own tagOf never returns such a tag; this keeps any caller that passes one safe.)
   const tags = new Map(), unsure = new Set(); // mint → { id, title, theme, kind?, about? }; mints whose tag is unsure
   if (tagOf) for (const row of rows) {
+    if (due()) { yield "group:tags"; t0 = performance.now(); }
     let t = null;
     try { t = tagOf(row) ?? null; } catch { t = null; }
     if (t && t.unsure === true) { unsure.add(row.mint); continue; }
@@ -282,8 +330,9 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   // 1. The dust floor; `live` are the other rows, in rank order.
   const live = [];
   for (const row of rows) {
+    if (due()) { yield "group:dust"; t0 = performance.now(); }
     const why = dustWhy(row);
-    if (why) { dustN++; if (dust.length < DUST_MAX) dust.push({ ...tagged(row), reason: why }); continue; }
+    if (why) { dust.push({ ...tagged(row), reason: why }); continue; }
     live.push(row);
   }
   // Which subjects hold two or more narratives (not quiet), and which narratives outside them hold two or more coins
@@ -292,6 +341,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   if (subjectOf && tags.size) {
     const asked = new Map();
     for (const row of live) {
+      if (due()) { yield "group:subjects"; t0 = performance.now(); }
       const t = tags.get(row.mint);
       if (!t) continue;
       if (!asked.has(t.id)) { let s = null; try { s = subjectOf(t) ?? null; } catch { s = null; } asked.set(t.id, s && !s.quiet && typeof s.key === "string" && typeof s.title === "string" ? s : null); }
@@ -328,7 +378,9 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   const famLabel = (i, w) => { famOf.set(i, w.mint); if (w.postId != null && post(w.postId)) label(i, "post", w.postId); else label(i, "family", w.mint); };
   const famOf = new Map(), kids = new Set(); // the waking families with a coin of theirs on the page
   const ownPost = live.map(() => null); // index → the post it links itself, when that post may be shown (its `why`)
-  live.forEach((row, i) => {
+  for (let i = 0; i < live.length; i++) {
+    if (due()) { yield "group:labels"; t0 = performance.now(); }
+    const row = live[i];
     const own = postIdOf(row) ?? null;
     if (own != null && post(own)) { label(i, "post", own); ownPost[i] = own; }
     const wake = row.parent?.mint ? wakes.get(row.parent.mint) ?? null : null;
@@ -336,10 +388,10 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     const t = tags.get(row.mint);
     if (t && subjOfN.has(t.id)) label(i, "subject", subjOfN.get(t.id), { s: subj.get(subjOfN.get(t.id)).s, nids: subj.get(subjOfN.get(t.id)).nids });
     else if (t && nrows.has(t.id)) label(i, "narrative", t.id, { n: t });
-  });
+  }
   // The waking family's parent coin itself takes its family's label, when a coin of that family is on the page (alone it
   // would join nothing).
-  live.forEach((row, i) => { const self = wakes.get(row.mint) ?? null; if (self && kids.has(self.mint) && !famOf.has(i)) famLabel(i, self); });
+  for (let i = 0; i < live.length; i++) { const self = wakes.get(live[i].mint) ?? null; if (self && kids.has(self.mint) && !famOf.has(i)) famLabel(i, self); }
   // Whether the tagger has read a coin (a tag, or answered "none"); an error counts as read.
   const answeredRow = (row) => { try { return tags.has(row.mint) || unsure.has(row.mint) || !!answeredOf(row); } catch { return true; } };
   // Story links (lib/story-links.mjs): each coin's stored named things, asked once per row.
@@ -401,21 +453,28 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   // `held`: prior key → the indices it holds together (a link of its own, never cut, apart from `labels`).
   const stk = live.map(() => null), hold = live.map(() => null), held = new Map(), priorOf = new Map(); // priorOf: prior key → its card's memory
   let released = 0;
-  if (sticky) live.forEach((row, i) => {
+  // the memory as of now, for every row (holdOf / cardOf read once each, in this step): another build may record into
+  // it while this one is paused
+  if (sticky) sticky = frozenSticky(sticky, live);
+  yield "group:memory"; t0 = performance.now();
+  if (sticky) for (let i = 0; i < live.length; i++) {
+    if (due()) { yield "group:sticky"; t0 = performance.now(); }
+    const row = live[i];
     let h = null, c = null;
     try { h = sticky.holdOf(row.mint) ?? null; c = typeof h?.key === "string" ? sticky.cardOf(h.key) ?? null : null; } catch { h = null; c = null; }
-    if (!h) return;
-    if (!headOk(c?.head)) return;
+    if (!h) continue;
+    if (!headOk(c?.head)) continue;
     // a post that may not be shown any more (flagged, gone) holds nothing; nor does a reason that no longer stands
     let ok = false;
     try { ok = stands(h, row); } catch { ok = false; }
-    if ((c.head.kind === "post" && !post(c.head.id)) || !ok) { released++; return; }
+    if ((c.head.kind === "post" && !post(c.head.id)) || !ok) { released++; continue; }
     const k = h.key;
     stk[i] = k; hold[i] = h; priorOf.set(k, c);
     let set = held.get(k);
     if (!set) held.set(k, set = new Set());
     set.add(i);
-  });
+  }
+  yield "group:held"; t0 = performance.now();
   const ck = live.map((r) => copyKey(r) ?? `\0${r.mint}`); // copies are one coin
   const distinct = (idx) => { const s = new Set(); for (const i of idx) s.add(ck[i]); return s.size; };
   // Story links (lib/story-links.mjs, `links`): a specific named thing two or more coins carry ("e:<id>"), and a parent
@@ -439,6 +498,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     for (const b of ll.entity) { for (const i of b.idx.keys()) label(i, "entity", b.e.id, { e: b.e }); hows.set(storyKey("entity", b.e.id), b.idx); }
     for (const k of ll.child) { label(k.pi, "child", k.parent.mint, { p: k.parent }); childParent.add(k.pi); for (const i of k.idx) label(i, "child", k.parent.mint, { p: k.parent }); }
     Object.assign(linkStats, ll.stats);
+    yield "group:links"; t0 = performance.now();
   }
   // Burst links (lib/burst-links.mjs, `bursts`): a stem bursting now that 2+ coins (copies folded) of 2+ deployers carry in
   // the name; the coins whose text carries it join. Guarded below like a narrative.
@@ -449,6 +509,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     const bl = burstLabels({ live, bursts: bOpen, windowS: bWindow, stemsOf: (i) => bOf(live[i]).stems, wordsOf: (i) => bOf(live[i]).words, textStemsOf: (i) => bOf(live[i]).text, creatorOf: (i) => bOf(live[i]).creator, timeOf: (i) => tOf(live[i]), known: knownWord, copyKeyOf: (i) => ck[i] });
     for (const b of bl.labels) { for (const i of b.idx.keys()) label(i, "burst", b.stem, { b: { stem: b.stem, since: b.since, word: b.word ?? b.stem } }); bHows.set(storyKey("burst", b.stem), b.idx); }
     Object.assign(burstStats, bl.stats);
+    yield "group:bursts"; t0 = performance.now();
   }
   // The chaining guard (head of the file): for each narrative or subject label, the groups the OTHER labels make (all of
   // them, as labelled, before any cut: the result does not depend on the order of the labels); a group that holds
@@ -458,29 +519,38 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   // from a label of its own prior card's key (its prior card holds it there anyway).
   const cuttable = (L, i) => (GUARDED.has(L.kind) ? stk[i] !== L.key : stk[i] != null && stk[i] !== L.key);
   const cuts = [];
-  for (const L of labels.values()) {
+  // The groups the other labels make, for every label at once (one walk, not one union-find per label): the coins, the
+  // labels and the prior cards as one graph (a coin is linked to each label and prior card that holds it; a prior card to
+  // the live label of its key, as the cards are joined in step 3), so the groups without L are the pieces the graph
+  // falls into when L's node is taken out (lib/stories.mjs cutGraph).
+  const LS = [...labels.values()];
+  const G = cutGraph(live.length, LS, [...held].map(([k, h]) => ({ idx: h, label: labels.has(k) ? LS.indexOf(labels.get(k)) : -1 })));
+  yield "group:graph"; t0 = performance.now();
+  for (let li = 0; li < LS.length; li++) {
+    if (due()) { yield "group:guard"; t0 = performance.now(); }
+    const L = LS[li];
     if (!GUARDED.has(L.kind) && ![...L.idx].some((i) => cuttable(L, i))) continue;
-    const uf0 = unionFind(live.length), inOther = new Set();
-    for (const M of labels.values()) if (M !== L) { uf0.joinAll(M.idx); for (const i of M.idx) inOther.add(i); }
-    // a prior card and the live label of the same key are one story (else two cards could come out with one key): joined
-    // here for every label but L itself, whose own prior card stays a group of its own (its coins are never cut from L)
-    for (const [k, h] of held) { const K = labels.get(k); uf0.joinAll(K && K !== L ? [...h, ...K.idx] : h); for (const i of h) inOther.add(i); }
-    const per = new Map(), free = []; // group root → L's indices in it; L's coins of no other label
+    // a coin of L is in another group when another label or a prior card holds it (else it is free: L's alone)
+    const pieceOf = G.around(li);
+    const per = new Map(), free = []; // group (piece) → L's indices in it; L's coins of no other label
     for (const i of L.idx) {
-      if (!inOther.has(i)) { free.push(i); continue; }
-      const r = uf0.find(i);
+      if (G.deg[i] < 2) { free.push(i); continue; }
+      const r = pieceOf(i);
       let a = per.get(r);
       if (!a) per.set(r, a = []);
       a.push(i);
     }
     if (per.size + (free.length ? 1 : 0) < 2) continue; // L joins nothing that is joined already
-    const members = new Map(); // group root (of the groups L touches) → all its indices
-    live.forEach((_, i) => { if (!inOther.has(i)) return; const r = uf0.find(i); if (per.has(r)) { let m = members.get(r); if (!m) members.set(r, m = []); m.push(i); } });
     // A child label is anchored at its parent: the children belong on the parent's side (its home group), so the parent
     // is never cut from its own label and children of no other label never count as a story of their own against it;
     // only a child that sits in ANOTHER story of 2+ coins is a bridge candidate (cut from the label, it stays there).
     let home = null;
-    if (L.kind === "child") { for (const i of L.idx) if (live[i].mint === L.id) { home = inOther.has(i) ? uf0.find(i) : "free"; break; } }
+    if (L.kind === "child") { for (const i of L.idx) if (live[i].mint === L.id) { home = G.deg[i] >= 2 ? pieceOf(i) : "free"; break; } }
+    // only a lone coin (copies folded) that may be cut asks for the groups' members
+    let any = false;
+    for (const [r, mine] of per) if (!(home != null && r === home) && distinct(mine) === 1 && mine.some((i) => cuttable(L, i))) { any = true; break; }
+    if (!any) continue;
+    const members = G.members(li, per); // group (of the groups L touches) → all its indices
     for (const [r, mine] of per) {
       if (home != null && r === home) continue;
       if (distinct(mine) !== 1) continue;
@@ -489,9 +559,83 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
       if (distinct(own) >= 2 && distinct(rest) >= 2) for (const i of mine) if (cuttable(L, i)) cuts.push([L, i]);
     }
   }
+  yield "group:guard"; t0 = performance.now();
   for (const [L, i] of cuts) { if (linkStats && (L.kind === "entity" || L.kind === "child") && L.idx.has(i)) linkStats.cut++; if (burstStats && L.kind === "burst" && L.idx.has(i)) burstStats.cut++; unlabel(L, i); }
   for (const L of labels.values()) if (GUARDED.has(L.kind) && distinct(L.idx) < 2) for (const i of [...L.idx]) unlabel(L, i); // too few coins left to be a story
   for (const [k, L] of labels) if (!L.idx.size) labels.delete(k);
+  // 3b. Identities (head of the file): a weaker link never joins two stories that each have their own identity.
+  const bridges = { cut: 0, held: 0 };
+  {
+    const n = live.length, up = Int32Array.from({ length: n }, (_, i) => i), idAt = new Int32Array(n).fill(-1);
+    const find = (i) => { while (up[i] !== i) { up[i] = up[up[i]]; i = up[i]; } return i; };
+    const join = (a, b) => { a = find(a); b = find(b); if (a === b) return; up[b] = a; if (idAt[a] < 0) idAt[a] = idAt[b]; };
+    const idOf = (i) => idAt[find(i)];
+    // the strong links: a post the coin links itself, a narrative or a subject; copies are one coin; a child (or a
+    // waking family's coin) whose own post names its parent coin (its ticker or its name) is the parent's story
+    for (const L of labels.values()) { let f = -1; for (const i of L.idx) if (strongIn(L, i, ownPost)) { if (f < 0) f = i; else join(f, i); } }
+    const firstOf = new Map(), indexOf = new Map();
+    for (let i = 0; i < n; i++) { indexOf.set(live[i].mint, i); const f = firstOf.get(ck[i]); if (f === undefined) firstOf.set(ck[i], i); else join(f, i); }
+    // The rescue only folds a child whose story so far is its own post (with its copies, the parent's, or other children
+    // of the parent): a child already joined by a strong link to other coins (a narrative or subject it shares) holds an
+    // identity of its own, and naming the parent must not glue that story to the parent's.
+    const comp = new Map(); // root (before any rescue) → its indices
+    for (let i = 0; i < n; i++) { const r = find(i); let a = comp.get(r); if (!a) comp.set(r, a = []); a.push(i); }
+    const ckOfMint = (m) => { const j = m ? indexOf.get(m) : undefined; return j === undefined ? null : ck[j]; };
+    const rescue = [];
+    for (let i = 0; i < n; i++) {
+      const pm = live[i].parent?.mint, p = ownPost[i] != null && pm ? indexOf.get(pm) : undefined;
+      if (p === undefined || ![...lab[i]].some((k) => lab[p].has(k))) continue;
+      if (comp.get(find(i)).some((j) => ck[j] !== ck[i] && ck[j] !== ck[p] && ckOfMint(live[j].parent?.mint) !== ck[p])) continue;
+      if (namesCoin(post(ownPost[i])?.text, live[p])) rescue.push([p, i]);
+    }
+    for (const [p, i] of rescue) join(p, i);
+    // an identity: a post a coin links itself, or a narrative or subject label (two or more coins share it)
+    for (let i = 0; i < n; i++) if (ownPost[i] != null || [...lab[i]].some((k) => { const K = labels.get(k).kind; return K === "narrative" || K === "subject"; })) { const r = find(i); if (idAt[r] < 0) idAt[r] = r; }
+    // the weaker links, in order: prior cards (with their key's live label), then waking families, children, named
+    // things, bursts; most coins first, then the key
+    const items = [];
+    for (const [k, set] of held) items.push({ o: -1, k, set, L: labels.get(k) ?? null });
+    const ORD = { post: 0, family: 0, child: 1, entity: 2, burst: 3 };
+    for (const L of labels.values()) if (Object.hasOwn(ORD, L.kind) && [...L.idx].some((i) => !strongIn(L, i, ownPost))) items.push({ o: ORD[L.kind], k: L.key, set: null, L, d: distinct(L.idx) });
+    items.sort((x, y) => x.o - y.o || (x.o < 0 ? 0 : y.d - x.d) || byMint(x.k, y.k));
+    const touched = new Set();
+    for (const it of items) {
+      if (due()) { yield "group:identity"; t0 = performance.now(); }
+      const L = it.L, members = new Set([...(it.set ?? []), ...(L?.idx ?? [])]);
+      const strong = L ? [...L.idx].filter((i) => strongIn(L, i, ownPost)) : [];
+      const per = new Map(); // identity → its coins (copies folded) among the members
+      for (const i of members) { const d = idOf(i); if (d >= 0) { let s = per.get(d); if (!s) per.set(d, s = new Set()); s.add(ck[i]); } }
+      const out = new Set();
+      if (per.size >= 2) {
+        // the side the link belongs to: its own coins' identity (a post the coins link themselves), else the parent's
+        // (a family, a child label), else the identity that holds most of its coins (a tie: none)
+        let home = strong.length ? idOf(strong[0]) : -1;
+        if (home < 0 && L && (L.kind === "child" || L.kind === "family" || L.kind === "post")) {
+          const pm = L.kind === "post" ? [...L.idx].map((i) => famOf.get(i)).find((m) => m != null) : L.id, p = pm != null ? indexOf.get(pm) : undefined;
+          if (p !== undefined) home = idOf(p);
+        }
+        if (home < 0) {
+          // a burst: the identity with most coins named for the word (a coin whose text only carries it counts less)
+          const hw = L?.kind === "burst" ? bHows.get(L.key) ?? null : null, named = new Map();
+          if (hw) for (const i of members) { const d = idOf(i); if (d >= 0 && hw.get(i) === "name") { let s = named.get(d); if (!s) named.set(d, s = new Set()); s.add(ck[i]); } }
+          const score = ([d, s]) => [named.get(d)?.size ?? 0, s.size];
+          const top = [...per].map((e) => [e[0], score(e)]).sort((x, y) => y[1][0] - x[1][0] || y[1][1] - x[1][1]);
+          if (top[0][1][0] > top[1][1][0] || (top[0][1][0] === top[1][1][0] && top[0][1][1] > top[1][1][1])) home = top[0][0];
+        }
+        for (const i of members) { const d = idOf(i); if (d >= 0 && d !== home) out.add(i); }
+      }
+      let f = -1;
+      for (const i of members) if (!out.has(i)) { if (f < 0) f = i; else join(f, i); }
+      for (const i of out) {
+        if (it.set?.has(i)) { it.set.delete(i); stk[i] = null; hold[i] = null; bridges.held++; }
+        if (L?.idx.has(i) && !strongIn(L, i, ownPost)) { unlabel(L, i); bridges.cut++; touched.add(L); }
+      }
+      if (it.set && !it.set.size) held.delete(it.k);
+    }
+    for (const L of touched) if (GUARDED.has(L.kind) && distinct(L.idx) < 2) for (const i of [...L.idx]) unlabel(L, i);
+    for (const [k, L] of labels) if (!L.idx.size) labels.delete(k);
+  }
+  yield "group:identity"; t0 = performance.now();
   // 2d. By name, with tagging: a coin of no label that the tagger has not read yet (a coin the trending gate just
   // promoted, say; a coin it answered "none" for stays loose) joins the card of the one narrative or subject whose title
   // names it (lib/narrtags.mjs titleFitsName, the tagger's own test; a subject is matched by its title and its
@@ -501,7 +645,10 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
   // first coin's).
   const guest = new Map(); // index → the label key it joins by name
   if (tagOf && labels.size) {
-    const fits = (title, row) => { try { return typeof title === "string" && titleFitsName(title, { name: row.name, symbol: row.symbol }); } catch { return false; } };
+    // titleFitsName(title, row), each title and each row prepared once (a side that fails fits nothing)
+    const fitT = new Map();
+    const titleFit = (title) => { if (!fitT.has(title)) { let v = null; try { v = fitTitle(title); } catch { v = null; } fitT.set(title, v); } return fitT.get(title); };
+    const fits = (title, nm) => { if (typeof title !== "string" || !nm) return false; const T = titleFit(title); if (!T) return false; try { return fitsPrepared(T, nm); } catch { return false; } };
     const targets = [];
     for (const L of labels.values()) {
       if (L.kind === "narrative") targets.push({ L, titles: [[L.n.title, L.n]] });
@@ -512,16 +659,20 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
         targets.push({ L, titles: [[L.s.title, first], ...[...own.values()].map((t) => [t.title, t])] });
       }
     }
-    live.forEach((row, i) => {
-      if (lab[i].size || stk[i] != null || !targets.length) return;
-      if (answeredRow(row) || refsOfRow(row).length) return; // read (a tag, "none", or named things stored): its own answer decides
+    for (let i = 0; i < live.length; i++) {
+      if (due()) { yield "group:guests"; t0 = performance.now(); }
+      const row = live[i];
+      if (lab[i].size || stk[i] != null || !targets.length) continue;
+      if (answeredRow(row) || refsOfRow(row).length) continue; // read (a tag, "none", or named things stored): its own answer decides
       const hits = [];
-      for (const tg of targets) { const m = tg.titles.find(([title]) => fits(title, row)); if (m) hits.push([tg, m[1]]); }
-      if (hits.length !== 1) return;
+      let nm = null;
+      try { nm = fitName({ name: row.name, symbol: row.symbol }); } catch { nm = null; }
+      for (const tg of targets) { const m = tg.titles.find(([title]) => fits(title, nm)); if (m) hits.push([tg, m[1]]); }
+      if (hits.length !== 1) continue;
       const [tg, n] = hits[0];
       guest.set(i, tg.L.key);
       byName.set(i, { id: n.id, title: n.title, theme: n.theme });
-    });
+    }
   }
   // Each coin's `why`: what keeps it in its card, `{ how, key, ref }` (`ref`: the evidence as a reader knows it). From its
   // labels left after the guard, by KIND_RANK (a post it links itself before its family's post): "post" (the post's
@@ -541,7 +692,8 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     if (L.kind === "child") return childParent.has(i) && live[i].mint === L.id ? { how: "family", key: L.key, ref: L.p.symbol ?? null, self: true } : { how: "child", key: L.key, ref: L.p.symbol ?? null };
     return { how: L.kind, key: L.key, ref: L.kind === "narrative" ? L.n.title : L.s.title };
   };
-  live.forEach((_, i) => {
+  for (let i = 0; i < live.length; i++) {
+    if (due()) { yield "group:why"; t0 = performance.now(); }
     if (lab[i].size) {
       const ws = [...lab[i]].map((k) => whyOf(labels.get(k), i));
       ws.sort((x, y) => KIND_RANK[labels.get(x.key).kind] - KIND_RANK[labels.get(y.key).kind] || (x.how === "post" ? 0 : 1) - (y.how === "post" ? 0 : 1) || byMint(x.key, y.key));
@@ -552,23 +704,7 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
       const h = hold[i], hb = priorOf.get(stk[i])?.head?.b;
       why[i] = h.how === "burst" ? { how: "held", key: stk[i], ref: h.ref ?? null, shown: hb && hb.stem === h.ref && typeof hb.word === "string" && hb.word ? hb.word : null } : { how: "held", key: stk[i], ref: h.ref ?? null };
     }
-  });
-  // 3. One card per connected component of coins that share a label; a guest joins its label's component.
-  const uf = unionFind(live.length);
-  for (const L of labels.values()) uf.joinAll(L.idx);
-  for (const [k, h] of held) uf.joinAll([...h, ...(labels.get(k)?.idx ?? [])]); // a prior card and its key's live label: one card, one key
-  for (const [i, k] of guest) uf.joinAll([i, ...labels.get(k).idx]);
-  const comps = new Map(); // root → indices, rank order
-  let loose = [], noWhy = 0;
-  live.forEach((row, i) => {
-    if (!lab[i].size && stk[i] == null && !guest.has(i)) { loose.push(tagged(row)); return; }
-    // the final sweep: a coin with nothing to say why it is in a card leaves it
-    if (!why[i]) { noWhy++; loose.push(tagged(row)); return; }
-    const r = uf.find(i);
-    let c = comps.get(r);
-    if (!c) comps.set(r, c = []);
-    c.push(i);
-  });
+  }
   const nowS = Math.floor(nowMs / 1000);
   const isNew = (r) => typeof r.createdAt === "number" && r.createdAt > nowS - NEW_S;
   const rowOf = (i) => {
@@ -576,12 +712,12 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     return n ? { ...live[i], byName: true, narrative: n, why: w } : { ...tagged(live[i]), why: w };
   };
   // The post shown on a narrative card: of the coins that link a post that may be shown AND has words of its own (links
-  // and pictures aside) or quotes a post that has (postOf's `quotes`), the one with the most 5-minute buyers (then the
-  // mint). A post that is only a link or a picture never leads a grouped card: it says nothing about the story, and the
+  // and pictures aside) or quotes a post that has (postOf's `quotes`), the runner's (the largest market cap), then the
+  // most 5-minute buyers, then the mint: a minor member's post never heads the card while a bigger coin's can. A post that is only a link or a picture never leads a grouped card: it says nothing about the story, and the
   // card's counted line says more.
   // With sticky groups (`keep`) the post the card showed before comes first while a coin of the card still links it.
   const bestPost = (b, keep = null) => {
-    const ord = [...b].sort((x, y) => (y.buyers5m ?? 0) - (x.buyers5m ?? 0) || byMint(x.mint, y.mint));
+    const ord = [...b].sort((x, y) => mcapOf(y) - mcapOf(x) || (y.buyers5m ?? 0) - (x.buyers5m ?? 0) || byMint(x.mint, y.mint));
     if (keep != null) { const k = ord.findIndex((r) => (postIdOf(r) ?? null) === keep); if (k > 0) ord.unshift(...ord.splice(k, 1)); }
     for (const r of ord) {
       const own = postIdOf(r) ?? null;
@@ -591,8 +727,112 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     return null;
   };
   const newCoins = (id) => { try { return Number(newCoins1hOf(id)) || 0; } catch { return 0; } };
+  // Whether the coin `i` carries, now, the evidence of a remembered story `head` (headOf; sticky groups, head of the
+  // file 6): a post it links itself (or its waking family's chosen post), the family's parent, its tag (an unread coin:
+  // the tag it is held for), a named thing it carries, a bursting word it carries.
+  const carries = (head, i) => {
+    if (!head) return false;
+    const row = live[i], h = stk[i] != null ? hold[i] : null;
+    try {
+      switch (head.kind) {
+        case "post": {
+          if (head.id == null) return false;
+          if (ownPost[i] != null && String(ownPost[i]) === String(head.id)) return true;
+          const f = famOf.get(i), w = f != null ? wakes.get(f) : null;
+          return w?.postId != null && String(w.postId) === String(head.id);
+        }
+        case "family": case "child": {
+          const pm = head.kind === "child" ? head.p?.mint : head.id;
+          return pm != null && (row.parent?.mint === pm || row.mint === pm);
+        }
+        case "entity": return Number.isInteger(head.e?.id) && refsOfRow(row).some((r) => r?.id === head.e.id);
+        case "burst": return typeof head.b?.stem === "string" && carriedOf(row).has(head.b.stem);
+        case "narrative": case "subject": {
+          const ok = (id) => (head.kind === "narrative" ? id === head.n?.id : (head.nids ?? []).includes(id));
+          const t = tags.get(row.mint);
+          if (t) return ok(t.id);
+          return !!h && (h.how === "narrative" || h.how === "subject") && ok(h.nid);
+        }
+        default: return false;
+      }
+    } catch { return false; }
+  };
+  // A label from the reason a held coin `i` was remembered for (its hold, which still stands): what leads a card of held
+  // coins only when no prior story of theirs stands any more. null when the hold does not say enough.
+  const holdLabel = (i) => {
+    const h = hold[i], row = live[i];
+    if (!h || stk[i] == null) return null;
+    const mk = (kind, id, extra) => ({ kind, key: storyKey(kind, id), id, idx: new Set(), from: i, ...extra });
+    switch (h.how) {
+      case "post": return h.postId != null && post(h.postId) ? mk("post", h.postId) : null;
+      case "family": case "child": {
+        if (typeof h.parent !== "string") return null;
+        const self = row.mint === h.parent;
+        const w = wakes.get(h.parent);
+        return mk("child", h.parent, { p: { mint: h.parent, symbol: w?.symbol ?? (self ? row.symbol : row.parent?.symbol) ?? null, image: w?.image ?? (self ? row.image : row.parent?.image) ?? null } });
+      }
+      case "narrative": case "subject": {
+        const t = tags.get(row.mint) ?? (Number.isInteger(h.nid) && h.how === "narrative" && typeof h.ref === "string" ? { id: h.nid, title: h.ref, theme: "other" } : null);
+        return t ? mk("narrative", t.id, { n: { id: t.id, title: t.title, theme: t.theme } }) : null;
+      }
+      case "entity": case "parody": {
+        if (!Number.isInteger(h.eid)) return null;
+        const r = refsOfRow(row).find((x) => x?.id === h.eid);
+        const name = r?.name ?? h.ref;
+        return typeof name === "string" && name ? mk("entity", h.eid, { e: { id: h.eid, name, kind: r?.kind ?? null }, n: tags.get(row.mint) ?? null }) : null;
+      }
+      case "burst": {
+        if (typeof h.ref !== "string" || !h.ref) return null;
+        const hb = priorOf.get(stk[i])?.head?.b, word = hb?.stem === h.ref && typeof hb.word === "string" && hb.word ? hb.word : h.ref;
+        return mk("burst", h.ref, { b: { stem: h.ref, since: bOpen.find((x) => x.stem === h.ref)?.since ?? null, word }, n: tags.get(row.mint) ?? null });
+      }
+      default: return null;
+    }
+  };
+  // the coins of `idx` in runner order: the largest market cap, then the most 5-minute buyers, then the mint
+  const byRunner = (idx) => [...idx].sort((x, y) => mcapOf(live[y]) - mcapOf(live[x]) || (live[y].buyers5m ?? 0) - (live[x].buyers5m ?? 0) || byMint(live[x].mint, live[y].mint));
+  // 3. One card per connected component of coins that share a label; a guest joins its label's component.
+  const uf = unionFind(live.length);
+  for (const L of labels.values()) uf.joinAll(L.idx);
+  for (const [k, h] of held) uf.joinAll([...h, ...(labels.get(k)?.idx ?? [])]); // a prior card and its key's live label: one card, one key
+  for (const [i, k] of guest) uf.joinAll([i, ...labels.get(k).idx]);
+  // A prior card whose story no coin of it carries any more (head of the file, 6) and whose coins have no label of their
+  // own: its coins go where the runner's own reason (holdLabel) points, never under the dropped story's key. That
+  // reason's live label, else the prior card of that key, else the other dropped cards with the same reason: one
+  // component, so the reason's story leads it under its own key (a narrative read again elsewhere: its card).
+  const orphanTo = new Map(); // the hold label's key → the indices of the dropped prior cards that point to it
+  for (const [k, h] of held) {
+    if (!h.size || labels.has(k)) continue;
+    const idx = [...h];
+    if (idx.some((i) => lab[i].size || guest.has(i))) continue;
+    const head = priorOf.get(k)?.head;
+    if (idx.some((i) => carries(head, i))) continue;
+    let L = null;
+    for (const i of byRunner(idx)) { L = holdLabel(i); if (L) break; }
+    if (!L || L.key === k) continue;
+    const to = orphanTo.get(L.key) ?? [];
+    to.push(...idx);
+    orphanTo.set(L.key, to);
+  }
+  for (const [key, idx] of orphanTo) uf.joinAll([...idx, ...(labels.get(key)?.idx ?? []), ...(held.get(key) ?? [])]);
+  const comps = new Map(); // root → indices, rank order
+  let loose = [], noWhy = 0;
+  for (let i = 0; i < live.length; i++) {
+    if (due()) { yield "group:comps"; t0 = performance.now(); }
+    const row = live[i];
+    if (!lab[i].size && stk[i] == null && !guest.has(i)) { loose.push(tagged(row)); continue; }
+    // the final sweep: a coin with nothing to say why it is in a card leaves it
+    if (!why[i]) { noWhy++; loose.push(tagged(row)); continue; }
+    const r = uf.find(i);
+    let c = comps.get(r);
+    if (!c) comps.set(r, c = []);
+    c.push(i);
+  }
+  const usedKeys = new Set();
+  let headsDropped = 0; // cards whose remembered story no coin carries any more: led by their own labels instead
   const cards = [], placed = sticky ? new Map() : null, kept = sticky ? new Map() : null; // mint → card key; card key → its memory
   for (const idx of comps.values()) {
+    if (due()) { yield "group:cards"; t0 = performance.now(); }
     // the stories of the component, by the precedence: kind, then most coins (copies folded), most 5-minute buyers, key
     const keys = new Set();
     for (const i of idx) for (const k of lab[i]) keys.add(k);
@@ -605,20 +845,45 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
       .sort((x, y) => KIND_RANK[x.L.kind] - KIND_RANK[y.L.kind] || y.folded - x.folded || y.buyers5m - x.buyers5m || byMint(x.L.key, y.L.key));
     // Sticky groups: a component that holds coins of prior cards keeps the key of the oldest of them (first placed, then
     // the key); that story leads the card (its live label, else the story as the card's memory has it), the rest follow.
-    let prior = null;
+    // A prior card leads only while its story stands: its live label is in the component, or a coin of the component
+    // still carries the story's own evidence (carries: the post, the family, the tag, the named thing, the word). A
+    // remembered head no current coin carries never heads a card (its coins keep together, the key and head then come
+    // from the component's own labels, else from the runner's reason).
+    let prior = null, oldest = null;
+    const supported = new Map(); // prior key → whether its story stands in this component
+    const standsHere = (k) => {
+      if (!supported.has(k)) supported.set(k, parts.some((x) => x.L.key === k) || idx.some((i) => carries(priorOf.get(k).head, i)));
+      return supported.get(k);
+    };
+    const older = (k, than) => { const a = Number(priorOf.get(k).at) || 0, b = Number(priorOf.get(than).at) || 0; return a < b || (a === b && byMint(k, than) < 0); };
     for (const i of idx) {
       const k = stk[i];
       if (k == null || k === prior) continue;
-      if (prior == null) { prior = k; continue; }
-      const a = Number(priorOf.get(k).at) || 0, b = Number(priorOf.get(prior).at) || 0;
-      if (a < b || (a === b && byMint(k, prior) < 0)) prior = k;
+      if (oldest == null || older(k, oldest)) oldest = k;
+      if (!standsHere(k)) continue;
+      if (prior == null || older(k, prior)) prior = k;
     }
     if (prior != null) {
       const at = parts.findIndex((x) => x.L.key === prior);
       if (at >= 0) parts.unshift(...parts.splice(at, 1));
-      else parts.unshift(partOf(rememberedLabel(prior, priorOf.get(prior).head), idx.filter((i) => stk[i] === prior)));
+      else parts.unshift(partOf(rememberedLabel(prior, priorOf.get(prior).head), idx.filter((i) => stk[i] === prior || carries(priorOf.get(prior).head, i))));
+    } else if (!parts.length) {
+      // only held coins, and no prior story stands: the runner's own reason (then the next coin's) leads the card
+      // under that reason's own key, never a dropped story's (a key names its story: lib/attention.mjs reads the series
+      // by it, and step 3 joins it with that story's label when it comes back); a key another card has (or will have)
+      // passes to the next coin's reason, and none left leaves the coins loose
+      const taken = (k) => labels.has(k) || usedKeys.has(k) || [...(held.get(k) ?? [])].some((j) => !idx.includes(j));
+      let L = null;
+      for (const i of byRunner(idx)) {
+        const c = holdLabel(i);
+        if (c && !taken(c.key)) { L = c; break; }
+      }
+      if (!L) { released += idx.length; for (const i of idx) loose.push(tagged(live[i])); continue; }
+      parts.push(partOf(L, idx.filter((i) => carries(L.head ?? headOf(L, {}, null), i) || i === L.from)));
     }
+    if (prior == null && oldest != null) headsDropped++;
     const P = parts[0].L;
+    usedKeys.add(P.key);
     // the card's family: of the waking families of its coins, the one whose coins brought the most 5-minute buyers, then the mint
     const famB = new Map();
     for (const i of idx) if (famOf.has(i)) famB.set(famOf.get(i), (famB.get(famOf.get(i)) ?? 0) + (live[i].buyers5m ?? 0));
@@ -723,14 +988,15 @@ export function groupStories({ rows = [], postIdOf = () => null, postOf = () => 
     }
   }
   cards.sort((x, y) => y.buyers5m - x.buyers5m || y.coinsN - x.coinsN || byMint(x.key, y.key));
-  const folded = foldCopies(loose), sent = folded.slice(0, LOOSE_MAX);
-  const l = listCards(cards);
+  yield "group:cards"; t0 = performance.now();
+  // 5b. Copies of a card's coin among the loose and dust rows join that card, under that coin.
+  const folded = foldIntoCards(cards, foldCopies(loose), nowS), dustLeft = foldIntoCards(cards, dust, nowS);
   return {
-    // keepAll (the gate, the story links, the eval tools; never sent): every card (`all`) and every loose row past the cap (`looseAll`)
-    cards: l.cards, ...(keepAll ? { all: cards, looseAll: folded } : {}), loose: sent, dust, themes: l.themes, hidden: { dust: dustN, cards: l.hidden, loose: loose.length - totals(sent).coinsN },
+    // keepAll (the gate, the story links, the eval tools; never sent): the same cards and loose rows under the names they read
+    cards, ...(keepAll ? { all: cards, looseAll: folded } : {}), loose: folded, dust: dustLeft.slice(0, DUST_MAX), themes: cardThemes(cards), hidden: { dust: dustLeft.length, cards: 0, loose: 0 },
     // counters (not part of the body): coins in a card by name (guests), remembered coins let go because their reason no
     // longer stands, coins swept out of a card for want of a reason (0 by construction)
-    stats: { byName: guest.size, released, noWhy, ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null) },
+    stats: { byName: guest.size, released, noWhy, ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null) },
     // with sticky groups, for the caller's memory (never sent): `placed` every coin of every card with a firm reason
     // (copies included, the cards not listed too; guests never) → { key (its card's), how, ref, nid, postId, parent,
     // nids? }; `kept` each card's key → { head (headOf), postId (the post it shows) }; `liveKeys` the key of every label
@@ -796,6 +1062,143 @@ function partTitle(L, post, wakes) {
   return wakes.get(L.id)?.symbol ?? L.head?.title ?? null;
 }
 
+/**
+ * The memory view `sticky` read for every row of `live` now (holdOf of each mint, cardOf of each key a hold names): the
+ * same answers later, what a build records meanwhile aside. A look-up that threw throws again; anything else is asked.
+ */
+function frozenSticky(sticky, live) {
+  const holds = new Map(), cardsOf = new Map();
+  const ask = (memo, f, k) => {
+    let a = memo.get(k);
+    if (!a) { try { a = { ok: true, v: f(k) }; } catch (e) { a = { ok: false, e }; } memo.set(k, a); }
+    if (!a.ok) throw a.e;
+    return a.v;
+  };
+  const holdOf = (m) => ask(holds, (x) => sticky.holdOf(x), m), cardOf = (k) => ask(cardsOf, (x) => sticky.cardOf(x), k);
+  for (const row of live) {
+    let h = null;
+    try { h = holdOf(row.mint); } catch { continue; }
+    if (typeof h?.key === "string") { try { cardOf(h.key); } catch { /* asked: throws again when read */ } }
+  }
+  return { holdOf, cardOf };
+}
+
+/**
+ * The chaining guard's graph (step 3): coins 0..n-1, then one node per label of `LS` (linked to its coins), then one per
+ * prior card of `HS` (`{ idx, label }`: linked to its coins and to label `label`, -1 for none). One depth-first walk
+ * from the labels gives each node's entry order, its subtree's last entry and its low point, so the pieces the graph
+ * falls into without label `li` are read off at once: a child of the label in the walk whose subtree reaches nothing
+ * above the label is a piece of its own (named by that child), the rest of the label's component is one piece (-1).
+ * `deg[i]`: how many labels and prior cards hold coin i. `around(li)` → the piece of a node; `members(li, per)` → piece
+ * → its coins in index order, for the pieces in `per`.
+ */
+export function cutGraph(n, LS, HS) {
+  const N = n + LS.length + HS.length, adj = Array.from({ length: N }, () => []), deg = new Int32Array(n);
+  LS.forEach((L, j) => { const v = n + j; for (const i of L.idx) { adj[v].push(i); adj[i].push(v); deg[i]++; } });
+  HS.forEach((H, j) => {
+    const v = n + LS.length + j;
+    for (const i of H.idx) { adj[v].push(i); adj[i].push(v); deg[i]++; }
+    if (H.label >= 0) { adj[v].push(n + H.label); adj[n + H.label].push(v); }
+  });
+  const disc = new Int32Array(N).fill(-1), low = new Int32Array(N), last = new Int32Array(N), up = new Int32Array(N).fill(-1);
+  const kids = new Map(), root = new Int32Array(N).fill(-1), order = [], coinsOf = new Map(); // node → its walk children; root → its coins
+  const stack = [], at = [];
+  for (let s = n; s < n + LS.length; s++) {
+    if (disc[s] >= 0) continue;
+    const cs = [];
+    coinsOf.set(s, cs);
+    disc[s] = low[s] = order.length; order.push(s); root[s] = s;
+    stack.push(s); at.push(0);
+    while (stack.length) {
+      const v = stack[stack.length - 1], k = at[at.length - 1];
+      if (k < adj[v].length) {
+        at[at.length - 1] = k + 1;
+        const w = adj[v][k];
+        if (disc[w] < 0) {
+          disc[w] = low[w] = order.length; order.push(w); up[w] = v; root[w] = s;
+          if (w < n) cs.push(w);
+          let ks = kids.get(v);
+          if (!ks) kids.set(v, ks = []);
+          ks.push(w);
+          stack.push(w); at.push(0);
+        } else if (w !== up[v] && disc[w] < low[v]) low[v] = disc[w];
+      } else {
+        stack.pop(); at.pop();
+        last[v] = order.length - 1;
+        const p = up[v];
+        if (p >= 0 && low[v] < low[p]) low[p] = low[v];
+      }
+    }
+    cs.sort((a, b) => a - b);
+  }
+  const around = (li) => {
+    const v = n + li, ks = kids.get(v) ?? [], dv = disc[v];
+    return (x) => {
+      const d = disc[x];
+      if (!(d > dv && d <= last[v])) return -1;
+      let lo = 0, hi = ks.length - 1; // the last child entered at or before x
+      while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (disc[ks[mid]] <= d) lo = mid; else hi = mid - 1; }
+      const c = ks[lo];
+      return low[c] >= dv ? c : -1;
+    };
+  };
+  const members = (li, per) => {
+    const v = n + li, pieceOf = around(li), out = new Map();
+    for (const r of per.keys()) out.set(r, []);
+    if (out.has(-1)) { const m = out.get(-1); for (const i of coinsOf.get(root[v])) if (i !== v && pieceOf(i) === -1) m.push(i); }
+    for (const [r, m] of out) {
+      if (r === -1) continue;
+      for (let d = disc[r]; d <= last[r]; d++) if (order[d] < n) m.push(order[d]);
+      m.sort((a, b) => a - b);
+    }
+    return out;
+  };
+  return { deg, around, members };
+}
+
+/**
+ * Whether coin `i` holds label `L` by a strong link (3b): a narrative or a subject, or a post the coin links itself
+ * (`ownPost[i]`); a waking family's post, a family, a child, a named thing and a burst are weaker links.
+ */
+function strongIn(L, i, ownPost) {
+  return L.kind === "narrative" || L.kind === "subject" || (L.kind === "post" && ownPost[i] != null && storyKey("post", ownPost[i]) === L.key);
+}
+
+/**
+ * Whether post text `text` names coin `row` (3b): its ticker as a word of its own (with or without "$", 2+ letters), or
+ * its whole name (4+ characters), any case.
+ */
+export function namesCoin(text, row) {
+  if (typeof text !== "string" || !text || !row) return false;
+  // links glue to the word before them ("infinitehttps://t.co/q"): they end a word, and are never read as words
+  const t = ` ${text.toLowerCase().replace(/https?:\/\/\S*/g, " ")} `;
+  const word = (w, pre = "") => new RegExp(`[^\\p{L}\\p{N}$]${pre}${w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}])`, "u").test(t);
+  const sym = typeof row.symbol === "string" ? row.symbol.trim().replace(/^\$+/, "").toLowerCase() : "";
+  // the ticker: as $TICKER (2+ letters), or bare only with 4+ letters and not an everyday or launchpad word
+  if (sym.length >= 2 && word(sym, "\\$")) return true;
+  if (sym.length >= 4 && !COMMON_WORDS.has(sym) && word(sym)) return true;
+  // the name: as whole words, and only a name with a word of its own (one word: 5+ letters; several: one of 4+), never
+  // everyday or launchpad words alone ("Pump" in "pump.fun", "Moon", "Go Up")
+  const name = typeof row.name === "string" ? row.name.trim().toLowerCase().replace(/\s+/g, " ") : "";
+  const words = name.split(" ");
+  if (!words.some((w) => w.length >= (words.length > 1 ? 4 : 5) && !COMMON_WORDS.has(w))) return false;
+  return word(name);
+}
+// words a post uses whatever coin it is about: a ticker or one-word name equal to one never shows the post names it
+const COMMON_WORDS = new Set([
+  "about", "after", "again", "being", "below", "bitcoin", "bonded", "bonding", "bought", "chart", "check", "coins", "crypto", "degen", "every",
+  "first", "going", "great", "happy", "holder", "holders", "launch", "listen", "market", "meme", "memes", "memecoin", "memecoins", "money",
+  "moonshot", "never", "other", "people", "price", "pump", "pumpfun", "pumping", "really", "right", "runner", "seller", "sells", "should",
+  "solana", "still", "thing", "think", "token", "tokens", "today", "trade", "trading", "trenches", "wallet", "where", "which", "while", "world", "would",
+  // four letters (a bare ticker of four letters counts unless it is one of these)
+  "also", "back", "been", "best", "bond", "buys", "call", "coin", "come", "cult", "dead", "dev", "devs", "does", "done", "dump", "each", "even",
+  "ever", "fast", "find", "fire", "free", "from", "full", "fund", "game", "gone", "good", "hard", "have", "here", "high", "hold", "home", "hype",
+  "into", "just", "keep", "kind", "king", "last", "life", "like", "live", "long", "look", "love", "made", "make", "many", "meme", "mint", "moon",
+  "more", "most", "much", "must", "need", "news", "next", "only", "over", "play", "pump", "real", "rich", "said", "same", "says", "sell", "send",
+  "sent", "some", "soon", "such", "sure", "take", "team", "than", "that", "them", "then", "they", "this", "time", "very", "want", "week", "well",
+  "went", "what", "when", "will", "with", "word", "work", "year", "your",
+]);
+
 /** Union-find over 0..n-1 (path halving, union by size). */
 function unionFind(n) {
   const up = Array.from({ length: n }, (_, i) => i), size = new Array(n).fill(1);
@@ -804,13 +1207,37 @@ function unionFind(n) {
   return { find, joinAll: (idx) => { let first = null; for (const i of idx) { if (first == null) first = i; else join(first, i); } } };
 }
 
+/** `[{ theme, cards }]`: the themes of the narrative cards, most cards first. */
+export function cardThemes(cards) {
+  const byTheme = new Map();
+  for (const c of cards) if (c.kind === "narrative") byTheme.set(c.narrative.theme, (byTheme.get(c.narrative.theme) ?? 0) + 1);
+  return [...byTheme].map(([theme, n]) => ({ theme, cards: n })).sort((x, y) => y.cards - x.cards || byMint(x.theme, y.theme));
+}
+
 /**
- * The cards a body lists from a ranked list: the first CARDS_MAX, the themes of those listed, and how many were left
- * out. The story gate (lib/story-gate.mjs, STORY_GATE=on) re-ranks the whole list and lists it again with this.
+ * 5b: each row of `rows` (loose rows, folded, or dust rows with `reason`) whose copyKey is a coin's of `cards` (the
+ * first card in the given order that has it) is folded under that coin as a copy, with its own copies (a dust row's
+ * copies carry `dust`: its reason); the card's coin keeps leading (it is the story's coin), its copies stay deepest
+ * first, and the card's `buyers5m`, `coinsN` (and a grouped card's `newN` / `olderN`) count them, a dust copy excepted
+ * (shown only). Returns the rows
+ * left, in order. The cards are changed in place (their rows are this build's own objects).
  */
-export function listCards(ranked) {
-  const listed = ranked.slice(0, CARDS_MAX), byTheme = new Map();
-  for (const c of listed) if (c.kind === "narrative") byTheme.set(c.narrative.theme, (byTheme.get(c.narrative.theme) ?? 0) + 1);
-  const themes = [...byTheme].map(([theme, n]) => ({ theme, cards: n })).sort((x, y) => y.cards - x.cards || byMint(x.theme, y.theme));
-  return { cards: listed, themes, hidden: Math.max(0, ranked.length - CARDS_MAX) };
+export function foldIntoCards(cards, rows, nowS) {
+  if (!rows.length || !cards.length) return rows;
+  const at = new Map(); // copyKey -> { card, i (the coin's index in card.coins) }
+  for (const card of cards) (card.coins ?? []).forEach((r, i) => { const k = copyKey(r); if (k != null && !at.has(k)) at.set(k, { card, i }); });
+  if (!at.size) return rows;
+  const left = [], touched = new Set();
+  for (const r of rows) {
+    const k = copyKey(r), hit = k == null ? null : at.get(k);
+    if (!hit) { left.push(r); continue; }
+    const lead = hit.card.coins[hit.i], dust = r.reason ? { dust: r.reason } : null;
+    const add = [{ mint: r.mint, createdAt: r.createdAt ?? null, firstSeenAt: r.firstSeenAt ?? null, liqUsd: r.liqUsd ?? null, buyers5m: r.buyers5m ?? 0, buyers: r.tf?.buyers ?? 0, ...dust }, ...(r.copies ?? []).map((c) => (dust ? { ...c, ...dust } : c))];
+    const copies = [...(lead.copies ?? []), ...add].sort((a, b) => liq(b) - liq(a) || (b.buyers5m ?? 0) - (a.buyers5m ?? 0) || byMint(a.mint, b.mint));
+    hit.card.coins[hit.i] = { ...lead, copies };
+    if (Number.isFinite(hit.card.newN) && !dust) { const fresh = add.filter((c) => typeof c.createdAt === "number" && c.createdAt > nowS - NEW_S).length; hit.card.newN += fresh; hit.card.olderN += add.length - fresh; }
+    touched.add(hit.card);
+  }
+  for (const card of touched) { const t = totals(card.coins); card.buyers5m = t.buyers5m; card.coinsN = t.coinsN; }
+  return left;
 }

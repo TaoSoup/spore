@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   NarrTags, TagEngine, MemoryTagStore, DEFAULT_MODEL, RECHECK_MS, SYSTEM_TEXT, SYSTEM_TEXT_PICTURES, IMAGE_PX, IMG_WAIT_MS,
-  coinBlock, buildRequest, estimateInputTokens, imageTokens, classifyError, userText, hasPicture,
+  coinBlock, buildRequest, estimateInputTokens, imageTokens, classifyError, userText, hasPicture, PAUSE_SHOWN_MS, PAUSE_MS, RUN_GAP_MS,
 } from "../lib/narrtags.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
@@ -136,6 +136,63 @@ test("classifyError: a 400 saying the credit balance is too low is billing (a se
   assert.equal(classifyError(err(400, "400 Your credit balance is too low", undefined)).cls, "billing");
   assert.deepEqual(classifyError(err(400, "400 invalid image", { type: "error", error: { type: "invalid_request_error", message: "Could not process image" } })), { cls: "bad_request", status: 400, config: true, billed: false });
   assert.equal(classifyError(err(500, "credit balance", undefined)).cls, "server_error", "only a 400");
+});
+
+test("pauseInfo and tagging.paused: a billing refusal says so at once (reason and since); short failures only after PAUSE_SHOWN_MS of pauses in a row; a request that goes through clears it", async () => {
+  const clock = fakeClock(T0 * 1000);
+  let mode = "billing";
+  const err = (status, message, body) => Object.assign(new Error(message), { status, error: body });
+  const client = async () => ({ messages: { create: async (req) => {
+    if (mode === "billing") throw err(400, "400", { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low" } });
+    if (mode === "busy") throw err(529, "529", undefined);
+    if (mode === "junk") return { stop_reason: "end_turn", content: [{ type: "text", text: "not json" }], usage: { input_tokens: 1, output_tokens: 1 } };
+    return reply(sentCoins(req).map((c) => none(c.n)));
+  } } });
+  const e = new TagEngine({ store: new MemoryTagStore(), clientFactory: client, now: clock.now, log: quiet });
+  assert.equal(e.pauseInfo(), null);
+  assert.equal((await e.tag([coin("a")])).ok, false);
+  assert.deepEqual(e.pauseInfo(), { reason: "billing", since: T0 });
+  clock.t += 3_600_000; // the 30-minute pause is over: nothing is paused now (and nothing went through: the run goes on)
+  assert.equal(e.pauseInfo(), null);
+  mode = "ok";
+  assert.equal((await e.tag([coin("a")])).ok, true);
+  mode = "busy";
+  clock.t += 60_000; // past the per-minute limit
+  const t1 = clock.t;
+  assert.equal((await e.tag([coin("a")])).ok, false);
+  assert.equal(e.pauseInfo(), null, "an overloaded reply pauses for seconds: not worth a line yet");
+  // failures in a row keep the run going from its first pause; past PAUSE_SHOWN_MS it is said
+  for (let i = 0; i < 12 && clock.t - t1 < PAUSE_SHOWN_MS; i++) { clock.t += e.pausedMs() + 1; await e.tag([coin("a")]); }
+  assert.deepEqual(e.pauseInfo(), { reason: "overloaded", since: Math.floor(t1 / 1000) });
+  mode = "ok";
+  clock.t += e.pausedMs() + 1;
+  assert.equal((await e.tag([coin("a")])).ok, true);
+  assert.equal(e.pauseInfo(), null);
+  // a run ends without a request going through too: a pause, then a quiet stretch (nothing sent for 2 h), then one
+  // short blip is a new run, not shown, and its `since` is its own
+  mode = "busy";
+  clock.t += 60_000;
+  assert.equal((await e.tag([coin("a")])).ok, false);
+  clock.t += 2 * 3_600_000;
+  const t2 = clock.t;
+  assert.ok(t2 - e.pausedUntil > RUN_GAP_MS);
+  assert.equal((await e.tag([coin("a")])).ok, false);
+  assert.equal(e.pauseInfo(), null, "a 30 s blip after a quiet stretch is not shown");
+  assert.equal(e.pauseSince, t2, "the new run starts at its own first pause");
+  // a reply that came back unusable, and does not pause, ends the run as well
+  clock.t += e.pausedMs() + 1;
+  mode = "junk";
+  assert.equal((await e.tag([coin("a")])).ok, false);
+  assert.equal(e.pauseSince, null, "an unusable reply that does not pause ends the run");
+  assert.ok(PAUSE_SHOWN_MS > PAUSE_MS);
+  // the stories body's `tagging` carries it only while paused (no field otherwise: older pages read the same shape)
+  const { t, clock: c2, model } = tagger({ client: async () => ({ messages: { create: async () => { throw err(402, "402", undefined); } } }) });
+  assert.deepEqual(t.pageStats(), { on: true, tagged: 0, pending: 0, capped: false });
+  model.add("x");
+  t.offer("x", 50, { hot: true });
+  await t.pump();
+  assert.deepEqual(t.pageStats().paused, { reason: "billing", since: Math.floor(c2.t / 1000) });
+  t.stop?.();
 });
 
 test("the empty-coin guard is left out only for a coin sent with its picture; had_img is stored with the answer", async () => {

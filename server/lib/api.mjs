@@ -765,9 +765,16 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   // The same rows grouped by story (README §API, lib/stories.mjs): an X post coins link, a family waking up, the rest
   // loose, bot dust apart. One sliced build per timeframe per snapshot, at most 5 s old; while it is rebuilt the last
   // body (under 20 s, coinrows STALE_MS) is served at once.
+  // The body is encoded once per build (it lists every card and coin: 300-650 KB of JSON on a busy hour) and its
+  // gzip / brotli bytes are made once on the thread pool, not per request on the event loop.
+  const storyBytes = new WeakMap();
   app.get("/api/stories", wrap(async (req, res) => {
     const tf = tfOf(req, res);
-    if (tf) sendCachedJson(req, res, await rows.stories(tf, { stale: true }), WAKE_CACHE);
+    if (!tf) return;
+    const body = await rows.stories(tf, { stale: true });
+    let prep = storyBytes.get(body);
+    if (!prep) storyBytes.set(body, prep = prepareJson(body));
+    return sendPrepared(req, res, prep, WAKE_CACHE);
   }));
   // The inputs of the last stories grouping plus the tagger's texts (docs/STORY-LINKS-SPEC.md P4), for
   // scripts/story-snapshot.mjs and story-replay.mjs: loopback only (a direct local connection with no forwarding header;

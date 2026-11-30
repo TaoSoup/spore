@@ -129,3 +129,15 @@ test("fallbackTitle: subject, the narrative most coins carry, the named thing, t
   assert.equal(fallbackTitle({ coins: [], entity: { id: 4, name: "SethMeyers" } }, { handles: ["@sethmeyers"] }), null, "a handle is never the title");
   assert.equal(fallbackTitle({ coins: [] }, { things: ["USD1 stablecoin"] }), "USD1 stablecoin");
 });
+
+test("a stored header is not served once no member carries its basis (no coin, named thing or narrative of it left)", async () => {
+  const s = setup({ answers: [{ name: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }] });
+  const input = inputOf(s.card);
+  s.h.headerOf(s.card, input); await s.h.pump();
+  assert.equal(s.h.headerOf(s.card, input)?.title, "World Liberty Financial");
+  const moved = { ...input, basis: { ents: [9], nids: [], mints: ["other1", "other2"] } };
+  assert.equal(s.h.headerOf(s.card, moved), null, "nothing of its basis is in the card any more");
+  assert.equal(s.h.stats.unsupported, 1);
+  assert.equal(s.h.headerOf(s.card, { ...moved, basis: { ...moved.basis, mints: ["other1", "usd1"] } })?.title, "World Liberty Financial", "one coin of it is back");
+  s.db.close();
+});

@@ -12,10 +12,9 @@
 //   It is only "bought and not sold in this window": wallets that never sell (a bundle) lose nothing, and one partial
 //   sell takes a wallet out. Judged by the trades' own times, not the order they arrived in: rows read back from the
 //   chain (model.storeFilled) are older than trades already held, and an older sale must not cancel a later buy.
-// - 30m and 1h: a coin is listed only with ENTER_5M+ buyers in the last 5 minutes, and stays while it has STAY_5M+
-//   (about a third of those lists were coins nobody was buying any more; 87-90 % of the rows this removes were dead
-//   ten minutes later). The stay margin is there because the hard gate alone doubled how often rows came and went.
-//   A coin that collapsed and is still being bought stays listed: this is not a price filter.
+// - 30m and 1h: every coin with a $1+ buyer in that window, ranked by its buyers in that window (Nov 30 2026: the owner
+//   asked that each window list what was bought in it; the earlier rule, 3+ buyers in the last 5 minutes to enter and 1+
+//   to stay, made the 30m and 1h lists the 5m list again). Coins nobody is buying any more rank by what they had.
 // - 1m: only coins with FLOOR_1M+ buyers in the last 60 s, so the list may be shorter than 50 (the bottom 30 rows
 //   were coins with one or two buyers). It does not make the 1m list steadier; a 60 s window reshuffles by nature.
 //
@@ -39,8 +38,8 @@
 //
 // Memory: the held trades (one object each, about 80 bytes, at most HOLD_MAX) and the latest snapshot (per coin traded
 // in the hour: 4 small counters and two 30-slot Float64Arrays; the per-timeframe wallet Maps (one number per wallet that
-// bought or sold the coin in the window) are dropped when the pass ends), the mints the last 30m and 1h lists showed (at most
-// TREND_MAX each), and the first stored trade time of undated coins listed (at most FIRST_MAX numbers).
+// bought or sold the coin in the window) are dropped when the pass ends), and the first stored trade time of undated
+// coins listed (at most FIRST_MAX numbers).
 import { performance } from "node:perf_hooks";
 import { runSliced, drain } from "./sliced.mjs";
 import { MIN_USD, EXISTING_S, r1, r2, byMint } from "./rowshared.mjs";
@@ -49,7 +48,7 @@ import { SOL_MINT } from "./jupiter.mjs";
 import { imageProxyUrl } from "./meta.mjs";
 import { postOf, postUrl, postTime, xAccountOf } from "./narrative.mjs";
 import { serverLine, wordCount, THIN_WORDS, CAPS as LINE_CAPS } from "./post-lines.mjs";
-import { groupStories, listCards } from "./stories.mjs";
+import { groupStories, groupStoriesGen } from "./stories.mjs";
 import { StoryMemory } from "./story-memory.mjs";
 import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
@@ -88,12 +87,25 @@ export { MIN_USD };
 export const DUST_USD = 1_000;
 /** Trending: rows at most, and candidates looked at most (most buyers first: a coin's first creator check may read sqlite). */
 export const TREND_MAX = 50, TREND_SCAN = 400;
-/** Stories (GET /api/stories): candidate rows grouped at most (the trending rules and rank, a wider cut: dust and copies fold away afterwards). */
-export const STORY_ROWS = 150;
+/**
+ * Stories (GET /api/stories): candidate rows grouped at most, most buyers over the timeframe first (every 5m and 30m
+ * candidate, ~300 on a busy hour; every 1h candidate up to ~1 500 on a busy hour; past the cap only the least-bought
+ * coins are left out and `hidden.rows` says how many), and candidates looked at most (a dust or creator-fact coin is
+ * looked at and dropped). Measured on a synthetic busy hour (1h, 1 500 candidates, tags, posts, links and bursts on):
+ * ~70 ms CPU warm, ~170 ms cold, longest step 22-37 ms (the grouping), 1.8 MB body (52 KB brotli).
+ */
+export const STORY_ROWS = 1_500, STORY_SCAN = 3_000;
+/**
+ * What a stories build spends on, by rank (the one list of cards and single coins), counted per kind of entry so the
+ * paid work stays as it was when a body listed 20 cards and 30 coins: the first SPEND_CARDS cards in rank order may
+ * offer their post to the post lines, ask for a story header, go to the tagger's batched reads, queue holder reads and
+ * ask their coins' lines again; the first SPEND_LOOSE single coins in rank order may queue holder reads and ask their
+ * line again. The first HOT_ROWS candidate rows go to the head of the tagger's line and may queue their post's text.
+ * The rest of the list is built from memory and stored rows only.
+ */
+export const SPEND_CARDS = 20, SPEND_LOOSE = 30, HOT_ROWS = 150;
 /** Trending over 1m lists only coins with this many distinct $1+ buyers in the last 60 s. */
 export const FLOOR_1M = 5;
-/** Trending over 30m and 1h: a coin enters with this many buyers in the last 5 minutes and stays while it has STAY_5M; "stays" means it was in the list built at most STAY_MS before. */
-export const ENTER_5M = 3, STAY_5M = 1, STAY_MS = 120_000;
 /** A row is `thin` when its market cap is at least THIN_MCAP_USD and over THIN_RATIO times its real liquidity. */
 export const THIN_MCAP_USD = 1_000_000, THIN_RATIO = 100;
 /** First stored trade times remembered for undated coins, at most. */
@@ -139,7 +151,6 @@ export class CoinRows {
     this.hit = null; this.job = null;          // the latest snapshot and the build under way
     this.trend = new Map(); this.trendJobs = new Map(); // tf → { at, snap, body, builtAt }, tf → its build
     this.story = new Map(); this.storyJobs = new Map(); // the same for the stories body
-    this.listed = new Map();  // tf (30m, 1h), and "story:" + tf → { at, set }: the mints that list last showed (the stay rule)
     this.firstSeen = new Map(); // undated coin mint → its first stored trade's time (null when none), oldest first
     this.launchCount = new Map(); // creator key → { at (ms), size, n }: its launches of the last LAUNCH_S (#launches24h)
     // tf → lib/story-memory.mjs: where the grouping placed each coin, each card's key, story, shown post and header coin
@@ -148,7 +159,7 @@ export class CoinRows {
     // Story links (STORY_LINKS, docs/STORY-LINKS-SPEC.md; attach({ links })): `{ mode, ids, headers }` or null (off).
     // shadow: a second grouping with links once a minute on the 5m build, its own memory, diffs stored; on: the page's.
     this.links = null;
-    this.linkStats = { builds: 0, labels: { entity: 0, child: 0, cut: 0, umbrella: 0 }, members: { byName: 0, released: 0, noWhy: 0 }, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 }, headers: { model: 0, fallback: 0 }, errors: 0 };
+    this.linkStats = { builds: 0, labels: { entity: 0, child: 0, cut: 0, umbrella: 0 }, members: { byName: 0, released: 0, noWhy: 0, headsDropped: 0 }, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 }, headers: { model: 0, fallback: 0 }, errors: 0 };
     this.shadow = { mem: null, at: 0, hash: null };
     // Burst links (BURST_LINKS, lib/burst-links.mjs; attach({ bursts })): `{ mode, book, vocab }` or null (off). shadow: a
     // second grouping with bursts once a minute on the 5m build, its own memory, diffs stored (detail src "burst"); on: the page's.
@@ -158,7 +169,8 @@ export class CoinRows {
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
     // lastTrendMs / trendMaxSliceMs: a trending build's CPU and its longest share of one event-loop turn; lastTrendWaitMs:
     // what the last uncached request waited for, wall clock ({ snap, build, total }). Health had no figure for trending.
-    this.stats = { trades: 0, seedRows: 0, capped: 0, snaps: 0, lastSnapMs: null, maxSliceMs: 0, snapCoins: 0, trendBuilt: 0, lastTrendMs: null, trendMaxSliceMs: 0, lastTrendWaitMs: null, storiesBuilt: 0, lastStoriesMs: null, storiesMaxSliceMs: 0, served: 0, servedStale: 0, dbReads: 0, firstReads: 0 };
+    // lastStoriesStep: the last stories build's longest single step, ms, and what it was (`at`: the step's label)
+    this.stats = { trades: 0, seedRows: 0, capped: 0, snaps: 0, lastSnapMs: null, maxSliceMs: 0, snapCoins: 0, trendBuilt: 0, lastTrendMs: null, trendMaxSliceMs: 0, lastTrendWaitMs: null, storiesBuilt: 0, lastStoriesMs: null, storiesMaxSliceMs: 0, lastStoriesStep: null, lastStoriesRows: null, served: 0, servedStale: 0, dbReads: 0, firstReads: 0 };
   }
   /** `narr`: the narrative tagger (lib/narrtags.mjs) or null: the stories body then has narrative cards and the snapshot offers it the coins with buyers. */
   /** `lines`: the post lines (lib/post-lines.mjs) or null: the listed cards that show a post then offer it and carry `line` once it is written. */
@@ -595,8 +607,7 @@ export class CoinRows {
   /**
    * The body of GET /api/trending?tf= (README §API): coins ranked by `holding` (wallets that bought $1+ in the timeframe
    * and have not sold since), then its USD volume, then the mint; without creator-fact coins (lib/wakeups.mjs), coins
-   * nobody bought and dust; over 1m only coins with FLOOR_1M+ buyers, over 30m and 1h only coins still being bought
-   * (the head of the file). Each row names its parent (null for a coin priced in SOL) and whether that family is
+   * nobody bought and dust; over 1m only coins with FLOOR_1M+ buyers (the head of the file). Each row names its parent (null for a coin priced in SOL) and whether that family is
    * waking up. Built once per snapshot and served while that snapshot is current.
    */
   async trending(tf, { stale = false } = {}) {
@@ -639,21 +650,20 @@ export class CoinRows {
    * shared scheduler keeps stepping one job until its 8 ms are spent, so the extra yields cost nothing.
    */
   *#trendGen(snap, tf) {
-    const p = yield* this.#pickGen(snap, tf, { max: TREND_MAX, listKey: tf, safety: true });
-    // `floor`: the buyers a coin needs over this timeframe to be listed (0: none); `floor5m`: the buyers in the last 5
-    // minutes it needs to enter (0: none); `candidates`: the tracked coins that met them, before creator facts, dust and the cap.
+    const p = yield* this.#pickGen(snap, tf, { max: TREND_MAX, scan: TREND_SCAN, safety: true });
+    // `floor`: the buyers a coin needs over this timeframe to be listed (0: none); `floor5m`: 0 (no 5-minute rule any
+    // more; kept for older pages); `candidates`: the tracked coins that met the floor, before creator facts, dust and the cap.
     return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, rows: p.rows } };
   }
 
   /**
-   * The rows of a list over `tf` by the trending rules, at most `max`, in rank order: `{ at, floor, floor5m,
-   * candidates, rows }`. `listKey`: where this list keeps the mints it showed for the stay rule (each list its own, so
-   * one never keeps a coin in the other); `safety` false leaves every row's `safety` null for the caller to fill.
+   * The rows of a list over `tf` by the trending rules, at most `max` (candidates looked at, at most `scan`), in rank
+   * order: `{ at, floor, floor5m (0), candidates, past, rows }` (`past`: candidates never looked at, past the caps).
+   * `safety` false leaves every row's `safety` null for the caller to fill.
    */
-  *#pickGen(snap, tf, { max, listKey, safety }) {
+  *#pickGen(snap, tf, { max, scan, safety, byBuyers = false }) {
     const model = this.model, wk = model.wakeups, k = TF_KEYS.indexOf(tf), at = this.now();
-    const floor = tf === "1m" ? FLOOR_1M : 0, gate = TF_S[tf] > TF_S[TF_DEFAULT];
-    const last = gate ? this.listed.get(listKey) : null, stay = last && at - last.at <= STAY_MS ? last.set : null;
+    const floor = tf === "1m" ? FLOOR_1M : 0;
     const cands = [];
     let n = 0;
     for (const [m, A] of snap.per) {
@@ -661,15 +671,16 @@ export class CoinRows {
       const T = A.tf[k];
       if (T.buyers < 1 || T.buyers < floor) continue;
       if (!model.coins.get(m)?.tracked) continue; // never listed: not counted in `candidates` either
-      if (gate) { const b5 = A.tf[1].buyers; if (b5 < ENTER_5M && !(b5 >= STAY_5M && stay?.has(m))) continue; }
-      cands.push({ m, h: T.holding, v: T.v });
+      cands.push({ m, b: T.buyers, h: T.holding, v: T.v });
     }
     yield;
-    cands.sort((x, y) => y.h - x.h || y.v - x.v || byMint(x.m, y.m));
+    // stories (`byBuyers`): by buyers over the timeframe first, the measure the page ranks by, so a cap leaves out the
+    // least-bought coins, never a coin with many buyers who have since sold
+    cands.sort(byBuyers ? (x, y) => y.b - x.b || y.h - x.h || y.v - x.v || byMint(x.m, y.m) : (x, y) => y.h - x.h || y.v - x.v || byMint(x.m, y.m));
     const rows = [], px = new Map();
     let seen = 0;
     for (const x of cands) {
-      if (rows.length >= max || seen >= TREND_SCAN) break;
+      if (rows.length >= max || seen >= scan) break;
       seen++;
       yield;
       const c = model.coins.get(x.m);
@@ -682,17 +693,17 @@ export class CoinRows {
       row.family = q && q !== SOL_MINT ? wk?.familyState?.(q) ?? null : null;
       rows.push(row);
     }
-    if (gate) this.listed.set(listKey, { at, set: new Set(rows.map((r) => r.mint)) });
-    return { at, floor, floor5m: gate ? ENTER_5M : 0, candidates: cands.length, rows };
+    return { at, floor, floor5m: 0, candidates: cands.length, past: cands.length - seen, rows };
   }
   // Not the cards' parent ref (lib/wakeups.mjs: name and isCoin too): a trending row only draws the parent's ticker and logo.
   #parentRef(mint) { return { mint, symbol: this.model.nameOf(mint).symbol, image: imageProxyUrl(this.model.imageOfMint(mint)) }; }
 
   // ---------------------------------------------------------------- stories
   /**
-   * The body of GET /api/stories?tf= (README §API): the trending rows (same rules and rank, up to STORY_ROWS) grouped
+   * The body of GET /api/stories?tf= (README §API): the trending rows (same rules, most buyers first, up to STORY_ROWS) grouped
    * by lib/stories.mjs into cards (an X post coins link, a family waking up), the loose rows of no card, and the bot
-   * dust apart. Built once per snapshot and served while that snapshot is current, like trending. The waking families
+   * dust apart. Every card and every loose row is sent, ranked together on one list (#rankOne: `rank` on each); the page
+   * pages them. Built once per snapshot and served while that snapshot is current, like trending. The waking families
    * come from the wake-up list's own build over the same timeframe (lib/wakeups.mjs storyWakes).
    */
   async stories(tf, { stale = false } = {}) {
@@ -710,7 +721,7 @@ export class CoinRows {
       const wk = this.model.wakeups;
       const wakes = wk?.storyWakes ? wk.storyWakes(tf).catch((e) => { this.log.warn?.(`coinrows: story wake-ups: ${e?.message ?? e}`); return new Map(); }) : new Map();
       job = Promise.all([this.snap(), wakes]).then(([snap, w]) => runSliced(this.#storyGen(snap, tf, w))).then((run) => {
-        this.stats.storiesBuilt++; this.stats.lastStoriesMs = r2(run.cpuMs);
+        this.stats.storiesBuilt++; this.stats.lastStoriesMs = r2(run.cpuMs); this.stats.lastStoriesStep = { ms: r2(run.maxStepMs), at: run.maxStepAt ?? null };
         if (run.maxSliceMs > this.stats.storiesMaxSliceMs) this.stats.storiesMaxSliceMs = r2(run.maxSliceMs);
         this.story.set(tf, { ...run.value, builtAt: this.now() });
         return run.value.body;
@@ -794,7 +805,7 @@ export class CoinRows {
 
   /**
    * Sets `card.buyers` on each card: the distinct wallets with a $1+ buy (MIN_USD, as the rows' `tf.buyers`) in the
-   * timeframe's window, over every coin of the card, copies included: the very trades the snapshot read (arrival
+   * timeframe's window, over every coin of the card, copies included (a dust copy excepted): the very trades the snapshot read (arrival
    * numbers up to `snap.seq`, trade time after cuts[k] with no upper bound, as the rows), so it never exceeds the sum of
    * the rows. A held trade let go since the snapshot (past the hour, or the cap) is missed: a few wallets low at most.
    * Returns the site's tracked buyers over the same trades: distinct wallets with a $1+ buy of any tracked coin (the
@@ -803,7 +814,8 @@ export class CoinRows {
   *#cardBuyersGen(snap, tf, cards) {
     const k = TF_KEYS.indexOf(tf), cut = snap.cuts?.[k], seq = snap.seq;
     const of = new Map(), sets = cards.map(() => new Set()), site = new Set(), tracked = new Map(), coins = this.model.coins;
-    cards.forEach((c, i) => { for (const r of c.coins ?? []) { of.set(r.mint, i); for (const cp of r.copies ?? []) of.set(cp.mint, i); } });
+    // a dust copy (lib/stories.mjs 5b) is shown only: its bot-dust wallets are no buyers of the card
+    cards.forEach((c, i) => { for (const r of c.coins ?? []) { of.set(r.mint, i); for (const cp of r.copies ?? []) if (!cp.dust) of.set(cp.mint, i); } });
     if (k < 0 || !Number.isFinite(cut) || !Number.isFinite(seq)) { for (const c of cards) c.buyers = null; return null; }
     const a = this.a, end = a.length; // a swap during a yield leaves this array as it was: read on
     for (let i = this.h, n = 0; i < end; i++) {
@@ -825,8 +837,8 @@ export class CoinRows {
   /**
    * The story gate over every card of the grouping (not only the listed ones: a passing story must be able to rise into
    * the list): one pass over the held trades of the last hour (lib/story-gate.mjs). Each pass is recorded once an hour per
-   * story (table story_gate). With mode "on" the cards are ranked again, passing stories first by their score, the rest
-   * as before, and each listed card carries `gate`; in shadow mode the body is unchanged.
+   * story (table story_gate). With mode "on" each card carries `gate` and the one list (#rankOne) puts passing stories
+   * first by their score; in shadow mode the body is unchanged.
    */
   *#storyGateGen(snap, tf, g) {
     const t0 = performance.now(), model = this.model, att = model.attention, wb = model.wordBursts ?? null, cards = g.all ?? g.cards;
@@ -834,14 +846,14 @@ export class CoinRows {
     // timeframes reuse the last one (2 min at most) by story key, so a story passes or fails the same on every tab
     if (tf !== "5m") {
       const c = this.gateVals;
-      if (this.storyGate.mode === "on" && c && snap.nowS - c.at <= 120) this.#gateRank(g, cards, c.vals);
+      if (this.storyGate.mode === "on" && c && snap.nowS - c.at <= 120) this.#gateMark(cards, c.vals);
       return;
     }
     // the verdicts of this very snapshot were made already (the timer's build and a visitor's on one snapshot): reused
     // when they cover every card, so the held hour is scanned and recorded once
     const prev = this.gateVals;
     if (prev && prev.at === snap.nowS && cards.every((card) => prev.vals.has(card.key))) {
-      if (this.storyGate.mode === "on") this.#gateRank(g, cards, prev.vals);
+      if (this.storyGate.mode === "on") this.#gateMark(cards, prev.vals);
       return;
     }
     let vals;
@@ -868,28 +880,42 @@ export class CoinRows {
       try { if (model.db?.storyGatePut?.({ key: card.key, hour, at: snap.nowS, mode: this.storyGate.mode, title, v })) this.gateStats.recorded++; }
       catch (e) { this.log.warn?.(`coinrows: story gate record: ${e?.code ?? e?.message ?? e}`); }
     }
-    if (this.storyGate.mode === "on") this.#gateRank(g, cards, vals);
+    if (this.storyGate.mode === "on") this.#gateMark(cards, vals);
     this.gateStats.built++; this.gateStats.passing = passing; this.gateStats.lastMs = r2(performance.now() - t0);
   }
-  /** Mode "on": passing stories first by their score, the rest as before; the listed cards carry `gate`. */
-  #gateRank(g, cards, vals) {
-    const ranked = [...cards].sort((x, y) => {
-      const a = vals.get(x.key), b = vals.get(y.key);
-      return (b?.pass ? 1 : 0) - (a?.pass ? 1 : 0) || (a?.pass && b?.pass ? b.score - a.score : 0) || y.buyers5m - x.buyers5m || y.coinsN - x.coinsN || byMint(x.key, y.key);
-    });
-    const l = listCards(ranked);
-    g.cards = l.cards; g.themes = l.themes; g.hidden = { ...g.hidden, cards: l.hidden };
-    for (const card of g.cards) { const v = vals.get(card.key); if (v) card.gate = { pass: v.pass, buyers30m: v.buyers, lift: v.lift, inflowSol: v.inflowSol, coins5: v.coins5, word: v.word, score: v.score }; }
+  /** Mode "on": each card the gate scored carries `gate` (the one list, #rankOne, puts passing stories first by their score). */
+  #gateMark(cards, vals) {
+    for (const card of cards) { const v = vals.get(card.key); if (v) card.gate = { pass: v.pass, buyers30m: v.buyers, lift: v.lift, inflowSol: v.inflowSol, coins5: v.coins5, word: v.word, score: v.score }; }
+  }
+
+  /**
+   * The one list (GET /api/stories): every card and every loose row ranked together by one measure, the buyers over the
+   * timeframe: a card's distinct $1+ wallets over all its coins (`buyers`, #cardBuyersGen; the sum of its rows' when
+   * unknown), a loose row's own with its copies'. Passing stories of the story gate in mode "on" first, by their score;
+   * ties: more coins (copies counted), then the key (a loose row's mint). Each card and loose row gets `rank` (0 first),
+   * and `g.cards` / `g.loose` are put in that order. The cards' and rows' own order is otherwise unchanged.
+   */
+  static rankOne(g) {
+    const rowBuyers = (r) => (Number(r.tf?.buyers) || 0) + (r.copies ?? []).reduce((s, c) => s + (c.dust ? 0 : Number(c.buyers) || 0), 0);
+    const e = [];
+    for (const c of g.cards) e.push({ c, r: null, key: c.key, b: Number.isFinite(c.buyers) ? c.buyers : (c.coins ?? []).reduce((s, r) => s + rowBuyers(r), 0), n: c.coinsN ?? 0, g: c.gate?.pass && Number.isFinite(c.gate.score) ? c.gate.score : null });
+    for (const r of g.loose) e.push({ c: null, r, key: r.mint, b: rowBuyers(r), n: 1 + (r.copies ?? []).filter((c) => !c.dust).length, g: null });
+    e.sort((x, y) => (y.g != null) - (x.g != null) || (x.g != null && y.g != null ? y.g - x.g : 0) || y.b - x.b || y.n - x.n || byMint(x.key, y.key));
+    e.forEach((x, i) => { (x.c ?? x.r).rank = i; });
+    g.cards = e.filter((x) => x.c).map((x) => x.c);
+    g.loose = e.filter((x) => x.r).map((x) => x.r);
+    return e.length;
   }
 
   /**
    * The header line of a card from its coins' story lines (lib/coin-lines.mjs headerLine). The coin it came from is
    * chosen once per card key and kept (the card's story memory) while it is still in the card with a line that says more
    * than its name; it gives way only to a model's line when its own is the server's. null when no row has a story line.
+   * Only the runner's story may head it (CoinRows.runnerStory): a minor member's own line never does.
    */
-  #coinHead(card, tf, { said = false } = {}) {
+  #coinHead(card, tf, { said = false, ids = null } = {}) {
     const mem = this.memory.get(tf) ?? null, keep = mem?.leadOf(card.key) ?? null;
-    const { line, mint } = headerLine(card.coins, { keep, title: card.subject?.title ?? card.narrative?.title ?? null, familySymbol: card.family?.symbol ?? null, grouped: card.kind === "narrative" && !card.subject });
+    const { line, mint } = headerLine(card.coins, { keep, from: CoinRows.runnerStory(card, ids), title: card.subject?.title ?? card.narrative?.title ?? null, familySymbol: card.family?.symbol ?? null, grouped: card.kind === "narrative" && !card.subject });
     // `said`: only a coin's line that says more than its name, and not the server's quote of the post the card shows
     // (the server's own line quotes that post under the card's own subject: serverLine)
     if (said && (!mint || (line?.by === "server" && card.post?.id && card.coins?.find((r) => r.mint === mint)?.storyLine?.source === "post"))) return null;
@@ -924,7 +950,7 @@ export class CoinRows {
    * name-only header. The post's line takes its place once it is stored.
    */
   #fallbackLine(card, ids, tf) {
-    const head = this.#coinHead(card, tf, { said: true });
+    const head = this.#coinHead(card, tf, { said: true, ids });
     if (head) return head;
     const post = card.post?.id ? card.post : null;
     if (post) {
@@ -933,7 +959,7 @@ export class CoinRows {
       const l = serverLine({ post, coins: all, rows: ordered.length, title, titleAi: !!title && !card.subject, grouped: card.kind === "narrative" && !card.subject });
       if (l && !lineVisual(l, POST_VISUAL)) return l;
     }
-    return this.#coinHead(card, tf);
+    return this.#coinHead(card, tf, { ids });
   }
 
   /**
@@ -993,6 +1019,72 @@ export class CoinRows {
   }
 
   /**
+   * A row's `deployer` (GET /api/stories): `{ wallet, short (first 4 … last 4), launches24h }` of the coin's launching
+   * wallet (model.creatorKey, as the origin line names it), null when none is known. `memo`: the build's, by wallet.
+   * Memory only (#launches24h).
+   */
+  #deployerOf(mint, nowS, memo) {
+    const c = this.model.coins.get(mint), key = c ? this.model.creatorKey?.(c) ?? c.creator ?? null : null;
+    if (typeof key !== "string" || !key) return null;
+    let d = memo.get(key);
+    if (!d) memo.set(key, d = { wallet: key, short: key.length > 10 ? `${key.slice(0, 4)}…${key.slice(-4)}` : key, launches24h: this.#launches24h(key, nowS) });
+    return d;
+  }
+
+  /**
+   * The coins of a card whose own lines may head it (lib/coin-lines.mjs headerLine `from`): its runner (the coin with
+   * the largest market cap, then the most buyers over the timeframe, then the mint), the coins that link the runner's
+   * post (`ids`: mint → post id), the coins tagged with the runner's narrative, and those tagged with the card's own
+   * narrative (a narrative card's). A Set of mints; null for a card without coins.
+   */
+  static runnerStory(card, ids = null) {
+    const rows = card?.coins ?? [];
+    if (!rows.length) return null;
+    const cap = (r) => (Number.isFinite(r.mcapUsd) && r.mcapUsd > 0 ? r.mcapUsd : 0);
+    let runner = null;
+    for (const r of rows) if (!runner || cap(r) > cap(runner) || (cap(r) === cap(runner) && ((r.tf?.buyers ?? 0) > (runner.tf?.buyers ?? 0) || ((r.tf?.buyers ?? 0) === (runner.tf?.buyers ?? 0) && r.mint < runner.mint)))) runner = r;
+    const pid = ids?.get?.(runner.mint) ?? null;
+    const nid = (r) => (r.byName ? null : r.narrative?.id ?? null);
+    const rn = nid(runner), cn = card.kind === "narrative" && !card.entity && !card.burst ? card.narrative?.id ?? null : null;
+    const out = new Set([runner.mint]);
+    for (const r of rows) {
+      const n = nid(r);
+      if ((pid != null && ids.get(r.mint) === pid) || (n != null && (n === rn || n === cn))) out.add(r.mint);
+    }
+    return out;
+  }
+
+  /** `{ value, about }` of a row's own narrative kind (lib/narrtags.mjs NARRATIVE_KIND), null when it has none (a guest by name has none). */
+  static kindOfRow(r) {
+    return r?.byName ? null : CoinRows.#kindOf(r?.narrative);
+  }
+  /** A narrative's `{ value, about }`; null without a kind or with kind "other" (no fitting kind: a later step may have one). */
+  static #kindOf(n) {
+    return n && typeof n.kind === "string" && n.kind && n.kind !== "other" ? { value: n.kind, about: typeof n.about === "string" && n.about ? n.about : null } : null;
+  }
+  /**
+   * A card's `storyKind` (GET /api/stories): `{ value, about }`, what the story is about as the tagger read it: the
+   * card's narrative's kind, else its runner's (the coin with the largest market cap), else the most-bought coin's that
+   * has one (buyers over the timeframe, then the last 5 minutes'); null when none has. Kind "other" counts as none. A model's reading, never a judgement.
+   */
+  static storyKindOf(card) {
+    const k0 = CoinRows.#kindOf(card?.narrative);
+    if (k0) return k0;
+    const rows = card?.coins ?? [];
+    let runner = null;
+    for (const r of rows) if (Number.isFinite(r.mcapUsd) && (!runner || r.mcapUsd > runner.mcapUsd)) runner = r;
+    const own = runner ? CoinRows.kindOfRow(runner) : null;
+    if (own) return own;
+    let best = null, bk = null;
+    for (const r of rows) {
+      const k = CoinRows.kindOfRow(r);
+      if (!k) continue;
+      if (!best || (r.tf?.buyers ?? 0) > (best.tf?.buyers ?? 0) || ((r.tf?.buyers ?? 0) === (best.tf?.buyers ?? 0) && (r.buyers5m ?? 0) > (best.buyers5m ?? 0))) { best = r; bk = k; }
+    }
+    return bk;
+  }
+
+  /**
    * How many coins wallet `key` launched in the last LAUNCH_S (by their creation time), or null when unknown. From the
    * index's own wallet → coins map (model.creators, the one the "spree" creator fact reads), counting only the coins
    * whose launching wallet (model.creatorKey) is `key`, not those it is only a later fee share or curve creator of: only coins the index holds,
@@ -1022,9 +1114,9 @@ export class CoinRows {
    * One listed card's `line` (and `quoted` / `chain`): #cardLineOf, and a card it leaves without a line is headed by
    * #fallbackLine, so no listed card is shown without a header (also when #cardLineOf throws).
    */
-  #cardLine(pl, xp, card, ids, tf, nowS) {
+  #cardLine(pl, xp, card, ids, tf, nowS, spend = true) {
     let err = null;
-    try { this.#cardLineOf(pl, xp, card, ids, tf, nowS); } catch (e) { err = e; }
+    try { this.#cardLineOf(pl, xp, card, ids, tf, nowS, spend); } catch (e) { err = e; }
     if (!card.line) { try { const l = this.#fallbackLine(card, ids, tf); if (l) card.line = l; } catch (e) { err ??= e; } }
     if (err) throw err;
   }
@@ -1053,10 +1145,10 @@ export class CoinRows {
    * the post it links. Memory and at most one indexed read; what it queues (a link read, a quoted post's text, a model
    * request) is never awaited.
    */
-  #cardLineOf(pl, xp, card, ids, tf, nowS) {
+  #cardLineOf(pl, xp, card, ids, tf, nowS, spend = true) {
     const model = this.model, post = card.post?.id ? card.post : null;
     // A card whose post has no words of its own, or no post: its coins' story lines head it (the counted sentence is gone).
-    if (!post || (!pl && wordCount(post.text) === 0)) { const h = this.#coinHead(card, tf); if (h) card.line = h; return; }
+    if (!post || (!pl && wordCount(post.text) === 0)) { const h = this.#coinHead(card, tf, { ids }); if (h) card.line = h; return; }
     // With the post lines off a card with a worded post gets no line here: #cardLine heads it (#fallbackLine).
     if (!pl) return;
     // The card's coins, the one that links the shown post first; every coin, copies included, for the shared word.
@@ -1064,8 +1156,9 @@ export class CoinRows {
     const { lead, ordered, all } = this.#cardCoins(card, ids, post);
     const title = card.subject?.title ?? card.narrative?.title ?? null;
     // The server's own line: the poster's words in quote marks, else the coins' story lines.
-    const own = () => { const s = serverLine({ post, coins: all, rows: ordered.length, title, titleAi: !!title && !card.subject, grouped: card.kind === "narrative" && !card.subject }); return s && !lineVisual(s, POST_VISUAL) ? s : this.#coinHead(card, tf); };
-    const q = xp?.quoteOf ? xp.quoteOf(post.id) : null;
+    const own = () => { const s = serverLine({ post, coins: all, rows: ordered.length, title, titleAi: !!title && !card.subject, grouped: card.kind === "narrative" && !card.subject }); return s && !lineVisual(s, POST_VISUAL) ? s : this.#coinHead(card, tf, { ids }); };
+    // `spend` false (a card past the head of the list): only what is stored is read, nothing is queued or offered
+    const q = !xp?.quoteOf ? null : spend ? xp.quoteOf(post.id) : xp.quoteOf(post.id, { queue: false });
     if (q?.quoted) card.quoted = { id: q.quoted.id, handle: q.quoted.handle, text: q.quoted.text, at: q.quoted.at ?? null, url: postUrl(q.quoted.id) };
     const offer = () => {
       const sent = ordered.slice(0, LINE_CAPS.coins).map((r) => {
@@ -1077,7 +1170,7 @@ export class CoinRows {
     };
     // Settled without its quoted post (the link could not be read in time) and that post can be read now: asked once
     // more with it. What the card had (a line, or the server's own) stays until the new answer is stored.
-    if (q?.quoted && pl.lacksQuote(post.id, q.quoted)) offer();
+    if (spend && q?.quoted && pl.lacksQuote(post.id, q.quoted)) offer();
     const line = pl.lineOf(post.id, lead?.mint ?? null);
     // A line written from the quoted post ("Quoted post says ...") is carried only while that post can be shown: once
     // the read is settled without it (deleted, withheld, flagged), or it is another post than the one the line was
@@ -1094,7 +1187,7 @@ export class CoinRows {
     // Settled without a line this card may carry (the model found nothing stated, the line failed the checks, no
     // usable answer, a "mismatch" line written for another coin, or a line whose quoted post is gone): the server's own line.
     let mine = gone || visual || pl.stateOf(post.id) != null;
-    if (!mine) {
+    if (!mine && spend) {
       const r = offer();
       // No model call, or a post of a few words still waiting (for its link, or for the model with its quoted post):
       // the server's line now, so "Sending 10%" is never shown as a story meanwhile. A longer post waits for its line,
@@ -1104,18 +1197,24 @@ export class CoinRows {
     if (mine) card.line = own();
   }
 
-  /** In steps: the rows (#pickGen), each row's post link (a yield every 32: a metadata read each), the grouping, then the safety facts of the rows listed. */
+  /**
+   * In steps (each labelled: health `lastStoriesStep` names the longest): the rows (#pickGen), each row's post link (a
+   * yield every 32: a metadata read each), the grouping, the one list (#rankOne), then per card and row what the page
+   * draws, and the safety facts. Paid or rate-limited work only for the head of the list (SPEND_CARDS, SPEND_LOOSE, HOT_ROWS).
+   */
   *#storyGen(snap, tf, wakes, { background = false } = {}) {
     const model = this.model;
-    const p = yield* this.#pickGen(snap, tf, { max: STORY_ROWS, listKey: `story:${tf}`, safety: false });
-    const ids = new Map();
+    const p = yield* this.#pickGen(snap, tf, { max: STORY_ROWS, scan: STORY_SCAN, safety: false, byBuyers: true });
+    this.stats.lastStoriesRows = p.rows.length;
+    yield "pick";
+    const ids = new Map(), hotPosts = new Set(); // hotPosts: the posts of the first HOT_ROWS rows, whose texts may be queued
     let n = 0;
     for (const r of p.rows) {
       if ((++n & 31) === 0) yield;
       const c = model.coins.get(r.mint);
       let id = null;
       try { id = c ? postOf(model.metaFor(c)) : null; } catch { id = null; }
-      if (id) ids.set(r.mint, id);
+      if (id) { ids.set(r.mint, id); if (n <= HOT_ROWS) hotPosts.add(id); }
       // Poster roles (lib/posters.mjs, POSTER_STATS): the page's coins are queued to be counted by their poster (memory only)
       const ps = model.posters;
       if (ps?.note) { ps.note(r.mint); for (const cp of r.copies ?? []) ps.note(cp.mint); }
@@ -1131,8 +1230,9 @@ export class CoinRows {
       for (const r of p.rows) {
         if ((++n & 31) === 0) yield;
         try {
-          // `recent`: its buyers in the last 30 minutes, which say whether it is still bought for its careful read
-          if (!background) { const A = snap.per.get(r.mint); nt.offer(r.mint, A?.tf[NF - 1].buyers ?? 0, { hot: true, recent: A?.tf[I30].buyers ?? 0 }); }
+          // `recent`: its buyers in the last 30 minutes, which say whether it is still bought for its careful read; only
+          // the first HOT_ROWS go to the head of the line (the rest are offered by the snapshot as any coin is)
+          if (!background && n <= HOT_ROWS) { const A = snap.per.get(r.mint); nt.offer(r.mint, A?.tf[NF - 1].buyers ?? 0, { hot: true, recent: A?.tf[I30].buyers ?? 0 }); }
           const t = nt.tagOf(r.mint);
           if (t) tags.set(r.mint, t);
           if (nt.answered(r.mint)) answered.add(r.mint);
@@ -1166,7 +1266,7 @@ export class CoinRows {
       // on: the memory starts where the persisted stories left it (a restart keeps cards, heads, shown posts and holds)
       if (linkMode === "on" && LK.ids) { try { mem.load(LK.ids.memoryRows(snap.nowS), snap.nowS); } catch (e) { this.log.warn?.(`coinrows: story memory not loaded (${e?.code ?? e?.message ?? "error"})`); } }
     }
-    const args = { rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background }), wakes, nowMs: p.at,
+    const args = { rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background && hotPosts.has(id) }), wakes, nowMs: p.at,
       tagOf: nt ? (r) => tags.get(r.mint) ?? null : null, newCoins1hOf,
       // keepAll: every card and loose row, not only the listed ones, when something reads the whole grouping (the gate)
       // or compares it with a shadow grouping (STORY_LINKS, BURST_LINKS shadow: both sides must be whole, else every
@@ -1180,14 +1280,17 @@ export class CoinRows {
     const BM = this.bursts?.mode ?? "off";
     let bf = null;
     if (BM !== "off") { try { bf = this.#burstFns(snap.nowS); } catch (e) { bf = null; this.burstStats.errors++; this.log.warn?.(`coinrows: bursts: ${e?.code ?? e?.name ?? "error"}`); } }
-    const g = groupStories({ ...args, sticky: mem.view(snap.nowS), ...(linkMode === "on" ? { links: lf } : null), ...(BM === "on" && bf ? { bursts: bf } : null) });
+    yield "inputs";
+    // in steps itself (lib/stories.mjs groupStoriesGen: a yield every few ms, each labelled "group:<phase>")
+    const g = yield* groupStoriesGen({ ...args, sticky: mem.view(snap.nowS), ...(linkMode === "on" ? { links: lf } : null), ...(BM === "on" && bf ? { bursts: bf } : null) });
+    yield "group";
     // Sticky groups (lib/stories.mjs head 6): what this build placed where is kept for the next one (the gate's
     // background build of 5m too: it groups the same rows, and keeps the memory going while nobody looks).
     mem.record(g, snap.nowS);
     if (LK) {
       const st = this.linkStats;
       st.builds++;
-      if (g.stats) st.members = { byName: g.stats.byName, released: g.stats.released, noWhy: g.stats.noWhy };
+      if (g.stats) st.members = { byName: g.stats.byName, released: g.stats.released, noWhy: g.stats.noWhy, headsDropped: g.stats.headsDropped ?? 0 };
       if (g.stats?.links) st.labels = { entity: g.stats.links.entity, child: g.stats.links.child, cut: g.stats.links.cut, umbrella: g.stats.links.umbrella };
       // on: each card's story id (the 5m build assigns and writes; another timeframe reads); shadow: the diff, once a minute
       if (linkMode === "on" && LK.ids) {
@@ -1205,6 +1308,7 @@ export class CoinRows {
         } catch (e) { st.errors++; this.log.warn?.(`coinrows: story ids: ${e?.code ?? e?.message ?? "error"}`); }
       }
       if (linkMode === "shadow" && tf === TF_DEFAULT) this.#shadowRun(args, g, lf, snap.nowS);
+      yield "links";
     }
     // Narrative records (lib/profiles.mjs, PROFILES): what the 5m build shows is queued (memory only): each card's story
     // id and coins, each tagged coin's narrative, a burst card's start and deployers.
@@ -1219,28 +1323,38 @@ export class CoinRows {
       if (BM === "on" && b) { st.labels = b.labels; st.textJoined = b.textJoined; st.cut = b.cut; }
       // shadow: against the page as it is (with the story links when they are on)
       if (BM === "shadow" && tf === TF_DEFAULT) this.#burstShadowRun(linkMode === "on" ? { ...args, links: lf } : args, g, bf, snap.nowS);
+      yield "bursts";
     }
     if (this.storyGate) yield* this.#storyGateGen(snap, tf, g);
     // Each card's buyers counted once: the distinct wallets with a $1+ buy in the timeframe (the snapshot's window) over
     // all its coins, copies included. A wallet in three Jensen coins is one buyer of the Jensen block, not three. One
     // pass over the held trades (a yield every 1024); the summed per-coin figures stay on the rows.
     const siteBuyers = yield* this.#cardBuyersGen(snap, tf, g.cards);
+    // The one list: cards and single coins ranked together; the first SPEND_CARDS cards and SPEND_LOOSE single coins in
+    // rank order are what may spend (g.cards and g.loose come back each in rank order).
+    CoinRows.rankOne(g);
+    const spendSet = new Set(background ? [] : [...g.cards.slice(0, SPEND_CARDS), ...g.loose.slice(0, SPEND_LOOSE)]);
+    const spends = (x) => spendSet.has(x);
+    yield "rank";
     // Story lines (lib/coin-lines.mjs): every row the body lists carries `storyLine`, one "Subject: what happened" line
     // that is never blank (the model's line for the coin when it wrote one, else the server's own from its facts). A
     // listed coin (a card's or a loose one) whose tagger answer predates the lines is put in line to be read once more
     // for its line alone (lib/narrtags.mjs reline; most buyers of the last 5 minutes first). Not in the gate's
     // background build, which nobody is served.
+    // Each row also carries `deployer` (#deployerOf: its launching wallet, short, and its launches in 24 h), so a card
+    // shows who launched each of its coins. Only the head of the list (SPEND_CARDS, SPEND_LOOSE) is put in line to be read again.
     if (!background) {
-      const posts = model.wakeups?.narrative?.posts ?? null;
-      const put = (r, listed) => {
+      const posts = model.wakeups?.narrative?.posts ?? null, dep = new Map();
+      const put = (r, reline) => {
         try { r.storyLine = this.#rowStoryLine(r, ids, nt, posts); } catch (e) { r.storyLine = coinStoryLine(null, { name: r.name, symbol: r.symbol }); this.log.warn?.(`coinrows: story line ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
-        if (listed && nt) { try { nt.reline(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
+        try { r.deployer = this.#deployerOf(r.mint, snap.nowS, dep); } catch { r.deployer = null; }
+        if (reline && nt) { try { nt.reline(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
       };
       n = 0;
-      for (const card of g.cards) for (const r of card.coins ?? []) { if ((++n & 31) === 0) yield; put(r, true); }
-      for (const r of g.loose) { if ((++n & 31) === 0) yield; put(r, true); }
+      for (const card of g.cards) { const sp = spends(card); for (const r of card.coins ?? []) { if ((++n & 31) === 0) yield; put(r, sp); } }
+      for (const r of g.loose) { if ((++n & 31) === 0) yield; put(r, spends(r)); }
       for (const r of g.dust) { if ((++n & 31) === 0) yield; put(r, false); }
-      yield;
+      yield "lines";
     }
     // Card lines (never in the background build): each listed card carries `line` once there is something to say, one
     // card a step. With the post lines (lib/post-lines.mjs) on:
@@ -1269,7 +1383,8 @@ export class CoinRows {
       const xp = pl ? model.wakeups?.narrative?.posts ?? null : null;
       for (const card of g.cards) {
         yield;
-        try { this.#cardLine(pl, xp, card, ids, tf, snap.nowS); }
+        const sp = spends(card);
+        try { this.#cardLine(pl, xp, card, ids, tf, snap.nowS, sp); }
         catch (e) { this.log.warn?.(`coinrows: post line ${card.post?.id ?? card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         // Batched first reads (NARRATIVE_BATCH): the group line a batched read wrote for this card's coins (checked
         // against their own texts, lib/coin-lines.mjs checkGroupLine) heads it while half of those coins are still on it,
@@ -1280,19 +1395,21 @@ export class CoinRows {
             if (gl) card.line = { subject: gl.subject, happened: gl.happened, kind: "event", by: "model", quote: false, chips: ["ai", "ai_group"], ...(gl.keys?.length ? { keys: gl.keys } : null) };
           } catch (e) { this.log.warn?.(`coinrows: group line ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         }
-        // A card led by a burst (BURST_LINKS=on) whose header is not a model's: the burst's counts (lib/coin-lines.mjs
-        // burstHeader); the card's post still shows the poster's words. A model's line replaces it once stored.
-        if (card.burst && card.line?.by !== "model") { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
-        if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        // A card led by a burst (BURST_LINKS=on) whose header is neither a model's nor words quoted from a post or a coin's
+        // text (only a shared name, or none): the burst's counts (lib/coin-lines.mjs burstHeader). A model's line or the
+        // post's text beats a count; a model's line replaces it once stored.
+        if (card.burst && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: card.post?.id ? card.post : null, ids, nowS: snap.nowS }); }
         catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+        try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
       }
       // Batched first reads: the listed cards go to the tagger (5m build only, so timeframes do not take turns): each coin's
       // card (its first read goes with its card's coins), the cards' titles (<page_stories>), and each card's lead coin
       // (the coin its header is from, else its first) with the card's buyers in the last 5 minutes, for a careful read.
       if (nt?.quick && tf === TF_DEFAULT) {
         try {
-          nt.cards(g.cards.map((card) => ({ key: card.key, mints: (card.coins ?? []).map((r) => r.mint), lead: card.line?.of?.mint ?? card.coins?.[0]?.mint ?? null, burst: card.burst ?? null, buyers: card.buyers ?? null,
+          nt.cards(g.cards.filter(spends).map((card) => ({ key: card.key, mints: (card.coins ?? []).map((r) => r.mint), lead: card.line?.of?.mint ?? card.coins?.[0]?.mint ?? null, burst: card.burst ?? null, buyers: card.buyers ?? null,
             title: card.story?.title ?? card.subject?.title ?? (card.burst ? null : card.narrative?.title) ?? null })));
         } catch (e) { this.log.warn?.(`coinrows: tagger cards: ${e?.code ?? e?.name ?? "error"}`); }
       }
@@ -1304,7 +1421,7 @@ export class CoinRows {
         let line = null, origin = { source: null, deployer: null, deployers: 0, lead: r.mint };
         try { line = headerLine([r]).line; } catch (e) { this.log.warn?.(`coinrows: loose head ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
         try { origin = this.#originOf([r], { lead: r.mint, post: null, ids, nowS: snap.nowS }); } catch (e) { this.log.warn?.(`coinrows: origin ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
-        r.head = { line, origin };
+        r.head = { line, origin, storyKind: CoinRows.kindOfRow(r) };
       }
     }
     let tagging = { on: false, tagged: 0, pending: 0, capped: false };
@@ -1312,14 +1429,16 @@ export class CoinRows {
     yield;
     // Only rows the body lists may queue holder reads, the cards' first; a dust row asks for none.
     const fill = (r, holders) => { const c = model.coins.get(r.mint); r.safety = c ? this.safetyOf(c, { holders }) : { devPct: null, top10Pct: null, sniperPct: null, state: "unknown" }; };
-    for (const card of g.cards) { yield; for (const r of card.coins) fill(r, !background); }
+    for (const card of g.cards) { yield; const sp = spends(card); for (const r of card.coins) fill(r, sp); }
     // Story attention (lib/attention.mjs): read from memory, one card a step (a card's open-bucket buyers are merged).
     const att = model.attention;
     if (att) for (const card of g.cards) { yield; try { card.attention = att.cardAttention(card, snap.nowS); } catch (e) { card.attention = null; this.log.warn?.(`coinrows: attention ${card.key}: ${e?.message ?? e}`); } }
     yield;
-    for (const r of g.loose) fill(r, !background);
+    n = 0;
+    for (const r of g.loose) { if ((++n & 31) === 0) yield; fill(r, spends(r)); }
     yield;
     for (const r of g.dust) fill(r, false);
-    return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, cards: g.cards, loose: g.loose, dust: g.dust, hidden: g.hidden, tagging, themes: g.themes, siteBuyers } };
+    // `hidden.rows`: candidates past STORY_ROWS / STORY_SCAN, never looked at (some would be dust or creator-fact coins)
+    return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, cards: g.cards, loose: g.loose, dust: g.dust, hidden: { ...g.hidden, rows: p.past }, tagging, themes: g.themes, siteBuyers } };
   }
 }

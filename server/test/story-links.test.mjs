@@ -139,15 +139,17 @@ test("a child label is anchored at its parent: any number of children join the p
   assert.equal(cardOf(g, "wlfi").key, P_A);
 });
 
-test("one shared named thing between two stories of 2+ coins is cut (lone bridge); two independent links join them", () => {
+test("one shared named thing between two stories of 2+ coins is cut (lone bridge); two independent ones never join two posts either", () => {
   const rows = [row("a1"), row("a2"), row("a3"), row("b1"), row("b2"), row("b3")];
   const links = { a1: P_A, a2: P_A, a3: P_A, b1: P_B, b2: P_B, b3: P_B };
   const one = build(rows, { links, refs: { a1: [ref(20)], b1: [ref(20)] } });
   assert.notEqual(cardOf(one, "a1").key, cardOf(one, "b1").key);
   assert.equal(one.stats.links.cut, 2);
   assert.equal(whyOf(one, "a1").how, "post");
+  // two named things shared across: still weaker links between two stories with posts of their own (lib/stories.mjs 3b)
   const two = build(rows, { links, refs: { a1: [ref(20)], b1: [ref(20)], a2: [ref(21)], b2: [ref(21)] } });
-  assert.equal(cardOf(two, "a1").key, cardOf(two, "b1").key);
+  assert.notEqual(cardOf(two, "a1").key, cardOf(two, "b1").key);
+  assert.equal(two.stats.bridges.cut, 4, "a tie (one coin on each side): each thing stays with neither");
 });
 
 test("an umbrella makes no label; a thing one coin carries makes none either", () => {
@@ -184,10 +186,14 @@ test("diffGroupings: merges, splits and moved coins between the page's grouping 
   assert.ok(d.detail.some((x) => x.mint === "usd1a" && x.from === null && x.to === "e:2"));
   assert.equal(diffGroupings(a, b).hash, d.hash, "the same diff, the same hash");
   assert.equal(diffGroupings(a, a).moved, 0);
-  // two cards of the page made one by two independent links: a merge
+  // two cards of the page made one by two independent links: a merge (two narrative cards: named things never join two posts)
   const rows = [row("a1"), row("a2"), row("a3"), row("b1"), row("b2"), row("b3")];
-  const links = { a1: P_A, a2: P_A, a3: P_A, b1: P_B, b2: P_B, b3: P_B };
-  const m = diffGroupings(build(rows, { links, withLinks: false }), build(rows, { links, refs: { a1: [ref(20)], b1: [ref(20)], a2: [ref(21)], b2: [ref(21)] } }));
-  assert.deepEqual([m.merges, m.splits, m.cardsNow, m.cardsLinks], [1, 0, 2, 1]);
-  assert.equal(m.moved, 0, "a whole card merged is a merge, not moved coins");
+  const NA = { id: 41, title: "acme a", theme: "tech" }, NB = { id: 42, title: "acme b", theme: "tech" };
+  const tags = { a1: NA, a2: NA, a3: NA, b1: NB, b2: NB, b3: NB };
+  const m = diffGroupings(build(rows, { tags, withLinks: false }), build(rows, { tags, refs: { a1: [ref(20)], b1: [ref(20)], a2: [ref(21)], b2: [ref(21)] } }));
+  assert.deepEqual([m.merges, m.splits, m.cardsNow, m.cardsLinks], [0, 0, 2, 2], "two confirmed narratives: no merge either");
+  const free = [row("a1"), row("a2"), row("a3"), row("b1"), row("b2"), row("b3")];
+  const m2 = diffGroupings(build(free, { links: { a1: P_A, a2: P_A, a3: P_A }, withLinks: false }), build(free, { links: { a1: P_A, a2: P_A, a3: P_A }, refs: { a1: [ref(20)], b1: [ref(20)], b2: [ref(20)], b3: [ref(20)] } }));
+  assert.deepEqual([m2.merges, m2.splits, m2.cardsNow, m2.cardsLinks], [0, 0, 1, 2], "a1 is a lone bridge (the guard): the thing's three other coins are a card of their own");
+  assert.equal(m2.moved, 3);
 });

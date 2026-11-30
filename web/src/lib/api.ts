@@ -327,9 +327,11 @@ export type Trending = { asOf: number; tf: Tf; rows: TrendRow[]; floor?: number;
 /// under the one with the most liquidity (`copies`; none of them is called the original). `post.at` and
 /// `family.startedAt` are unix seconds; the web rebuilds the post link from the id (lib/narrative.ts safePostUrl).
 /// A card's `buyers5m` and `coinsN` count its coins and their copies; `hidden.dust` counts every dust coin (at most 30
-/// are sent), `hidden.cards` the cards past the 20 sent, `hidden.loose` the coins of no card past the 30 loose rows sent.
-/// `buyers`: the copy's buyers over the read's `tf` (its `tf.buyers`; a server before it sent none).
-export type StoryCopy = { mint: string; createdAt: number | null; firstSeenAt: number | null; liqUsd: number | null; buyers5m: number; buyers?: number };
+/// are sent). A newer server sends every card and every loose row (`hidden.cards` and `hidden.loose` 0; an older one
+/// counted the cards past 20 and the loose rows past 30 there) and `hidden.rows`: candidates past its grouping cap,
+/// never grouped. `buyers`: the copy's buyers over the read's `tf` (its `tf.buyers`; a server before it sent none).
+/// `dust`: a copy that was dust on its own ("paper" or "tiny") and joined the card of its name.
+export type StoryCopy = { mint: string; createdAt: number | null; firstSeenAt: number | null; liqUsd: number | null; buyers5m: number; buyers?: number; dust?: DustReason };
 /// Narrative tags (a newer server with NARRATIVES=on): a language model reads each coin's public text and names the story it
 /// belongs to. `title` is model-written, untrusted text (shown as plain text only); `theme` is one of the server's fixed
 /// lower-case themes. Context only. A row anywhere may carry its `narrative`; a row of a "narrative" card carries
@@ -370,7 +372,11 @@ export type StoryOriginSource = ({ kind: "post"; handle: string | null; at: numb
 export type StoryDeployer = { wallet: string; short: string; launches24h: number | null };
 export type StoryOrigin = { source: StoryOriginSource | null; deployer: StoryDeployer | null; deployers: number; lead?: string | null };
 /// A loose row's own header (a newer server): the same line rules as a card's header, of that coin alone, and its origin.
-export type StoryRowHead = { line: StoryPostLine | null; origin: StoryOrigin | null };
+/// `storyKind` (a newer server): the kind of the row's own narrative (StoryKind), else null.
+export type StoryRowHead = { line: StoryPostLine | null; origin: StoryOrigin | null; storyKind?: StoryKind | null };
+/// What a story is about as the tagger read it (a newer server): `value` the narrative kind ("news_event",
+/// "meme_character", "person", ...), `about` who or what it names ("Elon Musk") or null. A model's reading.
+export type StoryKind = { value: string; about: string | null };
 /// `why` (a newer server, every coin of a card): what keeps the coin in its story, facts only. `how`: "post" (it links the
 /// story's post; `ref` the handle), "family" (its waking family; `ref` the ticker), "narrative" / "subject" (the same
 /// narrative; `ref` its title), "entity" (it names the same thing; `ref` its name), "parody" (its ticker re-expanded
@@ -378,7 +384,9 @@ export type StoryRowHead = { line: StoryPostLine | null; origin: StoryOrigin | n
 /// read yet; `ref` the story's title), "held" (placed earlier; `ref` the reason then).
 export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "child" | "name" | "held";
 export type StoryWhy = { how: StoryWhyHow; ref: string | null };
-export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null };
+/// `deployer` (a newer server, every row): the coin's launching wallet (StoryDeployer), null when unknown. `rank` (a
+/// newer server, a loose row): its place on the one list of cards and single coins (0 first).
+export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number };
 export type DustReason = "paper" | "tiny";
 export type DustRow = StoryRow & { reason: DustReason };
 export type StoryPost = { id: string; handle: string | null; text: string | null; at: number | null; url: string };
@@ -443,6 +451,10 @@ export type StoryCard = {
   /// carry it (copies included), those named for it, their distinct deployers, from the first to the last of their launch
   /// times (s, null when unknown), when the burst opened (unix s) and the window creators were counted over (s). Counts only.
   burst?: { stem: string; coinsN: number; named: number; deployers: number; spanS: number | null; since: number | null; windowS: number } | null;
+  /// A newer server: the card's place on the one list of cards and single coins (0 first), and what its story is about
+  /// (its narrative's kind, else its runner's, else its most-bought coin's that has one; StoryKind).
+  rank?: number;
+  storyKind?: StoryKind | null;
 };
 export type StoryPart = { kind: "subject" | "narrative" | "entity" | "burst" | "post" | "family" | "child"; key: string; title: string | null; coinsN: number; buyers5m: number };
 export type StoryGate = { pass: boolean; buyers30m: number; lift: number; inflowSol: number; coins5: number; word: { word: string; creators: number } | null; score: number };
@@ -491,9 +503,11 @@ export type StorySeries = {
   baseline: { ratio: number; buckets: number; ready: boolean } | null; buckets: StoryBucket[];
 };
 /// `tagging.on` false (or absent, an older server): no narrative anywhere. `capped`: the daily spend cap was reached.
-export type StoryTagging = { on: boolean; tagged?: number; pending?: number; capped?: boolean };
+/// `paused` (a newer server, only while it applies): the tagger is not sending, `reason` its last failure's class
+/// ("billing", "auth", ...), `since` when the pause began (unix s).
+export type StoryTagging = { on: boolean; tagged?: number; pending?: number; capped?: boolean; paused?: { reason: string | null; since: number | null } | null };
 export type StoryTheme = { theme: string; cards: number };
-export type Stories = { asOf: number; tf: Tf; cards: StoryCard[]; loose: StoryRow[]; dust: DustRow[]; hidden: { dust: number; cards?: number; loose?: number }; floor?: number; floor5m?: number; candidates?: number; tagging?: StoryTagging; themes?: StoryTheme[]; siteBuyers?: number | null };
+export type Stories = { asOf: number; tf: Tf; cards: StoryCard[]; loose: StoryRow[]; dust: DustRow[]; hidden: { dust: number; cards?: number; loose?: number; rows?: number }; floor?: number; floor5m?: number; candidates?: number; tagging?: StoryTagging; themes?: StoryTheme[]; siteBuyers?: number | null };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last
 /// 15 min (`sinceStart` null) and the other figures null or 0. 404 for a mint the server does not know.
 export type DiscoverQuiet = {
