@@ -57,7 +57,7 @@
 // - The key lives only inside the client (lib/narrtags.mjs anthropicClientFactory); failures are named by class
 //   ("rate_limited", "auth", ...), never by a provider's or the SDK's own words.
 import { accessSync, constants as FS } from "node:fs";
-import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, priceOf, costOf, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
+import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
 import { flagText } from "./narrative.mjs";
 export { sayText };
 
@@ -764,7 +764,7 @@ export class PostLines {
     this.client = null; this.sent = []; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null; this.badRun = 0;
     this.ac = new AbortController();
     this.running = false; this.stopped = false; this.started = false; this.idleWaiters = []; this.timer = null;
-    this.stats = { offered: 0, reasked: 0, dropped: 0, served: 0, waitedLink: 0, requests: 0, ok: 0, failed: 0, malformed: 0, refusedCap: 0, checkFailed: 0, missed: 0, sourceWeak: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, usd: 0, lastError: null, lastReject: null, lastMs: null };
+    this.stats = { offered: 0, reasked: 0, dropped: 0, served: 0, waitedLink: 0, requests: 0, ok: 0, failed: 0, malformed: 0, refusedCap: 0, checkFailed: 0, missed: 0, sourceWeak: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastReject: null, lastMs: null };
     this.on = false; this.price = null; this.clientFactory = null;
     if (!cfg.on || !on) return;
     let why = null;
@@ -867,7 +867,7 @@ export class PostLines {
   snapshot() {
     if (!this.on) return { on: false };
     const s = this.spent(), e = this.stats;
-    return { ...e, on: true, model: this.modelId, rules: LINE_RULES_VERSION, lines: this.counts.ok, rejected: this.counts.rejected, gaveUp: this.counts.gaveUp, thin: this.counts.thin, pending: this.pending(), requestsToday: s.requests, usdToday: Math.round(s.usd * 1e6) / 1e6, dailyUsd: this.dailyUsd, usd: Math.round(e.usd * 1e6) / 1e6, capped: this.capped(), pausedMs: this.pausedMs() };
+    return { ...e, cacheUse: cacheUseView(e.cacheUse), on: true, model: this.modelId, rules: LINE_RULES_VERSION, lines: this.counts.ok, rejected: this.counts.rejected, gaveUp: this.counts.gaveUp, thin: this.counts.thin, pending: this.pending(), requestsToday: s.requests, usdToday: Math.round(s.usd * 1e6) / 1e6, dailyUsd: this.dailyUsd, usd: Math.round(e.usd * 1e6) / 1e6, capped: this.capped(), pausedMs: this.pausedMs() };
   }
 
   // ---------------------------------------------------------------- the queue
@@ -1029,6 +1029,7 @@ export class PostLines {
     // An answer without usage keeps its reserve: the cap must never read lower than what was billed.
     try { this.db.spendAdd(day, res?.usage ? { usd: real - worst, inTokens: inTok, outTokens: outTok } : {}); } catch { /* the reserve stays */ }
     this.stats.inTokens += inTok; this.stats.outTokens += outTok; this.stats.cacheReadTokens += Number(u.cache_read_input_tokens) || 0; this.stats.usd += res?.usage ? real : worst;
+    addCacheUse(this.stats.cacheUse, res?.usage, this.price);
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
     const reply = typeof text === "string" ? readReply(text, { count: posts.length }) : { ok: false };
     if (!reply.ok) {

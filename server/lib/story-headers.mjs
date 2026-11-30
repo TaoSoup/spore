@@ -19,7 +19,7 @@
 // Facts only: no rating words, no prediction, no price; they/them.
 import { createHash } from "node:crypto";
 import { accessSync, constants as FS } from "node:fs";
-import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, cleanText, priceOf, costOf, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
+import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, cleanText, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
 import { checkLine, cleanField, sharedWord, SUBJECT_MAX, HAPPENED_MAX, WORDS_MAX } from "./post-lines.mjs";
 import { linePromises, lineVisual } from "./coin-lines.mjs";
 import { flagText } from "./narrative.mjs";
@@ -199,7 +199,7 @@ export class StoryHeaders {
     this.queue = new Map(); // story id → { sid, input, hash }
     this.sent = []; this.client = null; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
     this.running = false; this.stopped = false; this.timer = null; this.idleWaiters = [];
-    this.stats = { offered: 0, requests: 0, written: 0, kept: 0, unsupported: 0, dropped: 0, lastDrop: null, failed: 0, malformed: 0, refusedCap: 0, usd: 0, lastError: null };
+    this.stats = { offered: 0, requests: 0, written: 0, kept: 0, unsupported: 0, dropped: 0, lastDrop: null, failed: 0, malformed: 0, refusedCap: 0, usd: 0, cacheUse: newCacheUse(), lastError: null };
     this.on = false; this.price = null; this.clientFactory = null;
     if (!on || !cfg.on || !ids) return;
     let why = null;
@@ -283,6 +283,7 @@ export class StoryHeaders {
     const u = res?.usage ?? {}, real = costOf(u, this.price);
     try { this.db.spendAdd(day, res?.usage ? { usd: real - worst, inTokens: (Number(u.input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0), outTokens: Number(u.output_tokens) || 0 } : {}); } catch { /* the reserve stays */ }
     this.stats.usd += res?.usage ? real : worst;
+    addCacheUse(this.stats.cacheUse, res?.usage, this.price);
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
     const ans = typeof text === "string" ? readReply(text) : null;
     if (!ans) { this.stats.malformed++; this.stats.lastError = "malformed"; return { ok: false, why: "malformed" }; }
@@ -321,5 +322,5 @@ export class StoryHeaders {
   }
 
   /** Health: `{ on, written, kept, dropped, lastDrop, waiting, ... }`. */
-  snapshot() { return { on: this.on, waiting: this.queue.size, capped: this.cappedDay === this.day(), ...this.stats }; }
+  snapshot() { return { on: this.on, waiting: this.queue.size, capped: this.cappedDay === this.day(), ...this.stats, cacheUse: cacheUseView(this.stats.cacheUse) }; }
 }

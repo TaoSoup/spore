@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   NarrTags, TagEngine, MemoryTagStore, THEMES, PRICES, DEFAULT_MODEL, BATCH, MAX_ATTEMPTS, GAVE_UP, GAVE_UP_S, BAD_RUN_PAUSE, HOT_MAX, HOT_STALE_MS, MAX_WAITING, API_BASE_URL, PER_MIN, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, OUT_BASE, OUT_PER_COIN, CAPS, TITLE_MAX, NEW_S, RECHECK_MS, META_WAIT_MS, FILL_WAIT_MS,
-  cleanTitle, titleKey, cleanText, siteWords, xWords, coinBlock, stripBoilerplate, descText, hasOwnText, titleFitsName, saysSubject, stemWord, applyTagRules, RULES_VERSION, RULES_KEY, buildRequest, estimateInputTokens, priceOf, costOf, readReply, classifyError, anthropicClientFactory, SYSTEM_TEXT, REPLY_SCHEMA, userText, PAGE_MIN_BUYERS, postSays } from "../lib/narrtags.mjs";
+  cleanTitle, titleKey, cleanText, siteWords, xWords, coinBlock, stripBoilerplate, descText, hasOwnText, titleFitsName, saysSubject, stemWord, applyTagRules, RULES_VERSION, RULES_KEY, buildRequest, estimateInputTokens, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, readReply, classifyError, anthropicClientFactory, SYSTEM_TEXT, REPLY_SCHEMA, userText, PAGE_MIN_BUYERS, postSays } from "../lib/narrtags.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
@@ -53,6 +53,32 @@ test("themes and prices: a fixed lower-case list ending in other; Claude Haiku 5
   assert.ok(Math.abs(costOf({ input_tokens: 0, cache_creation_input_tokens: 1000, cache_read_input_tokens: 1000, output_tokens: 0 }, p) - (1250 + 100) * 0.10 / 1e6) < 1e-12);
   assert.ok(Math.abs(costOf({ input_tokens: 100_001, output_tokens: 10 }, p) - (100_001 * 0.50 + 10 * 2.50) / 1e6) < 1e-12);
   assert.equal(costOf(null, p), 0);
+});
+
+test("Claude Sonnet 5.5: $2 / $10 a million tokens, cache reads at 0.05x; an owner's price keeps that cache rate", () => {
+  const s = PRICES["claude-sonnet-5-5"];
+  assert.deepEqual(s, { inUsdPerM: 2, outUsdPerM: 10, cacheReadX: 0.05 });
+  assert.equal(priceOf("claude-sonnet-5-5"), s);
+  assert.ok(Math.abs(costOf({ input_tokens: 1000, cache_creation_input_tokens: 1000, cache_read_input_tokens: 10_000, output_tokens: 100 }, s) - (1000 * 2 + 1000 * 1.25 * 2 + 10_000 * 0.05 * 2 + 100 * 10) / 1e6) < 1e-12);
+  assert.deepEqual(priceOf("claude-sonnet-5-5", { inUsdPerM: 3, outUsdPerM: 15 }), { inUsdPerM: 3, outUsdPerM: 15, cacheReadX: 0.05 });
+  assert.deepEqual(priceOf("claude-haiku-5-5", { inUsdPerM: 1, outUsdPerM: 5 }), { inUsdPerM: 1, outUsdPerM: 5 }, "an owner's price drops the long-prompt tier");
+});
+
+test("cache use: requests that read, only wrote or used no cache; tokens and USD of each part; the share read", () => {
+  const s = PRICES["claude-sonnet-5-5"], acc = newCacheUse();
+  addCacheUse(acc, { input_tokens: 500, cache_creation_input_tokens: 6000, cache_read_input_tokens: 0, output_tokens: 400 }, s);
+  addCacheUse(acc, { input_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 6000, output_tokens: 400 }, s);
+  addCacheUse(acc, { input_tokens: 700, output_tokens: 10 }, s);
+  addCacheUse(acc, null, s);
+  assert.deepEqual([acc.hitRequests, acc.writeOnlyRequests, acc.noCacheRequests], [1, 1, 1]);
+  assert.deepEqual([acc.readTokens, acc.writeTokens, acc.plainTokens, acc.outTokens], [6000, 6000, 1700, 810]);
+  const v = cacheUseView(acc);
+  assert.equal(v.usdWrite, 0.015); assert.equal(v.usdRead, 0.0006); assert.equal(v.usdPlain, 0.0034); assert.equal(v.usdOut, 0.0081);
+  assert.equal(v.readShare, Math.round((6000 / 13_700) * 1e4) / 1e4);
+  const total = [v.usdRead, v.usdWrite, v.usdPlain, v.usdOut].reduce((a, b) => a + b, 0);
+  const cost = [{ input_tokens: 500, cache_creation_input_tokens: 6000, output_tokens: 400 }, { input_tokens: 500, cache_read_input_tokens: 6000, output_tokens: 400 }, { input_tokens: 700, output_tokens: 10 }].reduce((a, u) => a + costOf(u, s), 0);
+  assert.ok(Math.abs(total - cost) < 1e-9, "the parts add up to costOf");
+  assert.equal(cacheUseView(newCacheUse()).readShare, null);
 });
 
 test("titles: lower case, 2-5 plain words, at most 40 characters; urls, handles, control characters and emoji go; an emoji-only or blocked title is no title", () => {

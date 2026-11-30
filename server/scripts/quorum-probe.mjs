@@ -7,7 +7,7 @@
 //        [--sample 150] [--since-hours 24] [--max-usd 1.00] [--seed 1] [--min-buyers 5] [--tagged-share 0.5]
 //        [--img-dir <the image cache directory>] [--image-px 256] [--b-angle both|isolated|no-post]
 //        [--quick-model claude-haiku-5-5] [--careful-model claude-sonnet-5-5]
-//        [--careful-in-usd-per-m 3] [--careful-out-usd-per-m 15] [--companions 5] [--per-min 20]
+//        [--careful-in-usd-per-m N --careful-out-usd-per-m N (a model lib/narrtags.mjs PRICES does not list)] [--companions 5] [--per-min 20]
 //        [--until <unix seconds>] [--dry-run]
 //
 // It reads the server's sqlite file READ-ONLY (never written), picks recent coins the tagger read (coin_tags), active
@@ -60,7 +60,7 @@ export { rng, shuffle, sameOutcome, dealB, QUICK_SIZE };
 
 /** Coins whose launches lie this close together may share a burst card (lib/burst-links.mjs windowS is 600 s; a card lives longer). */
 export const BURST_SPAN_S = 1_800;
-const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: 3, carefulOutUsdPerM: 15, companions: 5, perMin: 20, round: 48, dryRun: false };
+const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, dryRun: false };
 const FLAGS = { "--db": "db", "--key-file": "keyFile", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--max-usd": "maxUsd", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--careful-in-usd-per-m": "carefulInUsdPerM", "--careful-out-usd-per-m": "carefulOutUsdPerM", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until" };
 const NUMERIC = new Set(["sample", "sinceHours", "maxUsd", "seed", "minBuyers", "taggedShare", "imagePx", "carefulInUsdPerM", "carefulOutUsdPerM", "companions", "perMin", "round", "until"]);
 
@@ -322,7 +322,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
   const o = { ...DEFAULTS, ...opts };
   const qPrice = priceOf(o.quickModel), cPrice = priceOf(o.carefulModel, { inUsdPerM: o.carefulInUsdPerM, outUsdPerM: o.carefulOutUsdPerM });
   if (!qPrice) throw new Error(`no price is known for the quick model ${String(o.quickModel).slice(0, 60)}`);
-  if (!cPrice) throw new Error("the careful model needs --careful-in-usd-per-m and --careful-out-usd-per-m");
+  if (!cPrice) throw new Error("no price is known for the careful model: give --careful-in-usd-per-m and --careful-out-usd-per-m");
   if (!clientFactory && !o.dryRun && process.env.ANTHROPIC_CUSTOM_HEADERS) throw new Error("ANTHROPIC_CUSTOM_HEADERS is set in the environment: unset it first (its headers would go out with every request)");
   if (!clientFactory && !o.dryRun) { try { accessSync(o.keyFile, FS.R_OK); } catch (e) { throw new Error(`--key-file is not a readable file (${e.code ?? "error"})`); } }
   const db = new DatabaseSync(resolve(o.db), { readOnly: true });
@@ -341,13 +341,20 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     const postQ = has("x_posts") ? db.prepare("SELECT state, handle, text, flagged FROM x_posts WHERE id = ?") : null;
     const pool = [];
     let read = 0;
-    for (const r of db.prepare("SELECT t.mint AS mint, t.narrative_id AS nid, t.model AS model, c.created_at AS created_at, c.creator AS creator, c.quote_mint AS quote_mint FROM coin_tags t JOIN coins c ON c.mint = t.mint WHERE t.tagged_at > ? AND t.tagged_at <= ? AND (t.model IS NULL OR t.model != ?) ORDER BY t.mint").iterate(from, end, GAVE_UP)) {
+    // `mints` (programmatic only, e.g. scripts/local-model-probe.mjs): read exactly these coins, the sample of an earlier
+    // run, whenever they were last tagged and whatever trades retention has trimmed since; the sample is then all of them.
+    const fixed = Array.isArray(o.mints) ? new Set(o.mints) : null;
+    const poolSql = fixed
+      ? "SELECT t.mint AS mint, t.narrative_id AS nid, t.model AS model, c.created_at AS created_at, c.creator AS creator, c.quote_mint AS quote_mint FROM coin_tags t JOIN coins c ON c.mint = t.mint ORDER BY t.mint"
+      : "SELECT t.mint AS mint, t.narrative_id AS nid, t.model AS model, c.created_at AS created_at, c.creator AS creator, c.quote_mint AS quote_mint FROM coin_tags t JOIN coins c ON c.mint = t.mint WHERE t.tagged_at > ? AND t.tagged_at <= ? AND (t.model IS NULL OR t.model != ?) ORDER BY t.mint";
+    for (const r of db.prepare(poolSql).iterate(...(fixed ? [] : [from, end, GAVE_UP]))) {
+      if (fixed && !fixed.has(r.mint)) continue;
       read++;
-      if (Number(buyersQ.get(r.mint, o.minBuyers).n) < o.minBuyers) continue;
+      if (!fixed && Number(buyersQ.get(r.mint, o.minBuyers).n) < o.minBuyers) continue;
       const m = mintQ.get(r.mint) ?? {}, meta = m.uri ? metaQ.get(m.uri) ?? null : null;
       pool.push({ mint: r.mint, tagged: r.nid != null, storedId: r.nid == null ? null : Number(r.nid), storedModel: r.model ?? null, createdAt: Number(r.created_at ?? 0), creator: r.creator ?? "", quote: r.quote_mint, name: m.name ?? null, symbol: m.symbol ?? null, meta, postId: postOf(meta), stems: burstStems(m.name, m.symbol).map((s) => s.stem).filter(stemOk) });
     }
-    const sample = pickSample(pool, o.sample, { share: o.taggedShare, seed: o.seed });
+    const sample = fixed ? pool : pickSample(pool, o.sample, { share: o.taggedShare, seed: o.seed });
     // every launch near the window (low-buyer ones too): the burst counts of the <group> block, as burst-links counts launches
     const launches = db.prepare("SELECT c.mint AS mint, c.created_at AS created_at, c.creator AS creator, m.name AS name, m.symbol AS symbol FROM coins c JOIN mints m ON m.mint = c.mint WHERE c.created_at >= ? AND c.created_at <= ?").all(from - BURST_SPAN_S, end + BURST_SPAN_S)
       .map((r) => ({ mint: r.mint, createdAt: Number(r.created_at ?? 0), creator: r.creator ?? "", stems: burstStems(r.name, r.symbol).map((s) => s.stem).filter(stemOk) }));
@@ -474,7 +481,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     report = {
       at: new Date(now()).toISOString(), dryRun: !!o.dryRun, windowEnd: end, sinceHours: o.sinceHours, seed: o.seed, minBuyers: o.minBuyers, maxUsd: o.maxUsd, stopped, roundsDone, rounds: rounds.length,
       coinsReadInWindow: read, poolActive: pool.length, poolTagged: pool.filter((c) => c.tagged).length, launchesNearWindow: launches.length, sampled: rows.length, sampledTagged: rows.filter((r) => r.stratum === "tagged").length,
-      narrativesOffered: seed.length, offeredAsOf: from,
+      narrativesOffered: seed.length, offeredAsOf: from, offeredIds: seed.map((n) => n.id),
       // sampled coins whose stored narrative was made inside the window (so not offered: production offered it to the coins tagged after it was made),
       // and all stored-tagged sampled coins whose stored narrative is not among the offered
       sampledStoredMadeInWindow: storedMadeInWindow, sampledStoredNotOffered: rows.filter((r) => r.storedIn === "notOffered").length,

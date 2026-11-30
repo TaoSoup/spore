@@ -132,8 +132,12 @@ export const RULES_KEY = "narr_rules_version";
  * input rate and 5-minute cache writes 1.25x. A model that is not listed here runs only with NARRATIVE_IN_USD_PER_M
  * and NARRATIVE_OUT_USD_PER_M set.
  */
+// USD per million tokens, from https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-11-30). A cache
+// read costs CACHE_READ_X of the input price and a 5-minute cache write CACHE_WRITE_X, unless the model has its own
+// `cacheReadX` (Claude Sonnet 5.5: 0.05, i.e. $0.10 / MTok).
 export const PRICES = Object.freeze({
   "claude-haiku-5-5": Object.freeze({ inUsdPerM: 0.10, outUsdPerM: 0.50, longOver: 100_000, longInUsdPerM: 0.50, longOutUsdPerM: 2.50 }),
+  "claude-sonnet-5-5": Object.freeze({ inUsdPerM: 2, outUsdPerM: 10, cacheReadX: 0.05 }),
 });
 export const CACHE_READ_X = 0.1, CACHE_WRITE_X = 1.25;
 /** Coins per request; a coin whose batch failed is asked again in a batch of BATCH_BY_ATTEMPT[its level]: MAX_ATTEMPTS sizes. */
@@ -809,8 +813,11 @@ export function estimateInputTokens(req) {
 /** The price of `model`: PRICES, or `{ inUsdPerM, outUsdPerM }` given by the owner (both needed); null when unknown. */
 export function priceOf(model, override = null) {
   const i = Number(override?.inUsdPerM), o = Number(override?.outUsdPerM);
-  if (override?.inUsdPerM != null && override?.outUsdPerM != null && Number.isFinite(i) && Number.isFinite(o) && i >= 0 && o >= 0) return { inUsdPerM: i, outUsdPerM: o };
-  return Object.hasOwn(PRICES, model) ? PRICES[model] : null;
+  const own = Object.hasOwn(PRICES, model) ? PRICES[model] : null;
+  // an owner's price replaces the input and output prices (and drops a long-prompt tier it does not give); a listed
+  // model keeps its own cache read rate
+  if (override?.inUsdPerM != null && override?.outUsdPerM != null && Number.isFinite(i) && Number.isFinite(o) && i >= 0 && o >= 0) return { inUsdPerM: i, outUsdPerM: o, ...(own?.cacheReadX != null ? { cacheReadX: own.cacheReadX } : null) };
+  return own;
 }
 /** USD of a usage `{ input_tokens, output_tokens, cache_creation_input_tokens, cache_read_input_tokens }` at `price`. */
 export function costOf(usage, price) {
@@ -818,7 +825,28 @@ export function costOf(usage, price) {
   const inp = n(usage?.input_tokens), cw = n(usage?.cache_creation_input_tokens), cr = n(usage?.cache_read_input_tokens), out = n(usage?.output_tokens);
   const long = price.longOver != null && inp + cw + cr > price.longOver;
   const pi = long ? price.longInUsdPerM : price.inUsdPerM, po = long ? price.longOutUsdPerM : price.outUsdPerM;
-  return ((inp + cw * CACHE_WRITE_X + cr * CACHE_READ_X) * pi + out * po) / 1e6;
+  return ((inp + cw * CACHE_WRITE_X + cr * (price.cacheReadX ?? CACHE_READ_X)) * pi + out * po) / 1e6;
+}
+
+/** Prompt cache use of a reader since start: requests that read the cache, that only wrote it, that used none, and the USD of each part. */
+export const newCacheUse = () => ({ hitRequests: 0, writeOnlyRequests: 0, noCacheRequests: 0, readTokens: 0, writeTokens: 0, plainTokens: 0, outTokens: 0, usdRead: 0, usdWrite: 0, usdPlain: 0, usdOut: 0 });
+/** Adds one reply's `usage` at `price` to `acc` (newCacheUse); a reply without usage adds nothing. */
+export function addCacheUse(acc, usage, price) {
+  if (!acc || !usage || !price) return acc;
+  const n = (x) => (Number.isFinite(Number(x)) && Number(x) > 0 ? Number(x) : 0);
+  const inp = n(usage.input_tokens), cw = n(usage.cache_creation_input_tokens), cr = n(usage.cache_read_input_tokens), out = n(usage.output_tokens);
+  if (cr > 0) acc.hitRequests++; else if (cw > 0) acc.writeOnlyRequests++; else acc.noCacheRequests++;
+  acc.readTokens += cr; acc.writeTokens += cw; acc.plainTokens += inp; acc.outTokens += out;
+  const long = price.longOver != null && inp + cw + cr > price.longOver;
+  const pi = (long ? price.longInUsdPerM : price.inUsdPerM) / 1e6, po = (long ? price.longOutUsdPerM : price.outUsdPerM) / 1e6;
+  acc.usdRead += cr * (price.cacheReadX ?? CACHE_READ_X) * pi; acc.usdWrite += cw * CACHE_WRITE_X * pi; acc.usdPlain += inp * pi; acc.usdOut += out * po;
+  return acc;
+}
+/** `acc` for health: USD rounded to 6 places and the share of input tokens read from the cache. */
+export function cacheUseView(acc) {
+  if (!acc) return null;
+  const r6 = (x) => Math.round(x * 1e6) / 1e6, all = acc.readTokens + acc.writeTokens + acc.plainTokens;
+  return { ...acc, usdRead: r6(acc.usdRead), usdWrite: r6(acc.usdWrite), usdPlain: r6(acc.usdPlain), usdOut: r6(acc.usdOut), readShare: all ? Math.round((acc.readTokens / all) * 1e4) / 1e4 : null };
 }
 
 /**
@@ -989,7 +1017,7 @@ export class TagEngine {
     this.pauseSince = null; // when the current run of pauses began (ms; null: no run, see RUN_GAP_MS), see pauseInfo
     this.badRun = 0; // unusable replies in a row
     this.ac = new AbortController();
-    this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, usd: 0, lastError: null, lastMs: null,
+    this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastMs: null,
       careful: 0, changedOnCareful: 0, carefulLineKept: 0, shareStopped: 0, voted: 0, pended: 0, quorumTagged: 0, groupLinesKept: 0, groupLinesDropped: 0, groupLinesNone: 0, lastGroupDrop: null,
       aboutKept: 0, aboutDropped: 0, lastAboutDrop: null, kindsSet: 0 };
   }
@@ -1132,6 +1160,7 @@ export class TagEngine {
     // An answer without usage keeps its reserve: the cap must never read lower than what was billed.
     try { this.#spendAdd(day, res?.usage ? { usd: real - worst, inTokens: inTok, outTokens: outTok } : {}); } catch { /* the reserve stays */ }
     this.stats.inTokens += inTok; this.stats.outTokens += outTok; this.stats.cacheReadTokens += Number(u.cache_read_input_tokens) || 0; this.stats.usd += res?.usage ? real : worst;
+    addCacheUse(this.stats.cacheUse, res?.usage, this.price);
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
     const reply = typeof text === "string" ? readReply(text, { count: coins.length, offered: new Set([...narratives, ...fresh].map((n) => n.id)), refs: !!this.entities, batch: !!batch, kind: this.kind }) : { ok: false };
     if (!reply.ok) {
@@ -1619,6 +1648,8 @@ export class NarrTags {
       // the narrative kind (NARRATIVE_KIND=on): abouts kept / dropped (checkAbout) and kinds stored, by the first-read engine; set at a quorum agreement
       ...(this.kind ? { kind: { aboutKept: e.aboutKept, aboutDropped: e.aboutDropped, lastAboutDrop: e.lastAboutDrop, kindsSet: e.kindsSet + (this.quick && this.engine !== e ? this.engine.stats.kindsSet : 0), agreedSet: this.kstats.agreedSet } } : null),
       ...(this.entities ? { refs: { version: REFS_VERSION, stored: this.counts.refs ?? 0, rereadWaiting: [...this.relines.values()].filter((x) => x.refs).length, kept: e.refsKept, dropped: e.refsDropped, lastDrop: e.lastRefDrop, parodies: e.parodies, parodiesDropped: e.parodiesDropped, lastParodyDrop: e.lastParodyDrop, entitiesNew: e.entitiesNew, ...this.entities.snapshot() } } : null),
+      // prompt cache use since start of the reader that is not the batch, careful or quorum one (NARRATIVE_BATCH off)
+      ...(this.quick ? null : { cacheUse: cacheUseView(this.engine.stats.cacheUse) }),
       ...(this.quick ? this.#batchSnapshot() : null), ...(this.qb ? { quorum: this.#quorumSnapshot() } : null) };
   }
   /**
@@ -1634,7 +1665,7 @@ export class NarrTags {
     const s = this.qstats, b = this.qb.stats, r6 = (x) => Math.round(x * 1e6) / 1e6, n = s.agree + s.disagree;
     return { on: true, model: this.qb.model, bReads: b.voted, bRequests: b.requests, bThin: s.bThin, bCoinsPerRequest: b.requests ? Math.round((b.voted / b.requests) * 100) / 100 : null, waiting: this.bQ.size, agree: s.agree, disagree: s.disagree, agreeRate: n ? Math.round((s.agree / n) * 1e4) / 1e4 : null, bMissed: s.bMissed,
       escalated: s.escalated, resolvedByCareful: s.resolvedByCareful, carefulSidedA: s.carefulSidedA, carefulGaveUp: s.carefulGaveUp, pendingNow: this.counts.pending ?? 0, unsureNow: this.counts.unsure ?? 0, unsureGaveUpNow: this.counts.unsureGaveUp ?? 0, capStopped: s.capStopped,
-      usdB: r6(b.usd), usdPerCoinB: b.voted ? r6(b.usd / b.voted) : null, malformed: b.malformed, failed: b.failed, storeFailed: s.storeFailed, lastError: b.lastError };
+      usdB: r6(b.usd), usdPerCoinB: b.voted ? r6(b.usd / b.voted) : null, cacheUse: cacheUseView(b.cacheUse), malformed: b.malformed, failed: b.failed, storeFailed: s.storeFailed, lastError: b.lastError };
   }
   /** Health of the batched first reads and the careful reads (NARRATIVE_BATCH on): requests, coins, spend and spend a coin of each. */
   #batchSnapshot() {
@@ -1643,7 +1674,7 @@ export class NarrTags {
     const sh = c.shareSpent();
     return {
       batch: { on: true, model: this.batch.model, size: this.batch.size, requests: qs.requests, coins: q.coinsRead(), usd: r6(qs.usd), usdPerCoin: per(q), groups: this.bstats.groups,
-        groupLines: { kept: qs.groupLinesKept, none: qs.groupLinesNone, dropped: qs.groupLinesDropped, lastDrop: qs.lastGroupDrop, held: this.groupLines.size, noCard: this.bstats.groupLinesNoCard }, cutOff: qs.cutOff, missed: qs.coinsMissed, lastError: qs.lastError },
+        cacheUse: cacheUseView(qs.cacheUse), groupLines: { kept: qs.groupLinesKept, none: qs.groupLinesNone, dropped: qs.groupLinesDropped, lastDrop: qs.lastGroupDrop, held: this.groupLines.size, noCard: this.bstats.groupLinesNoCard }, cutOff: qs.cutOff, missed: qs.coinsMissed, lastError: qs.lastError },
       careful: { model: this.modelId, requests: cs.requests, coins: c.coinsRead(), usd: r6(cs.usd), usdPerCoin: per(c), waiting: this.careQ.size, leads: this.bstats.leads, busy: this.bstats.busy, missed: this.bstats.carefulMissed,
         // coins a careful request carried (sent requests only), coins put in line by reason, and coins turned away as
         // already read carefully (or not a quick read: read before NARRATIVE_BATCH), each counted once
@@ -1651,7 +1682,7 @@ export class NarrTags {
         qualified: { lead: this.bstats.leads, busy: this.bstats.busy }, skipped: this.bstats.carefulSkipped,
         // unusable careful replies (`cutOff`: stopped at max_tokens), and coins of such a reply sent again one a request (`retriedAlone`)
         malformed: cs.malformed, cutOff: cs.cutOff, retriedAlone: this.bstats.carefulSolo, capped: c.capped(),
-        shareUsd: r6(c.share?.usd ?? 0), shareSpentUsd: r6(sh?.usd ?? 0), capStopped: cs.shareStopped, stopped: c.shareStopped(), changedOnCareful: cs.changedOnCareful, linesKept: cs.carefulLineKept, lastError: cs.lastError },
+        shareUsd: r6(c.share?.usd ?? 0), shareSpentUsd: r6(sh?.usd ?? 0), capStopped: cs.shareStopped, stopped: c.shareStopped(), changedOnCareful: cs.changedOnCareful, linesKept: cs.carefulLineKept, cacheUse: cacheUseView(cs.cacheUse), lastError: cs.lastError },
       pendingBy: { quick: this.hot.size, careful: this.careQ.size, relines: this.relines.size, rest: this.wait.size, flight: this.flight.size, ...(this.qb ? { quorum: this.bQ.size } : null) },
     };
   }

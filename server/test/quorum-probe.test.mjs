@@ -75,7 +75,7 @@ function fakeClient(reqs, { usage = { input_tokens: 2000, output_tokens: 300 } }
 
 test("arguments: the documented options and defaults; a missing database, output or key is said plainly, a value never echoed", () => {
   const o = parseArgs(["--db", "d", "--key-file", "k", "--out", "o"]);
-  assert.deepEqual([o.sample, o.sinceHours, o.maxUsd, o.seed, o.minBuyers, o.bAngle, o.quickModel, o.carefulModel, o.carefulInUsdPerM, o.carefulOutUsdPerM, o.dryRun], [150, 24, 1, 1, 5, "both", "claude-haiku-5-5", "claude-sonnet-5-5", 3, 15, false]);
+  assert.deepEqual([o.sample, o.sinceHours, o.maxUsd, o.seed, o.minBuyers, o.bAngle, o.quickModel, o.carefulModel, o.carefulInUsdPerM, o.carefulOutUsdPerM, o.dryRun], [150, 24, 1, 1, 5, "both", "claude-haiku-5-5", "claude-sonnet-5-5", null, null, false]);
   assert.equal(parseArgs(["--db=d", "--out=o", "--dry-run", "--b-angle", "no-post", "--sample", "40"]).sample, 40);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o"]), /--key-file <path> is required \(or --dry-run\)/);
   assert.throws(() => parseArgs(["--out", "o", "--dry-run"]), /--db/);
@@ -247,7 +247,7 @@ test("a run reads each sampled coin three times, through the production path, wi
     const t20 = A.flatMap(sentCoins).find((c) => c.symbol === "T20");
     if (sampled.has("M020")) assert.deepEqual(t20.post, { by: "who", text: "the post behind coins 20 and 21" });
     // spend: usage at the published Haiku price and the given Sonnet price
-    const haiku = (2000 * 0.10 + 300 * 0.50) / 1e6, sonnet = (2000 * 3 + 300 * 15) / 1e6;
+    const haiku = (2000 * 0.10 + 300 * 0.50) / 1e6, sonnet = (2000 * 2 + 300 * 10) / 1e6; // lib/narrtags.mjs PRICES
     assert.ok(Math.abs(r.spentUsd - ((A.length + B.length) * haiku + C.length * sonnet)) < 1e-9);
     assert.ok(Math.abs(r.reads.C.usd - C.length * sonnet) < 1e-9);
     assert.equal(sha(file), before, "the database file is byte for byte what it was");
