@@ -172,7 +172,8 @@ function useNavFits(ref: { current: HTMLElement | null }, paused: boolean): bool
     const check = () => {
       // a phone always shows the ☰ sheet, and an open sheet is no row to measure
       if (pausedRef.current) return;
-      const links = part(".nav-links"), right = part(".nav-right"), word = part(".wordmark");
+      // `word`: the whole left group (wordmark and search), all the room the bar's left side takes
+      const links = part(".nav-links"), right = part(".nav-right"), word = part(".nav-left") ?? part(".wordmark");
       if (!links || !right || !word) return;
       const cs = getComputedStyle(el), ls = getComputedStyle(links), rs = getComputedStyle(right);
       // the links' natural width: their items (which keep their text's width) plus the pill's padding and border, so a
@@ -318,7 +319,11 @@ function Shell() {
       <a className="skip" href="#main">Skip to content</a>
       <header className={`nav ${scrolled ? "scrolled" : ""} ${isMap ? "solid" : ""} ${menu ? "menu-open" : ""} ${compact ? "compact" : ""}`}>
         <div className="nav-inner" ref={innerRef}>
-          <NavLink ref={wordRef} to="/map" end className="wordmark" aria-label="Spore map"><Mark /><span className="wordmark-text" aria-hidden="true">spore</span></NavLink>
+          {/* the left group: the wordmark, then the token search (the tabs sit on the right, beside Launch) */}
+          <div className="nav-left">
+            <NavLink ref={wordRef} to="/map" end className="wordmark" aria-label="Spore map"><Mark /><span className="wordmark-text" aria-hidden="true">spore</span></NavLink>
+            <HeaderSearch phone={phone} />
+          </div>
           <nav id="primary-nav" ref={menuRef} className={`nav-links ${menu ? "open" : ""}`} aria-label="Primary">
             <SlidingPill hover items="a.nav-item" />
             {menu && phone && <div className="nav-sheet-wallet"><WalletMenu inline onAction={() => { closeMenu(); burgerRef.current?.focus(); }} /></div>}
@@ -329,7 +334,6 @@ function Shell() {
           <div className="nav-right">
             {/* the API's state: only when it is down (the footer, and the map's panel, carry the live counts and indexing) */}
             {down && <span ref={pillRef} className="api-pill down" title={pillTitle}><LiveDot short /><span aria-hidden="true">{pillBody}</span><span className="sr-only">{pillTitle}</span></span>}
-            <HeaderSearch phone={phone} />
             <NavLink to="/launch" className="btn sm accent nav-launch" title="Launch a coin (shortcut: L)"><Sprout />Launch</NavLink>
             {!phone && <WalletMenu onOpen={closeMenu} />}
             <button ref={burgerRef} type="button" className="burger" aria-label={menu ? "Close menu" : "Open menu"} aria-expanded={menu} aria-controls="primary-nav" onClick={() => setMenu((m) => !m)}><i /><i /><i /></button>

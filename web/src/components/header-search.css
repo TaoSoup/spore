@@ -14,7 +14,7 @@
   font: 500 var(--fs-2xs)/1 var(--mono); color: var(--faint); pointer-events: none; }
 .hs-busy { position: absolute; right: 12px; top: 50%; width: 12px; height: 12px; margin-top: -6px; border-radius: 50%; border: 2px solid var(--line-2); border-top-color: var(--accent); animation: spin .8s linear infinite; }
 
-.hs-pop { position: absolute; z-index: var(--z-pop); top: calc(100% + 10px); right: 0; width: min(440px, calc(100vw - 16px)); max-height: min(440px, 64vh); overflow: auto; overscroll-behavior: contain; padding: 6px;
+.hs-pop { position: absolute; z-index: var(--z-pop); top: calc(100% + 10px); left: 0; width: min(440px, calc(100vw - 16px)); max-height: min(440px, 64vh); overflow: auto; overscroll-behavior: contain; padding: 6px;
   background: linear-gradient(180deg, #0d1c13, #08130c); border: 1px solid var(--line-2); border-radius: var(--radius-lg); box-shadow: var(--edge), var(--shadow-pop), 0 0 0 1px rgba(0,0,0,.4);
   animation: hs-in var(--dur-3) var(--ease-expo); transform-origin: top right; }
 @keyframes hs-in { from { opacity: 0; transform: translateY(-6px) scale(.985); } }

@@ -73,7 +73,9 @@ test("'/' opens the header search once it is mounted; unmounting hands it back",
 
 test("the header renders the search before Launch, and '/' goes to it", () => {
   const app = src("App.tsx");
-  assert.match(app, /<HeaderSearch phone=\{phone\} \/>\s*<NavLink to="\/launch"/);
+  // the search sits in the left group, after the wordmark; the tabs and Launch are on the right
+  assert.match(app, /<div className="nav-left">[\s\S]*?className="wordmark"[\s\S]*?<HeaderSearch phone=\{phone\} \/>\s*<\/div>/);
+  assert.doesNotMatch(app, /<HeaderSearch phone=\{phone\} \/>\s*<NavLink to="\/launch"/);
   assert.match(app, /if \(openHeaderSearch\(\)\) return true;/);
 });
 
