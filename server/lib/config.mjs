@@ -187,6 +187,26 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const narrKindRaw = oneOf("NARRATIVE_KIND", "off", ["off", "on"]);
   if (narrKindRaw === "on" && !narrTags.on) errors.push("NARRATIVE_KIND=on needs NARRATIVES=on (the narrative kind is read by the narrative tagger)");
   narrTags.kind = narrTags.on && narrKindRaw === "on";
+  // NARRATIVE_LIVE=off|on (docs/STORY-CONTINUE-SPEC.md stage 1, default off): the narratives of the coins Discover lists
+  // are marked live (narratives.live_at, at most once a minute) and the tagger offers them first, so a story on the page
+  // is never missing from the list the model picks from because no coin was filed under it for a while. It needs
+  // NARRATIVES=on. Off: every request, stored row and health field is the one without it.
+  const narrLiveRaw = oneOf("NARRATIVE_LIVE", "off", ["off", "on"]);
+  if (narrLiveRaw === "on" && !narrTags.on) errors.push("NARRATIVE_LIVE=on needs NARRATIVES=on (live stories are offered by the narrative tagger)");
+  narrTags.live = narrTags.on && narrLiveRaw === "on";
+  // NARRATIVE_CONTINUE=off|on (docs/STORY-CONTINUE-SPEC.md stage 2, default off): per coin, older stories whose own words
+  // (anchor stems of their title and about) the coin's text carries are recalled and offered beside the recent list
+  // (lib/narr-recall.mjs), the instructions say when a coin continues a story and when it is another event about the same
+  // subject, and a join to an OLD story stands only when the coin's text carries one of its words and it is not an
+  // umbrella. It needs NARRATIVES=on and NARRATIVE_KIND=on (the rule leans on a story's `about`), and NARRATIVE_LIVE=on:
+  // a story is OLD when it was neither filed nor listed on Discover lately, and without live stories nothing says it is
+  // listed, so after a quiet spell or a tagger pause every story on the page would count as old and its joins be checked.
+  // Off: every request, stored row and health field is the one without it.
+  const narrContRaw = oneOf("NARRATIVE_CONTINUE", "off", ["off", "on"]);
+  if (narrContRaw === "on" && !narrTags.on) errors.push("NARRATIVE_CONTINUE=on needs NARRATIVES=on (story continuations are read by the narrative tagger)");
+  else if (narrContRaw === "on" && narrKindRaw !== "on") errors.push("NARRATIVE_CONTINUE=on needs NARRATIVE_KIND=on (a continued story is told apart from another event of the same subject by its about)");
+  else if (narrContRaw === "on" && narrLiveRaw !== "on") errors.push("NARRATIVE_CONTINUE=on needs NARRATIVE_LIVE=on (a story listed on Discover is not old, and only live stories say which are listed)");
+  narrTags.continue = narrTags.on && narrKindRaw === "on" && narrLiveRaw === "on" && narrContRaw === "on";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of

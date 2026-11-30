@@ -8,7 +8,7 @@
 //        [--img-dir <the image cache directory>] [--image-px 256] [--b-angle both|isolated|no-post]
 //        [--quick-model claude-haiku-5-5] [--careful-model claude-sonnet-5-5]
 //        [--careful-in-usd-per-m N --careful-out-usd-per-m N (a model lib/narrtags.mjs PRICES does not list)] [--companions 5] [--per-min 20]
-//        [--until <unix seconds>] [--dry-run]
+//        [--until <unix seconds>] [--live] [--continue] [--dry-run]
 //
 // It reads the server's sqlite file READ-ONLY (never written), picks recent coins the tagger read (coin_tags), active
 // (--min-buyers distinct $1+ buyers), half tagged to a narrative and half "none" (--tagged-share), reproducibly
@@ -34,6 +34,13 @@
 // The sample is half stored-tagged, half stored-none; the headline rates and the escalation economics are also given
 // reweighted to the active pool's own tagged share ("pool-weighted"), as production would see them.
 // Named things (STORY_LINKS) are left out of all three reads: they do not decide a coin's narrative and cost tokens.
+// --live (NARRATIVE_LIVE, docs/STORY-CONTINUE-SPEC.md stage 1): the offered list is ordered by the later of last filed and
+// last listed on Discover (live_at, only when it was before the window start). --continue (NARRATIVE_CONTINUE, stage 2):
+// every read runs with story recall on (lib/narr-recall.mjs), over an index of the narratives that existed at the window
+// start only (made by then; about and kind only when set by then), so a story the sampled coins made inside the window
+// is never recalled; A and C also read the narrative kind (production asks the quick and careful reads for it, not B).
+// Each read keeps its own index (its own store: ids made in one read mean nothing in another). Without both, every
+// request and the report are byte for byte those of the probe before them.
 //
 // Outcomes are compared by the code's own sameness: the same listed narrative id, or new titles with the same
 // titleKey (a new title that equals a listed one is merged into it by the engine, as on the server), or none = none.
@@ -53,6 +60,7 @@ import { postOf } from "../lib/narrative.mjs";
 import { SOL_MINT } from "../lib/jupiter.mjs";
 import { readThumb } from "../lib/thumbs.mjs";
 import { burstStems, stemOk } from "../lib/burst-links.mjs";
+import { NarrRecall } from "../lib/narr-recall.mjs";
 // What "the same answer" is, the B make-up and the seeded shuffle live in lib/quorum.mjs: the tagger's quorum
 // (NARRATIVE_QUORUM) uses the same functions, so the probe measures exactly what production compares.
 import { rng, shuffle, sameOutcome, dealB, QUICK_SIZE } from "../lib/quorum.mjs";
@@ -60,7 +68,7 @@ export { rng, shuffle, sameOutcome, dealB, QUICK_SIZE };
 
 /** Coins whose launches lie this close together may share a burst card (lib/burst-links.mjs windowS is 600 s; a card lives longer). */
 export const BURST_SPAN_S = 1_800;
-const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, dryRun: false };
+const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, live: false, cont: false, dryRun: false };
 const FLAGS = { "--db": "db", "--key-file": "keyFile", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--max-usd": "maxUsd", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--careful-in-usd-per-m": "carefulInUsdPerM", "--careful-out-usd-per-m": "carefulOutUsdPerM", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until" };
 const NUMERIC = new Set(["sample", "sinceHours", "maxUsd", "seed", "minBuyers", "taggedShare", "imagePx", "carefulInUsdPerM", "carefulOutUsdPerM", "companions", "perMin", "round", "until"]);
 
@@ -70,6 +78,8 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     let a = argv[i], v = null;
     if (a === "--dry-run") { o.dryRun = true; continue; }
+    if (a === "--live") { o.live = true; continue; }
+    if (a === "--continue") { o.cont = true; continue; }
     const eq = a.indexOf("=");
     if (eq > 0) { v = a.slice(eq + 1); a = a.slice(0, eq); }
     if (!Object.hasOwn(FLAGS, a)) throw new Error(`unknown option ${String(a).slice(0, 40)}`);
@@ -116,7 +126,8 @@ export function outcomeOf(store, mint, seedIds) {
   const t = store.tagGet(mint);
   if (!t) return null;
   if (t.narrativeId == null) return { kind: "none" };
-  if (seedIds.has(t.narrativeId)) return { kind: "existing", id: t.narrativeId };
+  // a narrative that existed before the read (offered, or recalled with --continue) is "existing"
+  if (seedIds.has(t.narrativeId) || store.baseIds?.has(t.narrativeId)) return { kind: "existing", id: t.narrativeId };
   const n = store.narr.get(t.narrativeId);
   return { kind: "new", key: n?.key ?? titleKey(n?.title ?? ""), title: n?.title ?? "" };
 }
@@ -289,13 +300,52 @@ export function planRounds(sample, cards, { round = 48, companions = 5, seed = 1
   });
 }
 
+/**
+ * Every narrative as it stood at `at` (unix s), read only: made by then; `seen` the newest tag of it up to then (else its
+ * creation, as the offered list rebuilds it); `kind` / `about` only when set by then (kind_at), `liveAt` only when
+ * listed by then (live_at, NARRATIVE_LIVE; null in a database without the column). `[{ id, title, theme, key, kind,
+ * about, created, seen, liveAt }]`, oldest id first: the rows of a recall index (lib/narr-recall.mjs) built for a replay.
+ */
+export function narrativesAsOf(db, at) {
+  const cols = new Set(db.prepare("PRAGMA table_info(narratives)").all().map((c) => c.name));
+  const kind = cols.has("kind") && cols.has("kind_at"), live = cols.has("live_at");
+  const sql = `SELECT n.id AS id, n.title AS title, n.theme AS theme, n.key AS key, n.created_at AS created, ${kind ? "n.kind AS kind, n.about AS about, n.kind_at AS kind_at" : "NULL AS kind, NULL AS about, NULL AS kind_at"}, ${live ? "n.live_at" : "NULL"} AS live_at, COALESCE((SELECT MAX(t.tagged_at) FROM coin_tags t WHERE t.narrative_id = n.id AND t.tagged_at <= ?), n.created_at) AS seen FROM narratives n WHERE n.created_at <= ? ORDER BY n.id`;
+  return db.prepare(sql).all(at, at).map((r) => {
+    const k = r.kind && r.kind_at != null && Number(r.kind_at) <= at;
+    return { id: Number(r.id), title: r.title, theme: r.theme, key: r.key, kind: k ? r.kind : null, about: k ? r.about ?? null : null, created: Number(r.created), seen: Number(r.seen), liveAt: r.live_at != null && Number(r.live_at) <= at ? Number(r.live_at) : null };
+  });
+}
+/**
+ * The offered list from `rows` (narrativesAsOf): the `limit` most recently filed, or with `live` the most recently filed
+ * or listed (Db.narrRecent's two orders), the higher id first on a tie. `[{ id, title, theme, key }]`, plus `kind` and
+ * `about` when `kind` and the row has one.
+ */
+export function offeredFrom(rows, { live = false, kind = false, limit = NARR_ACTIVE } = {}) {
+  const at = live ? (n) => Math.max(n.seen, n.liveAt ?? 0) : (n) => n.seen;
+  return [...rows].sort((a, b) => at(b) - at(a) || b.id - a.id).slice(0, limit).map((n) => (kind && n.kind ? { id: n.id, title: n.title, theme: n.theme, key: n.key, kind: n.kind, about: n.about ?? null } : { id: n.id, title: n.title, theme: n.theme, key: n.key }));
+}
+
+/**
+ * The time (unix s) a replayed request is taken to be read at, for the continuation guard's "old" (--continue): the
+ * newest launch among its coins (`createdAt`), never before the window start `from`.
+ */
+export function readAt(from, coins) {
+  let t = from;
+  for (const c of coins ?? []) { const x = Number(c?.createdAt); if (Number.isFinite(x) && x > t) t = x; }
+  return t;
+}
+
 // ---------------------------------------------------------------- the run
 /** A tag store whose offered narratives are frozen (every read is offered the same list) and whose spend is one ledger shared by the three reads. */
 class ProbeStore extends MemoryTagStore {
-  constructor(seed, ledger) {
-    super(); this.ledger = ledger; this.offered = seed.map(({ id, title, theme }) => ({ id, title, theme }));
-    for (const n of seed) { this.narr.set(n.id, { id: n.id, title: n.title, theme: n.theme, key: n.key, created: 0, seen: 0 }); this.keys.set(n.key, n.id); }
-    this.nextId = Math.max(0, ...seed.map((n) => n.id)) + 1;
+  constructor(seed, ledger, all = null) {
+    // a seed row with a kind (--continue) is offered and read with it; without, exactly as before. `all` (--continue):
+    // every narrative as of the window start, held (a recalled story is read from the store) but not offered
+    super(); this.ledger = ledger; this.offered = seed.map(({ id, title, theme, kind, about }) => (kind ? { id, title, theme, kind, about: about ?? null } : { id, title, theme }));
+    const held = all ?? seed;
+    for (const n of held) { this.narr.set(n.id, { id: n.id, title: n.title, theme: n.theme, key: n.key, created: 0, seen: 0, ...(n.kind ? { kind: n.kind, about: n.about ?? null } : null) }); this.keys.set(n.key, n.id); }
+    this.baseIds = new Set(held.map((n) => n.id));
+    this.nextId = Math.max(0, ...held.map((n) => n.id)) + 1;
   }
   narrRecent() { return this.offered; }
   spendGet() { return { inTokens: 0, outTokens: 0, requests: 0, ...this.ledger }; }
@@ -371,8 +421,12 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     // order, last_seen_at, rebuilt as the newest tag before the start: coin_tags keeps each coin's latest tag only, so a narrative whose
     // coins were all retagged since falls back to its creation). Not the list at the end: a narrative a sampled coin founded inside the
     // window has a title written from that coin, and offering it would hand all three reads the answer.
-    const seed = db.prepare("SELECT n.id AS id, n.title AS title, n.theme AS theme, n.key AS key, COALESCE((SELECT MAX(t.tagged_at) FROM coin_tags t WHERE t.narrative_id = n.id AND t.tagged_at <= ?), n.created_at) AS seen FROM narratives n WHERE n.created_at <= ? ORDER BY seen DESC, n.id DESC LIMIT ?")
-      .all(from, from, NARR_ACTIVE).map((n) => ({ id: Number(n.id), title: n.title, theme: n.theme, key: n.key }));
+    // --live / --continue: the same list from narrativesAsOf (ordered with live_at; with the kind as of then), and the
+    // rows of the recall index; without them, the one query as before
+    const asOf = o.live || o.cont ? narrativesAsOf(db, from) : null;
+    const seed = asOf ? offeredFrom(asOf, { live: o.live, kind: o.cont })
+      : db.prepare("SELECT n.id AS id, n.title AS title, n.theme AS theme, n.key AS key, COALESCE((SELECT MAX(t.tagged_at) FROM coin_tags t WHERE t.narrative_id = n.id AND t.tagged_at <= ?), n.created_at) AS seen FROM narratives n WHERE n.created_at <= ? ORDER BY seen DESC, n.id DESC LIMIT ?")
+        .all(from, from, NARR_ACTIVE).map((n) => ({ id: Number(n.id), title: n.title, theme: n.theme, key: n.key }));
     const seedIds = new Set(seed.map((n) => n.id));
     const narrAtQ = db.prepare("SELECT created_at FROM narratives WHERE id = ?");
     // where each sampled coin's stored answer stands against the offered list: none, offered, or not offered (made inside the window, or older and not among the offered)
@@ -390,11 +444,19 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     const cap = o.dryRun ? Infinity : o.maxUsd, perMin = o.dryRun ? 1e6 : o.perMin;
     // the reads: B is the whole-text angle unless --b-angle no-post; B2 (no post) only with --b-angle both
     const two = o.bAngle === "both", keys = two ? ["A", "B", "B2", "C"] : ["A", "B", "C"];
-    const stores = Object.fromEntries(keys.map((k) => [k, new ProbeStore(seed, ledger)]));
-    const quickEngine = (k, quick) => new TagEngine({ store: stores[k], model: o.quickModel, clientFactory: factory, dailyUsd: cap, perMin, quick, badRunPause: BAD_RUN_STOP, now, log: quietLog });
+    const stores = Object.fromEntries(keys.map((k) => [k, new ProbeStore(seed, ledger, o.cont ? asOf : null)]));
+    // --live / --continue: the settings every read gets as production gives them (live and recall to all three; the kind
+    // to A and C only); each read its own recall index of the narratives as of the window start. Whether a story is OLD
+    // is judged at each request's own time, as production judges it when it reads (`send` sets the index's `at` to the
+    // newest launch of the request's coins): a story last filed shortly before the window start is old for a coin read
+    // many hours into it. Filings inside the window by coins outside the sample are not in the index (it is frozen at the
+    // start, like the offered list), so a story only they kept going counts as older than it was; the reads' own filings
+    // are (the engines touch the index), and they stand at the real clock, so a story a read filed is never old again.
+    const opt = (k) => (o.live || o.cont ? { live: o.live, ...(o.cont ? { recall: new NarrRecall({ at: from }).load(asOf), kind: k === "A" || k === "C" } : null) } : null);
+    const quickEngine = (k, quick) => new TagEngine({ store: stores[k], model: o.quickModel, clientFactory: factory, dailyUsd: cap, perMin, quick, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt(k) });
     const engines = {
       A: quickEngine("A", true), B: quickEngine("B", false), ...(two ? { B2: quickEngine("B2", false) } : {}),
-      C: new TagEngine({ store: stores.C, model: o.carefulModel, clientFactory: factory, dailyUsd: cap, perMin, price: { inUsdPerM: o.carefulInUsdPerM, outUsdPerM: o.carefulOutUsdPerM }, pictures: true, badRunPause: BAD_RUN_STOP, now, log: quietLog }),
+      C: new TagEngine({ store: stores.C, model: o.carefulModel, clientFactory: factory, dailyUsd: cap, perMin, price: { inUsdPerM: o.carefulInUsdPerM, outUsdPerM: o.carefulOutUsdPerM }, pictures: true, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt("C") }),
     };
     const reqCoins = Object.fromEntries(keys.map((k) => [k, 0])), reqScored = { ...reqCoins }, pauses = { ...reqCoins };
     const facts = new Map(); // mint → { hadPost, hadPic }
@@ -421,6 +483,8 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
       const work = [coins];
       while (work.length && !stopped) {
         const part = work.shift(), batch = part.map(forRead[key]);
+        // --continue: "old" as of this request's time (the newest launch among its coins, never before the window start)
+        if (engines[key].recall) engines[key].recall.at = readAt(from, part);
         const r = await engines[key].tag(batch, ctx);
         if (r.ok) {
           pauses[key] = 0; reqCoins[key] += batch.length; reqScored[key] += part.filter((c) => !c.companion).length;
@@ -496,6 +560,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
         namedThings: "off in all reads", bAngle: o.bAngle,
         weighting: poolShare ? `the sample is ${rows.length ? pct(rows.filter((r) => r.stratum === "tagged").length / rows.length) : "-"} stored-tagged; "pool-weighted" figures reweight it to the active pool's ${pct(poolShare.tagged)}` : "no pool",
       },
+      ...(o.live || o.cont ? { settings: { live: !!o.live, cont: !!o.cont, ...(o.cont ? { recall: Object.fromEntries(keys.map((k) => [k, { ...engines[k].cstats, index: engines[k].recall.stats() }])) } : null) } } : null),
       reads, spentUsd: ledger.usd, ...body, withB2: bodyB2, economics, dryEstimate: dryEst,
       rows: rows.map((r) => ({ ...r, ...Object.fromEntries(keys.map((k) => [k, lab(r[k], stores[k])])), stored: lab(r.stored, stores.A) })),
     };

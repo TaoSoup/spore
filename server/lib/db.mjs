@@ -474,7 +474,9 @@ export class Db {
     if (!this.db.prepare("PRAGMA table_info(narratives)").all().some((c) => c.name === "retitled")) this.db.exec("ALTER TABLE narratives ADD COLUMN retitled INTEGER NOT NULL DEFAULT 0");
     // `narratives.kind` / `about` / `kind_at` (NARRATIVE_KIND, docs/NARRATIVE-PROFILES-SPEC.md 2): what the story is
     // about (lib/narrtags.mjs NARR_KINDS) and its short name, set once; NULL in older rows (filled on their next coin).
-    { const nCols = this.db.prepare("PRAGMA table_info(narratives)").all(); for (const [c, t] of [["kind", "TEXT"], ["about", "TEXT"], ["kind_at", "INTEGER"]]) if (!nCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE narratives ADD COLUMN ${c} ${t}`); }
+    // `narratives.live_at` (NARRATIVE_LIVE, docs/STORY-CONTINUE-SPEC.md stage 1): when a coin of the story was last
+    // listed on Discover (narrLive, at most once a minute); NULL in older rows and in every row while the setting is off.
+    { const nCols = this.db.prepare("PRAGMA table_info(narratives)").all(); for (const [c, t] of [["kind", "TEXT"], ["about", "TEXT"], ["kind_at", "INTEGER"], ["live_at", "INTEGER"]]) if (!nCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE narratives ADD COLUMN ${c} ${t}`); }
     const calibCols = this.db.prepare("PRAGMA table_info(calib)").all();
     for (const c of ["cov_1h", "cov_6h"]) if (!calibCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE calib ADD COLUMN ${c} INTEGER`);
     // calib keyed time first (Nov 23 2026; it was story first): a close writes ~300 snapshots of one bucket time and fills
@@ -611,6 +613,9 @@ export class Db {
       linkCount: p("SELECT COUNT(*) AS n FROM post_links"),
       // The narrative tags (lib/narrtags.mjs).
       narrRecent: p("SELECT id, title, theme, kind, about FROM narratives ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
+      narrRecentLive: p("SELECT id, title, theme, kind, about FROM narratives ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?"),
+      narrLive: p("UPDATE narratives SET live_at = ?1 WHERE id = ?2 AND (live_at IS NULL OR live_at < ?1)"),
+      narrAll: p("SELECT id, title, kind, about, created_at, last_seen_at, live_at FROM narratives ORDER BY id"),
       narrGet: p("SELECT id, title, theme, kind, about FROM narratives WHERE id = ?"),
       narrByKey: p("SELECT id, title, theme, kind, about FROM narratives WHERE key = ?"),
       narrAdd: p("INSERT INTO narratives (title, theme, key, created_at, last_seen_at, kind, about, kind_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
@@ -1103,7 +1108,18 @@ export class Db {
   // ---- the narrative tags (lib/narrtags.mjs): the store its tagger reads and writes; times in unix s
   // A narrative row as the tagger reads it: `{ id, title, theme }`, plus `kind` and `about` (null when none) once its
   // kind is known (NARRATIVE_KIND); rows without one read exactly as before.
-  narrRecent(limit = 150) { return this.q.narrRecent.all(limit).map(narrRow); }
+  // With `live` (NARRATIVE_LIVE=on, docs/STORY-CONTINUE-SPEC.md stage 1) a story listed on Discover counts as seen when
+  // it was last listed (`live_at`), so the tagger is offered it however long ago a coin was filed under it; without,
+  // exactly the query before it.
+  narrRecent(limit = 150, { live = false } = {}) { return (live ? this.q.narrRecentLive : this.q.narrRecent).all(limit).map(narrRow); }
+  /** Marks narratives `ids` as listed on Discover at `atS` (never moves `live_at` back), in one transaction; how many rows moved. */
+  narrLive(ids, atS) { let n = 0; if (ids?.length) this.transaction(() => { for (const id of ids) n += Number(this.q.narrLive.run(atS, id).changes); }); return n; }
+  /**
+   * Every narrative for the recall index (NARRATIVE_CONTINUE, lib/narr-recall.mjs): `[{ id, title, about, kind, created,
+   * seen, liveAt }]` (times unix s; `liveAt` null when never listed), oldest id first. Read once at start, never by a
+   * request.
+   */
+  narrAll() { return this.q.narrAll.all().map((r) => ({ id: Number(r.id), title: r.title, about: r.about ?? null, kind: r.kind ?? null, created: Number(r.created_at), seen: Number(r.last_seen_at), liveAt: r.live_at == null ? null : Number(r.live_at) })); }
   narrGet(id) { const r = this.q.narrGet.get(id); return r ? narrRow(r) : null; }
   narrByKey(key) { const r = this.q.narrByKey.get(key); return r ? narrRow(r) : null; }
   /** A new narrative; `kind` / `about` (NARRATIVE_KIND, already checked) stored with it when given. */

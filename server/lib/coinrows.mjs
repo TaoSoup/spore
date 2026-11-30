@@ -137,6 +137,27 @@ function tfAgg() { return { v: 0, bv: 0, buys: 0, sells: 0, w: null, buyers: 0, 
 /** Whether a row's coin is dust: a known market cap under DUST_USD. */
 export const isDust = (row) => row.mcapUsd != null && row.mcapUsd < DUST_USD;
 
+/** Live stories (NARRATIVE_LIVE): the most narrative ids one build hands the tagger, and how often (ms) at most. */
+export const LIVE_IDS = 60, LIVE_EVERY_MS = 60_000;
+
+/**
+ * Live stories (NARRATIVE_LIVE, docs/STORY-CONTINUE-SPEC.md stage 1): the narrative ids of the rows a stories body
+ * LISTS, the coins of `cards` (in rank order, each card's coins in its order) first, then the `loose` rows, each id
+ * once, at most `max`. `tagOf(mint)`: the row's own stored narrative (`{ id }` or null), never a subject's label it may
+ * be shown under. Dust rows, copies and candidate rows that were not listed are never looked at. Pure.
+ */
+export function liveNarrIds(cards, loose, tagOf, max = LIVE_IDS) {
+  const out = [], seen = new Set();
+  const add = (r) => {
+    if (out.length >= max || typeof r?.mint !== "string") return;
+    const id = tagOf(r.mint)?.id;
+    if (Number.isInteger(id) && !seen.has(id)) { seen.add(id); out.push(id); }
+  };
+  for (const c of cards ?? []) { for (const r of c?.coins ?? []) add(r); if (out.length >= max) return out; }
+  for (const r of loose ?? []) { add(r); if (out.length >= max) break; }
+  return out;
+}
+
 /** The `tf` query value as a timeframe key, the default when absent, null when it is no timeframe. */
 export function parseTf(v) {
   if (v == null || v === "") return TF_DEFAULT;
@@ -1333,6 +1354,17 @@ export class CoinRows {
     // The one list: cards and single coins ranked together; the first SPEND_CARDS cards and SPEND_LOOSE single coins in
     // rank order are what may spend (g.cards and g.loose come back each in rank order).
     CoinRows.rankOne(g);
+    // Live stories (NARRATIVE_LIVE=on, the tagger's `live`): the narratives of the listed rows (cards in rank order first,
+    // then the single coins; at most LIVE_IDS) go to the tagger, which marks them live so it offers them first. The 5m
+    // build only (the gate's background build too: it lists the same stories), at most once every LIVE_EVERY_MS. Read
+    // from this build's tags: no scan beyond it. Off: not even collected.
+    if (nt?.live?.on && tf === TF_DEFAULT && typeof nt.seenOnPage === "function") {
+      const t = this.now();
+      if (!(t - (this.liveAt ?? -Infinity) < LIVE_EVERY_MS)) {
+        this.liveAt = t;
+        try { nt.seenOnPage(liveNarrIds(g.cards, g.loose, (m) => tags.get(m) ?? null)); } catch (e) { this.log.warn?.(`coinrows: live stories: ${e?.code ?? e?.name ?? "error"}`); }
+      }
+    }
     const spendSet = new Set(background ? [] : [...g.cards.slice(0, SPEND_CARDS), ...g.loose.slice(0, SPEND_LOOSE)]);
     const spends = (x) => spendSet.has(x);
     yield "rank";

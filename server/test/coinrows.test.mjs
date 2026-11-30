@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { CoinRows, SPEND_CARDS, SPEND_LOOSE, STORY_ROWS, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, STALE_MS, STALE_SNAP_MAX_MS, parseTf, isDust } from "../lib/coinrows.mjs";
+import { CoinRows, SPEND_CARDS, SPEND_LOOSE, STORY_ROWS, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, STALE_MS, STALE_SNAP_MAX_MS, LIVE_IDS, LIVE_EVERY_MS, parseTf, isDust, liveNarrIds } from "../lib/coinrows.mjs";
 import { BUCKET_S, BASE_BUCKETS, GRACE_S, DEAD_SOLD_S, SNIPE_S } from "../lib/wakeups.mjs";
 import { Holders } from "../lib/holders.mjs";
 import { Narrative, postUrl } from "../lib/narrative.mjs";
@@ -1601,5 +1601,62 @@ test("stale-while-revalidate counts a body's age from when its build finished, n
   const stale1 = w.rows.stats.servedStale;
   assert.notEqual(await w.rows.trending("5m", { stale: true }), old, "waits for the rebuild");
   assert.equal(w.rows.stats.servedStale, stale1);
+  w.close();
+});
+
+test("liveNarrIds (NARRATIVE_LIVE): the listed rows' own narratives, cards in order first then single coins, each once, capped; untagged rows and other ids skipped", () => {
+  const tags = new Map([["a", { id: 7 }], ["b", { id: 7 }], ["c", { id: 3 }], ["d", { id: 9 }], ["e", null], ["f", { id: 3 }], ["g", { id: 11 }]]);
+  const tagOf = (m) => tags.get(m) ?? null;
+  const cards = [{ coins: [{ mint: "a" }, { mint: "b" }, { mint: "e" }] }, { coins: [{ mint: "c" }] }, { coins: [] }, {}];
+  const loose = [{ mint: "f" }, { mint: "d" }, { mint: "x" }, { mint: "g" }];
+  assert.deepEqual(liveNarrIds(cards, loose, tagOf), [7, 3, 9, 11]);
+  assert.deepEqual(liveNarrIds(cards, loose, tagOf, 2), [7, 3], "the cap: cards first");
+  assert.deepEqual(liveNarrIds(cards, loose, tagOf, 3), [7, 3, 9]);
+  assert.deepEqual(liveNarrIds([], [], tagOf), []);
+  assert.deepEqual(liveNarrIds(null, undefined, tagOf), []);
+  // 100 single coins of 100 stories: LIVE_IDS at most
+  const many = Array.from({ length: 100 }, (_, i) => ({ mint: `m${i}` }));
+  assert.equal(liveNarrIds([], many, (m) => ({ id: Number(m.slice(1)) + 1 })).length, LIVE_IDS);
+  assert.equal(LIVE_IDS, 60);
+});
+
+test("live stories (NARRATIVE_LIVE): the 5m build hands the listed rows' narratives to the tagger at most once a minute, the cards' first; another timeframe never; a tagger without `live` is never asked", async () => {
+  const w = world();
+  const T0 = K0 * B, tags = new Map();
+  // 3 narratives of two coins each (cards) and 3 single tagged coins of 3 more narratives, plus an untagged single coin
+  for (let n = 0; n < 3; n++) for (let k = 0; k < 2; k++) {
+    const m = w.coin(mintN(900 + n * 2 + k), `LV${n}K${k}`, { parent: null });
+    tags.set(m, { id: n + 1, title: `story ${n + 1}`, theme: "other" });
+    for (let i = 0; i < 6 - n; i++) w.trade(m, `${m}w${i}`, T0 + i, { usd: 20 });
+  }
+  for (let j = 0; j < 4; j++) {
+    const m = w.coin(mintN(950 + j), `LS${j}`, { parent: null });
+    if (j < 3) tags.set(m, { id: 10 + j, title: `single ${j}`, theme: "other" });
+    for (let i = 0; i < 1 + j; i++) w.trade(m, `${m.slice(0, 5)}s${i}`, T0 + i, { usd: 20 });
+  }
+  w.clock.t = (T0 + 100) * 1000;
+  const seen = [];
+  const base = { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}), seenOnPage: (ids) => { seen.push(ids); return ids.length; } };
+  // off: the tagger has no `live` (NARRATIVE_LIVE=off): never asked, and the body is the same as with it on
+  w.rows.attach({ narr: { ...base, live: null } });
+  const off = await w.rows.stories("5m");
+  assert.equal(seen.length, 0, "off: nothing handed over");
+  w.rows.story.clear();
+  w.rows.attach({ narr: { ...base, live: { on: true, lastIds: [], writes: 0 } } });
+  const on = await w.rows.stories("5m");
+  assert.equal(JSON.stringify(on), JSON.stringify(off), "the body is the same either way");
+  assert.equal(seen.length, 1);
+  const cardIds = on.cards.flatMap((c) => c.coins.map((r) => tags.get(r.mint)?.id)).filter((x) => x != null);
+  const looseIds = on.loose.map((r) => tags.get(r.mint)?.id).filter((x) => x != null);
+  assert.deepEqual(seen[0], [...new Set([...cardIds, ...looseIds])], "cards in rank order first, then the single coins");
+  assert.deepEqual([...seen[0]].sort((a, b) => a - b), [1, 2, 3, 10, 11, 12]);
+  // within the minute: not again; another timeframe: never
+  w.rows.story.clear(); w.clock.t += 30_000;
+  await w.rows.stories("5m");
+  await w.rows.stories("30m");
+  assert.equal(seen.length, 1, "at most once a minute, the 5m build only");
+  w.rows.story.clear(); w.clock.t += LIVE_EVERY_MS;
+  await w.rows.stories("5m");
+  assert.equal(seen.length, 2, "a minute later: again");
   w.close();
 });

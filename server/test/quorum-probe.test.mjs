@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runProbe, parseArgs, pickSample, sameOutcome, agreement, summarize, wilson, planRounds, cardsOf, dealB, sharedPairs, poolWeights, rng, QUICK_SIZE } from "../scripts/quorum-probe.mjs";
+import { runProbe, parseArgs, pickSample, sameOutcome, agreement, summarize, wilson, planRounds, cardsOf, dealB, sharedPairs, poolWeights, rng, readAt, QUICK_SIZE } from "../scripts/quorum-probe.mjs";
 import { Db } from "../lib/db.mjs";
 import { userText, titleKey, systemTextOf, CAREFUL_FILL } from "../lib/narrtags.mjs";
 
@@ -322,5 +322,51 @@ test("a dry run builds every request, estimates their cost and asks nobody", asy
     assert.ok(h.coins >= 60 && s.coins === 30 && h.estInputTokens > 0 && s.likelyUsd > 0 && s.worstUsd >= s.likelyUsd);
     assert.ok(readFileSync(join(dir, "out", "quorum.md"), "utf8").includes("dry run"));
     assert.equal(sha(file), before);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("--live / --continue: every read runs with the setting (A and C with the kind), recall over the narratives of the window start only; the flags parse; without them the report has no settings", async () => {
+  const o = parseArgs(["--db", "d", "--out", "o", "--dry-run", "--live", "--continue"]);
+  assert.deepEqual([o.live, o.cont], [true, true]);
+  assert.deepEqual([parseArgs(["--db", "d", "--out", "o", "--dry-run"]).live, parseArgs(["--db", "d", "--out", "o", "--dry-run"]).cont], [false, false]);
+  const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
+  try {
+    const file = fixture(dir), before = sha(file), reqs = [];
+    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), sample: 12, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", live: true, cont: true }, { clientFactory: fakeClient(reqs), print() {} });
+    assert.equal(sha(file), before);
+    const kindOf = (q) => q.system[0].text.includes("STORY KIND");
+    for (const q of reqs) {
+      assert.ok(q.system[0].text.includes("STORIES CONTINUE"), "the rule in every read");
+      assert.equal(kindOf(q), isBatch(q) || q.model === "claude-sonnet-5-5", "the kind for A and C, not B");
+      assert.ok(!userText(q.messages[0]).split("</narratives>")[0].includes("\n3 | "), "narrative 3 was made inside the window: never offered nor recalled");
+    }
+    assert.deepEqual([r.settings.live, r.settings.cont, r.settings.recall.A.index.narratives], [true, true, 2], "the two narratives of the window start (A makes none here)");
+    assert.equal(r.settings.recall.C.index.narratives, 3, "C's own index follows the story C made (Moon Fish)");
+    // the ai coins still join narrative 1 (old as of the window start, but their text carries its words)
+    assert.ok(r.rows.filter((x) => x.A?.kind === "existing").length > 0 && r.settings.recall.A.contRefused === 0);
+    const off = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out2"), sample: 12, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated" }, { clientFactory: fakeClient([]), print() {} });
+    assert.equal("settings" in off, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("--continue judges a story OLD at each request's time, not at the window start: a story filed 2 h before the start is old for a coin 10 h into the window", async () => {
+  assert.deepEqual([readAt(100, []), readAt(100, [{ createdAt: 50 }, { createdAt: 160 }, { createdAt: 130 }]), readAt(100, [{ createdAt: null }])], [100, 160, 100]);
+  const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
+  try {
+    const from = NOW - 24 * 3_600, file = join(dir, "spore.sqlite"), db = new Db(file), raw = db.db;
+    raw.exec("BEGIN");
+    raw.prepare("INSERT INTO narratives (id, title, theme, key, created_at, last_seen_at) VALUES (1, 'glorp rally', 'other', ?, ?, ?)").run(titleKey("glorp rally"), from - 3 * 86_400, from - 2 * 3_600);
+    const coin = raw.prepare("INSERT INTO coins (mint, curve, depth, quote_mint, creator, tracked, created_at) VALUES (?, ?, 0, NULL, ?, 1, ?)");
+    const mint = raw.prepare("INSERT INTO mints (mint, name, symbol, uri) VALUES (?, ?, ?, ?)");
+    const meta = raw.prepare("INSERT INTO meta (uri, image, description, twitter, website, ok) VALUES (?, NULL, ?, NULL, NULL, 1)");
+    const tag = raw.prepare("INSERT INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post) VALUES (?, ?, ?, 'claude-haiku-5-5', 1, 0)");
+    // the story's last filing: 2 h before the window start
+    coin.run("OLD1", "C1", "cr1", from - 3 * 3_600); mint.run("OLD1", "Glorp", "T1", "uri:OLD1"); meta.run("uri:OLD1", "glorp rally"); tag.run("OLD1", 1, from - 2 * 3_600);
+    // a coin launched 10 h into the window, with none of the story's words (the scripted reads answer it "existing 1")
+    coin.run("M007", "C7", "cr7", from + 10 * 3_600); mint.run("M007", "Coin 7", "T7", "uri:M007"); meta.run("uri:M007", "about the ai craze"); tag.run("M007", null, from + 10 * 3_600 + 60);
+    raw.exec("COMMIT");
+    db.close();
+    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), mints: ["M007"], sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", cont: true }, { clientFactory: fakeClient([]), print() {} });
+    assert.deepEqual([r.settings.recall.A.contRefused, r.settings.recall.A.lastRefused, r.rows[0].A], [1, "no_anchor", { kind: "none" }], "old at the read's time: the join needs an anchor");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
