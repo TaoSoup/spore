@@ -56,6 +56,22 @@ RULES
 4. Never repeat an insult against a named person as fact.
 5. Everyday words, actor first, active voice.`;
 
+/** `s` with `to` in place of `from`, which must occur exactly once (the base text and the edit go together). */
+function insertOnce(s, from, to) {
+  const i = s.indexOf(from);
+  if (i < 0 || s.indexOf(from, i + 1) >= 0) throw new Error(`story-headers: the instructions to edit do not hold exactly one ${JSON.stringify(from.slice(0, 40))}`);
+  return s.slice(0, i) + to + s.slice(i + from.length);
+}
+/**
+ * The instructions for a story with dated updates (NARRATIVE_UPDATES=on, docs/STORY-UPDATES-SPEC.md 2; a header input
+ * with `update`): the data says what was known before (`earlier`) and marks the latest development's coins and posts;
+ * the claim states that latest development and never gives the earlier one as new. SYSTEM_TEXT otherwise.
+ */
+export const SYSTEM_TEXT_UPDATES = [
+  ["- things: the named things the story's coins share.", "- things: the named things the story's coins share.\n- earlier: what was already known about this story before its latest development (as another model or the server wrote it), or null.\n- latest: true on the coins and posts of the story's latest development."],
+  ["When it is an accusation or an opinion, attribute it: \"..., per the linked posts\".", "When it is an accusation or an opinion, attribute it: \"..., per the linked posts\".\nThe story has developed over time: claim states the latest development, what the coins and posts marked latest show. earlier is what was already known: never state it as new and never repeat it as the claim."],
+].reduce((s, [from, to]) => insertOnce(s, from, to), SYSTEM_TEXT);
+
 export const REPLY_SCHEMA = Object.freeze({
   type: "object",
   properties: { name: { type: "string" }, claim: { type: "string" } },
@@ -69,7 +85,7 @@ export const REPLY_SCHEMA = Object.freeze({
  * thing may link stories; `postsOf(card)`: `[{ handle, text }]` of the worded posts its coins link (the card's own
  * first). Copies are one coin; guests by name are left out.
  */
-export function headerInput(card, { refsOf = () => [], specific = () => false, postsOf = () => [] } = {}) {
+export function headerInput(card, { refsOf = () => [], specific = () => false, postsOf = () => [], update = null } = {}) {
   const rows = (card?.coins ?? []).filter((r) => !r.byName && r.why?.how !== "name");
   const top = [...rows].sort((a, b) => (Number(b.tf?.buyers) || 0) - (Number(a.tf?.buyers) || 0) || (b.buyers5m ?? 0) - (a.buyers5m ?? 0) || String(a.mint).localeCompare(String(b.mint))).slice(0, MEMBERS_MAX);
   const ents = new Map(), nids = new Set();
@@ -86,16 +102,22 @@ export function headerInput(card, { refsOf = () => [], specific = () => false, p
     }
     if (Number.isInteger(r.narrative?.id) && r.narrative.id > 0) nids.add(r.narrative.id);
     const l = r.storyLine && r.storyLine.source !== "name" ? `${r.storyLine.subject}: ${r.storyLine.happened}` : null;
-    return { name: cleanText(r.name ?? "", 60), symbol: cleanText(r.symbol ?? "", 20), line: l ? cleanText(l, 160) : null, things, narrative: r.narrative?.title ? cleanText(r.narrative.title, 40) : null };
+    const c = { name: cleanText(r.name ?? "", 60), symbol: cleanText(r.symbol ?? "", 20), line: l ? cleanText(l, 160) : null, things, narrative: r.narrative?.title ? cleanText(r.narrative.title, 40) : null };
+    if (update) { let latest = false; try { latest = !!update.isLatest?.(r.mint); } catch { latest = false; } if (latest) c.latest = true; }
+    return c;
   });
   if (card?.entity && Number.isInteger(card.entity.id)) ents.set(card.entity.id, card.entity.name);
   let posts = [];
   try { posts = (postsOf(card) ?? []).filter((p) => typeof p?.text === "string" && /[\p{L}\p{N}]/u.test(p.text)).slice(0, POSTS_MAX); } catch { posts = []; }
   const handles = [...new Set([card?.post?.handle, ...posts.map((p) => p.handle)].filter((h) => typeof h === "string" && h).map(handleKey))];
   const things = [...ents.values()].map((n) => cleanText(n, 60));
-  const data = { coins, posts: posts.map((p) => ({ text: cleanText(p.text, POST_CHARS) })), things };
+  const data = { coins, posts: posts.map((p) => (update && p.latest ? { text: cleanText(p.text, POST_CHARS), latest: true } : { text: cleanText(p.text, POST_CHARS) })), things };
+  // story updates: what was known before (the previous update's text, data only; not evidence a claim may lean on)
+  if (update) data.earlier = typeof update.earlier === "string" && update.earlier.trim() ? cleanText(update.earlier, 160) : null;
   const evidence = [...data.posts.map((p) => p.text), ...coins.flatMap((c) => [c.line, ...c.things, c.narrative]), ...things].filter(Boolean).join(" \n ");
   const basis = { ents: [...ents.keys()].sort((a, b) => a - b), nids: [...nids].sort((a, b) => a - b), mints: top.map((r) => r.mint).sort() };
+  // the update the header is written for (headerOf: a newer one is a material change; never part of headerHash)
+  if (update && Number.isInteger(update.id)) basis.upd = update.id;
   return { data, basis, handles, evidence, names: coins.map((c) => ({ name: c.name, symbol: c.symbol })) };
 }
 
@@ -127,7 +149,7 @@ export function materialChange(prev, next) {
 export function buildRequest({ model = DEFAULT_MODEL, input }) {
   const req = {
     model, max_tokens: OUT_TOKENS,
-    system: [{ type: "text", text: SYSTEM_TEXT, cache_control: { type: "ephemeral" } }],
+    system: [{ type: "text", text: input?.basis?.upd != null ? SYSTEM_TEXT_UPDATES : SYSTEM_TEXT, cache_control: { type: "ephemeral" } }],
     messages: [{ role: "user", content: `<story>\n${JSON.stringify(input.data)}\n</story>\nName this story and say what is claimed.` }],
     output_config: { format: { type: "json_schema", schema: REPLY_SCHEMA } },
   };
@@ -193,8 +215,10 @@ export class StoryHeaders {
    * `clientFactory` (tests pass a fake), `now`, `perHour` injectable. `on` only with both, a readable key file (or a
    * given clientFactory) and a known price; otherwise every method is a no-op and no client is made.
    */
-  constructor({ db, ids, cfg = {}, on = false, clientFactory = null, now = Date.now, perHour = PER_HOUR, log = console } = {}) {
+  constructor({ db, ids, cfg = {}, on = false, clientFactory = null, now = Date.now, perHour = PER_HOUR, updates = null, log = console } = {}) {
     this.db = db; this.ids = ids; this.now = now; this.log = log; this.perHour = Math.max(1, perHour);
+    // story updates (NARRATIVE_UPDATES=on: lib/story-updates.mjs StoryUpdates): a header written for an update writes its claim onto it
+    this.updates = updates;
     this.modelId = cfg.model || DEFAULT_MODEL; this.dailyUsd = cfg.dailyUsd ?? 1;
     this.queue = new Map(); // story id → { sid, input, hash }
     this.sent = []; this.client = null; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
@@ -239,9 +263,13 @@ export class StoryHeaders {
     const have = s.title && s.claim && s.headerBy === "model" && basisShared(s.headerBasis, input.basis) ? { title: s.title, claim: s.claim } : null;
     if (have) this.stats.kept++;
     else if (s.title && s.claim && s.headerBy === "model") this.stats.unsupported++;
-    if (offer && s.headerHash !== hash && (s.headerAt == null || nowS - s.headerAt >= MIN_GAP_S) && (!s.headerHash || materialChange(s.headerBasis, input.basis))) {
-      if (!this.queue.has(s.id) && this.queue.size < MAX_WAITING) { this.queue.set(s.id, { sid: s.id, input, hash }); this.stats.offered++; }
-      else if (this.queue.has(s.id)) this.queue.set(s.id, { sid: s.id, input, hash });
+    // story updates (`basis.upd`, NARRATIVE_UPDATES): an update newer than the one the header was written for is a
+    // material change, so the header is rewritten once per wave (still MIN_GAP_S apart, PER_HOUR, the day's cap)
+    const upd = input.basis?.upd ?? null, newUpd = upd != null && (s.headerBasis?.upd ?? null) !== upd;
+    if (offer && (s.headerHash !== hash || newUpd) && (s.headerAt == null || nowS - s.headerAt >= MIN_GAP_S) && (!s.headerHash || newUpd || materialChange(s.headerBasis, input.basis))) {
+      const job = upd != null ? { sid: s.id, input, hash, key: card.key ?? null } : { sid: s.id, input, hash };
+      if (!this.queue.has(s.id) && this.queue.size < MAX_WAITING) { this.queue.set(s.id, job); this.stats.offered++; }
+      else if (this.queue.has(s.id)) this.queue.set(s.id, job);
     }
     return have;
   }
@@ -310,6 +338,8 @@ export class StoryHeaders {
           } else {
             this.stats.written++;
             this.ids.setHeader(job.sid, { title: r.ans.name, claim: r.ans.claim, hash: job.hash, by: "model", basis: job.input.basis, at });
+            // written for a story update: its checked claim becomes that update's text (by "header")
+            if (job.input.basis?.upd != null && this.updates) this.updates.headerWritten(job.input.basis.upd, job.key ?? null, r.ans.name, r.ans.claim);
           }
           continue;
         }

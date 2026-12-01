@@ -7,6 +7,7 @@
 import { DatabaseSync, backup } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import { planUpdates, filingOf } from "./story-updates.mjs";
 
 export const SCHEMA_VERSION = 3;
 /** Trade retention per mint (insertTrade): its newest TRADE_KEEP rows whatever their age, and every row of the last TRADE_DAY_S. */
@@ -331,11 +332,23 @@ CREATE TABLE IF NOT EXISTS profiles (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS profiles_last ON profiles(last_at);
 CREATE INDEX IF NOT EXISTS profiles_first_handle ON profiles(first_handle) WHERE first_handle IS NOT NULL;
+-- Story updates (lib/story-updates.mjs, docs/STORY-UPDATES-SPEC.md; NARRATIVE_UPDATES=on): a story's dated developments,
+-- recorded by code from its filings: keyed by the card key ("n:<id>"); at: when the update began (unix s); its text
+-- (subject / happened: a post line, a coin's line, or the checked header claim written for it; by: "code" while it has
+-- none, then "post", "coin" or "header"); post_id: the earliest linked post of its coins; lead_mint: its first coin;
+-- coins: the coins filed under it. No rows while the setting is off.
+CREATE TABLE IF NOT EXISTS story_updates (
+  id INTEGER PRIMARY KEY, story_key TEXT NOT NULL, at INTEGER NOT NULL, subject TEXT, happened TEXT, post_id TEXT,
+  lead_mint TEXT, coins INTEGER NOT NULL, "by" TEXT NOT NULL, basis TEXT
+);
+CREATE INDEX IF NOT EXISTS story_updates_key ON story_updates(story_key, at);
 `;
 
 const now = () => Math.floor(Date.now() / 1000);
 /** A narratives row as the tagger reads it (Db narrGet / narrRecent / narrByKey): kind and about only once known. */
 const narrRow = (r) => (r.kind ? { id: Number(r.id), title: r.title, theme: r.theme, kind: r.kind, about: r.about ?? null } : { id: Number(r.id), title: r.title, theme: r.theme });
+/** A story_updates row as lib/story-updates.mjs reads it. */
+const updRow = (r) => ({ id: Number(r.id), story_key: r.story_key, at: Number(r.at), subject: r.subject ?? null, happened: r.happened ?? null, post_id: r.post_id ?? null, lead_mint: r.lead_mint ?? null, coins: Number(r.coins), by: r.by, basis: r.basis ?? null });
 
 export class Db {
   /**
@@ -470,13 +483,19 @@ export class Db {
     // keep their lines and simply have no keys.
     // `post_links` (what a starting post's link leads to) is a new table only.
     { const lineCols = this.db.prepare("PRAGMA table_info(post_lines)").all(); for (const c of ["source", "quoted_id", "chain_id", "chips", "keys"]) if (!lineCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE post_lines ADD COLUMN ${c} TEXT`); }
-    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick", "quorum"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); for (const c of ["line", "pend"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} TEXT`); }
+    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick", "quorum"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); for (const c of ["line", "pend"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} TEXT`); if (!tagCols.some((x) => x.name === "filed_at")) this.db.exec("ALTER TABLE coin_tags ADD COLUMN filed_at INTEGER"); }
+    // `coin_tags.filed_at` (NARRATIVE_UPDATES=on only, docs/STORY-UPDATES-SPEC.md 1): when a quorum agreement filed the coin
+    // (tagFiledSet), which is later than its first read's tagged_at; the story updates' rebuild times a filing by it (else
+    // by tagged_at, the filing time of every other path). NULL in every row while the setting is off; a later tagSet
+    // (INSERT OR REPLACE) clears it, its tagged_at being that filing's time.
     if (!this.db.prepare("PRAGMA table_info(narratives)").all().some((c) => c.name === "retitled")) this.db.exec("ALTER TABLE narratives ADD COLUMN retitled INTEGER NOT NULL DEFAULT 0");
     // `narratives.kind` / `about` / `kind_at` (NARRATIVE_KIND, docs/NARRATIVE-PROFILES-SPEC.md 2): what the story is
     // about (lib/narrtags.mjs NARR_KINDS) and its short name, set once; NULL in older rows (filled on their next coin).
     // `narratives.live_at` (NARRATIVE_LIVE, docs/STORY-CONTINUE-SPEC.md stage 1): when a coin of the story was last
     // listed on Discover (narrLive, at most once a minute); NULL in older rows and in every row while the setting is off.
-    { const nCols = this.db.prepare("PRAGMA table_info(narratives)").all(); for (const [c, t] of [["kind", "TEXT"], ["about", "TEXT"], ["kind_at", "INTEGER"], ["live_at", "INTEGER"]]) if (!nCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE narratives ADD COLUMN ${c} ${t}`); }
+    // `narratives.merged_into` (docs/STORY-UPDATES-SPEC.md 3, the owner's merge script only): the narrative this one was
+    // merged into (narrMerge); NULL in every row no merge touched. A merged row stays as an alias of its key.
+    { const nCols = this.db.prepare("PRAGMA table_info(narratives)").all(); for (const [c, t] of [["kind", "TEXT"], ["about", "TEXT"], ["kind_at", "INTEGER"], ["live_at", "INTEGER"], ["merged_into", "INTEGER"]]) if (!nCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE narratives ADD COLUMN ${c} ${t}`); }
     const calibCols = this.db.prepare("PRAGMA table_info(calib)").all();
     for (const c of ["cov_1h", "cov_6h"]) if (!calibCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE calib ADD COLUMN ${c} INTEGER`);
     // calib keyed time first (Nov 23 2026; it was story first): a close writes ~300 snapshots of one bucket time and fills
@@ -612,12 +631,14 @@ export class Db {
       linkPrune: p("DELETE FROM post_links WHERE post_id NOT IN (SELECT id FROM x_posts)"),
       linkCount: p("SELECT COUNT(*) AS n FROM post_links"),
       // The narrative tags (lib/narrtags.mjs).
-      narrRecent: p("SELECT id, title, theme, kind, about FROM narratives ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
-      narrRecentLive: p("SELECT id, title, theme, kind, about FROM narratives ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?"),
+      // a merged narrative (merged_into, narrMerge) is never offered nor indexed: its key leads to the survivor (narrByKey)
+      narrRecent: p("SELECT id, title, theme, kind, about FROM narratives WHERE merged_into IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
+      narrRecentLive: p("SELECT id, title, theme, kind, about FROM narratives WHERE merged_into IS NULL ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?"),
       narrLive: p("UPDATE narratives SET live_at = ?1 WHERE id = ?2 AND (live_at IS NULL OR live_at < ?1)"),
-      narrAll: p("SELECT id, title, kind, about, created_at, last_seen_at, live_at FROM narratives ORDER BY id"),
+      narrAll: p("SELECT id, title, kind, about, created_at, last_seen_at, live_at FROM narratives WHERE merged_into IS NULL ORDER BY id"),
       narrGet: p("SELECT id, title, theme, kind, about FROM narratives WHERE id = ?"),
-      narrByKey: p("SELECT id, title, theme, kind, about FROM narratives WHERE key = ?"),
+      narrByKey: p("SELECT id, title, theme, kind, about, merged_into FROM narratives WHERE key = ?"),
+      narrSeen: p("SELECT last_seen_at FROM narratives WHERE id = ?"),
       narrAdd: p("INSERT INTO narratives (title, theme, key, created_at, last_seen_at, kind, about, kind_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
       narrKindSet: p("UPDATE narratives SET kind = ?, about = ?, kind_at = ? WHERE id = ? AND kind IS NULL"),
       narrTouch: p("UPDATE narratives SET last_seen_at = ?1 WHERE id = ?2 AND last_seen_at < ?1"),
@@ -631,6 +652,7 @@ export class Db {
       tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend)
         VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick, :quorum, :pend)`),
       tagQuorumSet: p("UPDATE coin_tags SET narrative_id = :narrativeId, quorum = :quorum, pend = :pend WHERE mint = :mint"),
+      tagFiledSet: p("UPDATE coin_tags SET filed_at = :at WHERE mint = :mint"),
       tagQuorumCounts: p("SELECT COALESCE(SUM(quorum = 1), 0) AS pending, COALESCE(SUM(quorum = 3), 0) AS unsure, COALESCE(SUM(quorum = 3 AND quick = 0), 0) AS gave_up FROM coin_tags"),
       tagLineSet: p("UPDATE coin_tags SET line = :line, line_v = :lineV, had_img = MAX(had_img, :hadImg), quick = COALESCE(:quick, quick) WHERE mint = :mint"),
       tagQuickClear: p("UPDATE coin_tags SET quick = 0 WHERE mint = ? AND quick = 1"),
@@ -669,6 +691,21 @@ export class Db {
       storyDiffPut: p(`INSERT OR REPLACE INTO story_link_diffs (at, hash, cards_now, cards_links, merges, splits, moved, largest_now, largest_links, no_why, detail)
         VALUES (:at, :hash, :cardsNow, :cardsLinks, :merges, :splits, :moved, :largestNow, :largestLinks, :noWhy, :detail)`),
       storyDiffsTrim: p("DELETE FROM story_link_diffs WHERE at < ?"),
+      // Story updates (lib/story-updates.mjs): by the (story_key, at) index; a narrative's filings by coin_tags_narrative.
+      updOpen: p(`INSERT INTO story_updates (story_key, at, subject, happened, post_id, lead_mint, coins, "by", basis) VALUES (:key, :at, :subject, :happened, :postId, :leadMint, :coins, :by, :basis)`),
+      updAdd: p("UPDATE story_updates SET coins = MAX(0, coins + :coins), post_id = COALESCE(:postId, post_id), lead_mint = COALESCE(:leadMint, lead_mint) WHERE id = :id"),
+      updText: p(`UPDATE story_updates SET subject = ?, happened = ?, "by" = ? WHERE id = ?`),
+      updsOf: p(`SELECT id, story_key, at, subject, happened, post_id, lead_mint, coins, "by" AS by, basis FROM story_updates WHERE story_key = ? ORDER BY at DESC, id DESC LIMIT ?`),
+      updSummary: p("SELECT COUNT(*) AS n, MIN(at) AS since FROM story_updates WHERE story_key = ?"),
+      updDel: p("DELETE FROM story_updates WHERE story_key = ?"),
+      // a filing's time: when a quorum agreement filed it (filed_at), else its read (tagged_at)
+      updFilings: p(`SELECT t.mint AS mint, COALESCE(t.filed_at, t.tagged_at) AS at, m.symbol AS symbol, m.name AS name, me.twitter AS twitter, me.website AS website
+        FROM coin_tags t LEFT JOIN mints m ON m.mint = t.mint LEFT JOIN meta me ON me.uri = m.uri WHERE t.narrative_id = ?`),
+      updFilingsSince: p(`SELECT t.mint AS mint, COALESCE(t.filed_at, t.tagged_at) AS at, m.symbol AS symbol, m.name AS name, me.twitter AS twitter, me.website AS website
+        FROM coin_tags t LEFT JOIN mints m ON m.mint = t.mint LEFT JOIN meta me ON me.uri = m.uri WHERE t.narrative_id = ? AND COALESCE(t.filed_at, t.tagged_at) >= ?`),
+      updWipeNarr: p("DELETE FROM story_updates WHERE story_key LIKE 'n:%'"),
+      updBackfillIds: p(`SELECT id FROM narratives n WHERE merged_into IS NULL AND MAX(last_seen_at, COALESCE(live_at, 0)) >= ?
+        AND NOT EXISTS (SELECT 1 FROM story_updates u WHERE u.story_key = 'n:' || n.id) ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?`),
       tagCounts: p("SELECT COUNT(narrative_id) AS tagged, COUNT(*) AS n FROM coin_tags"),
       tagLineCount: p("SELECT COUNT(*) AS n FROM coin_tags WHERE line IS NOT NULL AND line NOT LIKE '{\"dropped\"%'"),
       tagRecentCreated: p("SELECT c.mint AS mint, t.narrative_id AS id, c.created_at AS created_at FROM coins c JOIN coin_tags t ON t.mint = c.mint WHERE c.created_at > ? AND t.narrative_id IS NOT NULL"),
@@ -1121,7 +1158,10 @@ export class Db {
    */
   narrAll() { return this.q.narrAll.all().map((r) => ({ id: Number(r.id), title: r.title, about: r.about ?? null, kind: r.kind ?? null, created: Number(r.created_at), seen: Number(r.last_seen_at), liveAt: r.live_at == null ? null : Number(r.live_at) })); }
   narrGet(id) { const r = this.q.narrGet.get(id); return r ? narrRow(r) : null; }
-  narrByKey(key) { const r = this.q.narrByKey.get(key); return r ? narrRow(r) : null; }
+  /** The narrative with title key `key`; a merged narrative's key (narrMerge: an alias) leads to the one it was merged into. */
+  narrByKey(key) { const r = this.q.narrByKey.get(key); if (r?.merged_into != null) return this.narrGet(Number(r.merged_into)); return r ? narrRow(r) : null; }
+  /** When a coin was last filed under narrative `id` (unix s), or null when there is none (story updates: read before narrTouch). */
+  narrSeen(id) { const r = this.q.narrSeen.get(id); return r ? Number(r.last_seen_at) : null; }
   /** A new narrative; `kind` / `about` (NARRATIVE_KIND, already checked) stored with it when given. */
   narrAdd({ title, theme, key, at, kind = null, about = null }) { return Number(this.q.narrAdd.run(title, theme, key, at, at, kind ?? null, kind ? (about ?? null) : null, kind ? at : null).lastInsertRowid); }
   /** Narrative `id`'s kind and about, set once: only while it has none (a later read never flips it); whether it was set. */
@@ -1134,6 +1174,136 @@ export class Db {
   narrRetitle(id, title, key) { return Number(this.q.narrRetitle.run(title, key, id).changes) > 0; }
   /** Coins stored under narrative `id` (the coin_tags_narrative index). */
   narrTagged(id) { return this.q.narrTagged.get(id).n; }
+
+  // ---- story updates (lib/story-updates.mjs, docs/STORY-UPDATES-SPEC.md 1): rows keyed by the card key ("n:<id>"), unix s
+  /** Runs `fn` in a transaction of its own, or inside the one already open (a filing's). */
+  #tx(fn) { return this.db.isTransaction ? fn() : this.transaction(fn); }
+  /** A new update row `{ story_key, at, coins, by, subject?, happened?, post_id?, lead_mint?, basis? }`; its id. */
+  updateOpen(r) { return Number(this.q.updOpen.run({ key: r.story_key, at: r.at, subject: r.subject ?? null, happened: r.happened ?? null, postId: r.post_id ?? null, leadMint: r.lead_mint ?? null, coins: Number(r.coins) || 0, by: r.by ?? "code", basis: r.basis == null ? null : typeof r.basis === "string" ? r.basis : JSON.stringify(r.basis) }).lastInsertRowid); }
+  /** Adds `coins` (may be negative; never below 0) to update `id`, and sets its post / lead coin when given. */
+  updateAdd(id, { coins = 0, post_id = null, lead_mint = null } = {}) { return Number(this.q.updAdd.run({ id, coins: Number(coins) || 0, postId: post_id ?? null, leadMint: lead_mint ?? null }).changes) > 0; }
+  /** Update `id`'s text and where it came from (`by`: "post", "coin", "header"). */
+  updateText(id, { subject = null, happened = null, by = "code" } = {}) { return Number(this.q.updText.run(subject ?? null, happened ?? null, by, id).changes) > 0; }
+  /** The updates of `key`, newest first, at most `limit`: `[{ id, story_key, at, subject, happened, post_id, lead_mint, coins, by, basis }]`. */
+  updatesOf(key, limit = 5) { return this.q.updsOf.all(key, Math.max(1, Math.floor(limit))).map(updRow); }
+  /** The newest update of `key`, or null. */
+  updateLatest(key) { const r = this.q.updsOf.get(key, 1); return r ? updRow(r) : null; }
+  /** `{ n, since }`: how many updates `key` has and when the first began (null: none). */
+  updateSummary(key) { const r = this.q.updSummary.get(key); return { n: Number(r?.n) || 0, since: r?.since == null ? null : Number(r.since) }; }
+  /**
+   * The update rows of narrative `narrId` derived from its stored filings (coin_tags.tagged_at, lib/story-updates.mjs
+   * planUpdates: the live rule), texts from the stored post lines of their posts; only when it has none (`force`: its
+   * rows are replaced). One transaction (or the caller's). Rows written.
+   */
+  rebuildUpdates(narrId, { force = false } = {}) {
+    const key = `n:${narrId}`;
+    return this.#tx(() => {
+      if (!force && this.q.updsOf.get(key, 1)) return 0;
+      this.q.updDel.run(key);
+      const rows = planUpdates(this.q.updFilings.all(narrId).map(filingOf));
+      for (const r of rows) {
+        let t = null;
+        if (r.postId) { try { const l = this.lineGet(r.postId); if (l?.state === "ok" && typeof l.happened === "string" && l.happened) t = l; } catch { t = null; } }
+        this.updateOpen({ story_key: key, at: r.at, coins: r.coins, lead_mint: r.leadMint, post_id: r.postId, subject: t?.subject ?? null, happened: t?.happened ?? null, by: t ? "post" : "code" });
+      }
+      return rows.length;
+    });
+  }
+  /** Narrative `narrId`'s filings at or after `sinceS` as planUpdates takes them (`[{ mint, at, fold, postId }]`, any order). */
+  updateFilingsSince(narrId, sinceS) { return this.q.updFilingsSince.all(narrId, sinceS).map(filingOf); }
+  /** Narratives (not merged) filed or listed on Discover at or after `sinceS` that have no update rows, most recent first. */
+  updatesBackfillIds(sinceS, limit = 5_000) { return this.q.updBackfillIds.all(sinceS, limit).map((r) => Number(r.id)); }
+
+  // ---- narrative merge (docs/STORY-UPDATES-SPEC.md 3; scripts/narrative-merge.mjs only: nothing in the server calls it)
+  /**
+   * What merging narrative `from` into `into` would change, per table (row counts; `clash`: rows of `from` whose key
+   * the survivor already has, which are combined): reads only.
+   */
+  narrMergeCounts(from, into) {
+    // a table an older file does not have yet (no migration on a read-only open) counts 0
+    const F = `n:${from}`, I = `n:${into}`, one = (sql, ...a) => { try { return Number(this.db.prepare(sql).get(...a)?.n ?? 0); } catch (e) { if (/no such (table|column)/.test(String(e?.message))) return 0; throw e; } };
+    return {
+      coin_tags: one("SELECT COUNT(*) AS n FROM coin_tags WHERE narrative_id = ?", from),
+      coin_tags_pending: one("SELECT COUNT(*) AS n FROM coin_tags WHERE pend IS NOT NULL AND json_valid(pend) AND json_extract(pend, '$.kind') = 'existing' AND json_extract(pend, '$.id') = ?", from),
+      narratives_aliases: one("SELECT COUNT(*) AS n FROM narratives WHERE merged_into = ?", from),
+      story_buckets: { rows: one("SELECT COUNT(*) AS n FROM story_buckets WHERE story_key = ?", F), clash: one("SELECT COUNT(*) AS n FROM story_buckets f JOIN story_buckets i ON i.story_key = ? AND i.t = f.t WHERE f.story_key = ?", I, F) },
+      story_coins: one("SELECT COUNT(*) AS n FROM story_coins WHERE story_key = ?", F),
+      story_starts: { rows: one("SELECT COUNT(*) AS n FROM story_starts WHERE story_key = ?", F), clash: one("SELECT COUNT(*) AS n FROM story_starts WHERE story_key = ? AND EXISTS (SELECT 1 FROM story_starts WHERE story_key = ?)", F, I) },
+      calib: { rows: one("SELECT COUNT(*) AS n FROM calib WHERE story_key = ?", F), clash: one("SELECT COUNT(*) AS n FROM calib f JOIN calib i ON i.story_key = ? AND i.t = f.t WHERE f.story_key = ?", I, F) },
+      story_gate: { rows: one("SELECT COUNT(*) AS n FROM story_gate WHERE story_key = ?", F), clash: one("SELECT COUNT(*) AS n FROM story_gate f JOIN story_gate i ON i.story_key = ? AND i.hour = f.hour WHERE f.story_key = ?", I, F) },
+      profiles: { rows: one("SELECT COUNT(*) AS n FROM profiles WHERE pkey = ?", F), clash: one("SELECT COUNT(*) AS n FROM profiles WHERE pkey = ? AND EXISTS (SELECT 1 FROM profiles WHERE pkey = ?)", F, I), cardKeys: one("SELECT COUNT(*) AS n FROM profiles WHERE card_key = ?", F) },
+      profile_coins: { rows: one("SELECT COUNT(*) AS n FROM profile_coins WHERE pkey = ?", F), clash: one("SELECT COUNT(*) AS n FROM profile_coins f JOIN profile_coins i ON i.pkey = ? AND i.mint = f.mint WHERE f.pkey = ?", I, F) },
+      story_updates: { from: one("SELECT COUNT(*) AS n FROM story_updates WHERE story_key = ?", F), into: one("SELECT COUNT(*) AS n FROM story_updates WHERE story_key = ?", I) },
+    };
+  }
+  /**
+   * Merges narrative `from` into `into` in ONE transaction: its coins (and pending first reads naming it) move to `into`;
+   * the `from` row stays as an alias (merged_into; narrByKey on its key returns `into`; narrRecent and narrAll skip
+   * it); `into` takes its kind and about when it has none (its about alone when it has the same kind but no about),
+   * and its later last filing / listing; every table keyed by
+   * "n:<from>" is re-keyed to "n:<into>" (story_buckets: counts summed on a (key, t) clash, the leader of the bucket
+   * with more buyers kept; story_coins; story_starts: the earlier start kept; calib and story_gate: the survivor's row
+   * kept on a clash (story_gate: the earlier pass of the hour); profiles / profile_coins: combined); the survivor's
+   * story updates rebuilt from both stories' filings. `stories` / `story_members` are not touched (lib/story-ids.mjs
+   * merges the page stories on the next build). Returns narrMergeCounts as before plus `updates` (rows rebuilt). Throws
+   * on a bad pair (same id, missing, already merged).
+   */
+  narrMerge(from, into) {
+    from = Number(from); into = Number(into);
+    if (!Number.isInteger(from) || !Number.isInteger(into) || from <= 0 || into <= 0 || from === into) throw new Error("narrMerge: two different narrative ids are needed");
+    const row = (id) => this.db.prepare("SELECT id, kind, about, kind_at, merged_into FROM narratives WHERE id = ?").get(id);
+    const f = row(from), i = row(into);
+    if (!f || !i) throw new Error(`narrMerge: narrative ${!f ? from : into} does not exist`);
+    if (f.merged_into != null) throw new Error(`narrMerge: narrative ${from} was already merged into ${f.merged_into}`);
+    if (i.merged_into != null) throw new Error(`narrMerge: narrative ${into} was merged into ${i.merged_into}; merge into that one`);
+    const F = `n:${from}`, I = `n:${into}`, run = (sql, ...a) => Number(this.db.prepare(sql).run(...a).changes);
+    return this.transaction(() => {
+      const counts = this.narrMergeCounts(from, into);
+      run("UPDATE coin_tags SET narrative_id = ? WHERE narrative_id = ?", into, from);
+      run("UPDATE coin_tags SET pend = json_set(pend, '$.id', ?) WHERE pend IS NOT NULL AND json_valid(pend) AND json_extract(pend, '$.kind') = 'existing' AND json_extract(pend, '$.id') = ?", into, from);
+      run("UPDATE narratives SET merged_into = ? WHERE id = ? OR merged_into = ?", into, from, from);
+      run(`UPDATE narratives SET kind = (SELECT kind FROM narratives WHERE id = ?1), about = (SELECT about FROM narratives WHERE id = ?1), kind_at = (SELECT kind_at FROM narratives WHERE id = ?1)
+        WHERE id = ?2 AND kind IS NULL AND (SELECT kind FROM narratives WHERE id = ?1) IS NOT NULL`, from, into);
+      // a survivor of the same kind without an about takes the merged one's (an about of another kind is not its subject)
+      run(`UPDATE narratives SET about = (SELECT about FROM narratives WHERE id = ?1)
+        WHERE id = ?2 AND about IS NULL AND kind IS NOT NULL AND kind = (SELECT kind FROM narratives WHERE id = ?1) AND (SELECT about FROM narratives WHERE id = ?1) IS NOT NULL`, from, into);
+      run(`UPDATE narratives SET last_seen_at = MAX(last_seen_at, (SELECT last_seen_at FROM narratives WHERE id = ?1)),
+        live_at = CASE WHEN (SELECT live_at FROM narratives WHERE id = ?1) IS NULL THEN live_at ELSE MAX(COALESCE(live_at, 0), (SELECT live_at FROM narratives WHERE id = ?1)) END WHERE id = ?2`, from, into);
+      run(`INSERT INTO story_buckets (story_key, t, buyers, buy_usd, sells, launches_fast, launches, site_buyers, leader_mint, leader_buyers, coins, flags)
+        SELECT ?1, t, buyers, buy_usd, sells, launches_fast, launches, site_buyers, leader_mint, leader_buyers, coins, flags FROM story_buckets WHERE story_key = ?2
+        ON CONFLICT(story_key, t) DO UPDATE SET buyers = buyers + excluded.buyers, buy_usd = buy_usd + excluded.buy_usd, sells = sells + excluded.sells,
+          launches_fast = launches_fast + excluded.launches_fast, launches = launches + excluded.launches, site_buyers = site_buyers + excluded.site_buyers,
+          coins = coins + excluded.coins, flags = flags | excluded.flags,
+          leader_mint = CASE WHEN excluded.buyers > buyers THEN excluded.leader_mint ELSE leader_mint END,
+          leader_buyers = CASE WHEN excluded.buyers > buyers THEN excluded.leader_buyers ELSE leader_buyers END`, I, F);
+      run("DELETE FROM story_buckets WHERE story_key = ?", F);
+      run("UPDATE story_coins SET story_key = ? WHERE story_key = ?", I, F);
+      run(`INSERT INTO story_starts (story_key, start_at, source, first_buyers_at, updated_at) SELECT ?1, start_at, source, first_buyers_at, updated_at FROM story_starts WHERE story_key = ?2
+        ON CONFLICT(story_key) DO UPDATE SET source = CASE WHEN excluded.start_at < start_at THEN excluded.source ELSE source END, start_at = MIN(start_at, excluded.start_at),
+          first_buyers_at = MIN(first_buyers_at, excluded.first_buyers_at), updated_at = MAX(updated_at, excluded.updated_at)`, I, F);
+      run("DELETE FROM story_starts WHERE story_key = ?", F);
+      run("UPDATE OR IGNORE calib SET story_key = ? WHERE story_key = ?", I, F);
+      run("DELETE FROM calib WHERE story_key = ?", F);
+      run("DELETE FROM story_gate WHERE story_key = ?1 AND EXISTS (SELECT 1 FROM story_gate f WHERE f.story_key = ?2 AND f.hour = story_gate.hour AND f.at < story_gate.at)", I, F);
+      run("UPDATE OR IGNORE story_gate SET story_key = ? WHERE story_key = ?", I, F);
+      run("DELETE FROM story_gate WHERE story_key = ?", F);
+      run(`INSERT INTO profiles (pkey, title, card_key, first_handle, first_at, last_at, bursts, burst_max_deployers, last_burst_since, coins, deployers, summary, built_at)
+        SELECT ?1, title, card_key, first_handle, first_at, last_at, bursts, burst_max_deployers, last_burst_since, coins, deployers, summary, 0 FROM profiles WHERE pkey = ?2
+        ON CONFLICT(pkey) DO UPDATE SET first_handle = CASE WHEN excluded.first_at < first_at THEN COALESCE(excluded.first_handle, first_handle) ELSE COALESCE(first_handle, excluded.first_handle) END,
+          first_at = MIN(first_at, excluded.first_at), last_at = MAX(last_at, excluded.last_at), bursts = bursts + excluded.bursts,
+          burst_max_deployers = MAX(burst_max_deployers, excluded.burst_max_deployers), last_burst_since = NULLIF(MAX(COALESCE(last_burst_since, 0), COALESCE(excluded.last_burst_since, 0)), 0),
+          built_at = 0`, I, F);
+      run("DELETE FROM profiles WHERE pkey = ?", F);
+      run("UPDATE profiles SET card_key = ? WHERE card_key = ?", I, F);
+      run(`INSERT INTO profile_coins (pkey, mint, first_at, last_at, creator, handle) SELECT ?1, mint, first_at, last_at, creator, handle FROM profile_coins WHERE pkey = ?2
+        ON CONFLICT(pkey, mint) DO UPDATE SET first_at = MIN(first_at, excluded.first_at), last_at = MAX(last_at, excluded.last_at),
+          creator = COALESCE(creator, excluded.creator), handle = COALESCE(handle, excluded.handle)`, I, F);
+      run("DELETE FROM profile_coins WHERE pkey = ?", F);
+      run("DELETE FROM story_updates WHERE story_key = ?", F);
+      const updates = this.rebuildUpdates(into, { force: true });
+      return { ...counts, updates };
+    });
+  }
   /**
    * The tagging rules changed (lib/narrtags.mjs applyTagRules): when the version stored under `key` is below `version`
    * (no row = 1), every row of `coin_tags` and `narratives` is deleted and `version` stored, in one transaction;
@@ -1144,6 +1314,9 @@ export class Db {
     if (from >= version) return { reset: false, from, tags: 0, narratives: 0 };
     return this.transaction(() => {
       const tags = Number(this.q.tagWipe.run().changes), narratives = Number(this.q.narrWipe.run().changes);
+      // the narratives' story updates go with them: narrative ids are reused from 1 after the wipe, and a new
+      // narrative must not inherit an old one's "n:<id>" rows (none while NARRATIVE_UPDATES is off)
+      this.q.updWipeNarr.run();
       this.kvSet(key, version);
       return { reset: true, from, tags, narratives };
     });
@@ -1169,6 +1342,8 @@ export class Db {
   /** `{ pending, unsure, gaveUp }`: coins waiting for their second read, coins whose two reads disagreed, and of those the ones the careful read gave up on (quick 0) (NARRATIVE_QUORUM health; one pass, read once at start). */
   tagQuorumCounts() { const r = this.q.tagQuorumCounts.get(); return { pending: Number(r.pending) || 0, unsure: Number(r.unsure) || 0, gaveUp: Number(r.gave_up) || 0 }; }
   tagQuorumSet({ mint, narrativeId = null, qs = 0, pend = null }) { return Number(this.q.tagQuorumSet.run({ mint, narrativeId: narrativeId ?? null, quorum: Number.isInteger(qs) ? qs : 0, pend: qs && pend ? JSON.stringify(pend) : null }).changes) > 0; }
+  /** When a quorum agreement filed the coin (NARRATIVE_UPDATES=on only; the story updates' rebuild times it so); false when the coin has no row. */
+  tagFiledSet({ mint, at }) { return Number(this.q.tagFiledSet.run({ mint, at }).changes) > 0; }
   /** Only the named-things version of a stored answer (lib/narrtags.mjs: its refs were read, lib/entities.mjs); false when the coin has no row. */
   tagRefsSet({ mint, refsV }) { return Number(this.q.tagRefsSet.run({ mint, refsV: Number.isInteger(refsV) ? refsV : 0 }).changes) > 0; }
   /** Coins whose refs were read under `version` or later (health; one pass, read once at start). */

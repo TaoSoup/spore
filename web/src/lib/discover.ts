@@ -3,7 +3,7 @@
 // (GET /api/discover, `Discover` in lib/api.ts; SSE `wake`), as words, a sparkline and an order. Pure: no DOM, no
 // network, no storage (test/discover.test.mts). Every line says what is measured ("buying 14x its normal", "170 buyers
 // in 5 min"), never why, never what a coin will do, and a linked post is only what coincided.
-import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryCard, StoryCopy, StoryDeployer, StoryKind, StoryOrigin, StoryPostLine, StoryRow, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
+import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryAlsoAbout, StoryCard, StoryCopy, StoryDeployer, StoryKind, StoryOrigin, StoryPostLine, StoryRow, StoryUpdate, StoryUpdates, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
 import { compact, count, plural, short, usd } from "./format";
 import { postHandle, postText, safePostUrl } from "./narrative";
 
@@ -1841,4 +1841,54 @@ export function alertText(e: WakeEvent): { title: string; body: string } {
   const p = e.parent;
   const name = p.symbol ? `$${p.symbol}` : p.name || short(p.mint);
   return { title: `${name} is waking up · buying ${ratioX(e.ratio)} its normal`, body: `${plural(whole(e.buyers5m), "buyer")} in 5 min across its coins` };
+}
+// ---- story updates (a server with NARRATIVE_UPDATES=on): what a long story's latest development was, when, how many
+// coins it brought, and what came before. Facts recorded by the server (times, counts, who posted); the words are a
+// post line's. Never "back", "reviving" or "hot".
+
+/// One update as the page draws it: `when` "2 h ago" (relTime), `text` what happened (else its subject, else ""),
+/// `who` "@handle" and `href` its post on x.com (rebuilt from the id; null without a post or a handle), `coins` "3 coins".
+export type UpdateItem = { key: string; at: number; when: string; text: string; who: string | null; href: string | null; coins: string };
+/// The quiet line under a story's header: "Update 2 h ago · 9 new coins · story since Nov 27"; `items` its updates,
+/// oldest first (the earlier ones reversed, then the latest), for the list it opens.
+export type UpdatesView = { line: string; title: string; items: UpdateItem[] };
+const UPDATE_TEXT_MAX = 200;
+function updateItem(u: unknown, nowS: number, i: number): UpdateItem | null {
+  if (!u || typeof u !== "object") return null;
+  const { at, subject, happened, post, coins } = u as Partial<StoryUpdate>;
+  if (!finite(at)) return null;
+  const said = (s: unknown) => (typeof s === "string" ? plainText(s).slice(0, UPDATE_TEXT_MAX) : "");
+  const p = post && typeof post === "object" && typeof post.id === "string" ? post : null;
+  const h = p && typeof p.handle === "string" && HANDLE_OK.test(p.handle) ? p.handle : null;
+  const href = p ? safePostUrl(p.id) : null;
+  return { key: `${at}:${i}`, at, when: relTime(at, nowS), text: said(happened) || said(subject), who: h ? `@${h}` : null, href, coins: plural(whole(coins), "coin") };
+}
+/// The card's updates as drawn; null without them (an older server, the setting off, a story of one update) or when
+/// the latest is not readable.
+export function updatesView(u: StoryUpdates | null | undefined, nowS: number): UpdatesView | null {
+  if (!u || typeof u !== "object" || !(whole(u.n) >= 2)) return null;
+  const latest = updateItem(u.latest, nowS, 0);
+  if (!latest) return null;
+  const earlier = (Array.isArray(u.earlier) ? u.earlier.slice(0, 4) : []).map((x, i) => updateItem(x, nowS, i + 1)).filter((x): x is UpdateItem => x !== null);
+  const coins = whole(u.latest.coins);
+  const parts = [`Update ${relTime(latest.at, nowS)}`];
+  if (coins > 0) parts.push(plural(coins, "new coin"));
+  if (finite(u.since)) parts.push(`story since ${postDate(u.since, nowS)}`);
+  const title = `${plural(whole(u.n), "update")} recorded for this story${finite(u.since) ? `, the first on ${postDate(u.since, nowS)}` : ""}. Each update is a group of coins filed after a quiet spell of 6 h or more.`;
+  return { line: parts.join(" · "), title, items: [...earlier.reverse(), latest] };
+}
+/// "Also about Trump: <title>": the other stories on the page about the same subject, with the card key to go to.
+/// `about`: the card's own "about" words (its kind's), "" when it has none.
+export type AlsoAboutItem = { key: string; text: string };
+export function alsoAboutView(list: StoryAlsoAbout[] | null | undefined, about: string | null | undefined): AlsoAboutItem[] {
+  if (!Array.isArray(list)) return [];
+  const a = typeof about === "string" ? plainText(about).slice(0, KIND_ABOUT_MAX) : "";
+  const out: AlsoAboutItem[] = [];
+  for (const x of list.slice(0, 2)) {
+    if (!x || typeof x !== "object" || typeof x.key !== "string" || !x.key) continue;
+    const t = typeof x.title === "string" ? plainText(x.title).slice(0, 120) : "";
+    if (!t) continue;
+    out.push({ key: x.key, text: a ? `Also about ${a}: ${t}` : `Also about the same subject: ${t}` });
+  }
+  return out;
 }

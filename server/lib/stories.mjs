@@ -299,7 +299,7 @@ export const GROUP_STEP_MS = 4;
  * (`sticky`) is read for every row in the first step, so a build that records into the same memory while this one is
  * paused changes nothing here.
  */
-export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null } = {}) {
+export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null } = {}) {
   let t0 = performance.now();
   const due = () => performance.now() - t0 >= GROUP_STEP_MS;
   const posts = new Map(); // post id → { handle, text } | null, asked once
@@ -896,7 +896,11 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     if (grouped) {
       let newN = 0;
       for (const i of idx) if (isNew(live[i])) newN++;
-      const common = { post: bestPost(out.filter((_, k) => !guest.has(idx[k])), prior != null ? priorOf.get(prior).postId ?? null : null), family, buyers5m: t.buyers5m, coinsN: t.coinsN, newN, olderN: idx.length - newN, coins };
+      // story updates (NARRATIVE_UPDATES, `updatePostOf(narrative id)`: its latest update's post when the card shows
+      // updates, else null): that post is kept first, over the remembered one, while a coin of the card links it
+      let keepPost = prior != null ? priorOf.get(prior).postId ?? null : null;
+      if (updatePostOf && P.kind === "narrative") { try { keepPost = updatePostOf(P.n.id) ?? keepPost; } catch { /* the remembered post */ } }
+      const common = { post: bestPost(out.filter((_, k) => !guest.has(idx[k])), keepPost), family, buyers5m: t.buyers5m, coinsN: t.coinsN, newN, olderN: idx.length - newN, coins };
       // its kind and about (NARRATIVE_KIND) once the narrative has one; without one the narrative reads as before
       if (P.kind === "narrative") card = { kind: "narrative", key: P.key, narrative: { id: P.n.id, title: P.n.title, theme: P.n.theme, newCoins1h: newCoins(P.n.id), ...(P.n.kind ? { kind: P.n.kind, about: P.n.about ?? null } : null) }, ...common };
       else if (P.kind === "entity") {

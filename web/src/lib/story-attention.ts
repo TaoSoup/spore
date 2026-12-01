@@ -164,6 +164,21 @@ export function attGeo(a: AttSeries, w: number, h: number, padX = 4, padY = 8): 
   return { w, h, xs, ys, line, oneY: a.mode === "multiple" ? py(1) : null, postPx: a.postX == null ? null : Math.min(w - padX, Math.max(padX, px(a.postX))), max, x0, x1 };
 }
 
+/// The x pixels of times (unix s; a story's update times) that fall inside the drawn series, in `geo` (attGeo with the
+/// same `padX`); times outside it are left out.
+export function timesPx(a: AttSeries, geo: AttGeo, times: readonly number[] | null | undefined, padX = 4): number[] {
+  if (!times || !times.length) return [];
+  const dx = geo.x1 - geo.x0 || 1, iw = Math.max(0, geo.w - 2 * padX);
+  const out: number[] = [];
+  for (const t of times) {
+    if (!fin(t)) continue;
+    const x = t - a.origin;
+    if (x < geo.x0 || x > geo.x1) continue;
+    out.push(padX + ((x - geo.x0) / dx) * iw);
+  }
+  return out;
+}
+
 /// The point nearest pixel `x`; -1 for none.
 export function nearestAt(xs: readonly number[], x: number): number {
   let best = -1, d = Infinity;

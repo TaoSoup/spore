@@ -57,6 +57,7 @@ import { coinStoryLine, headerLine, lineVisual, burstHeader } from "./coin-lines
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle } from "./story-headers.mjs";
+import { LATEST_SLACK_S } from "./story-updates.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -139,6 +140,20 @@ export const isDust = (row) => row.mcapUsd != null && row.mcapUsd < DUST_USD;
 
 /** Live stories (NARRATIVE_LIVE): the most narrative ids one build hands the tagger, and how often (ms) at most. */
 export const LIVE_IDS = 60, LIVE_EVERY_MS = 60_000;
+/** Story updates (NARRATIVE_UPDATES): the most other cards of the same subject a card links (`alsoAbout`). */
+export const ALSO_ABOUT_MAX = 2;
+/**
+ * The title an `alsoAbout` entry gives card `c` (its subject `about` shared with the linking card): its header's title
+ * when that names more than the shared subject, else its narrative's title (a header with updates is named by the
+ * subject itself, which would not tell the two affairs apart), else null.
+ */
+export function alsoAboutTitle(c) {
+  const fold = (s) => (typeof s === "string" ? s.trim().toLowerCase() : "");
+  const about = fold(c?.narrative?.about), st = fold(c?.story?.title) ? c.story.title : null;
+  if (st && fold(st) !== about) return st;
+  const nt = fold(c?.narrative?.title) ? c.narrative.title : null;
+  return nt || st || null;
+}
 
 /**
  * Live stories (NARRATIVE_LIVE, docs/STORY-CONTINUE-SPEC.md stage 1): the narrative ids of the rows a stories body
@@ -374,26 +389,33 @@ export class CoinRows {
    * line (`chips` "ai", "story") and `story`; without one, a line whose subject is a handle of a post the story links
    * takes fallbackTitle as its subject, and `story` says so (`by` "server").
    */
-  #storyHeader(card, ids, lf, { offer }) {
+  #storyHeader(card, ids, lf, { offer, upd = null }) {
     if (!card.sid || (card.coinsN ?? 0) < 2) return;
     const xp = this.model.wakeups?.narrative?.posts ?? null;
+    // story updates (`upd`, NARRATIVE_UPDATES: the card shows updates): the coins and posts of the latest update are
+    // marked, and the previous update's text goes with them as what was known before
+    const nid = card.narrative?.id, nt = upd ? this.narr : null;
+    const isLatest = upd ? (mint) => { if (nt?.tagOf?.(mint)?.id !== nid) return false; const at = nt.tagAt?.(mint); return Number.isFinite(at) && at >= upd.latestAt - LATEST_SLACK_S; } : null;
     const postsOf = (c) => {
       const out = [], seen = new Set();
-      if (c.post?.id && typeof c.post.text === "string") { out.push({ handle: c.post.handle, text: c.post.text }); seen.add(c.post.id); }
+      const mark = (o, id, mint) => (upd && (id === upd.latestPostId || (mint && isLatest(mint))) ? { ...o, latest: true } : o);
+      if (c.post?.id && typeof c.post.text === "string") { out.push(mark({ handle: c.post.handle, text: c.post.text }, c.post.id, c.coins?.find((r) => ids.get(r.mint) === c.post.id)?.mint ?? null)); seen.add(c.post.id); }
       for (const r of c.coins ?? []) {
         const id = ids.get(r.mint);
         if (!id || seen.has(id) || !xp?.peek) continue;
         seen.add(id);
-        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push({ handle: p.handle ?? null, text: p.text }); } catch { /* not stored */ }
+        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text }, id, r.mint)); } catch { /* not stored */ }
       }
       return out;
     };
-    const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf });
+    const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf, ...(upd ? { update: { id: upd.latestId, earlier: upd.earlierHappened, isLatest } } : null) });
     const H = this.links.headers;
     const h = H?.on ? H.headerOf(card, input, { offer }) : null;
     if (h) {
-      card.line = { subject: h.title, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
-      card.story = { id: card.sid, title: h.title, claim: h.claim, by: "model" };
+      // with updates the name stays the story's stable one (its about, else its title); the claim follows the latest update
+      const name = upd ? (typeof card.narrative?.about === "string" && card.narrative.about.trim() ? card.narrative.about.trim() : card.narrative?.title || h.title) : h.title;
+      card.line = { subject: name, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
+      card.story = { id: card.sid, title: name, claim: h.claim, by: "model" };
       this.linkStats.headers.model++;
       return;
     }
@@ -1293,7 +1315,9 @@ export class CoinRows {
       // or compares it with a shadow grouping (STORY_LINKS, BURST_LINKS shadow: both sides must be whole, else every
       // unlisted coin would count as moved)
       subjectOf, keepAll: !!this.storyGate || linkMode !== "off" || this.bursts?.mode === "shadow",
-      answeredOf: nt ? (r) => answered.has(r.mint) : undefined };
+      answeredOf: nt ? (r) => answered.has(r.mint) : undefined,
+      // story updates (NARRATIVE_UPDATES): a narrative card showing updates keeps its latest update's post first
+      ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id) } : null) };
     // what this grouping was given, as of this build, kept by reference for GET /api/stories/snapshot (storiesSnapshot;
     // eval tooling): the answers, named things, starts, subjects and new-coin counts are this build's memos
     this.storyIn.set(tf, { at: p.at, nowS: snap.nowS, rows: p.rows, ids, tags, wakes, nt, links: linkMode, answered, lf, subj, nc1h });
@@ -1411,6 +1435,22 @@ export class CoinRows {
     //   quote marks), else the coins' name-only header (#cardLine, #fallbackLine). The post's line replaces it once
     //   it is stored. No listed card is without a header while any coin of it has a story line.
     const pl = this.lines?.on ? this.lines : null;
+    // Story updates (NARRATIVE_UPDATES=on, the tagger's `updates`; never in the background build): a narrative card whose
+    // story has two or more updates carries `updates` (lib/story-updates.mjs cardUpdates: the latest update's time,
+    // text, post and coins, the earlier ones, how many, since when), and two listed narrative cards about the same
+    // subject (the same `about`, any case) carry `alsoAbout` (each other's key and title, at most 2). Off: neither field.
+    const UP = !background && nt?.updates ? nt.updates : null, updOf = new Map();
+    if (UP) {
+      // the card's post shape (lib/stories.mjs bestPost): a stored readable post with words of its own or a worded quote
+      const atMs = p.at;
+      const postView = (id) => { const x = this.#storyPost(id, { queue: false }); return x && (wordCount(x.text) > 0 || x.quotes === true) ? { id, handle: x.handle, text: x.text, at: postTime(id, atMs), url: postUrl(id) } : null; };
+      const coinLine = (mint) => nt.storyLineOf(mint)?.line ?? null;
+      for (const card of g.cards) {
+        try { const cu = UP.cardUpdates(card.key, { postView, coinLine }); if (cu) { card.updates = cu.view; updOf.set(card, { ...cu, latestPostId: cu.view.latest.post?.id ?? null }); } }
+        catch (e) { this.log.warn?.(`coinrows: story updates ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+      }
+      yield "updates";
+    }
     if (!background) {
       const xp = pl ? model.wakeups?.narrative?.posts ?? null : null;
       for (const card of g.cards) {
@@ -1431,10 +1471,24 @@ export class CoinRows {
         // text (only a shared name, or none): the burst's counts (lib/coin-lines.mjs burstHeader). A model's line or the
         // post's text beats a count; a model's line replaces it once stored.
         if (card.burst && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
-        if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp, upd: updOf.get(card) ?? null }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: card.post?.id ? card.post : null, ids, nowS: snap.nowS }); }
         catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
+      }
+      if (UP) {
+        const byAbout = new Map();
+        for (const card of g.cards) {
+          const a = card.narrative?.about;
+          if (!/^n:\d+$/.test(card.key ?? "") || typeof a !== "string" || !a.trim()) continue;
+          const k = a.trim().toLowerCase();
+          if (!byAbout.has(k)) byAbout.set(k, []);
+          byAbout.get(k).push(card);
+        }
+        for (const list of byAbout.values()) {
+          if (list.length < 2) continue;
+          for (const card of list) card.alsoAbout = list.filter((c) => c !== card).slice(0, ALSO_ABOUT_MAX).map((c) => ({ key: c.key, title: alsoAboutTitle(c) }));
+        }
       }
       // Batched first reads: the listed cards go to the tagger (5m build only, so timeframes do not take turns): each coin's
       // card (its first read goes with its card's coins), the cards' titles (<page_stories>), and each card's lead coin

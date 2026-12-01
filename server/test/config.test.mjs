@@ -146,13 +146,13 @@ test("narrative tags config: off by default with its own names; the key only fro
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false, live: false, continue: false });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false, live: false, continue: false, updates: false });
     // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
     writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
     const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false, live: false, continue: false });
+    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false, live: false, continue: false, updates: false });
     assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
@@ -238,6 +238,19 @@ test("story continuations config (NARRATIVE_CONTINUE): off by default; on needs 
     // without live stories an OLD story cannot be told from one listed on the page now
     assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KIND: "on", NARRATIVE_CONTINUE: "on" }, { here: dir }), /NARRATIVE_CONTINUE=on needs NARRATIVE_LIVE=on/);
     assert.throws(() => loadConfig({ ...base, ...both, NARRATIVE_CONTINUE: "yes" }, { here: dir }), /NARRATIVE_CONTINUE="yes" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("story updates config (NARRATIVE_UPDATES): off by default; on needs NARRATIVES=on; any other value fails the boot", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.equal(loadConfig(base, { here: dir }).narrTags.updates, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on" }, { here: dir }).narrTags.updates, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_UPDATES: "off" }, { here: dir }).narrTags.updates, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_UPDATES: "on" }, { here: dir }).narrTags.updates, true);
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_UPDATES: "on" }, { here: dir }), /NARRATIVE_UPDATES=on needs NARRATIVES=on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_UPDATES: "1" }, { here: dir }), /NARRATIVE_UPDATES="1" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

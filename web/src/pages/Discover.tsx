@@ -48,13 +48,13 @@ import {
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
   listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  besideOrigin, closeShrunk, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, urlPrefs, whyText, writePref,
+  alsoAboutView, besideOrigin, closeShrunk, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
   type LiveTrade, type OneEntry, type OneOrder, type RowSort, type StoriesView, type StoryShown,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
 import StoryChart from "../components/StoryChart";
-import { KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, plainRowSub } from "../components/DiscoverLine";
+import { AlsoAbout, KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, UpdatesLine, plainRowSub } from "../components/DiscoverLine";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
 import { useStats, useTick } from "../lib/hooks";
@@ -238,7 +238,8 @@ function HeadAtt({ five, g, total, unit, distinct, tf, sp }: { five: boolean; g:
 /// story under its name (its kind, "about ...", its line: SoloLine), its copies folded under it as ever; with nothing
 /// to say it keeps a link to its post. A story of several coins: a block with a header (not a control), its first three
 /// rows (the top one its runner), and "+N more coins", which opens the rest in place. `nar`: narratives are shown.
-function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void }) {
+/// `onPage` / `goTo`: whether a story (by card key) is drawn on the page, and scroll to it ("Also about ...").
+function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e: OneEntry; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; onPage: (key: string) => boolean; goTo: (key: string) => void }) {
   const id = useId(), chartId = useId();
   if (!e.head) {
     const r = e.rows[0];
@@ -265,9 +266,12 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: 
   // the chart reads the card's series; a card with none (led by a story link alone) has no chart to open
   const ck = five && e.card ? chartKeyOf(e.card) : null;
   const sp = sparkGeo(e.card?.attention?.spark, SPARK_W, SPARK_H);
+  // story updates and the other stories about the same subject (a server with NARRATIVE_UPDATES=on; absent otherwise)
+  const upd = updatesView(e.card?.updates, o.now);
+  const also = alsoAboutView(e.card?.alsoAbout, k?.about);
   const leftPill = e.left ? <span className="dsc-pill sm st-left" title={e.moved ? REGROUPED_TITLE : "The server stopped listing this story; it goes once the page is idle"}>{e.moved ? REGROUPED_PILL : LEFT_PILL}</span> : null;
   return (
-    <li className={`dsc-story${e.left ? " left" : ""}`}>
+    <li className={`dsc-story${e.left ? " left" : ""}`} data-entry={e.key}>
       {/* the header: the story line (who or what, and why the coins exist: a model's summary of the starting post, the
           poster's own words one tap away; SubjectLineBlock) with its kind and who it is about, and under it the origin
           (post or account, deployer); on the right the buyers, big, and the story's last 3 hours as a small shape; the
@@ -278,6 +282,8 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: 
             ? <SubjectLineBlock L={SL} bare={!!origin?.length} pill={<>{leftPill}<KindTag k={k} subject={SL.subject} /></>} />
             : (leftPill || k) && <p className="dsc-hx-kind">{leftPill}<KindTag k={k} /></p>}
           <OriginLine parts={origin} />
+          <UpdatesLine u={upd} />
+          <AlsoAbout items={also} has={(key) => key !== e.card?.key && onPage(key)} go={goTo} />
         </div>
         <HeadAtt five={five} g={g} total={h.total} unit={h.unit} distinct={e.distinct} tf={o.tf} sp={sp} />
         <div className="dsc-hx-facts">
@@ -287,7 +293,7 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart }: { e: OneEntry; o: 
           {ck && <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>}
         </div>
       </div>
-      {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} /></div>}
+      {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} marks={upd ? upd.items.map((x) => x.at) : undefined} /></div>}
       <ul id={id} className="dsc-st-rows" aria-label={`Coins of ${label}`}>
         {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={i === 0 && !r.left} /></Fragment>)}
       </ul>
@@ -559,6 +565,24 @@ export default function Discover() {
   // a ticker repeated anywhere on the page shows the start of its mint
   const dups = useMemo(() => repeatedSyms(page.shown.flatMap((e) => e.rows)), [page.shown]);
   const o: RowOpts = { t, tf: shownTf, now, dups, sort: rowSort };
+  // the stories drawn on this page, by each of their card keys, for "Also about ..." (which scrolls to one)
+  const storyAt = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const e of page.shown) {
+      if (!e.head || !e.card) continue;
+      for (const k of [e.card.key, ...(Array.isArray(e.card.keys) ? e.card.keys : [])]) if (typeof k === "string" && !m.has(k)) m.set(k, e.key);
+    }
+    return m;
+  }, [page.shown]);
+  const onPage = useCallback((key: string) => storyAt.has(key), [storyAt]);
+  const goTo = useCallback((key: string) => {
+    const at = storyAt.get(key);
+    if (!at || typeof document === "undefined") return;
+    const el = Array.from(document.querySelectorAll<HTMLElement>("[data-entry]")).find((x) => x.dataset.entry === at);
+    if (!el) return;
+    const still = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ block: "start", behavior: still ? "auto" : "smooth" });
+  }, [storyAt]);
   const body = view === null || shown === null ? (
     held.error ? <ErrorBox error="The list could not be loaded." retry={held.retry} details={held.error} /> : <Skel />
   ) : (
@@ -575,7 +599,7 @@ export default function Discover() {
             <div className="dsc-coins">
               <Cols tf={shownTf} />
               <ul className="dsc-one">
-                {page.shown.map((e) => <Entry key={e.key} e={e} o={o} nar={nar} open={opened.has(e.key)} onToggle={() => toggle(e.key)} chart={charts.has(e.key)} onChart={() => toggleChart(e.key)} />)}
+                {page.shown.map((e) => <Entry key={e.key} e={e} o={o} nar={nar} open={opened.has(e.key)} onToggle={() => toggle(e.key)} chart={charts.has(e.key)} onChart={() => toggleChart(e.key)} onPage={onPage} goTo={goTo} />)}
               </ul>
             </div>
           </div>

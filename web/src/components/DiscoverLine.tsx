@@ -7,11 +7,11 @@
 // Every class starts with "dsc-" (components/dsc.css, loaded by the page). Every text is a stranger's or a model's:
 // React text nodes only. The pragma gives tsx (the tests, which read the root tsconfig without `jsx`) the build's JSX runtime.
 /** @jsxRuntime automatic */
-import type { ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import {
   COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NO_POST_TEXT,
   aboutBeside, cardPostHref, copiesMark, dustChip, keySpans, rowDeployer,
-  type KindView, type OriginPart, type StoryShown, type SubjectLine,
+  type AlsoAboutItem, type KindView, type OriginPart, type StoryShown, type SubjectLine, type UpdatesView,
 } from "../lib/discover";
 import type { StoryCard } from "../lib/api";
 import { NARRATIVE_FOOT } from "../lib/narrative";
@@ -181,6 +181,47 @@ export function OriginLine({ parts }: { parts: readonly OriginPart[] | null }) {
             : <span title={p.title}>{p.text}</span>}
         </span>
       ))}
+    </p>
+  );
+}
+
+/// A story's updates (lib/discover.ts updatesView), one quiet line under its header: "Update 2 h ago · 9 new coins ·
+/// story since Nov 27", no badge, no colour. A click (or Enter) opens its updates, oldest first, one line each: when,
+/// what happened (a post line's words; left out when there are none), the poster's @handle linked to the post on X, and
+/// how many coins it brought. Nothing without updates. Text nodes only.
+export function UpdatesLine({ u }: { u: UpdatesView | null }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  if (!u) return null;
+  return (
+    <div className="dsc-upd">
+      <button type="button" className="dsc-upd-line" aria-expanded={open} aria-controls={id} title={u.title} onClick={() => setOpen((v) => !v)}>{u.line}</button>
+      {open && (
+        <ol id={id} className="dsc-upd-list" aria-label="Updates of this story, oldest first">
+          {u.items.map((x) => (
+            <li key={x.key}>
+              <span className="dsc-upd-when">{x.when}</span>
+              {x.text && <span className="dsc-upd-t">{x.text}</span>}
+              {x.who && (x.href
+                ? <a className="dsc-upd-who" href={x.href} target="_blank" rel="noopener noreferrer" title={`Open the post on X. ${NARRATIVE_FOOT}`}>{x.who}</a>
+                : <span className="dsc-upd-who">{x.who}</span>)}
+              <span className="dsc-upd-n">{x.coins}</span>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
+  );
+}
+
+/// "Also about Trump: <title>": another story on the page about the same subject, one quiet line each; a click scrolls
+/// to that story (`go`), drawn only when it is on the page (`has`). Nothing otherwise. Text nodes only.
+export function AlsoAbout({ items, has, go }: { items: readonly AlsoAboutItem[]; has: (key: string) => boolean; go: (key: string) => void }) {
+  const shown = items.filter((x) => has(x.key));
+  if (!shown.length) return null;
+  return (
+    <p className="dsc-also">
+      {shown.map((x) => <button key={x.key} type="button" className="dsc-also-b" onClick={() => go(x.key)}>{x.text}</button>)}
     </p>
   );
 }

@@ -186,7 +186,7 @@ const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cf
 // model, key file and day's spend. off: nothing is constructed.
 const linksMode = narrTags?.on ? cfg.storyLinks.mode : "off";
 const storyIds = linksMode === "on" ? new StoryIds({ db, log }) : null;
-const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, log }) : null;
+const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, updates: narrTags?.updates ?? null, log }) : null;
 const storyLinks = linksMode !== "off" ? { mode: linksMode, ids: storyIds, headers: storyHeaders } : null;
 if (storyLinks) log.info(`story links: ${linksMode}${storyHeaders?.on ? " (story headers on)" : ""}`);
 // Narrative records (lib/profiles.mjs, PROFILES, default on): what the 5m stories build showed per narrative and per

@@ -207,6 +207,15 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   else if (narrContRaw === "on" && narrKindRaw !== "on") errors.push("NARRATIVE_CONTINUE=on needs NARRATIVE_KIND=on (a continued story is told apart from another event of the same subject by its about)");
   else if (narrContRaw === "on" && narrLiveRaw !== "on") errors.push("NARRATIVE_CONTINUE=on needs NARRATIVE_LIVE=on (a story listed on Discover is not old, and only live stories say which are listed)");
   narrTags.continue = narrTags.on && narrKindRaw === "on" && narrLiveRaw === "on" && narrContRaw === "on";
+  // NARRATIVE_UPDATES=off|on (docs/STORY-UPDATES-SPEC.md, default off): every filing of a coin under a narrative is
+  // recorded as the story's dated updates (story_updates: an origin, then one row per wave of coins after a 6 h quiet
+  // spell; code only, never the model), and a Discover card of a story with two or more updates says what happened
+  // most recently, when, how many coins it brought and what was known before (`updates`), shows the latest update's
+  // post, and links another story of the same subject (`alsoAbout`); a story header is rewritten once per wave. It
+  // needs NARRATIVES=on. Off: every request, stored row, API answer and health field is the one without it.
+  const narrUpdRaw = oneOf("NARRATIVE_UPDATES", "off", ["off", "on"]);
+  if (narrUpdRaw === "on" && !narrTags.on) errors.push("NARRATIVE_UPDATES=on needs NARRATIVES=on (story updates are recorded from the narrative tagger's filings)");
+  narrTags.updates = narrTags.on && narrUpdRaw === "on";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of

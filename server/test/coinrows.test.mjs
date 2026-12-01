@@ -21,6 +21,7 @@ import { Holders } from "../lib/holders.mjs";
 import { Narrative, postUrl } from "../lib/narrative.mjs";
 import { NarrTags, userText } from "../lib/narrtags.mjs";
 import { Db } from "../lib/db.mjs";
+import { StoryUpdates } from "../lib/story-updates.mjs";
 import { Model } from "../lib/model.mjs";
 import { createApp } from "../lib/api.mjs";
 import { EventHub } from "../lib/events.mjs";
@@ -1658,5 +1659,65 @@ test("live stories (NARRATIVE_LIVE): the 5m build hands the listed rows' narrati
   w.rows.story.clear(); w.clock.t += LIVE_EVERY_MS;
   await w.rows.stories("5m");
   assert.equal(seen.length, 2, "a minute later: again");
+  w.close();
+});
+
+// ---------------------------------------------------------------- story updates (NARRATIVE_UPDATES, docs/STORY-UPDATES-SPEC.md 2)
+async function updatesWorld({ on }) {
+  const w = world();
+  const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
+  const T0 = K0 * B, X1 = idAt(T0 - 9 * HOUR, 1), X2 = idAt(T0 - 600, 2);
+  const links = (mint, id) => w.model.setMeta(`https://ipfs.io/ipfs/${mint}`, { image: `https://ipfs.io/ipfs/img-${mint.slice(0, 4)}`, description: null, twitter: `https://x.com/anyone/status/${id}`, telegram: null, website: null, fetchedAt: 1, ok: true });
+  const tags = new Map(), nar = (id, title, about) => ({ id, title, theme: "animals", kind: "animal", about });
+  const W1 = w.coin(mintN(900), "WINA", { parent: null }), W2 = w.coin(mintN(901), "WINB", { parent: null });
+  const V1 = w.coin(mintN(902), "WINC", { parent: null }), V2 = w.coin(mintN(903), "WIND", { parent: null });
+  const P1 = w.coin(mintN(904), "PEPA", { parent: null }), P2 = w.coin(mintN(905), "PEPB", { parent: null });
+  links(W1, X1); links(W2, X2);
+  for (const m of [W1, W2]) tags.set(m, nar(1, "winston the viral reddit cat", "Winston"));
+  for (const m of [V1, V2]) tags.set(m, nar(2, "winston owner new cat", "winston"));
+  for (const m of [P1, P2]) tags.set(m, nar(3, "pepe frog returns", "Pepe"));
+  // W1 is the runner (most buyers): without updates its post X1 leads the card
+  for (let i = 0; i < 6; i++) w.trade(W1, `w1${i}`, T0 + i, { usd: 20 });
+  for (const m of [W2, V1, V2, P1, P2]) for (let i = 0; i < 2; i++) w.trade(m, `${m.slice(0, 4)}${i}`, T0 + i, { usd: 20 });
+  const records = new Map([[X1, { id: X1, state: "ok", handle: "first", text: "winston went viral on reddit", flagged: false }], [X2, { id: X2, state: "ok", handle: "second", text: "winston memorial today", flagged: false }]]);
+  const posts = { peek: (id) => records.get(id) ?? null, canQueue: () => "cached", want: () => "ok", state: () => "wait", snapshot: () => ({}), start() {}, stop() {} };
+  w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
+  // the stored updates: #1 has two (the latest from X2's wave), #3 one (shows nothing)
+  w.db.updateOpen({ story_key: "n:1", at: T0 - 9 * HOUR, coins: 1, lead_mint: W1, post_id: X1, by: "code" });
+  w.db.updateOpen({ story_key: "n:1", at: T0 - 600, coins: 9, lead_mint: W2, post_id: X2, subject: "Winston", happened: "Memorial posted for the reddit cat", by: "post" });
+  w.db.updateOpen({ story_key: "n:3", at: T0 - 3 * HOUR, coins: 2, lead_mint: P1, by: "code" });
+  w.clock.t = (T0 + 100) * 1000;
+  const updates = on ? new StoryUpdates({ db: w.db, now: w.clock.now, log: quiet }) : null;
+  const narr = { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, tagAt: () => T0, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {},
+    pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}), ...(on ? { updates } : null) };
+  w.rows.attach({ narr });
+  const b = await w.rows.stories("5m");
+  return { w, b, X1, X2, T0 };
+}
+
+test("story updates on: a narrative card with 2+ updates carries `updates` (latest, earlier, n, since) and shows the latest update's post; one update shows nothing; two cards of one about link each other", async () => {
+  const { w, b, X1, X2, T0 } = await updatesWorld({ on: true });
+  const card = (k) => b.cards.find((c) => c.key === k);
+  assert.deepEqual(b.cards.map((c) => c.key).sort(), ["n:1", "n:2", "n:3"]);
+  assert.deepEqual(card("n:1").updates, {
+    n: 2, since: T0 - 9 * HOUR,
+    latest: { at: T0 - 600, subject: "Winston", happened: "Memorial posted for the reddit cat", post: { id: X2, handle: "second", text: "winston memorial today", at: T0 - 600, url: postUrl(X2) }, coins: 9 },
+    earlier: [{ at: T0 - 9 * HOUR, subject: null, happened: null, post: { id: X1, handle: "first", text: "winston went viral on reddit", at: T0 - 9 * HOUR, url: postUrl(X1) }, coins: 1 }],
+  });
+  assert.equal(card("n:1").post.id, X2, "the latest update's post is shown over the runner's");
+  assert.equal("updates" in card("n:3"), false, "a story with one update shows nothing new");
+  assert.equal("updates" in card("n:2"), false);
+  // "Winston" and "winston": the same subject, case-folded
+  assert.deepEqual(card("n:1").alsoAbout, [{ key: "n:2", title: "winston owner new cat" }]);
+  assert.deepEqual(card("n:2").alsoAbout, [{ key: "n:1", title: "winston the viral reddit cat" }]);
+  assert.equal("alsoAbout" in card("n:3"), false, "no other card about Pepe");
+  w.close();
+});
+
+test("story updates off: no `updates` or `alsoAbout` anywhere, the runner's post as before (stored rows are never read)", async () => {
+  const { w, b, X1 } = await updatesWorld({ on: false });
+  const s = JSON.stringify(b);
+  assert.equal(s.includes('"updates"') || s.includes('"alsoAbout"'), false);
+  assert.equal(b.cards.find((c) => c.key === "n:1").post.id, X1);
   w.close();
 });

@@ -6,11 +6,12 @@
 // direction. The box and the footer line keep their height while it reads, so the rows under it do not move. Plain SVG; the width follows the block (ResizeObserver). Geometry: lib/story-attention.ts.
 import { useEffect, useId, useMemo, useRef, useState, type PointerEvent as RPointerEvent } from "react";
 import { api, errorMessage, type StorySeries } from "../lib/api";
-import { attGeo, attSeries, nearestAt, pointWords, afterWords, timesWords, CHART_NOTE_MULT, CHART_NOTE_RAW, NORMAL_TITLE } from "../lib/story-attention";
+import { attGeo, attSeries, nearestAt, pointWords, afterWords, timesWords, timesPx, CHART_NOTE_MULT, CHART_NOTE_RAW, NORMAL_TITLE } from "../lib/story-attention";
 
 const H_WIDE = 120, H_PHONE = 100, PHONE_W = 520;
 
-export default function StoryChart({ storyKey, postAt, label }: { storyKey: string; postAt: number | null; label: string }) {
+/// `marks`: the story's update times (unix s), drawn as small ticks at the foot of the chart when inside it.
+export default function StoryChart({ storyKey, postAt, label, marks }: { storyKey: string; postAt: number | null; label: string; marks?: readonly number[] }) {
   const id = useId();
   const box = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(640);
@@ -36,6 +37,7 @@ export default function StoryChart({ storyKey, postAt, label }: { storyKey: stri
   const h = w < PHONE_W ? H_PHONE : H_WIDE;
   const a = useMemo(() => (data ? attSeries(data, postAt) : null), [data, postAt]);
   const geo = useMemo(() => (a ? attGeo(a, w, h) : null), [a, w, h]);
+  const ticks = useMemo(() => (a && geo ? timesPx(a, geo, marks) : []), [a, geo, marks]);
   const i = geo && a && hot !== null && hot >= 0 && hot < a.points.length ? hot : null;
   const track = (e: RPointerEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -59,6 +61,7 @@ export default function StoryChart({ storyKey, postAt, label }: { storyKey: stri
             onPointerMove={track} onPointerDown={track} onPointerLeave={() => setHot(null)} onPointerCancel={() => setHot(null)}>
             {geo.oneY !== null && <line className="dsc-sc-one" x1="0" x2={geo.w} y1={geo.oneY} y2={geo.oneY} vectorEffect="non-scaling-stroke" />}
             {geo.postPx !== null && <line className="dsc-sc-post" x1={geo.postPx} x2={geo.postPx} y1="0" y2={geo.h} vectorEffect="non-scaling-stroke" />}
+            {ticks.map((x, k) => <line key={k} className="dsc-sc-tick" x1={x} x2={x} y1={geo.h - 6} y2={geo.h} vectorEffect="non-scaling-stroke" />)}
             <path d={geo.line} fill="none" className="dsc-sc-line" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />
             {i !== null && (
               <g className="dsc-sc-cross" aria-hidden="true">
@@ -75,6 +78,7 @@ export default function StoryChart({ storyKey, postAt, label }: { storyKey: stri
           <span>{a.originKind === "start" ? (geo.x0 > 0 && afterWords(geo.x0) ? `${afterWords(geo.x0)} after the start` : "the start") : "first bucket"}</span>
           {geo.oneY !== null && <span className="dsc-sc-key"><i className="dsc-sc-dash" /> 1× normal</span>}
           {geo.postPx !== null && <span className="dsc-sc-key"><i className="dsc-sc-pmark" /> post</span>}
+          {ticks.length > 0 && <span className="dsc-sc-key"><i className="dsc-sc-tmark" /> update</span>}
           <span>now</span>
         </>}
       </div>

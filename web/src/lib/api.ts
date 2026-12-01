@@ -455,7 +455,19 @@ export type StoryCard = {
   /// (its narrative's kind, else its runner's, else its most-bought coin's that has one; StoryKind).
   rank?: number;
   storyKind?: StoryKind | null;
+  /// Story updates (a server with NARRATIVE_UPDATES=on; absent otherwise, and on a story with one update): how many
+  /// updates the story has (`n`, 2 or more), when its first one was (`since`, unix s), its latest and up to 4 before it
+  /// (`earlier`, newest first). Facts recorded by the server's code; `subject` / `happened` are a post line's words.
+  updates?: StoryUpdates | null;
+  /// Other stories on the page about the same `about` (a server with NARRATIVE_UPDATES=on; at most 2): their card keys and titles.
+  alsoAbout?: StoryAlsoAbout[] | null;
 };
+/// One update of a story: when it was recorded (unix s), what happened (a post line's words, either may be null), the
+/// post it came from (the card's post shape) and how many coins it brought.
+export type StoryUpdate = { at: number; subject: string | null; happened: string | null; post: StoryPost | null; coins: number };
+export type StoryUpdates = { n: number; since: number; latest: StoryUpdate; earlier: StoryUpdate[] };
+/// `title`: null when the other card has neither a header title nor a narrative title (the entry is then not shown).
+export type StoryAlsoAbout = { key: string; title: string | null };
 export type StoryPart = { kind: "subject" | "narrative" | "entity" | "burst" | "post" | "family" | "child"; key: string; title: string | null; coinsN: number; buyers5m: number };
 export type StoryGate = { pass: boolean; buyers30m: number; lift: number; inflowSol: number; coins5: number; word: { word: string; creators: number } | null; score: number };
 /// Story attention (a newer server; absent on an older one): how many wallets the story draws now, as context, never a
