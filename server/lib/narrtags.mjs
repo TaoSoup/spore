@@ -126,6 +126,7 @@ import { EntityStore, checkRef, checkParody, checkAbout, ENT_ACTIVE } from "./en
 import { sameOutcome, normOutcome, pickB, rng, Q, qUnsure } from "./quorum.mjs";
 import { NarrRecall, continueGuard, coinStems, RECALL_MAX, RECALL_PER_COIN } from "./narr-recall.mjs";
 import { StoryUpdates, foldOf, planUpdates, updateKey } from "./story-updates.mjs";
+import { TagTiming } from "./tag-timing.mjs";
 
 /** The themes a narrative can have. Fixed here; the model picks from this list and anything else becomes "other". */
 export const THEMES = Object.freeze(["ai", "animals", "politics", "celebrity", "market crash", "tech & products", "gaming", "sports", "culture & memes", "finance & stocks", "crypto native", "world events", "other"]);
@@ -222,6 +223,14 @@ export const GROUP_LINE_MS = 6 * 3_600_000, GROUP_LINES_MAX = 500, PAGE_STORIES_
  * answer is asked QUORUM_TRIES times in all, then counts as a disagreement (unsure, to the careful read).
  */
 export const QUORUM_FILL_MS = 120_000, QUORUM_MIN_FILL = 0.5, QUORUM_STALE_MS = 600_000, QUORUM_MAX = 2_000, QUORUM_TRIES = 2;
+/**
+ * Fast second reads (NARRATIVE_QUORUM_FAST, docs/TAG-SPEED-SPEC.md): a second read is due as soon as its coin waits
+ * (#bDue: #bPick's coins, no fill wait), sent by a lane of its own beside the serial pump: at most QUORUM_FAST_INFLIGHT
+ * requests in flight, at least QUORUM_FAST_GAP_MS between sends (the second-read engine's minute limit is raised to
+ * match), the same day's cap, spend ledger and pauses. QUORUM_FAST_WAITS: the last coins' waits (bQ enter -> sent) kept
+ * for the health percentiles.
+ */
+export const QUORUM_FAST_INFLIGHT = 3, QUORUM_FAST_GAP_MS = 500, QUORUM_FAST_WAITS = 500;
 /** The spend row of the careful reads' share (narrative_spend.day), beside the day's own row. */
 export const shareDayKey = (day) => `${day}:careful`;
 /** A request whose estimated input is over this many tokens is not sent (it would also leave the short-prompt price). */
@@ -263,6 +272,10 @@ export const IMAGE_TOKENS_MAX = 1_600;
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 const tick = () => new Promise((r) => setImmediate(r));
 const sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
+/** The fast lane's short wait (NARRATIVE_QUORUM_FAST): `fn` after `ms`, never holding the process open; returns what clearTimeout takes. */
+/** A "random" source that draws nothing from the shuffles' own (a look at what is due, for the timing log's refusal counts). */
+const peekRand = () => 0;
+const laterTimer = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
 
 // ---------------------------------------------------------------- text
 const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202f\u2060-\u206f\ufeff<>]+/g;
@@ -1098,6 +1111,7 @@ export class TagEngine {
     this.price = priceOf(model, price);
     this.client = null; this.sent = []; // when the last `perMin` requests went out (ms)
     this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
+    this.pausedAt = -Infinity; // when the last pause was set (ms): a request sent before it failing too is the same event (#pause)
     this.pauseSince = null; // when the current run of pauses began (ms; null: no run, see RUN_GAP_MS), see pauseInfo
     this.badRun = 0; // unusable replies in a row
     this.ac = new AbortController();
@@ -1142,7 +1156,15 @@ export class TagEngine {
     if (this.sent.length >= this.perMin) wait = Math.max(wait, this.sent[0] + 60_000 - t);
     return wait;
   }
-  #pause(ms = null) {
+  /**
+   * Pauses sending for `ms`, or (null) for the next backoff step (doubling up to PAUSE_MAX_MS). `sentAt`: when the failed
+   * request went out. Several requests in flight at once (the fast second reads' lane, NARRATIVE_QUORUM_FAST) that fail
+   * together are one event: one sent before the pause now on was set leaves it as it is (no further backoff step). One
+   * request at a time (every other path) is always sent after the last pause, so this never applies there.
+   */
+  #pause(ms = null, sentAt = null) {
+    if (ms == null && sentAt != null && sentAt < this.pausedAt && this.pausedMs() > 0) return this.pausedMs();
+    this.pausedAt = this.now();
     if (ms == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, PAUSE_MAX_MS) : PAUSE_MS; ms = this.backoffMs; }
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + ms);
     this.pauseSince ??= this.now();
@@ -1264,6 +1286,8 @@ export class TagEngine {
     const t0 = this.now();
     if (this.pauseSince != null && t0 - this.pausedUntil > RUN_GAP_MS) this.pauseSince = null; // a new run (RUN_GAP_MS)
     this.sent.push(t0); this.stats.requests++;
+    // `ctx.onSend(t0)` (NarrTags with NARRATIVE_TIMING or NARRATIVE_QUORUM_FAST): told the moment the request goes out
+    if (typeof ctx?.onSend === "function") { try { ctx.onSend(t0); } catch { /* a measurement only */ } }
     if (recalled?.length) { const cs = this.cstats; cs.requestsWithRecall++; cs.recalledLines += recalled.length; cs.recalledBytes += this.lastOffer.recalledBytes; cs.coinsWithRecall += recalledFor.size; }
     const pics = this.pictures ? coins.filter(hasPicture).length : 0;
     this.stats.imagesSent += pics;
@@ -1281,7 +1305,7 @@ export class TagEngine {
       // A refused key or request: the next try makes a new client, so a corrected key file is read again.
       if (c.config && !picRefused) { ms = PAUSE_CONFIG_MS; this.client = null; }
       else { const ra = Number(e?.headers?.get?.("retry-after")); if (Number.isFinite(ra) && ra > 0) ms = Math.min(Math.max(ra * 1000, PAUSE_MS), PAUSE_MAX_MS); }
-      const paused = this.#pause(ms);
+      const paused = this.#pause(ms, t0);
       if (!this.ac.signal.aborted) this.log.warn?.(`narrtags: request failed (${c.cls}${c.status ? `, HTTP ${c.status}` : ""}); nothing is sent for ${Math.round(paused / 1000)} s`);
       return { ok: false, why: picRefused ? "picture_refused" : c.cls };
     }
@@ -1302,7 +1326,7 @@ export class TagEngine {
       const setting = cls === "cut_off" && coins.length === 1;
       if (!setting && this.badRun < this.badRunPause) this.pauseSince = null; // a reply came back and nothing pauses: the run ends
       if (setting || this.badRun >= this.badRunPause) {
-        const paused = this.#pause(setting ? PAUSE_CONFIG_MS : null);
+        const paused = this.#pause(setting ? PAUSE_CONFIG_MS : null, t0);
         this.log.warn?.(`narrtags: ${setting ? "the reply for one coin was cut off at max_tokens (a model that thinks by default does this; the default model does not)" : `${this.badRun} unusable replies in a row (${cls})`}; nothing is sent for ${Math.round(paused / 1000)} s and no coin is given up`);
       }
       return { ok: false, why: "malformed", cls, systemic: setting || this.badRun >= this.badRunPause };
@@ -1539,7 +1563,10 @@ export class NarrTags {
    * are injectable. It is `on` only with cfg.on, a readable key file (or a given clientFactory) and a known price;
    * otherwise every method is a no-op, no client is ever made and no timer runs.
    */
-  constructor({ model, db, cfg = {}, posts = null, images = null, clientFactory = null, now = Date.now, perMin = PER_MIN, hotFillMs = FILL_WAIT_MS, batchFillMs = BATCH_FILL_MS, imgWaitMs = IMG_WAIT_MS, log = console } = {}) {
+  constructor({ model, db, cfg = {}, posts = null, images = null, clientFactory = null, now = Date.now, perMin = PER_MIN, hotFillMs = FILL_WAIT_MS, batchFillMs = BATCH_FILL_MS, imgWaitMs = IMG_WAIT_MS, later = laterTimer, log = console } = {}) {
+    // Fast second reads (cfg.quorum.fast) and the timing log (cfg.timing): null while off (set below once the tagger is on).
+    // `later(ms, fn)`: the lane's short timer (a handle with clear semantics of clearTimeout), null: none (tests drive pump()).
+    this.fast = null; this.timing = null; this.later = typeof later === "function" ? later : null;
     // Pictures: on with cfg.images and a cache that can read thumbnails; `px` the size read (128 or 256).
     this.images = images; this.imgWaitMs = imgWaitMs;
     this.pics = { on: !!cfg.images && typeof images?.thumbBytes === "function", px: cfg.imagePx === 128 ? 128 : IMAGE_PX };
@@ -1617,6 +1644,9 @@ export class NarrTags {
     const updates = this.updates ? (id, mint, prevSeenS, nowS) => this.#noteFiling(id, mint, prevSeenS, nowS) : null;
     this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: cfg, pictures: this.pics.on, entities: this.entities, kind: this.kind, live, recall, updates, now, log });
     this.on = true;
+    // The timing log (cfg.timing: NARRATIVE_TIMING=on, docs/TAG-SPEED-SPEC.md): per coin, when each step of its filing
+    // happened (lib/tag-timing.mjs), noted in memory and written in one transaction every few seconds (sweep). Off: null.
+    this.timing = cfg.timing && typeof db?.tagTimingPut === "function" ? new TagTiming({ db, now, log }) : null;
     // Batched first reads: the quick engine has its own model and price (never NARRATIVE_*_USD_PER_M), no pictures, the
     // same store and day row; the careful engine (above) gets its share of the day. No price for the batch model: off.
     const b = cfg.batch;
@@ -1634,6 +1664,12 @@ export class NarrTags {
         if (cfg.quorum?.on) {
           this.quick.quorum = true;
           this.qb = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: null, live, recall, vote: true, snapOf: this.quick, updates, now, log });
+          // Fast second reads (cfg.quorum.fast, NARRATIVE_QUORUM_FAST): the lane (#fastPump) sends them as soon as they
+          // wait, QUORUM_FAST_GAP_MS apart at least: the engine's own minute limit is raised so it never spaces them wider.
+          if (cfg.quorum.fast) {
+            this.qb.perMin = Math.max(this.qb.perMin, Math.ceil(60_000 / QUORUM_FAST_GAP_MS));
+            this.fast = { on: true, inFlight: 0, maxInFlight: 0, sent: 0, coins: 0, waits: [], lastError: null, lastAt: -Infinity, holdUntil: -Infinity, timer: null, runs: new Set(), mints: new Set() };
+          }
         }
       }
     }
@@ -1659,7 +1695,12 @@ export class NarrTags {
   stop() {
     if (this.stopped) return;
     this.stopped = true; clearInterval(this.timer); this.engine?.stop(); this.quick?.stop(); this.qb?.stop(); this.updates?.stop(); this.#wake();
+    if (this.fast?.timer != null) { clearTimeout(this.fast.timer); this.fast.timer = null; }
+    // the timing log: what waits is written now (one transaction)
+    if (this.timing) { try { this.timing.flush(); } catch { /* a measurement only */ } }
   }
+  /** Resolves when no fast second-read request is in flight (NARRATIVE_QUORUM_FAST; tests). At once when the lane is off or idle. */
+  async settle() { while (this.fast?.runs.size) await Promise.allSettled([...this.fast.runs]); }
   #wake() { if (!this.running) for (const r of this.idleWaiters.splice(0)) r(); }
   /** Resolves when no pump runs (tests). */
   idle() { return !this.running ? Promise.resolve() : new Promise((r) => this.idleWaiters.push(r)); }
@@ -1790,6 +1831,8 @@ export class NarrTags {
    * narrative that never gets a card does not keep its coins for ever. One pass over the last hour's tagged coins.
    */
   sweep(force = false) {
+    // the timing log (NARRATIVE_TIMING): its batched write every TIMING_FLUSH_MS and its 3-day trim (lib/tag-timing.mjs)
+    if (this.timing) this.timing.tick();
     const t = this.now();
     if (!force && t - this.sweptAt < SWEEP_MS) return;
     this.sweptAt = t;
@@ -1851,6 +1894,12 @@ export class NarrTags {
     const r = this.#rec(mint);
     return r && Number.isFinite(r.at) ? r.at : null;
   }
+  /** The timing log (NARRATIVE_TIMING): whether `mint`'s 5th / 10th buyer times are still wanted (lib/coinrows.mjs works them out of its snapshot only then). False when off. */
+  timingWants(mint) { return !!this.timing && this.timing.wantsBuyers(mint); }
+  /** The timing log: `mint`'s 5th / 10th distinct $1+ buyer (unix ms, or null), from lib/coinrows.mjs's snapshot. Nothing when off. */
+  timingBuyers(mint, b5At, b10At) { if (this.timing) this.timing.buyers(mint, b5At, b10At); }
+  /** The timing log: the coins a Discover 5m build lists grouped (lib/coinrows.mjs shownMints); each one's first build is its shown_at. Nothing when off. */
+  timingShown(mints) { if (this.timing) this.timing.shown(mints); }
   pending() { return this.hot.size + this.wait.size + this.relines.size + this.flight.size + this.careQ.size + this.bQ.size; }
   /** The engine that makes first reads: the quick one with NARRATIVE_BATCH on, else the one engine. */
   get #first() { return this.quick ?? this.engine; }
@@ -1882,7 +1931,9 @@ export class NarrTags {
       ...(this.updates ? { updates: this.updates.snapshot() } : null),
       // prompt cache use since start of the reader that is not the batch, careful or quorum one (NARRATIVE_BATCH off)
       ...(this.quick ? null : { cacheUse: cacheUseView(this.engine.stats.cacheUse) }),
-      ...(this.quick ? this.#batchSnapshot() : null), ...(this.qb ? { quorum: this.#quorumSnapshot() } : null) };
+      ...(this.quick ? this.#batchSnapshot() : null), ...(this.qb ? { quorum: this.#quorumSnapshot() } : null),
+      // the timing log (NARRATIVE_TIMING=on): rows waiting, written, trimmed, and due sends refused per reason
+      ...(this.timing ? { timing: this.timing.snapshot() } : null) };
   }
   /**
    * Health of the quorum (NARRATIVE_QUORUM on): second reads made, their agreements and disagreements with the first
@@ -1897,7 +1948,17 @@ export class NarrTags {
     const s = this.qstats, b = this.qb.stats, r6 = (x) => Math.round(x * 1e6) / 1e6, n = s.agree + s.disagree;
     return { on: true, model: this.qb.model, bReads: b.voted, bRequests: b.requests, bThin: s.bThin, bCoinsPerRequest: b.requests ? Math.round((b.voted / b.requests) * 100) / 100 : null, waiting: this.bQ.size, agree: s.agree, disagree: s.disagree, agreeRate: n ? Math.round((s.agree / n) * 1e4) / 1e4 : null, bMissed: s.bMissed,
       escalated: s.escalated, resolvedByCareful: s.resolvedByCareful, carefulSidedA: s.carefulSidedA, carefulGaveUp: s.carefulGaveUp, pendingNow: this.counts.pending ?? 0, unsureNow: this.counts.unsure ?? 0, unsureGaveUpNow: this.counts.unsureGaveUp ?? 0, capStopped: s.capStopped,
-      usdB: r6(b.usd), usdPerCoinB: b.voted ? r6(b.usd / b.voted) : null, cacheUse: cacheUseView(b.cacheUse), malformed: b.malformed, failed: b.failed, storeFailed: s.storeFailed, lastError: b.lastError };
+      usdB: r6(b.usd), usdPerCoinB: b.voted ? r6(b.usd / b.voted) : null, cacheUse: cacheUseView(b.cacheUse), malformed: b.malformed, failed: b.failed, storeFailed: s.storeFailed, lastError: b.lastError,
+      ...(this.fast ? { fast: this.#fastSnapshot() } : null) };
+  }
+  /**
+   * Health of the fast second reads (NARRATIVE_QUORUM_FAST on): requests in flight now and the most at once since start,
+   * requests sent and the coins they carried, and the waits of the last QUORUM_FAST_WAITS coins from joining the line to
+   * their request going out (p50, p90, ms); `lastError`: the class of the lane's last request that failed or was unusable.
+   */
+  #fastSnapshot() {
+    const f = this.fast, w = [...f.waits].sort((x, y) => x - y), q = (p) => (w.length ? w[Math.min(w.length - 1, Math.floor(p * w.length))] : null);
+    return { on: true, inFlight: f.inFlight, maxInFlight: f.maxInFlight, sent: f.sent, coins: f.coins, meanCoinsPerRequest: f.sent ? Math.round((f.coins / f.sent) * 100) / 100 : null, waitedMs: { p50: q(0.5), p90: q(0.9) }, lastError: f.lastError };
   }
   /** Health of the story continuations (NARRATIVE_CONTINUE on): the engines' counters summed, #agree's re-check, the index. */
   #continueSnapshot() {
@@ -1957,6 +2018,7 @@ export class NarrTags {
       const t = this.now();
       if (!this.hot.has(mint)) {
         this.hot.set(mint, this.wait.get(mint) ?? t); this.wait.delete(mint); this.stats.offered++;
+        if (this.timing) this.timing.note(mint, { offered_at: t, offer: "page" }); // first wins: a coin the snapshot offered first stays "snap"
         if (this.hot.size > HOT_MAX) { const [old, at] = this.hot.entries().next().value; this.#cool(old, at); }
       }
       this.hotSeen.set(mint, t);
@@ -1964,6 +2026,7 @@ export class NarrTags {
     else if (!this.hot.has(mint) && !this.wait.has(mint)) {
       if (this.wait.size >= MAX_WAITING) { this.stats.dropped++; return; }
       this.wait.set(mint, this.now()); this.stats.offered++;
+      if (this.timing) this.timing.note(mint, { offered_at: this.now(), offer: "snap" });
     }
   }
   // ---------------------------------------------------------------- batched first reads (NARRATIVE_BATCH)
@@ -2172,8 +2235,10 @@ export class NarrTags {
     if (!batch.length) return true;
     if (this.pics.on) await this.#pictures(batch);
     if (this.stopped) { for (const c of batch) this.flight.delete(c.mint); return false; }
-    const sentBefore = this.engine.stats.requests;
-    const res = await this.engine.tag(batch);
+    const sentBefore = this.engine.stats.requests, tm = this.timing;
+    // the timing log: careful_sent at the send (off: asked exactly as before)
+    const res = tm ? await this.engine.tag(batch, { onSend: (t0) => { for (const c of batch) tm.note(c.mint, { careful_sent: t0 }); } }) : await this.engine.tag(batch);
+    if (tm && !res.ok) tm.refuse(res.why);
     if (this.engine.stats.requests > sentBefore) { this.bstats.carefulSent++; this.bstats.carefulCoinsSent += batch.length; }
     // read carefully: remembered with the narrative it stands under now (a re-read keeps a quick tag; a quick "none" may get one)
     const markCared = (m, id) => { this.cared.delete(m); this.cared.set(m, id ?? null); if (this.cared.size > CARED_MAX) this.cared.delete(this.cared.keys().next().value); };
@@ -2201,6 +2266,8 @@ export class NarrTags {
         if (!res.done.has(c.mint)) { missed(c); continue; }
         markCared(c.mint, c.prevId ?? res.done.get(c.mint) ?? null);
         const id = res.done.get(c.mint), line = res.lines?.get(c.mint) ?? null, had = this.cache.get(c.mint);
+        // the timing log: answered carefully; filed now when it stands under a narrative and was not before (first wins)
+        if (tm) { const d = this.now(); tm.note(c.mint, id != null ? { careful_done: d, outcome: "careful", filed_at: d } : { careful_done: d, outcome: "careful" }); }
         if (line && !line.dropped && !(had?.line && !had.line.dropped)) this.counts.lined = (this.counts.lined ?? 0) + 1;
         if (!had) continue;
         had.quick = false; had.line = line; had.lineV = COIN_LINE_VERSION;
@@ -2260,9 +2327,9 @@ export class NarrTags {
    * its coins (so the second read never repeats the first read's make-up), up to NARRATIVE_BATCH_SIZE. Made up anew each
    * time from what waits, so a card's other coins fill later requests with coins that came in since. Shuffled.
    */
-  #bPick() {
+  #bPick(rand = this.bRand) {
     const waiting = [...this.bQ].filter(([m]) => !this.flight.has(m)).sort((x, y) => x[1].at - y[1].at).map(([mint, e]) => ({ mint, group: e.group, aReq: e.aReq }));
-    return pickB(waiting, this.bRand, { size: this.batch.size }).map((e) => e.mint);
+    return pickB(waiting, rand, { size: this.batch.size }).map((e) => e.mint);
   }
   /**
    * The second-read request to send now (#bPick's coins), or null to wait: a full one at once; once the oldest coin
@@ -2270,10 +2337,11 @@ export class NarrTags {
    * most one such every QUORUM_FILL_MS (a lone card's coins go one a request: they trickle out, each request taking
    * whatever other coins came in meanwhile, instead of a burst of one-coin requests).
    */
-  #bDue() {
+  #bDue(rand = this.bRand) {
     if (!this.bQ.size) return null;
-    const pick = this.#bPick();
+    const pick = this.#bPick(rand);
     if (!pick.length) return null;
+    if (this.fast) return pick; // NARRATIVE_QUORUM_FAST: due as soon as it waits (no fill wait; #fastPump paces the sends)
     const size = this.batch.size;
     if (pick.length >= size) return pick;
     let oldest = Infinity;
@@ -2356,6 +2424,7 @@ export class NarrTags {
     const had = this.cache.get(mint);
     if (id != null) { this.counts.tagged++; this.counts.none = Math.max(0, this.counts.none - 1); this.#noteNew(id, mint, this.model.coins.get(mint)?.createdAt ?? null); }
     if (had) { had.id = id; had.qs = Q.AGREED; had.pend = null; }
+    if (this.timing) this.timing.note(mint, id != null ? { outcome: "agreed", filed_at: this.now() } : { outcome: "none" });
   }
   /** The reads disagree (or the second gave no usable answer, `missed`): the coin is unsure, filed under nothing, and goes to the careful read. */
   #disagree(mint, a, missed = false) {
@@ -2365,6 +2434,7 @@ export class NarrTags {
     this.counts.pending = Math.max(0, (this.counts.pending ?? 0) - 1); this.counts.unsure = (this.counts.unsure ?? 0) + 1;
     const had = this.cache.get(mint);
     if (had) { had.qs = Q.UNSURE; had.pend = a; }
+    if (this.timing) this.timing.note(mint, { outcome: "unsure" });
     this.#escalate(mint);
   }
   /**
@@ -2372,9 +2442,11 @@ export class NarrTags {
    * second outcome is compared with its first, both as they stand now (normOutcome: a title a narrative was made with
    * since is that narrative), by sameOutcome: the same answer files the coin (#agree), another makes it unsure
    * (#disagree). A coin without a usable answer is asked again (QUORUM_TRIES in all), then counts as a disagreement.
-   * Coins of a request that was not sent go back in line. Resolves whether the pump may go on.
+   * Coins of a request that was not sent go back in line. Resolves whether the pump may go on. `run` (the fast lane's
+   * request, NARRATIVE_QUORUM_FAST): `held` gets the coins this request puts in `flight` (dropped as each is settled), so
+   * the lane can put them back when it throws; `why` the reason a request came back without an answer.
    */
-  async #quorumRun(mints) {
+  async #quorumRun(mints, run = null) {
     if (mints.thin) { this.bThinAt = this.now(); this.qstats.bThin++; }
     const batch = [];
     for (const mint of mints) {
@@ -2385,26 +2457,95 @@ export class NarrTags {
       if (!r || r.qs !== Q.PENDING || this.flight.has(mint)) continue; // decided meanwhile, or in another request
       const d = this.describe(mint);
       if (!d) continue; // gone from the index: stays pending until it is offered again
-      this.flight.add(mint);
+      this.flight.add(mint); run?.held.add(mint);
       batch.push({ ...d, asks: 0, qe: e });
     }
     if (!batch.length) return true;
-    const res = await this.qb.tag(batch);
+    // NARRATIVE_QUORUM_FAST: the lane's coins in flight (the pump's error path leaves them alone), its counts and waits at
+    // the send; NARRATIVE_TIMING: second_sent / second_n. Both off: the request is asked exactly as before.
+    const fast = this.fast, tm = this.timing;
+    if (fast) for (const c of batch) fast.mints.add(c.mint);
+    const onSend = fast || tm ? (t0) => {
+      if (fast) {
+        fast.sent++; fast.coins += batch.length;
+        for (const c of batch) fast.waits.push(Math.max(0, t0 - c.qe.at));
+        if (fast.waits.length > QUORUM_FAST_WAITS) fast.waits.splice(0, fast.waits.length - QUORUM_FAST_WAITS);
+      }
+      if (tm) for (const c of batch) tm.note(c.mint, { second_sent: t0, second_n: batch.length }); // a re-read's coin: TagTiming.quiet drops it
+    } : null;
+    let res;
+    try { res = onSend ? await this.qb.tag(batch, { onSend }) : await this.qb.tag(batch); }
+    finally { if (fast) for (const c of batch) fast.mints.delete(c.mint); }
+    if (!res.ok && tm) tm.refuse(res.why);
+    if (!res.ok && run) run.why = res.why;
+    if (!res.ok && fast && !["rate", "capped", "paused", "share"].includes(res.why)) fast.lastError = res.why === "malformed" ? res.cls ?? "malformed" : res.why;
     const narrBy = (k) => this.db.narrByKey(k);
     const again = (c) => { c.qe.tries++; if (c.qe.tries >= QUORUM_TRIES) this.#disagree(c.mint, c.qe.a, true); else this.bQ.set(c.mint, c.qe); };
     if (res.ok) {
       for (const c of batch) {
-        this.flight.delete(c.mint);
+        this.flight.delete(c.mint); run?.held.delete(c.mint);
         const v = res.votes?.get(c.mint) ?? null;
         if (!v) { again(c); continue; }
+        if (tm) tm.note(c.mint, { second_done: this.now() });
         const a = normOutcome(c.qe.a, narrBy), b = normOutcome(v, narrBy);
         if (sameOutcome(a, b)) this.#agree(c.mint, a, c.qe.a); else this.#disagree(c.mint, c.qe.a);
       }
       return true;
     }
     const bad = res.why === "malformed" || res.why === "too_large";
-    for (const c of batch) { this.flight.delete(c.mint); if (bad) again(c); else this.bQ.set(c.mint, c.qe); }
+    for (const c of batch) { this.flight.delete(c.mint); run?.held.delete(c.mint); if (bad) again(c); else this.bQ.set(c.mint, c.qe); }
     return bad;
+  }
+  /** Why `engine` would refuse a send now ("capped", "share", "paused", "rate"), or null when it may send. */
+  #refusal(engine) { return engine.capped() ? "capped" : engine.shareStopped() ? "share" : engine.pausedMs() > 0 ? "paused" : engine.rateWaitMs() > 0 ? "rate" : null; }
+  /**
+   * The fast second reads' lane (NARRATIVE_QUORUM_FAST, docs/TAG-SPEED-SPEC.md): beside the serial pump, starts the
+   * next second-read request (#bDue: #bPick's coins, no fill wait, no two of a card) while fewer than
+   * QUORUM_FAST_INFLIGHT are in flight, QUORUM_FAST_GAP_MS after the last send at least, unless the second-read engine is
+   * capped or paused (a failed request pauses it, 429 / overloaded back off: TagEngine #pause) or its minute limit says
+   * wait. Called by every pump() (the tick), after a first-read request queued coins, when a lane request ends, and by its
+   * own short timer for the gap (`later`). Never awaits, never throws; the coins of a request not sent go back in line.
+   */
+  #fastPump() {
+    const f = this.fast;
+    if (!f || this.stopped || !this.on) return;
+    try {
+      while (f.inFlight < QUORUM_FAST_INFLIGHT && this.bQ.size) {
+        const b = this.qb, t = this.now();
+        const why = b.capped() ? "capped" : b.pausedMs() > 0 ? "paused" : null;
+        if (why) { if (this.timing && this.#bPick(peekRand).length) this.timing.refuse(why); return; }
+        const gap = Math.max(f.lastAt + QUORUM_FAST_GAP_MS, f.holdUntil) - t, rate = b.rateWaitMs();
+        if (gap > 0 || rate > 0) {
+          // the minute's limit binding beyond the lane's own gap is a refusal; the gap is the lane's pacing
+          if (rate > Math.max(0, gap) && this.timing && this.#bPick(peekRand).length) this.timing.refuse("rate");
+          this.#fastLater(Math.max(gap, rate));
+          return;
+        }
+        const pick = this.#bDue();
+        if (!pick) return;
+        f.lastAt = t; f.inFlight++;
+        if (f.inFlight > f.maxInFlight) f.maxInFlight = f.inFlight;
+        // A request that came back unanswered without pausing the engine (the store failed, a share or cap reached at
+        // the send) holds the lane for TICK_MS, as the serial pump waits for its next tick: no retry every gap. One that
+        // threw puts the coins it still held in flight back in line for a new read, as the serial pump's error path does.
+        const own = { held: new Set(), why: null };
+        const run = this.#quorumRun(pick, own)
+          .then((go) => { if (go === false && own.why !== "rate") f.holdUntil = this.now() + TICK_MS; })
+          .catch((e) => {
+            f.lastError = String(e?.code ?? e?.name ?? "error"); this.log.warn?.(`narrtags: fast second read failed (${f.lastError})`);
+            f.holdUntil = this.now() + TICK_MS;
+            for (const m of own.held) { if (!this.flight.delete(m)) continue; f.mints.delete(m); if (!this.hot.has(m)) this.wait.set(m, this.now()); }
+          })
+          .finally(() => { f.inFlight--; f.runs.delete(run); this.#fastPump(); });
+        f.runs.add(run);
+      }
+    } catch (e) { f.lastError = String(e?.code ?? e?.name ?? "error"); this.log.warn?.(`narrtags: fast second reads stopped (${f.lastError})`); }
+  }
+  /** The lane looks again in `ms` (one timer at a time; none without `later`: the next pump() or request end looks again). */
+  #fastLater(ms) {
+    const f = this.fast;
+    if (!this.later || f.timer != null || this.stopped) return;
+    f.timer = this.later(Math.max(1, Math.ceil(ms)), () => { f.timer = null; this.#fastPump(); });
   }
   /** A page coin leaves `hot` for the other coins, keeping its place in time; dropped when those are full. */
   #cool(mint, at) {
@@ -2560,6 +2701,7 @@ export class NarrTags {
       return;
     }
     this.stats.gaveUp++;
+    if (this.timing) this.timing.note(c.mint, { outcome: "gave-up" });
     const at = Math.floor(this.now() / 1000), rec = { id: null, asks: 2, hadPost: false, bare: false, hadImg: false, model: GAVE_UP, at };
     try { this.db.tagSet({ mint: c.mint, narrativeId: null, at, model: GAVE_UP, asks: 2, hadPost: false }); if (!this.cache.get(c.mint)) this.counts.none++; } catch { /* kept in memory */ }
     this.#remember(c.mint, rec);
@@ -2569,9 +2711,28 @@ export class NarrTags {
    * minute's limit says wait (the next tick goes on). Page coins go at once; a batch of other coins goes when it is
    * full or its oldest coin waited FILL_WAIT_MS. Never throws.
    */
+  /**
+   * Whether a first-read request is due: page coins wait to fill a batch too (they arrive a few at a time, and a request
+   * of one or two coins pays for the whole instruction and story list: measured live on Sonnet, ~4,500 tokens in, under
+   * 100 out, per request). A batch goes when BATCH coins wait or the oldest has waited FILL_WAIT_MS; page coins still go
+   * first in it. Batched first reads: SIZE coins, or a card whose coins all wait, or the oldest page coin waited BATCH_FILL_MS.
+   */
+  #firstDue() {
+    const waiting = this.hot.size + this.relines.size + this.wait.size;
+    if (!waiting) return false;
+    if (waiting < (this.quick ? this.batch.size : BATCH)) {
+      const t = this.now(), oh = this.hot.size ? this.hot.values().next().value : Infinity, ow = this.wait.size ? this.wait.values().next().value : Infinity;
+      const or = this.relines.size ? this.relines.values().next().value.at : Infinity;
+      if (t - Math.min(oh, or) < (this.quick ? this.batchFillMs : this.hotFillMs) && t - ow < FILL_WAIT_MS && !(this.quick && this.#wholeGroup())) return false;
+    }
+    return true;
+  }
   async pump() {
+    // NARRATIVE_QUORUM_FAST: the second reads' own lane looks on every pump (the tick), whatever the serial pump is doing
+    if (this.fast && this.on && !this.stopped) this.#fastPump();
     if (!this.on || this.running || this.stopped) return;
     this.running = true;
+    const tm = this.timing;
     try {
       while (!this.stopped) {
         // Batched first reads: a careful read waiting goes first while the careful engine may send (its own limit, its share).
@@ -2581,26 +2742,23 @@ export class NarrTags {
           if (this.stopped) break;
           if (go) continue;
         }
-        // The quorum: second reads waiting go next, once enough wait to fill their requests (#bDue).
-        const bNext = this.qb && this.bQ.size && this.#bReady() ? this.#bDue() : null;
+        // the timing log: a careful request due but refused by its engine (counted per reason, once per pump pass)
+        else if (tm && this.quick && this.careQ.size && this.#careDue()) { const why = this.#refusal(this.engine); if (why) tm.refuse(why); }
+        // The quorum: second reads waiting go next, once enough wait to fill their requests (#bDue). With
+        // NARRATIVE_QUORUM_FAST they go by their own lane (#fastPump), never here.
+        const bNext = this.qb && !this.fast && this.bQ.size && this.#bReady() ? this.#bDue() : null;
         if (bNext) {
           const go = await this.#quorumRun(bNext);
           if (this.stopped) break;
           if (go) continue;
         }
+        else if (tm && this.qb && !this.fast && this.bQ.size) { const why = this.#refusal(this.qb); if (why && this.#bDue(peekRand)) tm.refuse(why); }
         const e = this.#first;
-        if (e.capped() || e.pausedMs() > 0 || e.rateWaitMs() > 0) break;
-        // Page coins wait to fill a batch too: they arrive a few at a time, and a request of one or two coins pays for the
-        // whole instruction and story list (measured live on Sonnet: ~4,500 tokens in, under 100 out, per request).
-        // A batch goes when BATCH coins wait or the oldest has waited FILL_WAIT_MS; page coins still go first in it.
-        // Batched first reads: SIZE coins, or a card whose coins all wait, or the oldest page coin waited BATCH_FILL_MS.
-        const waiting = this.hot.size + this.relines.size + this.wait.size;
-        if (!waiting) break;
-        if (waiting < (this.quick ? this.batch.size : BATCH)) {
-          const t = this.now(), oh = this.hot.size ? this.hot.values().next().value : Infinity, ow = this.wait.size ? this.wait.values().next().value : Infinity;
-          const or = this.relines.size ? this.relines.values().next().value.at : Infinity;
-          if (t - Math.min(oh, or) < (this.quick ? this.batchFillMs : this.hotFillMs) && t - ow < FILL_WAIT_MS && !(this.quick && this.#wholeGroup())) break;
+        if (e.capped() || e.pausedMs() > 0 || e.rateWaitMs() > 0) {
+          if (tm && this.#firstDue()) { const why = this.#refusal(e); if (why) tm.refuse(why); }
+          break;
         }
+        if (!this.#firstDue()) break;
         const batch = await this.#take();
         if (!batch.length) break;
         if (this.pics.on && !this.quick) await this.#pictures(batch);
@@ -2612,8 +2770,14 @@ export class NarrTags {
           ctx = { hint: info?.burst ?? null, page: this.pageTitles };
           if (batch.group && batch.filter((c) => this.groupOf.get(c.mint) === batch.group).length >= 2) this.bstats.groups++;
         }
+        // the timing log: the first read's send. Coins read for their line alone, and re-reads of a coin with a stored
+        // answer (`asks` > 0: asked again with its post, description or picture) are not first reads: a re-read's coin is
+        // quiet in the log from here on (its row, when it has none, would time an hours-old coin as if it were new).
+        if (tm) { for (const c of batch) if (!c.reline && (c.asks > 0 || c.reask)) tm.quiet(c.mint); }
+        if (tm) { const model = e.model; ctx = { ...ctx, onSend: (t0) => { for (const c of batch) if (!c.reline && !(c.asks > 0 || c.reask)) tm.note(c.mint, { first_sent: t0, first_n: batch.length, first_model: model, had_meta: c.hasMeta ? 1 : 0 }); } }; }
         const r = await e.tag(batch, ctx);
         if (this.stopped) break;
+        if (tm && !r.ok) tm.refuse(r.why);
         if (r.ok) {
           for (const id of [...(r.retitled ?? []), ...(r.kinded ?? [])]) this.narrs.delete(id); // a widened title, a kind set: read again
           if (r.group?.line) this.#keepGroupLine(r.group, batch.group ?? null);
@@ -2644,10 +2808,13 @@ export class NarrTags {
             const pend = r.pended?.get(c.mint) ?? null; // the quorum: the first read's answer, waiting for its second
             this.#remember(c.mint, { id, asks: c.asks + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !c.description, hadImg: !this.quick && this.pics.on && hasPicture(c), model: this.quick ? this.batch.model : this.modelId, at: Math.floor(this.now() / 1000), chk: this.now(), line, lineV: COIN_LINE_VERSION, refsV: readRefs ? REFS_VERSION : 0, ...(this.quick ? { quick: true } : null), ...(pend ? { qs: Q.PENDING, pend } : null) });
             if (pend) this.#bQueue(c.mint, pend, had, aReq);
+            // the timing log: answered; without the quorum this one read files it (or says none)
+            if (tm) { const d = this.now(); tm.note(c.mint, pend ? { first_done: d } : id != null ? { first_done: d, outcome: "single", filed_at: d } : { first_done: d, outcome: "none" }); }
             this.attempts.delete(c.mint);
             if (c.reask && hasPicture(c)) this.imgStats.reasked++;
             if (id != null) this.#noteNew(id, c.mint, this.model.coins.get(c.mint)?.createdAt ?? null);
           }
+          if (this.fast && aReq) this.#fastPump(); // NARRATIVE_QUORUM_FAST: their second reads may go now
           continue;
         }
         if (r.why === "malformed") {
@@ -2674,7 +2841,7 @@ export class NarrTags {
         this.#requeue(batch);
         if (r.why !== "too_large") break; // capped, paused, rate, a failed request, no client: the next tick looks again
       }
-    } catch (e) { this.log.warn?.(`narrtags: pump stopped (${e?.code ?? e?.name ?? "error"})`); for (const m of [...this.flight]) { this.flight.delete(m); if (!this.hot.has(m)) this.wait.set(m, this.now()); } }
+    } catch (e) { this.log.warn?.(`narrtags: pump stopped (${e?.code ?? e?.name ?? "error"})`); for (const m of [...this.flight]) { if (this.fast?.mints.has(m)) continue; this.flight.delete(m); if (!this.hot.has(m)) this.wait.set(m, this.now()); } }
     finally { this.running = false; this.#wake(); }
   }
 }

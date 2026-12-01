@@ -7,7 +7,8 @@ import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runProbe, parseArgs, pickSample, sameOutcome, agreement, summarize, wilson, planRounds, cardsOf, dealB, sharedPairs, poolWeights, rng, readAt, QUICK_SIZE } from "../scripts/quorum-probe.mjs";
+import { runProbe, parseArgs, pickSample, sameOutcome, agreement, summarize, wilson, planRounds, cardsOf, dealB, sharedPairs, poolWeights, rng, readAt, QUICK_SIZE, FAST_SIZE } from "../scripts/quorum-probe.mjs";
+import { pickB } from "../lib/quorum.mjs";
 import { Db } from "../lib/db.mjs";
 import { userText, titleKey, systemTextOf, CAREFUL_FILL } from "../lib/narrtags.mjs";
 
@@ -369,4 +370,54 @@ test("--continue judges a story OLD at each request's time, not at the window st
     const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), mints: ["M007"], sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", cont: true }, { clientFactory: fakeClient([]), print() {} });
     assert.deepEqual([r.settings.recall.A.contRefused, r.settings.recall.A.lastRefused, r.rows[0].A], [1, "no_anchor", { kind: "none" }], "old at the read's time: the join needs an anchor");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("--quorum-fast: B dealt per A request into requests of at most --fast-size, never two of a card, every scored coin once; the report says so; the flags parse; the default plan is unchanged", async () => {
+  const o = parseArgs(["--db", "d", "--out", "o", "--dry-run", "--quorum-fast", "--fast-size", "3"]);
+  assert.deepEqual([o.quorumFast, o.fastSize], [true, 3]);
+  const d = parseArgs(["--db", "d", "--out", "o", "--dry-run"]);
+  assert.deepEqual([d.quorumFast, d.fastSize], [false, FAST_SIZE]);
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--dry-run", "--fast-size", "0"]), /--fast-size must be 1 or more/);
+  // the plan: fast B requests come from one A request each, at most `fast` coins, no two of a card
+  const sample = Array.from({ length: 24 }, (_, i) => ({ mint: `m${i}`, createdAt: i }));
+  const cards = new Map(sample.slice(0, 8).map((c) => [c.mint, { key: "b:zorblax", burst: null, mates: [] }]));
+  const plain = planRounds(sample, cards, { round: 48, companions: 0, seed: 1 }), [fast] = planRounds(sample, cards, { round: 48, companions: 0, seed: 1, fast: 4 });
+  assert.deepEqual(planRounds(sample, cards, { round: 48, companions: 0, seed: 1, fast: null }), plain, "no fast: the plan of before");
+  // the plan of before, as written before --quorum-fast (not through the fast branch): B and B2 dealt from all scored coins
+  const keyOf = (c) => cards.get(c.mint)?.key ?? null, [p0] = plain, scored = p0.A.flatMap((r) => r.coins);
+  assert.deepEqual(p0.B, dealB(scored, keyOf, rng(1 + 7919)));
+  assert.deepEqual(p0.B2, dealB(scored, keyOf, rng(1 + 104_729), { mix: true }));
+  assert.ok(fast.B.every((r) => r.coins.length <= 4 && r.coins.filter((c) => cards.has(c.mint)).length <= 1));
+  assert.deepEqual(fast.B.flatMap((r) => r.coins.map((c) => c.mint)).sort(), sample.map((c) => c.mint).sort());
+  for (const r of fast.B) assert.equal(new Set(r.coins.map((c) => fast.A.findIndex((a) => a.coins.includes(c)))).size, 1, "a fast B request holds coins of one A request");
+  const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
+  try {
+    const file = fixture(dir), reqs = [];
+    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), sample: 20, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", quorumFast: true, fastSize: 4 }, { clientFactory: fakeClient(reqs), print() {} });
+    const B = reqs.filter((q) => q.model === "claude-haiku-5-5" && !isBatch(q));
+    assert.ok(B.length >= 5 && B.every((q) => sentCoins(q).length <= 4), `${B.length} B requests of at most 4`);
+    assert.ok(B.every((q) => sentCoins(q).filter((c) => c.name === "Zorblax").length <= 1), "never two of a card");
+    assert.equal(B.flatMap(sentCoins).length, r.sampled, "every sampled coin read by B once");
+    assert.match(r.design.bFast, /at most 4/);
+    assert.match(readFileSync(join(dir, "out", "quorum.md"), "utf8"), /- B dealt as fast second reads .*A~B \d/);
+    const off = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out2"), sample: 20, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated" }, { clientFactory: fakeClient([]), print() {} });
+    assert.equal(off.design.bFast, undefined);
+    assert.ok(!readFileSync(join(dir, "out2", "quorum.md"), "utf8").includes("B dealt as"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("--quorum-fast's default deals B as production's fast lane picks: a full A request goes as two B requests of half, never all of an A request's coins", () => {
+  assert.equal(FAST_SIZE, Math.ceil(QUICK_SIZE / 2));
+  // production: the lane picks (pickB, NARRATIVE_BATCH_SIZE = QUICK_SIZE) the moment the first read is answered, again and again
+  const waiting = Array.from({ length: QUICK_SIZE }, (_, i) => ({ mint: `m${i}`, group: null, aReq: { n: 1, size: QUICK_SIZE } }));
+  const prod = [];
+  for (let left = [...waiting]; left.length;) { const p = pickB(left, rng(3), { size: QUICK_SIZE }); prod.push(p.length); left = left.filter((e) => !p.includes(e)); }
+  const sample = waiting.map((e, i) => ({ mint: e.mint, createdAt: i }));
+  const [plan] = planRounds(sample, new Map(), { round: 48, companions: 0, seed: 1, fast: FAST_SIZE });
+  assert.equal(plan.A.length, 1);
+  assert.deepEqual(plan.B.map((r) => r.coins.length).sort(), prod.sort(), "the probe's B sizes are production's");
+  assert.deepEqual(prod, [QUICK_SIZE / 2, QUICK_SIZE / 2]);
+  // a small A request: never all of its coins in one B request (pickB's size - 1), even with a larger --fast-size
+  const [small] = planRounds(sample.slice(0, 3), new Map(), { round: 48, companions: 0, seed: 1, fast: FAST_SIZE });
+  assert.ok(small.B.every((r) => r.coins.length <= 2) && small.B.flatMap((r) => r.coins).length === 3);
 });

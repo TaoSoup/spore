@@ -163,8 +163,22 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // second cheap read of the same coin (the batch model, the plain first-read instructions, card-mates in different
   // requests); the answer stands only when both agree, otherwise the coin is unsure (linked to no story) and goes to the
   // careful read, inside NARRATIVE_CAREFUL_SHARE. It needs NARRATIVE_BATCH=on. Off: exactly the reads without it.
-  narrTags.quorum = { on: oneOf("NARRATIVE_QUORUM", "off", ["off", "on"]) === "on" };
+  // NARRATIVE_QUORUM_FAST=off|on (docs/TAG-SPEED-SPEC.md, default off): a coin's second read goes as soon as it waits
+  // (no fill wait), in a lane of its own beside the serial pump: up to QUORUM_FAST_INFLIGHT requests in flight, at least
+  // QUORUM_FAST_GAP_MS between sends, the same day's cap, spend ledger and pauses. It needs NARRATIVE_QUORUM=on. Off:
+  // every request, stored row and health field is the one without it.
+  const quorumFastRaw = oneOf("NARRATIVE_QUORUM_FAST", "off", ["off", "on"]);
+  narrTags.quorum = { on: oneOf("NARRATIVE_QUORUM", "off", ["off", "on"]) === "on", fast: false };
   if (narrTags.quorum.on && !narrTags.batch.on) errors.push("NARRATIVE_QUORUM=on needs NARRATIVE_BATCH=on (the quorum checks the batched first reads)");
+  if (quorumFastRaw === "on" && !narrTags.quorum.on) errors.push("NARRATIVE_QUORUM_FAST=on needs NARRATIVE_QUORUM=on (it speeds up the quorum's second reads)");
+  narrTags.quorum.fast = narrTags.quorum.on && quorumFastRaw === "on";
+  // NARRATIVE_TIMING=off|on (docs/TAG-SPEED-SPEC.md, default off): per coin, when each step of its filing happened (5th
+  // and 10th buyer, offered, first read sent / answered, second read, careful read, filed, first shown grouped), in the
+  // table tag_timing (unix ms, each written once, batched, kept 3 days); scripts/tag-timing.mjs reports it. It needs
+  // NARRATIVES=on. Independent of NARRATIVE_QUORUM_FAST. Off: nothing is written and no health field is added.
+  const narrTimingRaw = oneOf("NARRATIVE_TIMING", "off", ["off", "on"]);
+  if (narrTimingRaw === "on" && !narrTags.on) errors.push("NARRATIVE_TIMING=on needs NARRATIVES=on (the timing log follows the narrative tagger)");
+  narrTags.timing = narrTags.on && narrTimingRaw === "on";
   // The Anthropic SDK adds the headers of ANTHROPIC_CUSTOM_HEADERS to every request and no option turns that off, so
   // the tagger does not run beside it. (ANTHROPIC_BASE_URL and ANTHROPIC_LOG need no check: lib/narrtags.mjs fixes the
   // host and the logging in code.) The value is never echoed.

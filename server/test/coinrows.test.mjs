@@ -1721,3 +1721,34 @@ test("story updates off: no `updates` or `alsoAbout` anywhere, the runner's post
   assert.equal(b.cards.find((c) => c.key === "n:1").post.id, X1);
   w.close();
 });
+
+test("timing log (NARRATIVE_TIMING): a coin born inside the held hour gets its 5th / 10th $1+ buyer times from the snapshot, once; a served 5m build hands its grouped coins in; off, neither is asked", async () => {
+  const run = async (timing) => {
+    const w = world();
+    const T0 = K0 * B, tags = new Map();
+    const young = w.coin(mintN(950), "YNG", { parent: null, createdAt: T0 - 50 });
+    for (let i = 0; i < 12; i++) w.trade(young, `yw${i}`, T0 + i * 3, { usd: 5 });
+    w.trade(young, "yw0", T0 + 40, { usd: 5 });   // a buyer counted once, at its first buy
+    w.trade(young, "tiny", T0 + 1, { usd: 0.5 }); // under $1: not a buyer
+    const old = w.coin(mintN(951), "OLD", { parent: null }); // created long before the held hour: left to the report script
+    for (let i = 0; i < 12; i++) w.trade(old, `ow${i}`, T0 + i, { usd: 5 });
+    const pair = [0, 1].map((k) => { const m = w.coin(mintN(960 + k), `N7K${k}`, { parent: null }); tags.set(m, { id: 7, title: "story 7", theme: "other" }); for (let i = 0; i < 3; i++) w.trade(m, `${m}p${i}`, T0 + i, { usd: 20 }); return m; });
+    w.clock.t = (T0 + 100) * 1000;
+    const asked = [], buyers = [], shown = [];
+    const narr = { on: true, minBuyers: 10, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}),
+      ...(timing ? { timing: {} } : null), timingWants: (m) => { asked.push(m); return !buyers.some((b) => b[0] === m); }, timingBuyers: (m, b5, b10) => buyers.push([m, b5, b10]), timingShown: (ms) => shown.push(...ms) };
+    w.rows.attach({ narr });
+    await w.rows.stories("5m");
+    w.clock.t += 60_000;
+    await w.rows.stories("5m");
+    w.close();
+    return { young, old, pair, asked, buyers, shown, T0 };
+  };
+  const on = await run(true);
+  assert.deepEqual(on.buyers, [[on.young, (on.T0 + 12) * 1000, (on.T0 + 27) * 1000]], "the 5th and 10th distinct $1+ buyers' first buys, once");
+  assert.ok(!on.asked.includes(on.old), "an older coin is not looked at");
+  assert.ok(on.pair.every((m) => on.shown.includes(m)), "the story card's coins are handed in");
+  assert.ok(!on.shown.includes(on.young) && !on.shown.includes(on.old), "single coins are not grouped");
+  const off = await run(false);
+  assert.deepEqual([off.asked, off.buyers, off.shown], [[], [], []]);
+});

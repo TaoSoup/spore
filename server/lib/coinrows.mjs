@@ -58,6 +58,7 @@ import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle } from "./story-headers.mjs";
 import { LATEST_SLACK_S } from "./story-updates.mjs";
+import { buyerTimes } from "./tag-timing.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -170,6 +171,25 @@ export function liveNarrIds(cards, loose, tagOf, max = LIVE_IDS) {
   };
   for (const c of cards ?? []) { for (const r of c?.coins ?? []) add(r); if (out.length >= max) return out; }
   for (const r of loose ?? []) { add(r); if (out.length >= max) break; }
+  return out;
+}
+
+/**
+ * The coins a stories build shows grouped (NARRATIVE_TIMING shown_at): every row of a card with two or more rows, and
+ * the row of a one-row card whose key is its own narrative's ("n:<id>", `tagOf(mint)`: its stored narrative or null).
+ * Copies stacked under a row are not counted. Loose rows are never grouped.
+ */
+export function shownMints(cards, tagOf) {
+  const out = [];
+  for (const card of cards ?? []) {
+    const rows = card?.coins ?? [];
+    for (const r of rows) {
+      if (typeof r?.mint !== "string") continue;
+      if (rows.length >= 2) { out.push(r.mint); continue; }
+      const id = tagOf(r.mint)?.id;
+      if (id != null && card.key === `n:${id}`) out.push(r.mint);
+    }
+  }
   return out;
 }
 
@@ -515,9 +535,19 @@ export class CoinRows {
     // The narrative tagger hears of every tracked coin with enough distinct buyers in the held hour (a check in memory
     // per coin, O(1) each: lib/narrtags.mjs offer). No stored trade is read for it.
     const nt = this.narr?.on ? this.narr : null, need = nt?.minBuyers ?? Infinity, coins = this.model.coins;
+    // The timing log (NARRATIVE_TIMING, lib/tag-timing.mjs): a coin about to be offered whose whole life lies inside the
+    // held hour (created after its start) gets its 5th / 10th distinct $1+ buyer times from the hour window's wallets,
+    // once (nt.timingWants); an older coin's are left to scripts/tag-timing.mjs (from trades). Off: not even looked at.
+    const tw = nt?.timing ? nt : null, hourCut = cuts[NF - 1];
     let n = 0;
     for (const [m, A] of per) {
       if ((++n & 1023) === 0) yield;
+      if (tw) {
+        const H = A.tf[NF - 1], c = coins.get(m);
+        if (H.w && H.buyers >= need && c?.tracked && Number(c.createdAt) > hourCut && tw.timingWants(m)) {
+          try { const b = buyerTimes(H.w, hourCut, OFF_N); tw.timingBuyers(m, b.b5, b.b10); } catch { /* a measurement only */ }
+        }
+      }
       for (const T of A.tf) T.w = null;
       if (A.tf[NF - 1].buyers >= need && coins.get(m)?.tracked) nt.offer(m, A.tf[NF - 1].buyers);
     }
@@ -1388,6 +1418,11 @@ export class CoinRows {
         this.liveAt = t;
         try { nt.seenOnPage(liveNarrIds(g.cards, g.loose, (m) => tags.get(m) ?? null)); } catch (e) { this.log.warn?.(`coinrows: live stories: ${e?.code ?? e?.name ?? "error"}`); }
       }
+    }
+    // The timing log (NARRATIVE_TIMING): the coins this served 5m build lists grouped (shownMints); each one's first such
+    // build is its shown_at (lib/tag-timing.mjs). Not the gate's background build, which nobody is served. Off: nothing.
+    if (nt?.timing && !background && tf === TF_DEFAULT && typeof nt.timingShown === "function") {
+      try { nt.timingShown(shownMints(g.cards, (m) => tags.get(m) ?? null)); } catch (e) { this.log.warn?.(`coinrows: timing shown: ${e?.code ?? e?.name ?? "error"}`); }
     }
     const spendSet = new Set(background ? [] : [...g.cards.slice(0, SPEND_CARDS), ...g.loose.slice(0, SPEND_LOOSE)]);
     const spends = (x) => spendSet.has(x);

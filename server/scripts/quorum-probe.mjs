@@ -8,7 +8,7 @@
 //        [--img-dir <the image cache directory>] [--image-px 256] [--b-angle both|isolated|no-post]
 //        [--quick-model claude-haiku-5-5] [--careful-model claude-sonnet-5-5]
 //        [--careful-in-usd-per-m N --careful-out-usd-per-m N (a model lib/narrtags.mjs PRICES does not list)] [--companions 5] [--per-min 20]
-//        [--until <unix seconds>] [--live] [--continue] [--dry-run]
+//        [--until <unix seconds>] [--live] [--continue] [--quorum-fast [--fast-size 8]] [--dry-run]
 //
 // It reads the server's sqlite file READ-ONLY (never written), picks recent coins the tagger read (coin_tags), active
 // (--min-buyers distinct $1+ buyers), half tagged to a narrative and half "none" (--tagged-share), reproducibly
@@ -41,6 +41,15 @@
 // is never recalled; A and C also read the narrative kind (production asks the quick and careful reads for it, not B).
 // Each read keeps its own index (its own store: ids made in one read mean nothing in another). Without both, every
 // request and the report are byte for byte those of the probe before them.
+// --quorum-fast (NARRATIVE_QUORUM_FAST, docs/TAG-SPEED-SPEC.md; programmatic `quorumFast: true`): B (and B2) are dealt as
+// production deals them in fast mode, where a second-read request takes the coins waiting at that moment, which are the
+// coins of the first-read request just answered: per A request, its scored coins dealt (dealB) into requests of at most
+// --fast-size coins and fewer than the A request's coins, still no two of one card. The default, 8, is production's:
+// the lane picks the moment a first read is answered (lib/quorum.mjs pickB with NARRATIVE_BATCH_SIZE 16 takes at most
+// half a request, ceil(16 / 2), of one first-read request, and never all of its coins), so a full A request of 16 goes
+// as two B requests of 8. The report says so beside the agreement rates (A~B and the
+// final match with C), to compare with the filled requests of the default. Without it, every request and the report are
+// those of the probe before it.
 //
 // Outcomes are compared by the code's own sameness: the same listed narrative id, or new titles with the same
 // titleKey (a new title that equals a listed one is merged into it by the engine, as on the server), or none = none.
@@ -68,9 +77,11 @@ export { rng, shuffle, sameOutcome, dealB, QUICK_SIZE };
 
 /** Coins whose launches lie this close together may share a burst card (lib/burst-links.mjs windowS is 600 s; a card lives longer). */
 export const BURST_SPAN_S = 1_800;
-const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, live: false, cont: false, dryRun: false };
-const FLAGS = { "--db": "db", "--key-file": "keyFile", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--max-usd": "maxUsd", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--careful-in-usd-per-m": "carefulInUsdPerM", "--careful-out-usd-per-m": "carefulOutUsdPerM", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until" };
-const NUMERIC = new Set(["sample", "sinceHours", "maxUsd", "seed", "minBuyers", "taggedShare", "imagePx", "carefulInUsdPerM", "carefulOutUsdPerM", "companions", "perMin", "round", "until"]);
+/** --fast-size's default: production's fast lane takes at most half a full request of one first-read request (pickB). */
+export const FAST_SIZE = Math.ceil(QUICK_SIZE / 2);
+const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, live: false, cont: false, quorumFast: false, fastSize: FAST_SIZE, dryRun: false };
+const FLAGS = { "--db": "db", "--key-file": "keyFile", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--max-usd": "maxUsd", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--careful-in-usd-per-m": "carefulInUsdPerM", "--careful-out-usd-per-m": "carefulOutUsdPerM", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until", "--fast-size": "fastSize" };
+const NUMERIC = new Set(["sample", "sinceHours", "maxUsd", "seed", "minBuyers", "taggedShare", "imagePx", "carefulInUsdPerM", "carefulOutUsdPerM", "companions", "perMin", "round", "until", "fastSize"]);
 
 /** The options of a command line; throws with a readable message for a bad one (never echoing a value). */
 export function parseArgs(argv) {
@@ -80,6 +91,7 @@ export function parseArgs(argv) {
     if (a === "--dry-run") { o.dryRun = true; continue; }
     if (a === "--live") { o.live = true; continue; }
     if (a === "--continue") { o.cont = true; continue; }
+    if (a === "--quorum-fast") { o.quorumFast = true; continue; }
     const eq = a.indexOf("=");
     if (eq > 0) { v = a.slice(eq + 1); a = a.slice(0, eq); }
     if (!Object.hasOwn(FLAGS, a)) throw new Error(`unknown option ${String(a).slice(0, 40)}`);
@@ -99,6 +111,8 @@ export function parseArgs(argv) {
   if (![128, 256].includes(o.imagePx)) throw new Error("--image-px must be 128 or 256");
   if (o.until != null && !(Number.isInteger(o.until) && o.until > 0 && o.until < 1e11)) throw new Error("--until must be a time in unix seconds");
   o.sample = Math.floor(o.sample); o.seed = Math.floor(o.seed); o.minBuyers = Math.max(1, Math.floor(o.minBuyers)); o.companions = Math.floor(o.companions); o.round = Math.max(QUICK_SIZE, Math.floor(o.round)); o.perMin = Math.max(1, o.perMin);
+  if (!(o.fastSize >= 1)) throw new Error("--fast-size must be 1 or more");
+  o.fastSize = Math.min(QUICK_SIZE, Math.floor(o.fastSize));
   return o;
 }
 
@@ -254,10 +268,13 @@ export function sharedPairs(x, y, ok = () => true) {
  *  - A: requests of up to QUICK_SIZE coins, whole cards first (with up to `companions` card-mates that are not sampled),
  *    then coins of no card; `ctx.hint` the burst counts of the request's first coin's card, as production sends.
  *  - B: dealB of the round's scored coins in A's order (no two of a card together); B2 the same from a shuffled order.
+ *    `fast` (a size, --quorum-fast): per A request, its scored coins dealt into requests of at most `fast` coins and
+ *    fewer than the A request's coins (pickB's rule) instead (the coins waiting when production's fast lane sends), B2
+ *    from a shuffled order of them.
  *  - C: a card's coins CAREFUL_BATCH at a time, packed into requests of up to CAREFUL_FILL.
  *  - pairs: how many pairs of A request-mates (scored) and of card-mates also share a B (B2) request.
  */
-export function planRounds(sample, cards, { round = 48, companions = 5, seed = 1 } = {}) {
+export function planRounds(sample, cards, { round = 48, companions = 5, seed = 1, fast = null } = {}) {
   const rand = rng(seed + 7919), rand2 = rng(seed + 104_729), inSample = new Set(sample.map((c) => c.mint));
   const units = new Map();
   for (const c of sample) { const k = cards.get(c.mint)?.key ?? `c:${c.mint}`; let u = units.get(k); if (!u) units.set(k, u = { key: k, card: cards.get(c.mint) ?? null, coins: [] }); u.coins.push(c); }
@@ -284,7 +301,11 @@ export function planRounds(sample, cards, { round = 48, companions = 5, seed = 1
     for (const r of A) r.ctx = { hint: r.card?.burst ?? null };
     const scored = A.flatMap((r) => r.coins.filter((c) => !c.companion));
     const keyOf = (c) => cards.get(c.mint)?.key ?? null;
-    const B = dealB(scored, keyOf, rand), B2 = dealB(scored, keyOf, rand2, { mix: true });
+    // fast: pickB's cap per first-read request, max(1, min(half a request, its coins - 1)); its card-mates read with it
+    // (companions) count in its size, as production's first-read request pends them too
+    const fastOf = (r) => Math.max(1, Math.min(fast, r.coins.length - 1));
+    const B = fast ? A.flatMap((r) => dealB(r.coins.filter((c) => !c.companion), keyOf, rand, { size: fastOf(r) })) : dealB(scored, keyOf, rand);
+    const B2 = fast ? A.flatMap((r) => dealB(r.coins.filter((c) => !c.companion), keyOf, rand2, { size: fastOf(r), mix: true })) : dealB(scored, keyOf, rand2, { mix: true });
     const cardGroups = us.filter((u) => u.card).map((u) => ({ coins: u.coins })), notComp = (c) => !c.companion;
     const pairs = {
       B: { aMates: sharedPairs(A, B, notComp), cardMates: sharedPairs(cardGroups, B) },
@@ -436,7 +457,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     // pictures for C: the thumbnail the image cache keeps for the coin's image url (lib/meta.mjs ImageCache.thumbPath: <dir>/<sha256(url)>.w<px>.png), read only
     const images = o.imgDir ? { thumbBytes: (url, w) => readFileSync(join(resolve(o.imgDir), `${createHash("sha256").update(url).digest("hex")}.w${w}.png`)) } : null;
     const cards = cardsOf(sample, pool, launches);
-    const rounds = planRounds(sample, cards, { round: o.round, companions: o.companions, seed: o.seed });
+    const rounds = planRounds(sample, cards, { round: o.round, companions: o.companions, seed: o.seed, ...(o.quorumFast ? { fast: o.fastSize } : null) });
 
     const ledger = { inTokens: 0, outTokens: 0, usd: 0, requests: 0 }, dry = [];
     const factory = o.dryRun ? dryClientFactory(dry) : clientFactory ?? anthropicClientFactory(o.keyFile);
@@ -558,6 +579,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
         ...(two ? { B2: `as B without the linked post, in another batch make-up (dealt from a shuffled order): other evidence, less fair on post coins` } : {}),
         C: `${o.carefulModel}, careful prompt with pictures (SYSTEM_TEXT_PICTURES), ${o.imgDir ? `${o.imagePx} px thumbnails from --img-dir when present, a refused picture sent again without it` : "no thumbnails (no --img-dir)"}, up to ${CAREFUL_BATCH} coins of a card and ${CAREFUL_FILL} a request`,
         namedThings: "off in all reads", bAngle: o.bAngle,
+        ...(o.quorumFast ? { bFast: `fast second reads (NARRATIVE_QUORUM_FAST): per A request, its scored coins in B requests of at most ${o.fastSize} and fewer than the A request's coins, no two of a card` } : null),
         weighting: poolShare ? `the sample is ${rows.length ? pct(rows.filter((r) => r.stratum === "tagged").length / rows.length) : "-"} stored-tagged; "pool-weighted" figures reweight it to the active pool's ${pct(poolShare.tagged)}` : "no pool",
       },
       ...(o.live || o.cont ? { settings: { live: !!o.live, cont: !!o.cont, ...(o.cont ? { recall: Object.fromEntries(keys.map((k) => [k, { ...engines[k].cstats, index: engines[k].recall.stats() }])) } : null) } } : null),
@@ -604,6 +626,7 @@ export function markdown(r) {
     "",
     `- coins: ${r.sampled} sampled (${r.sampledTagged} stored tagged; the active pool is ${r.poolTagged} of ${r.poolActive} tagged), ${a.coins} with A, B and C; ${r.narrativesOffered} narratives offered as of the window start${r.stopped ? `; stopped early: ${r.stopped} after ${r.roundsDone} of ${r.rounds} rounds` : ""}`,
     `- stored narrative not offered: ${r.sampledStoredNotOffered} sampled coins (${r.sampledStoredMadeInWindow} of them made inside the window); see the "stored answer not offered" row`,
+    ...(r.design.bFast ? [`- B dealt as ${r.design.bFast}: A~B ${pct((r.overallPool ?? r.overall).aB.rate)}, final answer matches C ${pct((r.overallPool ?? r.overall).escalation.finalMatchesC)} (compare with a run without --quorum-fast on the same sample)`] : []),
     ...head(r, "B"),
     ...(r.withB2 ? head(r.withB2, "B2") : []),
     `- cost a coin read: ${uk.map((k) => `${k} ${usd(ec.usdPerCoin[k])}`).join(", ")}; quorum (A + B + escalated C, ${ec.weighting}) ${usd(ec.quorum)}${ec.withB2 ? `, with B2 ${usd(ec.withB2.quorum)}` : ""} vs C for all ${usd(ec.carefulForAll)}; C at ${ec.cCoinsPerRequest == null ? "-" : ec.cCoinsPerRequest.toFixed(1)} coins a request (an escalation-only stream fills less: costs more a coin); spent ${usd(r.spentUsd)} of ${usd(r.maxUsd)}`,

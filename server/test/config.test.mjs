@@ -146,13 +146,13 @@ test("narrative tags config: off by default with its own names; the key only fro
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false, live: false, continue: false, updates: false });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false });
     // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
     writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
     const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false }, kind: false, live: false, continue: false, updates: false });
+    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false });
     assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
@@ -297,10 +297,19 @@ test("quorum config: NARRATIVE_QUORUM off by default, on only beside NARRATIVE_B
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags.quorum, { on: false });
-    assert.deepEqual(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_QUORUM: "on" }, { here: dir }).narrTags.quorum, { on: true });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags.quorum, { on: false, fast: false });
+    assert.deepEqual(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_QUORUM: "on" }, { here: dir }).narrTags.quorum, { on: true, fast: false });
     assert.throws(() => loadConfig({ ...base, NARRATIVE_QUORUM: "on" }, { here: dir }), /NARRATIVE_QUORUM=on needs NARRATIVE_BATCH=on/);
     assert.throws(() => loadConfig({ ...base, NARRATIVE_QUORUM: "yes" }, { here: dir }), /NARRATIVE_QUORUM="yes" must be one of off, on/);
+    // NARRATIVE_QUORUM_FAST (docs/TAG-SPEED-SPEC.md): off by default, on only beside NARRATIVE_QUORUM=on
+    const q = { ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_QUORUM: "on" };
+    assert.deepEqual(loadConfig({ ...q, NARRATIVE_QUORUM_FAST: "on" }, { here: dir }).narrTags.quorum, { on: true, fast: true });
+    assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_QUORUM_FAST: "on" }, { here: dir }), /NARRATIVE_QUORUM_FAST=on needs NARRATIVE_QUORUM=on/);
+    assert.throws(() => loadConfig({ ...q, NARRATIVE_QUORUM_FAST: "yes" }, { here: dir }), /NARRATIVE_QUORUM_FAST="yes" must be one of off, on/);
+    // NARRATIVE_TIMING: off by default, independent of the fast setting, needs NARRATIVES=on
+    assert.equal(loadConfig(base, { here: dir }).narrTags.timing, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_TIMING: "on" }, { here: dir }).narrTags.timing, true);
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_TIMING: "on" }, { here: dir }), /NARRATIVE_TIMING=on needs NARRATIVES=on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

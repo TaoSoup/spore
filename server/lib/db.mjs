@@ -185,6 +185,15 @@ CREATE TABLE IF NOT EXISTS narrative_spend (
   day TEXT PRIMARY KEY, in_tokens INTEGER NOT NULL DEFAULT 0, out_tokens INTEGER NOT NULL DEFAULT 0,
   usd REAL NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+-- Per-coin filing times (NARRATIVE_TIMING, lib/tag-timing.mjs, docs/TAG-SPEED-SPEC.md): unix ms, each written once (the
+-- first value wins), batched; at: when the row was first written (the 3-day trim goes by it). Written only with the
+-- setting on; scripts/tag-timing.mjs reads it.
+CREATE TABLE IF NOT EXISTS tag_timing (
+  mint TEXT PRIMARY KEY, at INTEGER NOT NULL, b5_at INTEGER, b10_at INTEGER, offered_at INTEGER, offer TEXT, had_meta INTEGER,
+  first_sent INTEGER, first_done INTEGER, first_n INTEGER, first_model TEXT, second_sent INTEGER, second_done INTEGER,
+  second_n INTEGER, outcome TEXT, careful_sent INTEGER, careful_done INTEGER, filed_at INTEGER, shown_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS tag_timing_at ON tag_timing(at);
 -- Named things (lib/entities.mjs, STORY_LINKS): one row per entity (its name, kind and folded key), the aliases its
 -- names are found under, per coin the entities it carries (how 'ref' or 'parody'; a parody's span is its ticker; one
 -- entity_id 0 row 'read' marks when the coin was read with refs), and per UTC day the coins that carried each entity
@@ -653,6 +662,10 @@ export class Db {
         VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick, :quorum, :pend)`),
       tagQuorumSet: p("UPDATE coin_tags SET narrative_id = :narrativeId, quorum = :quorum, pend = :pend WHERE mint = :mint"),
       tagFiledSet: p("UPDATE coin_tags SET filed_at = :at WHERE mint = :mint"),
+      // NARRATIVE_TIMING (lib/tag-timing.mjs): every field written once, the first value wins
+      tagTimingPut: p("INSERT INTO tag_timing (mint, at, b5_at, b10_at, offered_at, offer, had_meta, first_sent, first_done, first_n, first_model, second_sent, second_done, second_n, outcome, careful_sent, careful_done, filed_at, shown_at) VALUES (:mint, :at, :b5_at, :b10_at, :offered_at, :offer, :had_meta, :first_sent, :first_done, :first_n, :first_model, :second_sent, :second_done, :second_n, :outcome, :careful_sent, :careful_done, :filed_at, :shown_at) ON CONFLICT(mint) DO UPDATE SET b5_at = COALESCE(b5_at, excluded.b5_at), b10_at = COALESCE(b10_at, excluded.b10_at), offered_at = COALESCE(offered_at, excluded.offered_at), offer = COALESCE(offer, excluded.offer), had_meta = COALESCE(had_meta, excluded.had_meta), first_sent = COALESCE(first_sent, excluded.first_sent), first_done = COALESCE(first_done, excluded.first_done), first_n = COALESCE(first_n, excluded.first_n), first_model = COALESCE(first_model, excluded.first_model), second_sent = COALESCE(second_sent, excluded.second_sent), second_done = COALESCE(second_done, excluded.second_done), second_n = COALESCE(second_n, excluded.second_n), outcome = COALESCE(outcome, excluded.outcome), careful_sent = COALESCE(careful_sent, excluded.careful_sent), careful_done = COALESCE(careful_done, excluded.careful_done), filed_at = COALESCE(filed_at, excluded.filed_at), shown_at = COALESCE(shown_at, excluded.shown_at)"),
+      tagTimingGet: p("SELECT * FROM tag_timing WHERE mint = ?"),
+      tagTimingTrim: p("DELETE FROM tag_timing WHERE mint IN (SELECT mint FROM tag_timing WHERE at < ? LIMIT ?)"),
       tagQuorumCounts: p("SELECT COALESCE(SUM(quorum = 1), 0) AS pending, COALESCE(SUM(quorum = 3), 0) AS unsure, COALESCE(SUM(quorum = 3 AND quick = 0), 0) AS gave_up FROM coin_tags"),
       tagLineSet: p("UPDATE coin_tags SET line = :line, line_v = :lineV, had_img = MAX(had_img, :hadImg), quick = COALESCE(:quick, quick) WHERE mint = :mint"),
       tagQuickClear: p("UPDATE coin_tags SET quick = 0 WHERE mint = ? AND quick = 1"),
@@ -1344,6 +1357,12 @@ export class Db {
   tagQuorumSet({ mint, narrativeId = null, qs = 0, pend = null }) { return Number(this.q.tagQuorumSet.run({ mint, narrativeId: narrativeId ?? null, quorum: Number.isInteger(qs) ? qs : 0, pend: qs && pend ? JSON.stringify(pend) : null }).changes) > 0; }
   /** When a quorum agreement filed the coin (NARRATIVE_UPDATES=on only; the story updates' rebuild times it so); false when the coin has no row. */
   tagFiledSet({ mint, at }) { return Number(this.q.tagFiledSet.run({ mint, at }).changes) > 0; }
+  /** Per-coin filing times (NARRATIVE_TIMING): rows `{ mint, at, ...fields }` (unix ms; a field left out or null is not written), one transaction; a field already stored keeps its value. */
+  tagTimingPut(rows) { if (rows?.length) this.transaction(() => { for (const r of rows) this.q.tagTimingPut.run({ mint: r.mint, at: r.at, b5_at: r.b5_at ?? null, b10_at: r.b10_at ?? null, offered_at: r.offered_at ?? null, offer: r.offer ?? null, had_meta: r.had_meta ?? null, first_sent: r.first_sent ?? null, first_done: r.first_done ?? null, first_n: r.first_n ?? null, first_model: r.first_model ?? null, second_sent: r.second_sent ?? null, second_done: r.second_done ?? null, second_n: r.second_n ?? null, outcome: r.outcome ?? null, careful_sent: r.careful_sent ?? null, careful_done: r.careful_done ?? null, filed_at: r.filed_at ?? null, shown_at: r.shown_at ?? null }); }); }
+  /** One coin's timing row as stored (snake_case columns), or null. */
+  tagTimingGet(mint) { return this.q.tagTimingGet.get(mint) ?? null; }
+  /** Deletes up to `limit` timing rows first written before `beforeMs`; how many went. */
+  tagTimingTrim(beforeMs, limit = 5_000) { return Number(this.q.tagTimingTrim.run(beforeMs, limit).changes); }
   /** Only the named-things version of a stored answer (lib/narrtags.mjs: its refs were read, lib/entities.mjs); false when the coin has no row. */
   tagRefsSet({ mint, refsV }) { return Number(this.q.tagRefsSet.run({ mint, refsV: Number.isInteger(refsV) ? refsV : 0 }).changes) > 0; }
   /** Coins whose refs were read under `version` or later (health; one pass, read once at start). */
