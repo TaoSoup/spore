@@ -206,6 +206,14 @@ export const OUT_PER_COIN_KIND = 16;
 export const OUT_BASE_BATCH = 96, OUT_PER_COIN_BATCH = 200, OUT_PER_COIN_BATCH_REFS = 224;
 export const BATCH_FILL_MS = 20_000, CAREFUL_BATCH = 5, CAREFUL_MAX = 300, CARED_MAX = 20_000;
 /**
+ * While the local model answers (NARRATIVE_LOCAL, LocalRoute.routesLocal): the timers that hold requests back to spare
+ * Claude spend are cut, since a local request costs nothing. Page coins wait at most LOCAL_BATCH_FILL_MS to fill a first
+ * read (BATCH_FILL_MS for Claude), an engine sends up to LOCAL_PER_MIN requests a minute (PER_MIN for Claude), and a
+ * page offer or a wait that ends between ticks wakes the pump (after at least LOCAL_KICK_MS) instead of the next
+ * TICK_MS. Dec 2: 5th buyer -> first read median 44 s, of which ~17 s waited for the fill and the pacing.
+ */
+export const LOCAL_BATCH_FILL_MS = 5_000, LOCAL_PER_MIN = 30, LOCAL_KICK_MS = 250;
+/**
  * Careful requests (NARRATIVE_BATCH): one carries the coins of one card (CAREFUL_BATCH at most) and is filled with whole
  * cards of other coins waiting (then coins of no card) up to CAREFUL_FILL. It goes when CAREFUL_FILL wait, a card has
  * CAREFUL_BATCH waiting, CAREFUL_MIN wait and the oldest waited CAREFUL_FILL_MS, or the oldest waited CAREFUL_WAIT_MS
@@ -1113,6 +1121,7 @@ export class TagEngine {
     this.store = store; this.model = model; this.clientFactory = clientFactory; this.dailyUsd = dailyUsd; this.perMin = Math.max(1, perMin); this.now = now; this.log = log;
     this.price = priceOf(model, price);
     this.client = null; this.sent = []; // when the last `perMin` requests went out (ms)
+    this.sentLocal = []; this.localPace = false; // the same for requests the local model answered; LOCAL_PER_MIN for them (first reads)
     this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
     this.pausedAt = -Infinity; // when the last pause was set (ms): a request sent before it failing too is the same event (#pause)
     this.pauseSince = null; // when the current run of pauses began (ms; null: no run, see RUN_GAP_MS), see pauseInfo
@@ -1164,10 +1173,15 @@ export class TagEngine {
   /** ms until the per-minute limit allows another request (0: now). */
   rateWaitMs() {
     const t = this.now();
-    while (this.sent.length && t - this.sent[0] >= 60_000) this.sent.shift();
-    const gap = Math.ceil(60_000 / this.perMin), last = this.sent[this.sent.length - 1];
+    // Requests the local model answered are kept apart (`sentLocal`): they never count against Claude's per-minute
+    // limit when a local spell ends, and Claude's never slow the local pace. The first-read engine (`localPace`, set by
+    // NarrTags) paces local requests at LOCAL_PER_MIN; every other engine keeps its own perMin there too.
+    const local = this.routesLocal(), sent = local ? this.sentLocal : this.sent;
+    while (sent.length && t - sent[0] >= 60_000) sent.shift();
+    const perMin = local && this.localPace ? Math.max(this.perMin, LOCAL_PER_MIN) : this.perMin;
+    const gap = Math.ceil(60_000 / perMin), last = sent[sent.length - 1];
     let wait = last === undefined ? 0 : Math.max(0, last + gap - t);
-    if (this.sent.length >= this.perMin) wait = Math.max(wait, this.sent[0] + 60_000 - t);
+    if (sent.length >= perMin) wait = Math.max(wait, sent[0] + 60_000 - t);
     return wait;
   }
   /**
@@ -1303,7 +1317,7 @@ export class TagEngine {
     if (!free) { try { this.#spendAdd(day, { usd: worst, requests: 1 }); } catch { return { ok: false, why: "store" }; } }
     const t0 = this.now();
     if (this.pauseSince != null && t0 - this.pausedUntil > RUN_GAP_MS) this.pauseSince = null; // a new run (RUN_GAP_MS)
-    this.sent.push(t0); this.stats.requests++;
+    (free ? this.sentLocal : this.sent).push(t0); this.stats.requests++;
     // `ctx.onSend(t0)` (NarrTags with NARRATIVE_TIMING or NARRATIVE_QUORUM_FAST): told the moment the request goes out
     if (typeof ctx?.onSend === "function") { try { ctx.onSend(t0); } catch { /* a measurement only */ } }
     if (recalled?.length) { const cs = this.cstats; cs.requestsWithRecall++; cs.recalledLines += recalled.length; cs.recalledBytes += this.lastOffer.recalledBytes; cs.coinsWithRecall += recalledFor.size; }
@@ -1599,6 +1613,8 @@ export class NarrTags {
     // Fast second reads (cfg.quorum.fast) and the timing log (cfg.timing): null while off (set below once the tagger is on).
     // `later(ms, fn)`: the lane's short timer (a handle with clear semantics of clearTimeout), null: none (tests drive pump()).
     this.fast = null; this.timing = null; this.later = typeof later === "function" ? later : null;
+    // the local model's early wake-up of the pump (#kick; null: none set)
+    this.kickTimer = null; this.kickDue = Infinity;
     // Pictures: on with cfg.images and a cache that can read thumbnails; `px` the size read (128 or 256).
     this.images = images; this.imgWaitMs = imgWaitMs;
     this.pics = { on: !!cfg.images && typeof images?.thumbBytes === "function", px: cfg.imagePx === 128 ? 128 : IMAGE_PX };
@@ -1716,6 +1732,9 @@ export class NarrTags {
       }
     }
     if (cfg.quorum?.on && !this.qb) log.warn?.("narrtags: NARRATIVE_QUORUM=on needs the batched first reads (NARRATIVE_BATCH=on with a priced model); the quorum stays off");
+    // the local pace (LOCAL_PER_MIN) is the first reads' only: careful and second reads keep theirs, so they never run
+    // ahead of first reads on the one GPU
+    if (this.localRoute) this.#first.localPace = true;
     try { this.counts = db.tagCounts(); } catch { /* counted from here on */ }
     try { this.counts.lined = db.tagLineCount?.() ?? 0; } catch { /* counted from here on */ }
     if (this.entities) { try { this.counts.refs = db.tagRefsCount?.(REFS_VERSION) ?? 0; } catch { /* counted from here on */ } }
@@ -1738,6 +1757,7 @@ export class NarrTags {
     if (this.stopped) return;
     this.stopped = true; clearInterval(this.timer); this.engine?.stop(); this.quick?.stop(); this.qb?.stop(); this.updates?.stop(); this.#wake();
     if (this.fast?.timer != null) { clearTimeout(this.fast.timer); this.fast.timer = null; }
+    if (this.kickTimer != null) { clearTimeout(this.kickTimer); this.kickTimer = null; }
     // the timing log: what waits is written now (one transaction)
     if (this.timing) { try { this.timing.flush(); } catch { /* a measurement only */ } }
   }
@@ -2065,6 +2085,7 @@ export class NarrTags {
         this.hot.set(mint, this.wait.get(mint) ?? t); this.wait.delete(mint); this.stats.offered++;
         if (this.timing) this.timing.note(mint, { offered_at: t, offer: "page" }); // first wins: a coin the snapshot offered first stays "snap"
         if (this.hot.size > HOT_MAX) { const [old, at] = this.hot.entries().next().value; this.#cool(old, at); }
+        this.#kick(LOCAL_KICK_MS); // local: a new page coin wakes the pump (it fills, or goes when the fill ends)
       }
       this.hotSeen.set(mint, t);
     }
@@ -2763,15 +2784,38 @@ export class NarrTags {
    * 100 out, per request). A batch goes when BATCH coins wait or the oldest has waited FILL_WAIT_MS; page coins still go
    * first in it. Batched first reads: SIZE coins, or a card whose coins all wait, or the oldest page coin waited BATCH_FILL_MS.
    */
-  #firstDue() {
+  #firstDue() { return this.#firstLeftMs() === 0; }
+  /**
+   * ms until a first-read request is due (#firstDue): 0 now, Infinity with nothing waiting. While the local model answers,
+   * page coins fill for at most LOCAL_BATCH_FILL_MS (never longer than the configured fill).
+   */
+  #firstLeftMs() {
     const waiting = this.hot.size + this.relines.size + this.wait.size;
-    if (!waiting) return false;
+    if (!waiting) return Infinity;
     if (waiting < (this.quick ? this.batch.size : BATCH)) {
       const t = this.now(), oh = this.hot.size ? this.hot.values().next().value : Infinity, ow = this.wait.size ? this.wait.values().next().value : Infinity;
       const or = this.relines.size ? this.relines.values().next().value.at : Infinity;
-      if (t - Math.min(oh, or) < (this.quick ? this.batchFillMs : this.hotFillMs) && t - ow < FILL_WAIT_MS && !(this.quick && this.#wholeGroup())) return false;
+      const fill = this.quick ? (this.#localNow() ? Math.min(this.batchFillMs, LOCAL_BATCH_FILL_MS) : this.batchFillMs) : this.hotFillMs;
+      if (t - Math.min(oh, or) < fill && t - ow < FILL_WAIT_MS && !(this.quick && this.#wholeGroup())) return Math.max(1, Math.min(fill - (t - Math.min(oh, or)), FILL_WAIT_MS - (t - ow)));
     }
-    return true;
+    return 0;
+  }
+  /** Whether the tagger's requests go to the local model now (NARRATIVE_LOCAL, LocalRoute.routesLocal). */
+  #localNow() { return this.localRoute?.routesLocal() === true; }
+  /**
+   * While the local model answers: wake the pump in `ms` (at least LOCAL_KICK_MS) rather than at the next TICK_MS, once
+   * (a timer already set stays). Claude's pacing never gets one: its requests are spared on purpose.
+   */
+  #kick(ms) {
+    if (!this.later || this.stopped || !this.#localNow() || !Number.isFinite(ms)) return;
+    // past TICK_MS the tick wakes the pump anyway; an earlier wake-up replaces a later one (a snapshot coin's long fill
+    // must never hold back a page coin's)
+    const wait = Math.max(LOCAL_KICK_MS, Math.ceil(ms));
+    if (wait > TICK_MS) return;
+    const due = this.now() + wait;
+    if (this.kickTimer != null) { if (this.kickDue <= due) return; clearTimeout(this.kickTimer); }
+    this.kickDue = due;
+    this.kickTimer = this.later(wait, () => { this.kickTimer = null; this.kickDue = Infinity; this.pump(); });
   }
   async pump() {
     // NARRATIVE_QUORUM_FAST: the second reads' own lane looks on every pump (the tick), whatever the serial pump is doing
@@ -2802,9 +2846,12 @@ export class NarrTags {
         const e = this.#first;
         if (e.capped() || e.pausedMs() > 0 || e.rateWaitMs() > 0) {
           if (tm && this.#firstDue()) { const why = this.#refusal(e); if (why) tm.refuse(why); }
+          // local: a first read due but held by the pacing goes when the pacing allows, not at the next tick
+          if (!e.capped() && !(e.pausedMs() > 0) && this.#firstDue()) this.#kick(e.rateWaitMs());
           break;
         }
-        if (!this.#firstDue()) break;
+        const left = this.#firstLeftMs();
+        if (left > 0) { this.#kick(left); break; } // local: the fill's end wakes the pump
         const batch = await this.#take();
         if (!batch.length) break;
         if (this.pics.on && !this.quick) await this.#pictures(batch);
