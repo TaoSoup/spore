@@ -76,7 +76,7 @@ const hub = new EventHub({ maxClients: cfg.sseMaxClients, maxPerIp: cfg.ssePerIp
 const imgWork = new ImgWork({ log }); // thumbnails and logo sheets render on a worker thread, never on this loop
 // 8 origin downloads at once (map logos from far), at most half of them for background work (first sight, warm
 // pass) so a visitor's /api/img and /api/logo-sheet never queue behind it; failures and the warm cursor live in sqlite.
-const images = new ImageCache(join(cfg.dataDir, "img"), { log, maxBytes: cfg.imgCacheBytes, thumbMaxBytes: cfg.imgThumbBytes, concurrency: 8, work: imgWork, store: db });
+const images = new ImageCache(cfg.imgDir, { log, maxBytes: cfg.imgCacheBytes, thumbMaxBytes: cfg.imgThumbBytes, concurrency: 8, work: imgWork, store: db });
 // First sight: every image url the model learns (a metadata image, an asset icon) gets its 64 px thumbnail queued at once.
 model.onImage = (url) => images.enqueueThumb(url);
 const meta = new MetaFetcher(model, { log, concurrency: 6 });

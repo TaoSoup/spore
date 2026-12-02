@@ -332,3 +332,11 @@ test("narrative records config: PROFILES on by default (stored rows only), off w
     assert.throws(() => loadConfig({ ...base, PROFILES: "1" }, { here: dir }), /PROFILES="1" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("IMG_DIR: defaults to DATA_DIR/img, can be set apart", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spore-cfg-img-"));
+  try {
+    assert.equal(loadConfig({ DATA_DIR: join(dir, "d"), META_DIR: join(dir, "m") }, { here: dir }).imgDir, join(dir, "d", "img"));
+    assert.equal(loadConfig({ DATA_DIR: join(dir, "d"), META_DIR: join(dir, "m"), IMG_DIR: join(dir, "elsewhere") }, { here: dir }).imgDir, join(dir, "elsewhere"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

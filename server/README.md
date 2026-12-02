@@ -23,6 +23,7 @@ npm run fixtures                # re-capture test/fixtures from mainnet (read-on
 | `RPC_URL` | `https://api.mainnet-beta.solana.com` | JSON-RPC endpoint. Never logged with its key. |
 | `WS_URL` | derived (`https→wss`) | WebSocket endpoint for `logsSubscribe`. Helius-style `?api-key=` URLs derive correctly. |
 | `DATA_DIR` | `server/data` | sqlite file (`spore.sqlite`, WAL) and the image cache (`img/`). |
+| `IMG_DIR` | `DATA_DIR/img` | Image cache folder (hundreds of thousands of small files). Set it apart when DATA_DIR is on a drive with large blocks (exFAT with 1 MB clusters makes each file take 1 MB). |
 | `PLATFORM_WALLET` | `FcbEAMqBvJVsfcFWDbED7geyBLR88ypcY88BoUSgmeT5` | Platform shareholder in the fee split, launch-fee recipient, and the "ours" marker (a coin is ours when its sharing config pays it at least `PLATFORM_MIN_BPS`). |
 | `SPLIT_BPS` | `5000,0,0,5000` | child creator, parent creator, grandparent creator, platform (sum 10 000). Default = two shareholders, creator 50 / platform 50 (like ). Zero slices are dropped before the program sees them; `5000,2500,1000,1500` re-enables upward shares. |
 | `PLATFORM_MIN_BPS` | the platform slice of `SPLIT_BPS` (5000) | Smallest platform share (bps) a sharing config must carry for the coin to count as ours. Anyone can write a config that merely names the platform; only the full share proves a Spore launch. |
