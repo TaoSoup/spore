@@ -1769,3 +1769,27 @@ test("timing log (NARRATIVE_TIMING): a coin born inside the held hour gets its 5
   const off = await run(false);
   assert.deepEqual([off.asked, off.buyers, off.shown], [[], [], []]);
 });
+
+test("early builds (the tagger on the local model): a coin's 5th $1+ buyer schedules a tags-only build that offers the page's head and cards to the tagger, and nothing else (no post lines, no served body)", async () => {
+  const L = await lineWorld();
+  const { w, card, coin, T0 } = L;
+  card("model", LONG("model"));
+  const hot = [], handed = [], lineOffers = [], timers = [];
+  w.rows.later = (ms, fn) => { const h = { ms, fn }; timers.push(h); return h; };
+  const narr = { on: true, quick: {}, earlyBuyers: () => 5, offer: (m, _n, o) => { if (o?.hot) hot.push(m); }, tagOf: () => null, newCoins1h: () => 0, answered: () => false, storyLineOf: () => null, reline() {}, pageStats: () => ({ on: true, tagged: 0, pending: 0, capped: false }), groupLineOf: () => null, cards: (list) => handed.push(list) };
+  const pl = { on: true, offer: () => { lineOffers.push(1); return "queued"; }, lineOf: () => null, stateOf: () => null, lacksQuote: () => false, refsOf: () => ({ quotedId: null, chainId: null }) };
+  w.rows.attach({ narr, lines: pl });
+  const m = coin("FRESH", null, 0);
+  for (let k = 0; k < 4; k++) w.trade(m, `early${k}`, T0 + 90 + k, { usd: 20 });
+  assert.equal(timers.length, 0, "four buyers: nothing yet");
+  w.trade(m, "early4", T0 + 95, { usd: 20 });
+  assert.equal(timers.length, 1, "the 5th buyer schedules one early build");
+  timers.shift().fn();
+  for (let i = 0; i < 100 && (w.rows.earlyBusy || !hot.length); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.ok(hot.includes(m), "the new coin is offered as a page coin");
+  assert.equal(handed.length, 1, "its cards go to the tagger");
+  assert.equal(lineOffers.length, 0, "no post line is offered");
+  assert.equal(w.rows.story.get("5m"), undefined, "nothing installed for visitors");
+  assert.equal(w.rows.snapshot().early.builds, 1);
+  L.close();
+});

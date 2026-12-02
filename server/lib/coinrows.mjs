@@ -74,6 +74,15 @@ export const HOLD_S = 3660, HOLD_MAX = 250_000;
 /** A snapshot and a trending body are served this long. */
 export const SNAP_TTL_MS = 5_000;
 /**
+ * Early builds (the narrative tagger on the local model, NarrTags.earlyBuyers): when a coin's live trades bring its Nth
+ * distinct wallet with a $1+ buy (N from the tagger, PAGE_MIN_BUYERS), the stories view last asked for is rebuilt as soon
+ * as the snapshot may be (SNAP_TTL_MS), not at the next visitor's request, so the page's coins reach the tagger through
+ * the page's own offer (its filters, cards and limits) about as soon as they count (Dec 2: 5th buyer -> offered median
+ * ~10 s, only on a visitor's request). Counted from a coin's first such buy, for HOLD_S; at most EARLY_MAX coins counted
+ * at once (the oldest let go); a build at most every SNAP_TTL_MS, at least EARLY_BUILD_MIN_MS after the trigger.
+ */
+export const EARLY_MAX = 20_000, EARLY_BUILD_MIN_MS = 250;
+/**
  * Stale-while-revalidate (Nov 29 2026: /api/stories took 1-15 s whenever its snapshot had aged past SNAP_TTL_MS, all of
  * it waiting for the snapshot and the grouping on a busy scheduler): a trending or stories body built from an older
  * snapshot is served at once while it is younger than this, and the rebuild runs in the background for the next ask.
@@ -201,7 +210,9 @@ export function parseTf(v) {
 
 export class CoinRows {
   /** `model`: the index (read only; its `wakeups` for creator facts, sniper shares and family states); `holders`: lib/holders.mjs (optional). */
-  constructor({ model, holders = null, now = Date.now, log = console } = {}) {
+  constructor({ model, holders = null, now = Date.now, later = null, log = console } = {}) {
+    // `later(ms, fn)`: the early build's timer (tests pass a fake); a plain unref'd setTimeout by default
+    this.later = typeof later === "function" ? later : (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
     this.model = model; this.holders = holders; this.now = now; this.log = log; this.narr = null; this.lines = null;
     this.a = []; this.h = 0; this.seq = 0; // held trades from `h` on, in arrival order: { m, t, b, u, v, p, s (arrival number) }
     this.hit = null; this.job = null;          // the latest snapshot and the build under way
@@ -223,6 +234,9 @@ export class CoinRows {
     this.burstStats = { builds: 0, labels: 0, textJoined: 0, cut: 0, headers: 0, errors: 0, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 } };
     this.burstShadow = { mem: null, at: 0, hash: null };
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
+    // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
+    this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
+    this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
     // lastTrendMs / trendMaxSliceMs: a trending build's CPU and its longest share of one event-loop turn; lastTrendWaitMs:
     // what the last uncached request waited for, wall clock ({ snap, build, total }). Health had no figure for trending.
     // lastStoriesStep: the last stories build's longest single step, ms, and what it was (`at`: the step's label)
@@ -251,7 +265,17 @@ export class CoinRows {
     if (this.storyGate) { this.gateTimer = setInterval(() => { this.#gateTick().catch(() => {}); }, 60_000); this.gateTimer.unref?.(); }
     return this;
   }
-  stopStoryGate() { clearInterval(this.gateTimer); }
+  /** The early build itself (tests replace it): the tags-only stories pass over the current snapshot; one at a time. */
+  async #earlyRun(tf) {
+    if (this.earlyBusy) return;
+    this.earlyBusy = true;
+    try {
+      const wk = this.model.wakeups;
+      const wakes = wk?.storyWakes ? await wk.storyWakes(tf).catch(() => new Map()) : new Map();
+      await runSliced(this.#storyGen(await this.snap(), tf, wakes, { background: true, tagsOnly: true }));
+    } finally { this.earlyBusy = false; }
+  }
+  stopStoryGate() { clearInterval(this.gateTimer); if (this.earlyTimer != null) { clearTimeout(this.earlyTimer); this.earlyTimer = null; } this.early.clear(); }
   /**
    * The gate's own build with nobody asking (once a minute): the 5-minute stories over the current snapshot, run apart
    * from the served cache and in background mode: it reads stored tags and posts only (no tagger offer, no post fetch,
@@ -269,7 +293,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -470,7 +494,60 @@ export class CoinRows {
     if (a.length - this.h >= HOLD_MAX) { a[this.h++] = null; this.stats.capped++; }
     const p = num(t.priceUsd);
     a.push({ m: t.mint, t: time, b: !!t.isBuy, u: typeof t.user === "string" ? t.user : null, v: num(t.valueUsd) ?? 0, p: p > 0 ? p : null, s: ++this.seq });
-    if (seed) this.stats.seedRows++; else this.stats.trades++;
+    if (seed) this.stats.seedRows++; else { this.stats.trades++; this.#early(t, time); }
+  }
+  /**
+   * Early builds: a live $1+ buy counts its wallet for its coin; at the tagger's threshold an early stories build is
+   * scheduled (#earlyBuild). Only while the tagger asks for it (earlyBuyers() > 0: its reads go to the local model). The
+   * coin itself is never offered here: the build offers the page's coins as a visitor's request does. O(1) per trade.
+   */
+  #early(t, time) {
+    const nt = this.narr;
+    if (!nt?.on || typeof nt.earlyBuyers !== "function" || !t.isBuy || typeof t.user !== "string" || !(num(t.valueUsd) >= MIN_USD)) return;
+    const need = nt.earlyBuyers();
+    if (!(need > 0)) return;
+    let e = this.early.get(t.mint);
+    if (e && time - e.at >= HOLD_S) { this.early.delete(t.mint); e = null; } // past the hour: counted afresh
+    if (!e) {
+      if (this.early.size >= EARLY_MAX) { this.early.delete(this.early.keys().next().value); this.earlyStats.dropped++; }
+      e = { at: time, users: new Set() };
+      this.early.set(t.mint, e);
+    }
+    if (!e.users) return; // offered already this hour
+    e.users.add(t.user);
+    if (e.users.size < need) return;
+    const n = e.users.size;
+    e.users = null;
+    if (!this.model.coins?.get(t.mint)?.tracked) { this.earlyStats.untracked++; return; }
+    this.earlyStats.triggers++;
+    this.#earlyBuild();
+  }
+  /**
+   * Batched first reads: the listed cards to the tagger, each coin's card (its first read goes with its card's coins),
+   * the cards' titles (<page_stories>) and each card's lead coin with its buyers in the last 5 minutes (careful reads).
+   */
+  #tagCards(nt, cards) {
+    try {
+      nt.cards(cards.map((card) => ({ key: card.key, mints: (card.coins ?? []).map((r) => r.mint), lead: card.line?.of?.mint ?? card.coins?.[0]?.mint ?? null, burst: card.burst ?? null, buyers: card.buyers ?? null,
+        title: card.story?.title ?? card.subject?.title ?? (card.burst ? null : card.narrative?.title) ?? null })));
+    } catch (e) { this.log.warn?.(`coinrows: tagger cards: ${e?.code ?? e?.name ?? "error"}`); }
+  }
+  /**
+   * One early build of the view last asked for, once the snapshot may be rebuilt (SNAP_TTL_MS); one timer at a time.
+   * Tags only (#storyGen `tagsOnly`): a background build, apart from the served cache like the gate's, that offers the
+   * head of the list and its cards to the tagger and nothing else: no post fetch or post line, no story header, no
+   * holder read, no reline, no update; so with nobody looking it costs no paid call and changes no served body.
+   */
+  #earlyBuild() {
+    if (this.earlyTimer != null) return;
+    const age = this.hit ? this.now() - this.hit.at : Infinity;
+    const wait = Math.max(EARLY_BUILD_MIN_MS, Number.isFinite(age) ? SNAP_TTL_MS - age : 0);
+    this.earlyTimer = this.later(wait, () => {
+      this.earlyTimer = null;
+      if (!(this.narr?.earlyBuyers?.() > 0)) return; // Claude reads again: visitors' requests only, as before
+      this.earlyStats.builds++;
+      this.#earlyRun(this.lastStoryTf).catch((e) => { this.earlyStats.errors = (this.earlyStats.errors ?? 0) + 1; this.log.warn?.(`coinrows: early build: ${e?.message ?? e}`); });
+    });
   }
   /** Lets go of the held trades at the head that are past the hour; the array's dead head is dropped once it is most of it. */
   #expire(cut) {
@@ -792,6 +869,7 @@ export class CoinRows {
    */
   async stories(tf, { stale = false } = {}) {
     this.stats.served++;
+    if (stale) this.lastStoryTf = tf; // a visitor's view (the HTTP routes ask with stale): the one early builds rebuild
     const hit = this.story.get(tf);
     if (hit && hit.snap === this.current()) return hit.body;
     const job = this.#storyJob(tf);
@@ -1286,7 +1364,7 @@ export class CoinRows {
    * yield every 32: a metadata read each), the grouping, the one list (#rankOne), then per card and row what the page
    * draws, and the safety facts. Paid or rate-limited work only for the head of the list (SPEND_CARDS, SPEND_LOOSE, HOT_ROWS).
    */
-  *#storyGen(snap, tf, wakes, { background = false } = {}) {
+  *#storyGen(snap, tf, wakes, { background = false, tagsOnly = false } = {}) {
     const model = this.model;
     const p = yield* this.#pickGen(snap, tf, { max: STORY_ROWS, scan: STORY_SCAN, safety: false, byBuyers: true });
     this.stats.lastStoriesRows = p.rows.length;
@@ -1316,7 +1394,8 @@ export class CoinRows {
         try {
           // `recent`: its buyers in the last 30 minutes, which say whether it is still bought for its careful read; only
           // the first HOT_ROWS go to the head of the line (the rest are offered by the snapshot as any coin is)
-          if (!background && n <= HOT_ROWS) { const A = snap.per.get(r.mint); nt.offer(r.mint, A?.tf[NF - 1].buyers ?? 0, { hot: true, recent: A?.tf[I30].buyers ?? 0 }); }
+          // `tagsOnly` (an early build, #earlyBuild): a background build that still offers the head of the list
+          if ((!background || tagsOnly) && n <= HOT_ROWS) { const A = snap.per.get(r.mint); nt.offer(r.mint, A?.tf[NF - 1].buyers ?? 0, { hot: true, recent: A?.tf[I30].buyers ?? 0 }); }
           const t = nt.tagOf(r.mint);
           if (t) tags.set(r.mint, t);
           if (nt.answered(r.mint)) answered.add(r.mint);
@@ -1411,7 +1490,8 @@ export class CoinRows {
       if (BM === "shadow" && tf === TF_DEFAULT) this.#burstShadowRun(linkMode === "on" ? { ...args, links: lf } : args, g, bf, snap.nowS);
       yield "bursts";
     }
-    if (this.storyGate) yield* this.#storyGateGen(snap, tf, g);
+    // the gate keeps its own pace (its timer, visitors): an early build (tagsOnly) neither records nor marks verdicts
+    if (this.storyGate && !tagsOnly) yield* this.#storyGateGen(snap, tf, g);
     // Each card's buyers counted once: the distinct wallets with a $1+ buy in the timeframe (the snapshot's window) over
     // all its coins, copies included. A wallet in three Jensen coins is one buyer of the Jensen block, not three. One
     // pass over the held trades (a yield every 1024); the summed per-coin figures stay on the rows.
@@ -1497,6 +1577,8 @@ export class CoinRows {
       }
       yield "updates";
     }
+    // an early build (tagsOnly): the head cards go to the tagger as a visitor's build sends them; nothing else runs
+    if (background && tagsOnly && nt?.quick && tf === TF_DEFAULT) this.#tagCards(nt, g.cards.slice(0, SPEND_CARDS));
     if (!background) {
       const xp = pl ? model.wakeups?.narrative?.posts ?? null : null;
       for (const card of g.cards) {
@@ -1539,12 +1621,7 @@ export class CoinRows {
       // Batched first reads: the listed cards go to the tagger (5m build only, so timeframes do not take turns): each coin's
       // card (its first read goes with its card's coins), the cards' titles (<page_stories>), and each card's lead coin
       // (the coin its header is from, else its first) with the card's buyers in the last 5 minutes, for a careful read.
-      if (nt?.quick && tf === TF_DEFAULT) {
-        try {
-          nt.cards(g.cards.filter(spends).map((card) => ({ key: card.key, mints: (card.coins ?? []).map((r) => r.mint), lead: card.line?.of?.mint ?? card.coins?.[0]?.mint ?? null, burst: card.burst ?? null, buyers: card.buyers ?? null,
-            title: card.story?.title ?? card.subject?.title ?? (card.burst ? null : card.narrative?.title) ?? null })));
-        } catch (e) { this.log.warn?.(`coinrows: tagger cards: ${e?.code ?? e?.name ?? "error"}`); }
-      }
+      if (nt?.quick && tf === TF_DEFAULT) this.#tagCards(nt, g.cards.filter(spends));
       // A coin of no card is its own story: one header per loose row (`head`, the same line rules and origin facts as a
       // card's, of that coin alone; the row stays a row so the body's shape is unchanged).
       n = 0;

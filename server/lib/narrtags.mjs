@@ -2060,6 +2060,12 @@ export class NarrTags {
    * is a page coin answered "none" without its picture while pictures are on (#picAsk).
    * At most HOT_MAX page coins wait: the one waiting longest then joins the other coins (or is dropped when those are full).
    */
+  /**
+   * Early builds (lib/coinrows.mjs #early): the buyers a coin's live trades must reach before the stories view is rebuilt
+   * early (its page coins then offered as a visitor's request offers them); PAGE_MIN_BUYERS while the reads go to the
+   * local model, 0 (none) otherwise, so on Claude the page is offered on visitors' requests only, as before.
+   */
+  earlyBuyers() { return this.on && !this.stopped && this.#localNow() ? PAGE_MIN_BUYERS : 0; }
   offer(mint, buyers, { hot = false, group, recent } = {}) {
     if (!this.on || this.stopped || typeof mint !== "string") return;
     // Batched first reads: `group` (the coin's card key on the page, or null) says which coins go out together, and a
