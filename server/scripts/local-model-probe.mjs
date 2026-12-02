@@ -9,14 +9,16 @@
 // length, so the same narratives are offered, rebuilt from the database as that run did), with every read (A, B, C)
 // sent to the local model instead of Claude: A is the production quick read (batch prompt), B the plain first read,
 // C the careful read with pictures. Each is then compared with the earlier run's C (the Claude careful read, the
-// reference) by the same sameness the quorum uses. Nothing leaves the machine and nothing is paid; the dollar figures
-// the probe prints for this run are Claude's prices for the same tokens and mean nothing here.
+// reference) by the same sameness the quorum uses. Nothing leaves the machine and nothing is paid: the local answers
+// are marked local, so the engines charge them $0.
 // The database is read only.
 import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runProbe } from "./quorum-probe.mjs";
 import { titleKey } from "../lib/narrtags.mjs";
+// the Ollama client is the tagger's own (lib/local-model.mjs, NARRATIVE_LOCAL)
+import { ollamaClientFactory } from "../lib/local-model.mjs";
 
 const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx" };
 export function parseArgs(argv) {
@@ -31,48 +33,6 @@ export function parseArgs(argv) {
   for (const k of ["db", "ref", "out"]) if (!o[k]) throw new Error(`--${k} is required`);
   return o;
 }
-
-/** The Anthropic request as Ollama /api/chat messages: the system text, the coins' text, each picture in its own turn after its "Picture of coin n=" line, the closing line. */
-export function toOllama(req, { model, numCtx }) {
-  const system = (Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? ""));
-  const c = req.messages[0].content;
-  const messages = [{ role: "system", content: system }];
-  if (typeof c === "string") messages.push({ role: "user", content: c });
-  else {
-    let text = "";
-    for (let i = 0; i < c.length; i++) {
-      const b = c[i];
-      if (b?.type === "image") { messages.push({ role: "user", content: text, images: [b.source.data] }); text = ""; }
-      else text += b?.text ?? "";
-    }
-    if (text) messages.push({ role: "user", content: text });
-  }
-  return {
-    model, messages, stream: false, think: false, keep_alive: "30m",
-    format: req.output_config?.format?.schema ?? "json",
-    options: { temperature: 0, num_ctx: numCtx, num_predict: req.max_tokens },
-  };
-}
-
-/** A client in the Anthropic SDK's shape (messages.create) that asks the local Ollama server. */
-export const ollamaClientFactory = ({ host, model, numCtx, fetchFn = fetch }) => async () => ({
-  messages: {
-    create: async (req, opts = {}) => {
-      let res;
-      try {
-        res = await fetchFn(`${host}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(toOllama(req, { model, numCtx })), signal: opts.signal ?? AbortSignal.timeout(15 * 60_000) });
-      } catch (e) { throw Object.assign(new Error("ollama unreachable"), { name: e?.name === "TimeoutError" ? "TimeoutError" : "NetworkError" }); }
-      if (!res.ok) throw Object.assign(new Error(`ollama ${res.status}`), { status: res.status === 404 ? 404 : res.status >= 500 ? 500 : 400 });
-      const j = await res.json();
-      return {
-        stop_reason: j.done_reason === "length" ? "max_tokens" : "end_turn",
-        usage: { input_tokens: Number(j.prompt_eval_count) || 0, output_tokens: Number(j.eval_count) || 0 },
-        content: [{ type: "text", text: j.message?.content ?? "" }],
-        timing: { totalMs: (Number(j.total_duration) || 0) / 1e6 },
-      };
-    },
-  },
-});
 
 /** Whether two report outcomes (`{ kind, id }`, `{ kind, key, title }`, `{ kind: "none" }`) give the same answer. */
 export function same(a, b) {
@@ -106,7 +66,7 @@ async function main() {
   const started = Date.now();
   const report = await runProbe(
     { db: o.db, out: o.out, mints, until: ref.windowEnd, sinceHours: ref.sinceHours, seed: ref.seed, imgDir: o.imgDir, bAngle: "isolated", maxUsd: 1e6, perMin: 1e6, quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5" },
-    { clientFactory: ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx }) },
+    { clientFactory: ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" }) },
   );
   // fairness: a reference answer naming a narrative this run did not offer cannot be matched; such coins are left out
   const offered = new Set(report.offeredIds ?? []);

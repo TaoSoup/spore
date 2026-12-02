@@ -127,6 +127,7 @@ import { sameOutcome, normOutcome, pickB, rng, Q, qUnsure } from "./quorum.mjs";
 import { NarrRecall, continueGuard, coinStems, RECALL_MAX, RECALL_PER_COIN } from "./narr-recall.mjs";
 import { StoryUpdates, foldOf, planUpdates, updateKey } from "./story-updates.mjs";
 import { TagTiming } from "./tag-timing.mjs";
+import { LocalRoute, ollamaClientFactory } from "./local-model.mjs";
 
 /** The themes a narrative can have. Fixed here; the model picks from this list and anything else becomes "other". */
 export const THEMES = Object.freeze(["ai", "animals", "politics", "celebrity", "market crash", "tech & products", "gaming", "sports", "culture & memes", "finance & stocks", "crypto native", "world events", "other"]);
@@ -154,6 +155,8 @@ export const PRICES = Object.freeze({
   "claude-sonnet-5-5": Object.freeze({ inUsdPerM: 2, outUsdPerM: 10, cacheReadX: 0.05 }),
 });
 export const CACHE_READ_X = 0.1, CACHE_WRITE_X = 1.25;
+/** The price of every engine with NARRATIVE_LOCAL=on (lib/local-model.mjs): its requests all go to the local model, paid nothing. */
+export const LOCAL_PRICE = Object.freeze({ inUsdPerM: 0, outUsdPerM: 0 });
 /** Coins per request; a coin whose batch failed is asked again in a batch of BATCH_BY_ATTEMPT[its level]: MAX_ATTEMPTS sizes. */
 export const BATCH = 20, BATCH_BY_ATTEMPT = Object.freeze([BATCH, 5, 1]), MAX_ATTEMPTS = 3;
 /** This many unusable replies in a row pause the tagger (one bad coin makes two: its batch of 20, then its batch of 5). */
@@ -1121,8 +1124,11 @@ export class TagEngine {
   }
   /** Coins answered so far (first reads, re-reads and careful reads alike): what the spend per coin is over. */
   coinsRead() { const s = this.stats; return s.coinsTagged + s.coinsNone + s.relined + s.careful + s.voted + s.pended; }
-  /** Its share of the day is spent (`share`): nothing more is sent by it until the next UTC day. */
-  shareStopped() { return !!this.share && this.shareDay === this.day(); }
+  /**
+   * Its share of the day is spent (`share`): nothing more is sent by it until the next UTC day, except while its
+   * requests go to the local model (routesLocal), which the share does not limit.
+   */
+  shareStopped() { return !!this.share && this.shareDay === this.day() && !this.routesLocal(); }
   /** The day's spend of its share so far, or null without one. */
   shareSpent() { if (!this.share) return null; try { return this.store.spendGet(shareDayKey(this.day())); } catch { return { usd: Infinity, requests: 0 }; } }
   /** Adds `d` to the day's spend row, and to its share's row when it has one. */
@@ -1132,8 +1138,16 @@ export class TagEngine {
   day() { return dayOf(this.now()); }
   /** The day's spend so far `{ inTokens, outTokens, usd, requests }` (reserves of requests under way included). */
   spent() { try { return this.store.spendGet(this.day()); } catch { return { inTokens: 0, outTokens: 0, usd: Infinity, requests: 0 }; } }
-  /** A request was refused for the cap today: nothing more is sent until the next UTC day. */
-  capped() { return this.cappedDay === this.day(); }
+  /**
+   * A request was refused for the cap today: nothing more is sent until the next UTC day, except while its requests go
+   * to the local model (routesLocal): the cap limits what Anthropic is paid, and a local read is paid nothing.
+   */
+  capped() { return this.cappedDay === this.day() && !this.routesLocal(); }
+  /**
+   * Whether its next request goes to the local model (NARRATIVE_LOCAL, lib/local-model.mjs LocalRoute.routesLocal):
+   * paid nothing, so neither the day's cap nor a share refuses it. Claude's own client (no routesLocal) never does.
+   */
+  routesLocal() { return this.client?.routesLocal?.() === true; }
   pausedMs() { return Math.max(0, this.pausedUntil - this.now()); }
   /**
    * `{ reason, since }` while sending is paused for a setting's fault (billing, auth, a missing model or client: the
@@ -1263,16 +1277,20 @@ export class TagEngine {
       : buildRequest({ model: this.model, coins, narratives, fresh, pictures: this.pictures, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful), kind: this.kind });
     const estIn = estimateInputTokens(req);
     if (estIn > MAX_INPUT_TOKENS) return { ok: false, why: "too_large" };
+    // A request the local model will answer (NARRATIVE_LOCAL, lib/local-model.mjs LocalRoute.routesLocal) costs nothing:
+    // no reserve, no spend row, never refused by the day's cap or a share (they limit what Anthropic is paid). A client
+    // without routesLocal (Claude's own) is never free.
+    const free = this.routesLocal();
     // Worst case: every input token written to the cache at the write rate, and all of max_tokens used.
-    const worst = costOf({ cache_creation_input_tokens: estIn, output_tokens: req.max_tokens }, this.price);
+    const worst = free ? 0 : costOf({ cache_creation_input_tokens: estIn, output_tokens: req.max_tokens }, this.price);
     const day = this.day();
-    const before = this.spent();
-    if (!(before.usd + worst <= this.dailyUsd)) {
+    const before = free ? null : this.spent();
+    if (!free && !(before.usd + worst <= this.dailyUsd)) {
       if (this.cappedDay !== day) this.log.info?.(`narrtags: the day's $${this.dailyUsd} is spent ($${before.usd.toFixed(4)} in ${before.requests} requests); tagging pauses until tomorrow (UTC)`);
       this.cappedDay = day; this.stats.refusedCap++;
       return { ok: false, why: "capped" };
     }
-    if (this.share) {
+    if (this.share && !free) {
       const sh = this.shareSpent();
       if (!(sh.usd + worst <= this.share.usd)) {
         if (this.shareDay !== day) this.log.info?.(`narrtags: the careful reads' share of the day ($${this.share.usd.toFixed(2)}) is spent; careful reads pause until tomorrow (UTC), first reads go on`);
@@ -1282,7 +1300,7 @@ export class TagEngine {
     }
     const wait = this.rateWaitMs();
     if (wait > 0) return { ok: false, why: "rate", waitMs: wait };
-    try { this.#spendAdd(day, { usd: worst, requests: 1 }); } catch { return { ok: false, why: "store" }; }
+    if (!free) { try { this.#spendAdd(day, { usd: worst, requests: 1 }); } catch { return { ok: false, why: "store" }; } }
     const t0 = this.now();
     if (this.pauseSince != null && t0 - this.pausedUntil > RUN_GAP_MS) this.pauseSince = null; // a new run (RUN_GAP_MS)
     this.sent.push(t0); this.stats.requests++;
@@ -1294,9 +1312,17 @@ export class TagEngine {
     let res;
     try { res = await this.client.messages.create(req, { signal: this.ac.signal }); }
     catch (e) {
+      // Too large for the local model's context (lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL_CTX), found before it
+      // was sent there: the caller splits the batch as for MAX_INPUT_TOKENS; nothing pauses, nothing is paid.
+      if (e?.tooLarge === true) {
+        if (!free) { try { this.#spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } }
+        return { ok: false, why: "too_large" };
+      }
       const c = classifyError(e);
       this.stats.failed++; this.stats.lastError = c.cls; this.stats.lastMs = this.now() - t0;
-      if (!c.billed) { try { this.#spendAdd(day, { usd: -worst }); } catch { /* the reserve stays: the cap errs on the low side */ } }
+      // A failure of the local model (`local`: fallback re-sent a request Claude refused for the account, and Ollama was
+      // unreachable or timed out) was billed by nobody: Claude refused it, the local model is free. Its reserve goes back.
+      if ((!c.billed || e?.local === true) && !free) { try { this.#spendAdd(day, { usd: -worst }); } catch { /* the reserve stays: the cap errs on the low side */ } }
       let ms = null;
       // A refused request that carried pictures may be refused for a picture, not a setting: it is not a setting's pause
       // (the usual short one instead), and the caller sends those coins again without their pictures ("picture_refused").
@@ -1310,12 +1336,17 @@ export class TagEngine {
       return { ok: false, why: picRefused ? "picture_refused" : c.cls };
     }
     this.stats.lastMs = this.now() - t0;
-    const u = res?.usage ?? {}, real = costOf(u, this.price);
+    // An answer of the local model (`local`, lib/local-model.mjs) is paid nothing: a Claude reserve made for it (the
+    // fallback answered a request Claude refused) is given back whole, and no tokens or dollars reach the ledger. The
+    // stored rows name the local model that answered (`by`), so its answers stay traceable.
+    const local = res?.local === true, by = local && typeof res.model === "string" && res.model ? cleanText(res.model, 60) : this.model;
+    const u = res?.usage ?? {}, real = local ? 0 : costOf(u, this.price);
     const inTok = (Number(u.input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0), outTok = Number(u.output_tokens) || 0;
     // An answer without usage keeps its reserve: the cap must never read lower than what was billed.
-    try { this.#spendAdd(day, res?.usage ? { usd: real - worst, inTokens: inTok, outTokens: outTok } : {}); } catch { /* the reserve stays */ }
-    this.stats.inTokens += inTok; this.stats.outTokens += outTok; this.stats.cacheReadTokens += Number(u.cache_read_input_tokens) || 0; this.stats.usd += res?.usage ? real : worst;
-    addCacheUse(this.stats.cacheUse, res?.usage, this.price);
+    if (local) { if (!free) { try { this.#spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } } }
+    else { try { this.#spendAdd(day, res?.usage ? { usd: real - worst, inTokens: inTok, outTokens: outTok } : {}); } catch { /* the reserve stays */ } }
+    this.stats.inTokens += inTok; this.stats.outTokens += outTok; this.stats.cacheReadTokens += Number(u.cache_read_input_tokens) || 0; this.stats.usd += local ? 0 : res?.usage ? real : worst;
+    if (!local) addCacheUse(this.stats.cacheUse, res?.usage, this.price);
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
     const listed = recalled?.length ? [...narratives, ...fresh, ...recalled] : [...narratives, ...fresh]; // recalled stories are offered too
     const reply = typeof text === "string" ? readReply(text, { count: coins.length, offered: new Set(listed.map((n) => n.id)), refs: !!this.entities, batch: !!batch, kind: this.kind }) : { ok: false };
@@ -1437,7 +1468,7 @@ export class TagEngine {
           // the narrative kind waits with the outcome (sameOutcome compares the tag only) for #agree to store it
           const k = o.kind !== "none" ? kindOf(a, c, pic, named) : null;
           if (k) { o.nk = k.nk; o.about = k.about; }
-          this.store.tagSet({ mint: c.mint, narrativeId: null, at: nowS, model: this.model, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick, qs: Q.PENDING, pend: o });
+          this.store.tagSet({ mint: c.mint, narrativeId: null, at: nowS, model: by, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick, qs: Q.PENDING, pend: o });
           pended.set(c.mint, o); done.set(c.mint, null);
           return;
         }
@@ -1473,7 +1504,7 @@ export class TagEngine {
         // story updates (NARRATIVE_UPDATES): the narrative's last filing is read before narrTouch moves it
         if (id != null && this.updates) { let prev = null; if (!madeNow) { try { prev = this.store.narrSeen(id); } catch { prev = null; } } this.updates(id, c.mint, prev, nowS); }
         if (id != null) { this.store.narrTouch(id, nowS); filed.set(id, (filed.get(id) ?? 0) + 1); const t = id; note(() => this.recall.touch(t, nowS)); }
-        this.store.tagSet({ mint: c.mint, narrativeId: id, at: nowS, model: this.model, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick && !c.careful, ...(c.quorum ? { qs: Q.CAREFUL } : null) });
+        this.store.tagSet({ mint: c.mint, narrativeId: id, at: nowS, model: by, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick && !c.careful, ...(c.quorum ? { qs: Q.CAREFUL } : null) });
         // a careful read of a quick "none": it may tag it; of a quorum's unsure coin (`quorum`): it decides (quorumTagged)
         if (c.careful) { cared.add(c.mint); if (id != null) { if (c.quorum) this.stats.quorumTagged++; else careChanged++; } }
         done.set(c.mint, id);
@@ -1559,11 +1590,12 @@ export class NarrTags {
    * `model`: the index (read only); `db`: sqlite (lib/db.mjs); `cfg`: `{ on, keyFile, model, dailyUsd, minBuyers,
    * inUsdPerM, outUsdPerM, images, imagePx }` (lib/config.mjs `narrTags`); `posts`: the post-text store (lib/xposts.mjs)
    * or null; `images`: the image cache (lib/meta.mjs ImageCache) the coins' pictures are read from, or null (then no
-   * picture is sent, whatever cfg.images says). `clientFactory` (tests pass a fake), `now`, `perMin` and `imgWaitMs`
-   * are injectable. It is `on` only with cfg.on, a readable key file (or a given clientFactory) and a known price;
+   * picture is sent, whatever cfg.images says). `clientFactory` (Claude's; tests pass a fake), `localFactory` (the local
+   * model's, cfg.local; tests pass a fake), `now`, `perMin` and `imgWaitMs` are injectable. It is `on` only with cfg.on,
+   * a readable key file (or a given clientFactory) and a known price, or with cfg.local.mode "on" (neither needed);
    * otherwise every method is a no-op, no client is ever made and no timer runs.
    */
-  constructor({ model, db, cfg = {}, posts = null, images = null, clientFactory = null, now = Date.now, perMin = PER_MIN, hotFillMs = FILL_WAIT_MS, batchFillMs = BATCH_FILL_MS, imgWaitMs = IMG_WAIT_MS, later = laterTimer, log = console } = {}) {
+  constructor({ model, db, cfg = {}, posts = null, images = null, clientFactory = null, localFactory = null, now = Date.now, perMin = PER_MIN, hotFillMs = FILL_WAIT_MS, batchFillMs = BATCH_FILL_MS, imgWaitMs = IMG_WAIT_MS, later = laterTimer, log = console } = {}) {
     // Fast second reads (cfg.quorum.fast) and the timing log (cfg.timing): null while off (set below once the tagger is on).
     // `later(ms, fn)`: the lane's short timer (a handle with clear semantics of clearTimeout), null: none (tests drive pump()).
     this.fast = null; this.timing = null; this.later = typeof later === "function" ? later : null;
@@ -1586,7 +1618,7 @@ export class NarrTags {
     this.counts = { tagged: 0, none: 0 };
     this.running = false; this.stopped = false; this.started = false; this.idleWaiters = []; this.timer = null; this.sweptAt = 0;
     this.stats = { offered: 0, gaveUp: 0, rechecked: 0, dropped: 0, relineOffered: 0, relineGaveUp: 0 };
-    this.on = false; this.engine = null; this.entities = null; this.trimmedAt = 0; this.live = null;
+    this.on = false; this.engine = null; this.entities = null; this.trimmedAt = 0; this.live = null; this.localRoute = null;
     // Batched first reads (cfg.batch.on, NARRATIVE_BATCH): `quick` the first-read engine (null: off, `engine` reads
     // everything as before); the careful reads waiting (mint → { at, lead, buyers, group }), the coins read carefully
     // (once each), each page coin's card (mint → card key) and each card's coins and burst (key → { at, mints, burst }),
@@ -1605,17 +1637,27 @@ export class NarrTags {
     // Answers made under older rules go before anything reads one, with the tagger on or off (applyTagRules: once).
     if (db && typeof db.narrRulesReset === "function") applyTagRules(db, log);
     if (!cfg.on) return;
+    // The local model (cfg.local.mode, NARRATIVE_LOCAL; lib/local-model.mjs): "on" reads every coin there (no key file,
+    // no price needed: every engine is priced at $0, nothing is ever sent to Claude); "fallback" while Claude refuses the
+    // account. Off: the engines get Claude's client factory itself, as without it.
+    const localMode = cfg.local?.mode === "on" || cfg.local?.mode === "fallback" ? cfg.local.mode : "off", localOn = localMode === "on";
     let why = null;
-    if (!clientFactory) {
+    if (!clientFactory && !localOn) {
       if (!cfg.keyFile) why = "NARRATIVE_KEY_FILE is not set";
       else { try { accessSync(cfg.keyFile, FS.R_OK); } catch (e) { why = `the key file is not readable (${e?.code ?? "error"})`; } }
     }
     if (!why && !this.modelId) why = "no model is set";
-    if (!why && !priceOf(this.modelId, cfg)) why = `no price is known for model ${cleanText(this.modelId, 60)} (set NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M)`;
+    if (!why && !localOn && !priceOf(this.modelId, cfg)) why = `no price is known for model ${cleanText(this.modelId, 60)} (set NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M)`;
     if (why) { log.warn?.(`narrtags: NARRATIVES=on but ${why}; narrative tags stay off`); return; }
     // Named things (cfg.refs: STORY_LINKS shadow or on): asked for in the same requests, stored beside the tags.
     this.entities = cfg.refs ? new EntityStore({ db, now }) : null;
-    const factory = clientFactory ?? anthropicClientFactory(cfg.keyFile);
+    const claudeFactory = clientFactory ?? (localOn ? null : anthropicClientFactory(cfg.keyFile));
+    // `localFactory` (tests pass a fake Ollama client): the local client; one LocalRoute for every engine, so they switch together
+    this.localRoute = localMode === "off" ? null : new LocalRoute({ mode: localMode, model: cfg.local.model, url: cfg.local.url, numCtx: cfg.local.numCtx, claudeFactory,
+      localFactory: localFactory ?? ollamaClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs }), now, log });
+    const factory = this.localRoute ? this.localRoute.factory : claudeFactory;
+    // "on": the engines' price is $0 (an owner's price given for none; a model PRICES does not list runs too)
+    const priceFor = (p) => (localOn ? LOCAL_PRICE : p);
     // The narrative kind (cfg.kind: NARRATIVE_KIND=on): asked by the careful and quick engines, never by the quorum's second read.
     this.kind = !!cfg.kind; this.kstats = { agreedSet: 0 };
     // Live stories (cfg.live: NARRATIVE_LIVE=on, docs/STORY-CONTINUE-SPEC.md stage 1): the narratives of the coins listed
@@ -1642,7 +1684,7 @@ export class NarrTags {
     // (lib/story-updates.mjs, story_updates rows); the cards read them (lib/coinrows.mjs). Off: null, nothing read or written.
     this.updates = cfg.updates ? new StoryUpdates({ db, coinInfo: (m) => this.#coinInfo(m), now, log }) : null;
     const updates = this.updates ? (id, mint, prevSeenS, nowS) => this.#noteFiling(id, mint, prevSeenS, nowS) : null;
-    this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: cfg, pictures: this.pics.on, entities: this.entities, kind: this.kind, live, recall, updates, now, log });
+    this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: priceFor(cfg), pictures: this.pics.on, entities: this.entities, kind: this.kind, live, recall, updates, now, log });
     this.on = true;
     // The timing log (cfg.timing: NARRATIVE_TIMING=on, docs/TAG-SPEED-SPEC.md): per coin, when each step of its filing
     // happened (lib/tag-timing.mjs), noted in memory and written in one transaction every few seconds (sweep). Off: null.
@@ -1651,7 +1693,7 @@ export class NarrTags {
     // same store and day row; the careful engine (above) gets its share of the day. No price for the batch model: off.
     const b = cfg.batch;
     if (b?.on) {
-      const bModel = b.model || DEFAULT_MODEL, bPrice = { inUsdPerM: b.inUsdPerM ?? null, outUsdPerM: b.outUsdPerM ?? null };
+      const bModel = b.model || DEFAULT_MODEL, bPrice = priceFor({ inUsdPerM: b.inUsdPerM ?? null, outUsdPerM: b.outUsdPerM ?? null });
       if (!priceOf(bModel, bPrice)) log.warn?.(`narrtags: NARRATIVE_BATCH=on but no price is known for model ${cleanText(bModel, 60)} (set NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M); every read stays careful`);
       else {
         const size = Math.min(BATCH, Math.max(4, Number.isInteger(b.size) ? b.size : 16));
@@ -1689,7 +1731,7 @@ export class NarrTags {
     // story updates: narratives filed or listed in the last 7 days get their rows from their stored filings, a few a step
     this.updates?.startBackfill();
     const s = this.engine.spent();
-    this.log.info?.(`narrtags: on (model ${this.modelId}, at most $${this.engine.dailyUsd} a UTC day, $${s.usd.toFixed(4)} spent today; coins with ${this.minBuyers}+ buyers${this.pics.on ? `; with their ${this.pics.px} px pictures` : ""}${this.quick ? `; first reads batched by card on ${this.batch.model}, careful reads up to $${this.engine.share.usd.toFixed(2)}` : ""}${this.qb ? "; every first read checked by a second (quorum), disagreements read carefully" : ""})`);
+    this.log.info?.(`narrtags: on (model ${this.modelId}, at most $${this.engine.dailyUsd} a UTC day, $${s.usd.toFixed(4)} spent today; coins with ${this.minBuyers}+ buyers${this.pics.on ? `; with their ${this.pics.px} px pictures` : ""}${this.quick ? `; first reads batched by card on ${this.batch.model}, careful reads up to $${this.engine.share.usd.toFixed(2)}` : ""}${this.qb ? "; every first read checked by a second (quorum), disagreements read carefully" : ""}${this.localRoute ? `; ${this.localRoute.mode === "on" ? "every coin read" : "coins read while Claude refuses the account"} by the local model ${cleanText(this.localRoute.model, 60)} at ${this.localRoute.hostPort}, paid nothing` : ""})`);
     return this;
   }
   stop() {
@@ -1933,7 +1975,10 @@ export class NarrTags {
       ...(this.quick ? null : { cacheUse: cacheUseView(this.engine.stats.cacheUse) }),
       ...(this.quick ? this.#batchSnapshot() : null), ...(this.qb ? { quorum: this.#quorumSnapshot() } : null),
       // the timing log (NARRATIVE_TIMING=on): rows waiting, written, trimmed, and due sends refused per reason
-      ...(this.timing ? { timing: this.timing.snapshot() } : null) };
+      ...(this.timing ? { timing: this.timing.snapshot() } : null),
+      // the local model (NARRATIVE_LOCAL fallback or on): its requests, failures (class names), times and, in fallback,
+      // where requests go now and since when they go to it
+      ...(this.localRoute ? { local: this.localRoute.snapshot() } : null) };
   }
   /**
    * Health of the quorum (NARRATIVE_QUORUM on): second reads made, their agreements and disagreements with the first
@@ -2355,6 +2400,7 @@ export class NarrTags {
   #careOpen() {
     const c = this.engine, t = this.now();
     if (c.capped() || c.shareStopped()) return false;
+    if (c.routesLocal()) return true; // the local model's reads are not limited by the share
     // the stored share read at most once every TICK_MS (page builds offer every unsure coin again)
     if (this.careOpenMemo && t - this.careOpenMemo.at < TICK_MS) return this.careOpenMemo.open;
     const sh = c.shareSpent(), open = !(c.share && sh && sh.usd >= c.share.usd);

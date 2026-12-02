@@ -7,6 +7,7 @@ import { PublicKey } from "./sdk.mjs";
 import { parseSplitBps, DEFAULT_SPLIT_BPS, DEFAULT_LAUNCH_FEE_SOL, launchFeeOf } from "./pricing.mjs";
 import { deriveWsUrl } from "./rpc.mjs";
 import { DEFAULT_PAGES_DOMAIN, DEFAULT_PAGES_PROJECT, DEFAULT_META_DIR, DEFAULT_QUOTA } from "./metahost.mjs";
+import { LOCAL_MODES, DEFAULT_LOCAL_URL, DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_CTX, DEFAULT_LOCAL_TIMEOUT_MS, loopbackOrigin } from "./local-model.mjs";
 
 export const DEFAULT_PLATFORM_WALLET = "FcbEAMqBvJVsfcFWDbED7geyBLR88ypcY88BoUSgmeT5";
 export const DEFAULT_RPC_URL = "https://api.mainnet-beta.solana.com";
@@ -42,9 +43,9 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const rpcUrl = url("RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]);
   const wsUrl = url("WS_URL", deriveWsUrl(rpcUrl), ["ws:", "wss:"]);
   const dataDir = dir("DATA_DIR", join(here, "data"));
-  const platformWallet = pubkey("PLATFORM_WALLET", DEFAULT_PLATFORM_WALLET);
   // Image cache folder (many small files): default DATA_DIR/img; set apart when DATA_DIR is on a drive with large blocks.
   const imgDir = dir("IMG_DIR", join(dataDir, "img"));
+  const platformWallet = pubkey("PLATFORM_WALLET", DEFAULT_PLATFORM_WALLET);
   let splitBps = DEFAULT_SPLIT_BPS;
   try { splitBps = parseSplitBps(get("SPLIT_BPS", DEFAULT_SPLIT_BPS.join(","))); } catch (e) { errors.push(e.message); }
   let launchFeeSol = DEFAULT_LAUNCH_FEE_SOL;
@@ -122,8 +123,8 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // endpoint, so rows show the sniper share (from our own trades) only. HOLDERS=1 turns the reads on.
   const holders = bool("HOLDERS", false);
   // Narrative tags (lib/narrtags.mjs): a language model files coins under short story titles for the Discover story
-  // cards. Off by default. It runs only with NARRATIVES=on, a readable NARRATIVE_KEY_FILE and a model whose price is
-  // known (its own table, or both NARRATIVE_*_USD_PER_M); otherwise the server behaves as without it. The key itself
+  // cards. Off by default. It runs only with NARRATIVES=on, a readable NARRATIVE_KEY_FILE (none with NARRATIVE_LOCAL=on)
+  // and a model whose price is known (its own table, or both NARRATIVE_*_USD_PER_M); otherwise the server behaves as without it. The key itself
   // is read only by lib/narrtags.mjs when it makes its client; here the file is checked, and no message carries it.
   const narrKeyFile = get("NARRATIVE_KEY_FILE", "") || null;
   if (narrKeyFile) { try { accessSync(narrKeyFile, FS.R_OK); } catch (e) { errors.push(`NARRATIVE_KEY_FILE=${JSON.stringify(narrKeyFile)} is not a readable file (${e.code ?? "error"})`); } }
@@ -143,6 +144,25 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     imagePx: Number(oneOf("NARRATIVE_IMAGE_PX", "256", ["128", "256"])),
   };
   if ((narrTags.inUsdPerM == null) !== (narrTags.outUsdPerM == null)) errors.push("NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M must be set together");
+  // NARRATIVE_LOCAL=off|fallback|on (lib/local-model.mjs, default off): the tagger's coin reads (the quick, second and
+  // careful reads; never post lines or story headers) go to a model on this machine through Ollama: "on" every one (no
+  // key file needed), "fallback" only while Claude refuses the account for billing or auth (back to Claude when it
+  // answers again, tried every 10 min). Local answers cost $0 and stay out of the day's cap. NARRATIVE_LOCAL_URL must be
+  // an http(s) URL on a loopback host, so coin text never leaves the machine this way; NARRATIVE_LOCAL_TIMEOUT_MS is its
+  // own (requests queue on one GPU). It needs NARRATIVES=on. Off: every request, stored row and health field as without it.
+  const narrLocalRaw = oneOf("NARRATIVE_LOCAL", "off", LOCAL_MODES);
+  if (narrLocalRaw !== "off" && !narrTags.on) errors.push(`NARRATIVE_LOCAL=${narrLocalRaw} needs NARRATIVES=on (the local model reads coins for the narrative tagger)`);
+  const narrLocalUrlRaw = get("NARRATIVE_LOCAL_URL", DEFAULT_LOCAL_URL), narrLocalUrl = loopbackOrigin(narrLocalUrlRaw);
+  if (!narrLocalUrl) errors.push(`NARRATIVE_LOCAL_URL must be an http(s) URL on this machine (host 127.0.0.1, localhost or [::1], no path), so coin text never leaves it`);
+  const narrLocalModel = get("NARRATIVE_LOCAL_MODEL", DEFAULT_LOCAL_MODEL);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(narrLocalModel)) errors.push("NARRATIVE_LOCAL_MODEL must be an Ollama model name (letters, digits and . _ : / -)");
+  narrTags.local = {
+    mode: narrTags.on ? narrLocalRaw : "off",
+    url: narrLocalUrl ?? DEFAULT_LOCAL_URL,
+    model: narrLocalModel,
+    numCtx: num("NARRATIVE_LOCAL_CTX", DEFAULT_LOCAL_CTX, { min: 2_048, max: 131_072, integer: true }),
+    timeoutMs: num("NARRATIVE_LOCAL_TIMEOUT_MS", DEFAULT_LOCAL_TIMEOUT_MS, { min: 5_000, max: 1_800_000, integer: true }),
+  };
   // NARRATIVE_BATCH=off|on (docs/BURST-BATCH-SPEC.md P2, default off): a coin's first read goes with the coins of its
   // Discover card (a burst, a post, a story) in one request to NARRATIVE_BATCH_MODEL, without pictures, which also writes
   // one line for the group; the careful read (NARRATIVE_MODEL, with pictures when NARRATIVE_IMAGES=on) then only re-reads

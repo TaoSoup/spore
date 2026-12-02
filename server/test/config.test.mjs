@@ -9,6 +9,7 @@ import { loadConfig, DEFAULT_PLATFORM_WALLET, DEFAULT_RATES } from "../lib/confi
 const tmp = () => mkdtempSync(join(tmpdir(), "spore-cfg-"));
 /** The batched first reads' settings by default (NARRATIVE_BATCH off). */
 const BATCH_OFF = Object.freeze({ on: false, model: "claude-haiku-5-5", size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 });
+const LOCAL_OFF = Object.freeze({ mode: "off", url: "http://127.0.0.1:11434", model: "gemma4:12b", numCtx: 16384, timeoutMs: 120000 });
 
 test("defaults: public RPC at 4 rps, ours mode, no launch fee, loopback trust, rate table", () => {
   const dir = tmp();
@@ -146,13 +147,13 @@ test("narrative tags config: off by default with its own names; the key only fro
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false });
     // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
     writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
     const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false });
+    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false });
     assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
@@ -310,6 +311,30 @@ test("quorum config: NARRATIVE_QUORUM off by default, on only beside NARRATIVE_B
     assert.equal(loadConfig(base, { here: dir }).narrTags.timing, false);
     assert.equal(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_TIMING: "on" }, { here: dir }).narrTags.timing, true);
     assert.throws(() => loadConfig({ ...base, NARRATIVE_TIMING: "on" }, { here: dir }), /NARRATIVE_TIMING=on needs NARRATIVES=on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("local model config: NARRATIVE_LOCAL off by default; fallback or on beside NARRATIVES=on; a loopback URL only, the context in range", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") }, on = { ...base, NARRATIVES: "on" };
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags.local, LOCAL_OFF);
+    assert.deepEqual(loadConfig(on, { here: dir }).narrTags.local, LOCAL_OFF);
+    for (const mode of ["fallback", "on"]) assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: mode }, { here: dir }).narrTags.local.mode, mode);
+    // on needs no key file: the tagger may run with no Anthropic key at all (lib/narrtags.mjs checks the rest)
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: "on" }, { here: dir }).narrTags.keyFile, null);
+    const c = loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_URL: "http://localhost:11500/", NARRATIVE_LOCAL_MODEL: "qwen3.5:9b", NARRATIVE_LOCAL_CTX: "8192", NARRATIVE_LOCAL_TIMEOUT_MS: "60000" }, { here: dir }).narrTags.local;
+    assert.deepEqual(c, { mode: "on", url: "http://localhost:11500", model: "qwen3.5:9b", numCtx: 8192, timeoutMs: 60000 });
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_URL: "http://[::1]:11434" }, { here: dir }).narrTags.local.url, "http://[::1]:11434");
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL: "yes" }, { here: dir }), /NARRATIVE_LOCAL="yes" must be one of off, fallback, on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_LOCAL: "fallback" }, { here: dir }), /NARRATIVE_LOCAL=fallback needs NARRATIVES=on/);
+    // coin text never leaves the machine this way: any other host, a path, credentials or another scheme are refused
+    for (const u of ["http://192.168.1.5:11434", "https://ollama.example.com", "http://127.0.0.2:11434", "http://localhost.example.com", "ftp://127.0.0.1", "http://127.0.0.1:11434/api", "http://user:pw@127.0.0.1:11434", "not a url"]) {
+      assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_URL: u }, { here: dir }), /NARRATIVE_LOCAL_URL must be an http\(s\) URL on this machine/, u);
+    }
+    for (const n of ["2047", "131073", "16384.5", "x"]) assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_CTX: n }, { here: dir }), /NARRATIVE_LOCAL_CTX/, n);
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_TIMEOUT_MS: "10" }, { here: dir }), /NARRATIVE_LOCAL_TIMEOUT_MS/);
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_MODEL: "gemma 4; rm" }, { here: dir }), /NARRATIVE_LOCAL_MODEL/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
