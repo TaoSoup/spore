@@ -76,7 +76,7 @@ export function settingsOf(env = process.env) {
 }
 
 /** The store PostLines needs, in memory: the lines of this run and ONE spend sum for the whole run (the cap is --max-usd, whatever the day). */
-class RunStore {
+export class RunStore {
   constructor() { this.lines = new Map(); this.spend = { inTokens: 0, outTokens: 0, usd: 0, requests: 0 }; }
   lineGet(id) { return this.lines.get(id) ?? null; }
   lineSet(l) { this.lines.set(l.postId, { ...l, chips: Array.isArray(l.chips) ? l.chips : [] }); }
@@ -90,6 +90,80 @@ class RunStore {
 const noClient = () => async () => { throw Object.assign(new Error("a dry run sends nothing"), { code: "DRY" }); };
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
 const tally = (m, k) => { m[k] = (m[k] ?? 0) + 1; };
+
+/**
+ * What a read-only connection `db` holds for the posts `wanted` (a Set of post ids): `coinsOf` (post id → the coins that
+ * link it, `[{ mint, name, symbol, parent, text }]`, from the metadata naming the post), `hintQ` (a statement giving a
+ * coin's narrative title, or null), `store` (the store lib/xposts.mjs XPosts reads posts and stored link reads from;
+ * its writes go nowhere). Shared with scripts/local-text-probe.mjs.
+ */
+export function postSources(db, wanted) {
+  const has = (t) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+  const postQ = db.prepare("SELECT id, state, handle, text, flagged, fetched_at, asked_at, recheck_at FROM x_posts WHERE id = ?");
+  const linkQ = has("post_links") ? db.prepare("SELECT post_id, to_kind, to_post_id, host, tries, next_try_at, at FROM post_links WHERE post_id = ?") : null;
+  // The coins that link each post: one pass over the metadata that names a post, one over the mints for their names.
+  const uris = new Map(); // uri → { id, description }
+  for (const m of db.prepare("SELECT uri, description, twitter, website FROM meta WHERE twitter LIKE '%status%' OR website LIKE '%status%'").iterate()) {
+    const id = postOf({ twitter: m.twitter, website: m.website });
+    if (id && wanted.has(id)) uris.set(m.uri, { id, description: m.description ?? null });
+  }
+  const coinsOf = new Map(); // post id → [{ mint, name, symbol, parent, text }]
+  if (uris.size) {
+    const coinQ = has("coins") ? db.prepare("SELECT quote_mint FROM coins WHERE mint = ?") : null, nameQ = db.prepare("SELECT symbol FROM mints WHERE mint = ?");
+    for (const m of db.prepare("SELECT mint, name, symbol, uri FROM mints WHERE uri IS NOT NULL").iterate()) {
+      const u = uris.get(m.uri);
+      if (!u) continue;
+      const q = coinQ?.get(m.mint)?.quote_mint ?? null;
+      const parent = q && q !== SOL_MINT ? nameQ.get(q)?.symbol ?? null : null;
+      let l = coinsOf.get(u.id);
+      if (!l) coinsOf.set(u.id, l = []);
+      l.push({ mint: m.mint, name: m.name ?? null, symbol: m.symbol ?? null, parent, text: u.description });
+    }
+  }
+  const hintQ = has("coin_tags") && has("narratives") ? db.prepare("SELECT n.title AS title FROM coin_tags t JOIN narratives n ON n.id = t.narrative_id WHERE t.mint = ?") : null;
+  // X, in memory: reads come from the file, writes stay in this process
+  const store = {
+    kvGet: () => null, kvSet() {}, xpostSet() {}, xpostDel() {}, xpostTouchMany: () => 0, xpostPrune: () => 0, xpostCount: () => 0, linkSet() {}, linkPrune: () => 0,
+    xpostGet: (id) => { const r = postQ.get(id); return r ? { id: r.id, state: r.state, handle: r.handle, text: r.text, flagged: !!r.flagged, fetchedAt: r.fetched_at, askedAt: r.asked_at, recheckAt: Number.MAX_SAFE_INTEGER } : null; },
+    linkGet: (id) => { const r = linkQ?.get(id); return r ? { postId: r.post_id, kind: r.to_kind ?? null, toId: r.to_post_id ?? null, host: r.host ?? null, tries: r.tries, nextTryAt: r.next_try_at, at: r.at } : null; },
+  };
+  return { coinsOf, hintQ, store };
+}
+
+/**
+ * The offer for one stored post `p` (`{ id, post: { handle, text, at }, coins, lead }`) as the server makes it: `info`
+ * (what PostLines.offer takes; a link never read counts as unread, so nothing waits for it), `q` (xp.quoteOf, never
+ * queuing a read), `own()` (the line the server writes itself for it). Shared with scripts/local-text-probe.mjs.
+ */
+export function offerOf(p, xp, hintQ) {
+  const q = xp.quoteOf(p.id, { queue: false });
+  const hint = p.lead && hintQ ? hintQ.get(p.lead)?.title ?? null : null;
+  const info = { mint: p.lead, handle: p.post.handle, text: p.post.text, at: p.post.at, link: { state: q.state === "wait" ? "unread" : q.state, kind: q.kind }, quoted: q.quoted, chain: q.chain, coins: p.coins.slice(0, CAPS.coins).map((c) => ({ name: c.name, symbol: c.symbol, parent: c.parent, text: c.text })), hint };
+  const all = p.coins.map((c) => ({ name: c.name, symbol: c.symbol, parent: c.parent }));
+  const own = () => serverLine({ post: { text: p.post.text }, coins: all, title: hint, titleAi: !!hint, grouped: false });
+  return { q, info, own };
+}
+
+/**
+ * Pumps `lines` (a PostLines with posts offered) until nothing waits, as the replay runs it: returns why it stopped
+ * early ("max_usd", a setting's error class, the last error after 8 failed requests) or null. `progress(s)` is told of
+ * each new request count. Shared with scripts/local-text-probe.mjs.
+ */
+export async function driveLines(lines, { sleep = sleepMs, progress = () => {} } = {}) {
+  let fails = 0, lastFailed = 0, lastReq = -1;
+  while (lines.pending() > 0) {
+    await lines.pump();
+    const s = lines.snapshot();
+    if (lines.pending() === 0) break;
+    if (lines.capped()) return "max_usd";
+    // a setting, not a post: the key, the account, the model's name or the request itself. Waiting does not mend it.
+    if (["auth", "billing", "model_not_found", "bad_request", "no_client"].includes(s.lastError)) return s.lastError;
+    if (s.failed > lastFailed) { lastFailed = s.failed; if (++fails > 8) return s.lastError ?? "failed"; }
+    if (s.requests !== lastReq) { lastReq = s.requests; progress(s); }
+    await sleep(Math.max(250, lines.pausedMs(), lines.rateWaitMs()));
+  }
+  return null;
+}
 
 /**
  * Runs the replay and returns its report (also written to `out`). `clientFactory` (the model client; tests pass a
@@ -120,34 +194,7 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
     let old = db.prepare("SELECT post_id, subject, happened, kind, state, coin FROM post_lines ORDER BY at ASC, post_id ASC").all().filter((r) => ID_RE.test(String(r.post_id)));
     if (o.limit > 0) old = old.slice(0, Math.floor(o.limit));
     const wanted = new Set(old.map((r) => String(r.post_id)));
-    const postQ = db.prepare("SELECT id, state, handle, text, flagged, fetched_at, asked_at, recheck_at FROM x_posts WHERE id = ?");
-    const linkQ = has("post_links") ? db.prepare("SELECT post_id, to_kind, to_post_id, host, tries, next_try_at, at FROM post_links WHERE post_id = ?") : null;
-    // The coins that link each post: one pass over the metadata that names a post, one over the mints for their names.
-    const uris = new Map(); // uri → { id, description }
-    for (const m of db.prepare("SELECT uri, description, twitter, website FROM meta WHERE twitter LIKE '%status%' OR website LIKE '%status%'").iterate()) {
-      const id = postOf({ twitter: m.twitter, website: m.website });
-      if (id && wanted.has(id)) uris.set(m.uri, { id, description: m.description ?? null });
-    }
-    const coinsOf = new Map(); // post id → [{ mint, name, symbol, parent, text }]
-    if (uris.size) {
-      const coinQ = has("coins") ? db.prepare("SELECT quote_mint FROM coins WHERE mint = ?") : null, nameQ = db.prepare("SELECT symbol FROM mints WHERE mint = ?");
-      for (const m of db.prepare("SELECT mint, name, symbol, uri FROM mints WHERE uri IS NOT NULL").iterate()) {
-        const u = uris.get(m.uri);
-        if (!u) continue;
-        const q = coinQ?.get(m.mint)?.quote_mint ?? null;
-        const parent = q && q !== SOL_MINT ? nameQ.get(q)?.symbol ?? null : null;
-        let l = coinsOf.get(u.id);
-        if (!l) coinsOf.set(u.id, l = []);
-        l.push({ mint: m.mint, name: m.name ?? null, symbol: m.symbol ?? null, parent, text: u.description });
-      }
-    }
-    const hintQ = has("coin_tags") && has("narratives") ? db.prepare("SELECT n.title AS title FROM coin_tags t JOIN narratives n ON n.id = t.narrative_id WHERE t.mint = ?") : null;
-    // ---- X, in memory: reads come from the file, writes stay in this process
-    const store = {
-      kvGet: () => null, kvSet() {}, xpostSet() {}, xpostDel() {}, xpostTouchMany: () => 0, xpostPrune: () => 0, xpostCount: () => 0, linkSet() {}, linkPrune: () => 0,
-      xpostGet: (id) => { const r = postQ.get(id); return r ? { id: r.id, state: r.state, handle: r.handle, text: r.text, flagged: !!r.flagged, fetchedAt: r.fetched_at, askedAt: r.asked_at, recheckAt: Number.MAX_SAFE_INTEGER } : null; },
-      linkGet: (id) => { const r = linkQ?.get(id); return r ? { postId: r.post_id, kind: r.to_kind ?? null, toId: r.to_post_id ?? null, host: r.host ?? null, tries: r.tries, nextTryAt: r.next_try_at, at: r.at } : null; },
-    };
+    const { coinsOf, hintQ, store } = postSources(db, wanted);
     const perMin = Math.max(1, Math.round(60_000 / Math.max(500, o.linkGapMs)));
     // Link and quoted-post reads are the low class: they stop at half the day, so the day is twice --max-links.
     const xp = new XPosts({ perMin, daily: Math.max(2, Math.floor(o.maxLinks) * 2), db: store, fetch: o.dryRun ? async () => { throw new Error("a dry run sends nothing"); } : fetch, now, sleep: (ms) => sleep(ms), log: { info() {}, warn() {} }, flag: (t) => flagText(t) });
@@ -184,28 +231,13 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
     if (!lines.on) throw new Error("the post lines could not start with these settings (see the line above)");
     const cards = new Map();
     for (const p of live) {
-      const q = xp.quoteOf(p.id, { queue: false });
-      const hint = p.lead && hintQ ? hintQ.get(p.lead)?.title ?? null : null;
-      const info = { mint: p.lead, handle: p.post.handle, text: p.post.text, at: p.post.at, link: { state: q.state === "wait" ? "unread" : q.state, kind: q.kind }, quoted: q.quoted, chain: q.chain, coins: p.coins.slice(0, CAPS.coins).map((c) => ({ name: c.name, symbol: c.symbol, parent: c.parent, text: c.text })), hint };
-      const all = p.coins.map((c) => ({ name: c.name, symbol: c.symbol, parent: c.parent }));
-      const own = () => serverLine({ post: { text: p.post.text }, coins: all, title: hint, titleAi: !!hint, grouped: false });
+      const { q, info, own } = offerOf(p, xp, hintQ);
       cards.set(p.id, { q, info, own, plan: planOf(info), offered: o.dryRun ? (planOf(info).ask ? "would_ask" : "server") : lines.offer(p.id, info) });
     }
     const asked = [...cards.values()].filter((c) => c.offered === "queued").length;
     if (!o.dryRun && asked) {
       print(`  ${asked} posts go to the model in batches of ${BATCH}, ${lines.perMin} requests a minute; ${live.length - asked} are the server's own (no model call)`);
-      let fails = 0, lastFailed = 0, lastReq = -1;
-      while (lines.pending() > 0) {
-        await lines.pump();
-        const s = lines.snapshot();
-        if (lines.pending() === 0) break;
-        if (lines.capped()) { report.stopped = "max_usd"; break; }
-        // a setting, not a post: the key, the account, the model's name or the request itself. Waiting does not mend it.
-        if (["auth", "billing", "model_not_found", "bad_request", "no_client"].includes(s.lastError)) { report.stopped = s.lastError; break; }
-        if (s.failed > lastFailed) { lastFailed = s.failed; if (++fails > 8) { report.stopped = s.lastError ?? "failed"; break; } }
-        if (s.requests !== lastReq) { lastReq = s.requests; print(`  model: ${s.requests} requests, ${results.size} of ${asked} posts settled, $${s.usdToday.toFixed(4)}`); }
-        await sleep(Math.max(250, lines.pausedMs(), lines.rateWaitMs()));
-      }
+      report.stopped = await driveLines(lines, { sleep, progress: (s) => print(`  model: ${s.requests} requests, ${results.size} of ${asked} posts settled, $${s.usdToday.toFixed(4)}`) });
     }
     lines.stop(); xp.stop();
     // ---- the report

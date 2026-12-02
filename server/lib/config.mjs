@@ -209,6 +209,12 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // post on Discover. It runs only when the narrative tags run too (NARRATIVES=on, the key file, a priced model): the
   // same model, the same key file and the same day's spend (NARRATIVE_DAILY_USD covers both together).
   const postLines = { on: oneOf("POST_LINES", "off", ["off", "on"]) === "on" };
+  // POST_LINES_KEEP=off|on (lib/post-lines.mjs, default off): a line that passed the checks but kept none of its post's
+  // numbers, or none of its 2+ names, is asked once more alone with them named; the second line is used only when it
+  // passes the checks, never blocks the first. It needs POST_LINES=on. Off: every request and stored row as without it.
+  const keepRaw = oneOf("POST_LINES_KEEP", "off", ["off", "on"]);
+  if (keepRaw === "on" && !postLines.on) errors.push("POST_LINES_KEEP=on needs POST_LINES=on (it re-asks post lines)");
+  if (postLines.on && keepRaw === "on") postLines.keep = true; // off: the object is the one without the setting
   // STORY_LINKS=off|shadow|on (docs/STORY-LINKS-SPEC.md, default off): the tagger also reads each coin's named things
   // and joke tickers (lib/entities.mjs) in the same request, inside the same day's spend; "shadow" records the linked
   // grouping beside the page's, "on" shows it. It needs NARRATIVES=on. Off: every request is the one without it.
@@ -216,6 +222,28 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   if (storyLinksRaw !== "off" && !narrTags.on) errors.push(`STORY_LINKS=${storyLinksRaw} needs NARRATIVES=on (story links read named things with the narrative tagger)`);
   const storyLinks = { mode: narrTags.on ? storyLinksRaw : "off" };
   narrTags.refs = storyLinks.mode !== "off";
+  // STORY_HEADERS_THIN=off|on and STORY_HEADERS_CHECKS=off|on (lib/story-headers.mjs, default off; they need
+  // STORY_LINKS=on, where story headers are written). THIN: a story of only same-named coins (no coin line, no post of
+  // more than 8 words) gets the server's own counted header, no model call. CHECKS: a header describing the data, or
+  // saying nothing is said over a story with text, is refused and asked once more with the reason. Off: every request
+  // and stored row is the one without them.
+  const thinRaw = oneOf("STORY_HEADERS_THIN", "off", ["off", "on"]), checksRaw = oneOf("STORY_HEADERS_CHECKS", "off", ["off", "on"]);
+  for (const [k, v] of [["STORY_HEADERS_THIN", thinRaw], ["STORY_HEADERS_CHECKS", checksRaw]]) if (v === "on" && storyLinks.mode !== "on") errors.push(`${k}=on needs STORY_LINKS=on (story headers are written only then)`);
+  const storyHeaders = { thin: storyLinks.mode === "on" && thinRaw === "on", checks: storyLinks.mode === "on" && checksRaw === "on" };
+  // POST_LINES_LOCAL=off|on and STORY_HEADERS_LOCAL=off|on (lib/post-lines.mjs, lib/story-headers.mjs, default off):
+  // post lines / story headers also go to the local model, on the tagger's NARRATIVE_LOCAL route: with "fallback" only
+  // while Claude refuses the account (they switch with the coin reads), with "on" always. A local request uses the
+  // local instructions (LOCAL_SYSTEM_TEXT), passes the same checks, is paid nothing and is stored under the local
+  // model's name (a line's model, a header's by "local", which Claude rewrites once it answers again). Each needs
+  // NARRATIVE_LOCAL fallback or on and its own switch (POST_LINES=on; STORY_LINKS=on). Off: as without the setting.
+  const plLocalRaw = oneOf("POST_LINES_LOCAL", "off", ["off", "on"]), shLocalRaw = oneOf("STORY_HEADERS_LOCAL", "off", ["off", "on"]);
+  const localRoute = narrTags.local.mode !== "off";
+  if (plLocalRaw === "on" && !postLines.on) errors.push("POST_LINES_LOCAL=on needs POST_LINES=on");
+  if (plLocalRaw === "on" && !localRoute) errors.push("POST_LINES_LOCAL=on needs NARRATIVE_LOCAL=fallback or on (the local model's route)");
+  if (shLocalRaw === "on" && storyLinks.mode !== "on") errors.push("STORY_HEADERS_LOCAL=on needs STORY_LINKS=on (story headers are written only then)");
+  if (shLocalRaw === "on" && !localRoute) errors.push("STORY_HEADERS_LOCAL=on needs NARRATIVE_LOCAL=fallback or on (the local model's route)");
+  if (plLocalRaw === "on" && postLines.on && localRoute) postLines.local = true; // off: the objects are the ones without the setting
+  if (shLocalRaw === "on" && storyLinks.mode === "on" && localRoute) storyHeaders.local = true;
   // NARRATIVE_KIND=off|on (docs/NARRATIVE-PROFILES-SPEC.md 2, default off): the tagger also says per narrative what the
   // story is about (person, meme_character, news_event, product_company, crypto_internal, animal, other) and its short
   // name, in the same requests (about +8% output tokens; the cached instructions change once). It needs NARRATIVES=on.
@@ -404,5 +432,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

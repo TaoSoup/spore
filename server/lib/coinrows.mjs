@@ -431,6 +431,17 @@ export class CoinRows {
     const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf, ...(upd ? { update: { id: upd.latestId, earlier: upd.earlierHappened, isLatest } } : null) });
     const H = this.links.headers;
     const h = H?.on ? H.headerOf(card, input, { offer }) : null;
+    // STORY_HEADERS_THIN=on: a story of only same-named coins gets the server's own header (counted facts, no model):
+    // drawn as a server line (light, no "AI" badge: the page's lineOf / subjectLine) in place of the coins' name-only
+    // header; a model's line, a burst's counts or a post's own words in quote marks stay; `story` says it is the server's
+    // `n`: the coins its claim counts (copies in, guests out), so the page says its own count when it counts otherwise
+    if (h?.by === "server") {
+      const l = card.line;
+      if (!l || (l.by === "server" && l.quote !== true && !l.chips?.includes("burst"))) card.line = { subject: h.title, happened: h.claim, kind: "thin", by: "server", quote: false, chips: [], ...(Number.isInteger(h.n) && h.n > 0 ? { n: h.n } : null) };
+      card.story = { id: card.sid, title: h.title, claim: h.claim, by: "server" };
+      this.linkStats.headers.server = (this.linkStats.headers.server ?? 0) + 1;
+      return;
+    }
     if (h) {
       // with updates the name stays the story's stable one (its about, else its title); the claim follows the latest update
       const name = upd ? (typeof card.narrative?.about === "string" && card.narrative.about.trim() ? card.narrative.about.trim() : card.narrative?.title || h.title) : h.title;

@@ -1271,6 +1271,23 @@ test("story links on: the linked card with its story id, each coin's why, the st
   w.close();
 });
 
+test("story links on, STORY_HEADERS_THIN: a server header heads the card as a server line (no AI chip) in place of the name-only header", async () => {
+  const { StoryIds } = await import("../lib/story-ids.mjs");
+  const L = linkWorld(), w = L.w;
+  const ids = new StoryIds({ db: w.db, now: w.clock.now, log: quiet });
+  const before = await (async () => { const W = linkWorld(); const I = new StoryIds({ db: W.w.db, now: W.w.clock.now, log: quiet }); W.w.rows.attach({ narr: W.narr, links: { mode: "on", ids: I, headers: { on: true, headerOf: () => null, snapshot: () => ({ on: true }) } } }); const b = await W.w.rows.stories("5m"); W.w.close(); return b.cards[0].line; })();
+  const headers = { on: true, headerOf: () => ({ title: "World Liberty Financial", claim: "Two coins; no texts or posts say more about World Liberty Financial", by: "server", n: 2 }), snapshot: () => ({ on: true, waiting: 0 }) };
+  w.rows.attach({ narr: L.narr, links: { mode: "on", ids, headers } });
+  const b = await w.rows.stories("5m");
+  const c = b.cards[0];
+  assert.equal(before?.by ?? "server", "server", "without it the card had the server's own name-only header (or none)");
+  // `n`: the coins the claim counts, so the page says its own count when it counts otherwise (web lib/discover.ts lineBase)
+  assert.deepEqual(c.line, { subject: "World Liberty Financial", happened: "Two coins; no texts or posts say more about World Liberty Financial", kind: "thin", by: "server", quote: false, chips: [], n: 2 });
+  assert.deepEqual(c.story, { id: "s:1", title: "World Liberty Financial", claim: "Two coins; no texts or posts say more about World Liberty Financial", by: "server" });
+  assert.equal(w.rows.linksSnapshot().headers.server, 1);
+  w.close();
+});
+
 test("stories snapshot (P4 eval): the last grouping's inputs and the tagger's facts; replayed, they give the page's cards again, and with links the linked card", async () => {
   const { groupSnapshot, linksOf, placements } = await import("../scripts/story-replay.mjs");
   const L = linkWorld(), w = L.w;

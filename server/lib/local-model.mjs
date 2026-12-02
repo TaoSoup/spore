@@ -5,7 +5,8 @@
 // as they are: they see answers in the SDK's shape, marked `local: true` with `model` the local model's name, which
 // they charge $0 and keep out of the spend ledger and the day's cap. Coin text sent this way never leaves the machine:
 // lib/config.mjs refuses a NARRATIVE_LOCAL_URL that is not a loopback host. Post lines and story headers
-// (lib/post-lines.mjs, lib/story-headers.mjs) never come here: they keep asking Claude.
+// (lib/post-lines.mjs, lib/story-headers.mjs) come here only with POST_LINES_LOCAL=on / STORY_HEADERS_LOCAL=on: they
+// are handed the same LocalRoute (so all switch together) and read routesLocal() to build the local instructions.
 // Measured on the same 150 coins (scripts/local-model-probe.mjs): gemma4:12b's quick read matched the Sonnet careful
 // read 61.5% of the time vs Haiku's 52.7%, 3-13 s a request on a 12 GB GPU.
 import { classifyError, estimateInputTokens } from "./narrtags.mjs";
@@ -123,6 +124,8 @@ export class LocalRoute {
     // fallback: "claude" or "local"; `until` (ms) the local spell's end; `probing` while the one request trying Claude
     // again is out; `since` (ms) when the current local spell began (null while on Claude)
     this.routing = this.mode === "on" ? "local" : "claude"; this.until = 0; this.probing = false; this.since = null;
+    // fallback: Claude has answered a request since start-up or since its last billing/auth refusal (claudeAnswers)
+    this.claudeOk = false;
     this.stats = { requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null };
     this.times = [];
     this.client = { messages: { create: (req, opts) => this.#create(req, opts) }, routesLocal: () => this.routesLocal() };
@@ -133,6 +136,11 @@ export class LocalRoute {
     if (!this.local) this.local = await this.localFactory();
     return this.client;
   }
+  /**
+   * Fallback only: whether Claude has really answered a request since start-up or its last billing/auth refusal. The
+   * routing "claude" at start-up is a default, not proof (story headers ask a local header again only on this).
+   */
+  claudeAnswers() { return this.mode === "fallback" && this.routing === "claude" && this.claudeOk; }
   routesLocal() {
     if (this.mode === "on") return true;
     return this.routing === "local" && (this.probing || this.now() < this.until);
@@ -158,25 +166,31 @@ export class LocalRoute {
   /** Claude refused the account (`cls`): the next `recheckMs` go to the local model. */
   #spell(cls) {
     const t = this.now(), was = this.routing;
-    this.routing = "local"; this.until = t + this.recheckMs; this.claude = null;
+    this.routing = "local"; this.until = t + this.recheckMs; this.claude = null; this.claudeOk = false;
     if (was !== "local") { this.since = t; this.log.warn?.(`narrtags: Claude refused the tagger's request (${cls}); coins are read by the local model ${this.model} for ${Math.round(this.recheckMs / 60_000)} min, then Claude is tried again`); }
   }
   async #create(req, opts) {
-    if (this.routesLocal()) return this.#toLocal(req, opts);
+    // `localReq` is ours, never the SDK's: Claude and Ollama get the request options without it
+    const { localReq, ...o } = opts ?? {};
+    const sendOpts = opts == null ? opts : o;
+    if (this.routesLocal()) return this.#toLocal(req, sendOpts);
     const probe = this.routing === "local";
     if (probe) this.probing = true;
     let res;
     try {
       if (!this.claude) this.claude = await this.claudeFactory();
-      res = await this.claude.messages.create(req, opts);
+      res = await this.claude.messages.create(req, sendOpts);
     } catch (e) {
       if (probe) this.probing = false;
       // a Claude client that cannot be made again (the key file) is the account's fault too while on the local model
       const cls = probe && !this.claude ? "auth" : classifyError(e).cls;
       if (!FALLBACK_CLASSES.has(cls)) throw e;
       this.#spell(cls);
-      return this.#toLocal(req, opts);
+      // `opts.localReq()` (post lines, story headers): the same request built with the local instructions, since the
+      // caller built this one for Claude; the tagger's requests have one form for both
+      return this.#toLocal(typeof localReq === "function" ? localReq() : req, sendOpts);
     }
+    this.claudeOk = true;
     if (probe) { this.probing = false; this.routing = "claude"; this.since = null; this.log.info?.("narrtags: Claude answers the tagger again; coins are read by Claude"); }
     return res;
   }

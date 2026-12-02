@@ -178,7 +178,7 @@ applyTagRules(db, log);
 const narrTags = cfg.narrTags.on ? new NarrTags({ model, db, cfg: cfg.narrTags, posts: narrative?.posts ?? null, images, log }) : null;
 // Post lines (lib/post-lines.mjs): only with POST_LINES=on beside a running tagger. One model-written "subject: what
 // happened" line per starting post on Discover, on the tagger's model, key file and day's spend (one cap for both).
-const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, log }) : null;
+const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, keep: cfg.postLines.keep === true, route: cfg.postLines.local === true ? narrTags.localRoute : null, log }) : null;
 // Story links (docs/STORY-LINKS-SPEC.md; STORY_LINKS=off|shadow|on, needs NARRATIVES=on): the tagger also reads each
 // coin's named things (lib/entities.mjs). shadow: Discover groups as before and a second grouping with links is
 // compared once a minute (table story_link_diffs). on: the page groups with links, each story keeps an id in sqlite
@@ -186,7 +186,7 @@ const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cf
 // model, key file and day's spend. off: nothing is constructed.
 const linksMode = narrTags?.on ? cfg.storyLinks.mode : "off";
 const storyIds = linksMode === "on" ? new StoryIds({ db, log }) : null;
-const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, updates: narrTags?.updates ?? null, log }) : null;
+const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, updates: narrTags?.updates ?? null, thin: cfg.storyHeaders.thin, checks: cfg.storyHeaders.checks, route: cfg.storyHeaders.local === true ? narrTags?.localRoute ?? null : null, log }) : null;
 const storyLinks = linksMode !== "off" ? { mode: linksMode, ids: storyIds, headers: storyHeaders } : null;
 if (storyLinks) log.info(`story links: ${linksMode}${storyHeaders?.on ? " (story headers on)" : ""}`);
 // Narrative records (lib/profiles.mjs, PROFILES, default on): what the 5m stories build showed per narrative and per
