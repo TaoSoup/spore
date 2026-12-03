@@ -15,7 +15,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { CoinRows, SPEND_CARDS, SPEND_LOOSE, STORY_ROWS, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, STALE_MS, STALE_SNAP_MAX_MS, LIVE_IDS, LIVE_EVERY_MS, parseTf, isDust, liveNarrIds } from "../lib/coinrows.mjs";
+import { CoinRows, FIRST_ROWS, POST_RESERVE, OLD_POST_S, FRESH_COIN_S, SPEND_CARDS, SPEND_LOOSE, STORY_ROWS, TF_S, SPARK_STEP, SPARK_N, HOLD_S, TREND_MAX, DUST_USD, FLOOR_1M, STALE_MS, STALE_SNAP_MAX_MS, LIVE_IDS, LIVE_EVERY_MS, parseTf, isDust, liveNarrIds } from "../lib/coinrows.mjs";
 import { BUCKET_S, BASE_BUCKETS, GRACE_S, DEAD_SOLD_S, SNIPE_S } from "../lib/wakeups.mjs";
 import { Holders } from "../lib/holders.mjs";
 import { Narrative, postUrl } from "../lib/narrative.mjs";
@@ -502,7 +502,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
   for (let i = 0; i < 3; i++) w.trade(TINY, `t${i}`, T0 + 63, { usd: 2 });
   const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "big news", flagged: false }], [BAD, { id: BAD, state: "ok", handle: "rude", text: "", flagged: true }]]);
   const asked = [];
-  const posts = { peek: (id) => records.get(id) ?? null, canQueue: (id) => (records.has(id) ? "cached" : "ok"), want: (id, o) => { asked.push([id, o?.low]); return "ok"; }, state: () => "wait", snapshot: () => ({}), start() {}, stop() {} };
+  const posts = { peek: (id) => records.get(id) ?? null, canQueue: (id) => (records.has(id) ? "cached" : "ok"), want: (id, o) => { asked.push([id, o?.low, o?.reserve]); return "ok"; }, state: () => "wait", snapshot: () => ({}), start() {}, stop() {} };
   w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
   w.clock.t = (T0 + 100) * 1000;
   const app = await serveApp(w);
@@ -527,7 +527,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     assert.deepEqual([post.post, post.family], [{ id: X, handle: "poster", text: "big news", at: T0 - 600, url: postUrl(X) }, null]);
     assert.deepEqual(b.loose.map((r) => r.symbol).sort(), ["FLAG", "LOOSE", "UNSEEN"], "a flagged post and one nothing is stored of make no card");
     assert.deepEqual(b.dust.map((r) => [r.symbol, r.reason, r.safety.state]), [["TINY", "tiny", "unknown"]]);
-    assert.ok(asked.some(([id, low]) => id === UNSEEN && low === true), "the unstored post's text is asked for at low priority");
+    assert.ok(asked.some(([id, low, reserve]) => id === UNSEEN && low === false && reserve === POST_RESERVE), "the unstored post of a top row is asked for at full priority, keeping the coin-page reserve");
     // every row is a trending row: the same fields, the safety facts filled
     const t = (await app.get("/api/trending")).body;
     const all = [...b.cards.flatMap((c) => c.coins), ...b.loose, ...b.dust];
@@ -1878,4 +1878,107 @@ test("event headers (EVENT_HEADERS): on puts a curated header on the tied card (
   assert.equal(cOn.snap.storyCues.news, 1);
   assert.equal(cSh.b.cards.some((x) => x.cue?.pill === "news"), false, "EVENT_HEADERS=shadow: no News pill");
   assert.deepEqual([cSh.snap.storyCues.newsHeld, cSh.snap.storyCues.raw.news], [1, 1]);
+});
+
+test("post lines as header evidence: a coin whose post is only a link shows the post's line (not 'No story stated'), never once its quoted post is gone; the story header is handed each post's line and quoted text, and a model's post line on the story stays the card's line", async () => {
+  const { PostLines } = await import("../lib/post-lines.mjs");
+  const { StoryIds } = await import("../lib/story-ids.mjs");
+  const w = world();
+  const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
+  const T0 = K0 * B, X = idAt(T0 - 600, 1), Q = idAt(T0 - 9000, 2);
+  const E = [0, 1, 2].map((i) => w.coin(mintN(290 + i), `Lumen${i}`));
+  for (const m of E.slice(0, 2)) w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: null, description: null, twitter: `https://x.com/a/status/${X}`, telegram: null, website: null, fetchedAt: 1, ok: true });
+  for (let i = 0; i < 51; i++) w.trade(E[i % 3], `w${i}`, T0 + i);
+  const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "https://t.co/Ab12", flagged: false }]]);
+  const QUOTED = { id: Q, handle: "quotedone", text: "Lumen is a new game where players build cities on Mars", at: T0 - 9000 };
+  let quote = { state: "ok", kind: "post", host: null, quoted: QUOTED, chain: null };
+  const posts = { peek: (id) => records.get(id) ?? null, canQueue: () => "cached", want: () => "cached", state: () => "idle", snapshot: () => ({}), start() {}, stop() {}, quoteOf: () => quote };
+  w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
+  w.clock.t = (T0 + 100) * 1000;
+  const client = async () => ({ messages: { create: async () => ({ stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 20 }, content: [{ type: "text", text: JSON.stringify({ posts: [{ n: 1, subject: "Lumen", happened: "Quoted post says Lumen is a new game where players build cities on Mars", kind: "claim" }] }) }] }) } });
+  const lines = new PostLines({ db: w.model.db, cfg: { on: true, model: "claude-haiku-5-5", dailyUsd: 1 }, on: true, clientFactory: client, now: w.clock.now, fillMs: 0, log: quiet });
+  w.rows.attach({ lines });
+  const build = async () => { w.wk.forget(); w.rows.story.clear(); return (await w.rows.stories("1h")).cards[0]; };
+  let c = await build();
+  await lines.pump();
+  c = await build();
+  const LINE = { subject: "Lumen", happened: "Quoted post says Lumen is a new game where players build cities on Mars" };
+  assert.deepEqual([c.line.subject, c.line.happened, c.line.by], [LINE.subject, LINE.happened, "model"]);
+  const sl = (card, m) => card.coins.find((r) => r.mint === m)?.storyLine ?? null;
+  for (const m of E.slice(0, 2)) assert.deepEqual(sl(c, m), { ...LINE, keys: sl(c, m).keys, by: "model", source: "post" }, "the link-only post's line, not 'No story stated'");
+  assert.ok(!/^Lumen is|Quoted post/.test(sl(c, E[2])?.happened ?? ""), "a coin linking no post keeps its own line");
+  // the quoted post is gone (deleted): a line written from it is no longer carried by the rows
+  quote = { state: "ok", kind: "post", host: null, quoted: null, chain: null };
+  c = await build();
+  for (const m of E.slice(0, 2)) assert.notEqual(sl(c, m).source, "post");
+  quote = { state: "ok", kind: "post", host: null, quoted: QUOTED, chain: null };
+  // the story header (links on): it is handed the post's line and quoted text; the card keeps the post's own line
+  let seen = null;
+  const headers = { on: true, headerOf: (card, input) => { seen = input; return { title: "Lumen", claim: "Lumen is a new game where players build cities on Mars" }; }, snapshot: () => ({ on: true, waiting: 0 }) };
+  const narr = { on: true, entities: {}, offer() {}, tagOf: () => null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: 0, pending: 0, capped: false }), refsOf: () => [], specific: () => true, parodyOf: () => null, snapshot: () => ({ refs: {} }) };
+  w.rows.attach({ narr, lines, links: { mode: "on", ids: new StoryIds({ db: w.db, now: w.clock.now, log: quiet }), headers } });
+  w.clock.t += 6_000;
+  w.wk.forget(); w.rows.story.clear();
+  c = (await w.rows.stories("5m")).cards[0]; // story ids are assigned by the 5m build
+  if (c.sid && (c.coinsN ?? 0) >= 2) {
+    assert.ok(seen, "the header was asked");
+    assert.deepEqual(seen.data.posts[0], { text: "https://t.co/Ab12", line: `${LINE.subject}: ${LINE.happened}`, quoted: QUOTED.text });
+    assert.ok(seen.basis.ev >= 1);
+    assert.deepEqual([c.line.subject, c.line.happened, c.line.chips.includes("story")], [LINE.subject, LINE.happened, false], "the post's own line stays");
+    assert.deepEqual([c.story.title, c.story.claim, c.story.by], ["Lumen", "Lumen is a new game where players build cities on Mars", "model"]);
+    assert.ok(w.rows.linksSnapshot().headers.keptPost >= 1);
+  } else assert.fail(`no story card to head: ${JSON.stringify({ sid: c.sid, coinsN: c.coinsN, kind: c.kind })}`);
+  lines.stop();
+  w.close();
+});
+
+test("old heads and Discover's post reads: the head's posts are asked at full priority with a reserve; an old post over new coins that do not link it is carried as `earlier` while the new coins lead; new copies of the old post keep it", async () => {
+  assert.deepEqual([FIRST_ROWS, POST_RESERVE, OLD_POST_S, FRESH_COIN_S], [40, 150, 86_400, 7_200]);
+  const build = async (w) => { w.wk.forget(); w.rows.story.clear(); return (await w.rows.stories("5m")).cards[0]; };
+  const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
+  const T0 = K0 * B, X = idAt(T0 - 2 * DAY, 1), Y = idAt(T0 - 300, 2);
+  const setup = ({ newLinks }) => {
+    const w = world();
+    const olds = [0, 1].map((i) => w.coin(mintN(388 + i), `OLDJ${i}`, { createdAt: OLD })), old = olds[0];
+    const fresh = [0, 1].map((i) => w.coin(mintN(391 + i), `NEWJ${i}`, { createdAt: T0 - 600 }));
+    for (const m of olds) w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: null, description: null, twitter: `https://x.com/a/status/${X}`, telegram: null, website: null, fetchedAt: 1, ok: true });
+    if (newLinks) for (const m of fresh) w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: null, description: null, twitter: `https://x.com/b/status/${newLinks}`, telegram: null, website: null, fetchedAt: 1, ok: true });
+    for (let i = 0; i < 10; i++) w.trade(olds[i % 2], `o${i}`, T0 + i);
+    for (let i = 0; i < 40; i++) w.trade(fresh[i % 2], `n${i}`, T0 + i);
+    const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "Jensen returns as CEO of the company today, a big day for everyone", flagged: false }]]);
+    const asked = [];
+    const posts = { peek: (id) => records.get(id) ?? null, canQueue: (id, o) => (records.has(id) ? "cached" : "ok"), want: (id, o) => { asked.push([id, o ?? null]); return "ok"; }, state: () => "idle", snapshot: () => ({}), start() {}, stop() {}, quoteOf: () => ({ state: "none", quoted: null }) };
+    w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
+    // one narrative over all four coins (as the tagger filed the new Jensen coins under the old Jensen story)
+    const tags = new Map([...olds, ...fresh].map((m) => [m, { id: 7, title: "jensen huang", theme: "other" }]));
+    w.rows.attach({ narr: { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}) } });
+    w.clock.t = (T0 + 100) * 1000;
+    return { w, old, fresh, asked };
+  };
+  // the new coins link another post (not stored yet): it is asked at full priority with the reserve
+  {
+    const { w, asked } = setup({ newLinks: Y });
+    await build(w);
+    assert.ok(asked.some(([id, o]) => id === Y && o?.low === false && o?.reserve === POST_RESERVE), `asked: ${JSON.stringify(asked)}`);
+    w.close();
+  }
+  // new coins of the family that do not link the old post, with most of the buyers: they lead, the old post is `earlier`
+  {
+    const { w, fresh } = setup({ newLinks: null });
+    const c = await build(w);
+    assert.equal(c.post?.id, X, "the old post is still the card's post (its origin)");
+    assert.deepEqual([c.earlier?.postId, c.earlier?.handle, c.earlier?.at], [X, "poster", c.post.at]);
+    assert.ok(/NEWJ/.test(`${c.line?.subject} ${c.line?.happened}`) || c.line?.of?.mint && fresh.includes(c.line.of.mint), `the new coins lead: ${JSON.stringify(c.line)}`);
+    assert.ok(!/Jensen returns/.test(`${c.line?.subject} ${c.line?.happened}`));
+    assert.ok(w.rows.snapshot().oldHeads.cards >= 1);
+    w.close();
+  }
+  // new copies of the old post itself: the post still leads, no `earlier`
+  {
+    const { w } = setup({ newLinks: X });
+    const c = await build(w);
+    assert.equal(c.post?.id, X);
+    assert.equal(c.earlier, undefined);
+    w.close();
+  }
 });

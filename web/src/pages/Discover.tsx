@@ -48,13 +48,13 @@ import {
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
   listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  alsoAboutView, besideOrigin, closeShrunk, cueShown, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
+  alsoAboutView, besideOrigin, earlierView, closeShrunk, cueShown, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
   type LiveTrade, type OneEntry, type OneOrder, type RowSort, type StoriesView, type StoryShown,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
 import StoryChart from "../components/StoryChart";
-import { AlsoAbout, CuePill, KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, UpdatesLine, plainRowSub } from "../components/DiscoverLine";
+import { AlsoAbout, CuePill, EarlierLine, KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, UpdatesLine, plainRowSub } from "../components/DiscoverLine";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
 import { useStats, useTick } from "../lib/hooks";
@@ -275,6 +275,8 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   const hideWord = cue?.pill === "news" && k?.text === "News";
   // story updates and the other stories about the same subject (a server with NARRATIVE_UPDATES=on; absent otherwise)
   const also = alsoAboutView(e.card?.alsoAbout, k?.about);
+  // the card's old post, when its new coins lead instead (a newer server; absent otherwise)
+  const earlier = earlierView(e.card?.earlier, o.now);
   const leftPill = e.left ? <span className="dsc-pill sm st-left" title={e.moved ? REGROUPED_TITLE : "The server stopped listing this story; it goes once the page is idle"}>{e.moved ? REGROUPED_PILL : LEFT_PILL}</span> : null;
   return (
     <li className={`dsc-story${e.left ? " left" : ""}`} data-entry={e.key}>
@@ -288,6 +290,7 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
             ? <SubjectLineBlock L={SL} bare={!!origin?.length} pill={<>{leftPill}<KindTag k={k} subject={SL.subject} hideWord={hideWord} /><CuePill c={cue} /></>} foot={cue?.pill === "news" ? cue.title : undefined} />
             : (leftPill || k || cue) && <p className="dsc-hx-kind">{leftPill}<KindTag k={k} hideWord={hideWord} /><CuePill c={cue} /></p>}
           <OriginLine parts={origin} />
+          <EarlierLine e={earlier} />
           <UpdatesLine u={upd} />
           <AlsoAbout items={also} has={(key) => key !== e.card?.key && onPage(key)} go={goTo} />
         </div>

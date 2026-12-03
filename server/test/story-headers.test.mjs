@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Db } from "../lib/db.mjs";
 import { StoryIds } from "../lib/story-ids.mjs";
-import { StoryHeaders, headerInput, headerHash, materialChange, checkHeader, fallbackTitle, buildRequest, MIN_GAP_S } from "../lib/story-headers.mjs";
+import { StoryHeaders, headerInput, headerHash, materialChange, checkHeader, fallbackTitle, buildRequest, MIN_GAP_S, postRank, sharesWord, COUNT_OPEN_RE, HEADER_FIX_HINTS, POSTS_MAX, thinInput } from "../lib/story-headers.mjs";
 
 const T0 = 1_770_000_000;
 const quiet = { info() {}, warn() {} };
@@ -42,7 +42,7 @@ const setup = ({ answers, dailyUsd = 1 } = {}) => {
 
 test("headerInput: members, posts, specific things and the basis; checkHeader grounds every name in the story's texts", () => {
   const input = inputOf(wlfiCard());
-  assert.deepEqual(input.basis, { ents: [1, 2], nids: [], mints: ["tremp", "usd1", "wlfi"] });
+  assert.deepEqual(input.basis, { ents: [1, 2], nids: [], mints: ["tremp", "usd1", "wlfi"], ev: input.data.coins.filter((c) => c.line).length + input.data.posts.filter((p) => p.line || p.quoted).length });
   assert.deepEqual(input.handles, ["coffeezilla"]);
   assert.equal(input.data.coins.find((c) => c.symbol === "WLFI").line, null, "a name-only line is not sent");
   assert.equal(checkHeader({ name: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }, input), null);
@@ -63,6 +63,81 @@ test("materialChange: things or narratives changed, or 3+ and half of the top co
   assert.equal(materialChange(b, { ...b, mints: ["a", "b", "c", "e"] }), false, "one coin changed");
   assert.equal(materialChange(b, { ...b, mints: ["a", "x", "y", "z"] }), true);
   assert.notEqual(headerHash(b), headerHash({ ...b, mints: ["a"] }));
+  // the evidence sent (ev): more of it is material, less or the same is not; a basis stored before ev reads 0
+  assert.equal(materialChange({ ...b, ev: 1 }, { ...b, ev: 2 }), true);
+  assert.equal(materialChange({ ...b, ev: 2 }, { ...b, ev: 1 }), false);
+  assert.equal(materialChange(b, { ...b, ev: 0 }), false);
+  assert.equal(materialChange(b, { ...b, ev: 3 }), false, "a basis stored before ev is compared without it (no re-ask of every header at restart)");
+  assert.equal(materialChange({ ...b, ev: 0 }, { ...b, ev: 1 }), true);
+  assert.equal(headerHash(b), headerHash({ ...b, ev: undefined }), "a basis without ev hashes as before");
+  assert.notEqual(headerHash({ ...b, ev: 1 }), headerHash({ ...b, ev: 2 }));
+});
+
+test("post evidence: a post's stored line and quoted text are sent, ranked first; an own post about something else goes last", () => {
+  assert.equal(sharesWord("GROKAMI", "Grokami GROKAMI"), true);
+  assert.equal(sharesWord("Grokami's anime", "Grok"), true, "a word of the story inside one of the text's");
+  assert.equal(sharesWord("MEGA", "GROKAMI Grokami"), false);
+  assert.equal(sharesWord("an", "an"), false, "filler words never match");
+  assert.equal(sharesWord("AI", "AI Agent AI"), true, "a short word matches whole");
+  assert.equal(sharesWord("67", "67 SIXSEVEN"), true, "a number matches whole");
+  assert.equal(sharesWord("AI", "Aimbot AIM"), false, "a short word never as a start");
+  assert.equal(sharesWord("Dogs", "DOG dog"), true, "a plural matches its singular");
+  assert.equal(sharesWord("X", "Elon Musk"), false, "no words: false by default");
+  assert.equal(sharesWord("X", "Elon Musk", { empty: true }), true, "no words: the caller's answer");
+  assert.equal(postRank({ text: "hi", line: "GM: a morning greeting" }, "Pepe PEPE"), 4, "a subject with no words is not off-topic");
+  // whole words or 4+ letter word starts: never a piece inside a word, never filler
+  for (const [t, a] of [["Ethereum", "Coins about the Simpsons"], ["The White House", "Ethereum Max EMAX"], ["Elon Musk", "Melon MELON"], ["MEGA", "Omega OMEGA"], ["Bitcoin", "Pepe the frog coin"], ["Catherine", "CAT cat coin"], ["Kanye West", "Nye NYE"]]) assert.equal(sharesWord(t, a), false, `${t} / ${a}`);
+  assert.equal(sharesWord("Solana", "Solar SOL"), false, "neither word starts the other");
+  assert.equal(sharesWord("币安", "币安人生 BNBLIFE"), true, "a Chinese word inside the other's");
+  const about = "GROKAMI Grokami";
+  assert.equal(postRank({ text: "x", line: "MEGA: Quoted post says MEGA donates its fees" }, about), -1);
+  assert.equal(postRank({ text: "x", line: "GROKAMI: Quoted post says GROKAMI is an original anime", quoted: "An original anime" }, about), 6);
+  assert.equal(postRank({ text: "one two three four five six seven eight nine ten" }, about), 2);
+  // GROKAMI: the card's own post is a reply about another coin; a coin's post is a link whose line says what GROKAMI is
+  const card = { key: "n:9", sid: 9, kind: "narrative", coinsN: 2, narrative: { id: 9, title: "GROKAMI" }, post: { id: "1", handle: "a", text: "Sending fees to his dev wallet?" },
+    coins: [{ mint: "g1", name: "Grokami", symbol: "GROKAMI", tf: { buyers: 9 }, buyers5m: 9 }, { mint: "g2", name: "GROKAMI", symbol: "GROK", tf: { buyers: 5 }, buyers5m: 5 }] };
+  const posts = [
+    { handle: "a", text: "Sending fees to his dev wallet?", line: "MEGA: Poster asks whether MEGA sends its fees to the dev" },
+    { handle: "b", text: "神 GROKAMI 👇", line: "GROKAMI: Quoted post says GROKAMI is an original anime set in Neo-Tokyo in 2089", quoted: "GROKAMI. An original anime. Neo-Tokyo, 2089." },
+    { handle: "c", text: "https://t.co/x" },
+    { handle: "d", text: "grokami" },
+  ];
+  const input = headerInput(card, { postsOf: () => posts });
+  assert.equal(POSTS_MAX, 3);
+  assert.deepEqual(input.data.posts.map((p) => p.text), ["神 GROKAMI 👇", "https://t.co/x", "grokami"], "the line first, the off-topic own post dropped past the cap");
+  assert.equal(input.data.posts[0].quoted, "GROKAMI. An original anime. Neo-Tokyo, 2089.");
+  assert.equal(input.facts.postLines, 1, "the off-topic own post's line counts for nothing");
+  assert.equal(input.basis.ev, 1);
+  assert.match(input.evidence, /Neo-Tokyo/, "the line and the quoted text ground the claim");
+  assert.equal(checkHeader({ name: "GROKAMI", claim: "GROKAMI is an original anime set in Neo-Tokyo in 2089" }, input), null);
+  // with only two posts, the off-topic one is kept, last
+  const two = headerInput(card, { postsOf: () => posts.slice(0, 2) });
+  assert.deepEqual(two.data.posts.map((p) => p.handle ?? p.text), ["神 GROKAMI 👇", "Sending fees to his dev wallet?"]);
+  assert.deepEqual(two.data.posts[1], { text: "Sending fees to his dev wallet?" }, "its text only: the line about MEGA is not sent");
+  assert.doesNotMatch(two.evidence, /MEGA/);
+  // only the off-topic reply: no evidence, thin as before (the server's count header)
+  const off = headerInput(card, { postsOf: () => posts.slice(0, 1) });
+  assert.deepEqual([off.basis.ev, off.facts.postLines, thinInput(off)], [0, 0, true]);
+  // the card's own long post, its line not stored yet, is not pushed out by links with quoted texts
+  const own = { handle: "a", text: "GROKAMI is an anime about a robot girl in a future city, out next year" };
+  const links = [1, 2, 3].map((i) => ({ handle: `l${i}`, text: `https://t.co/${i}`, quoted: `quoted ${i}` }));
+  assert.equal(headerInput(card, { postsOf: () => [own, ...links] }).data.posts[0].text, own.text);
+});
+
+test("count_open: a claim opening by counting or naming the coins is refused over a story with text, with its hint", () => {
+  for (const s of ["Three coins are named GROKAMI; one says it is an anime", "Two of five coins share the name Wrapped", "Both coins say X", "Coins named Fork appear", "10 coins share the name", "One coin says hi", "Coins share the name Dolly"]) assert.ok(COUNT_OPEN_RE.test(s), s);
+  for (const s of ["The coins share the name X", "These coins share a picture", "Both coins say X", "Dolly coins say nothing further", "Three new Solana coins are named Fork"]) assert.ok(COUNT_OPEN_RE.test(s), s);
+  for (const s of ["Coins riff on Frinkcoin from a Simpsons episode", "MOG was the most Googled word of 2026", "Two new quantum coins launched", "Two new coins launched", "Some gold coins were found in a shipwreck", "Two Roman coins sold at auction", "All coins on Solana pay fees", "Many coins rallied", "Some memecoins are rising", "Coinbase lists a new token", "Threecoins is a new chain"]) assert.ok(!COUNT_OPEN_RE.test(s), s);
+  assert.ok(HEADER_FIX_HINTS.count_open);
+  const card = { key: "n:9", sid: 9, kind: "narrative", coinsN: 2, narrative: { id: 9, title: "Lumen" }, coins: [{ mint: "l1", name: "Lumen", symbol: "LUM" }, { mint: "l2", name: "Lumen", symbol: "LUMEN" }] };
+  const withText = headerInput(card, { postsOf: () => [{ handle: "b", text: "https://t.co/x", line: "Lumen: Lumen is a new game where players build cities on Mars" }] });
+  const bare = headerInput(card, { postsOf: () => [] });
+  assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, withText, { checks: true }), "count_open");
+  assert.equal(checkHeader({ name: "Lumen", claim: "Lumen is a new game where players build cities on Mars" }, withText, { checks: true }), null);
+  assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, bare, { checks: true }), null, "no text: the count is the honest header");
+  const linkOnly = headerInput(card, { postsOf: () => [{ handle: "b", text: "https://t.co/x" }] });
+  assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, linkOnly, { checks: true }), null, "a post that is only a link is no text");
+  assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, withText), null, "only with the checks setting");
 });
 
 test("a checked header is stored and served; the same basis is not asked again; a material change after 30 min is", async () => {
@@ -84,6 +159,56 @@ test("a checked header is stored and served; the same basis is not asked again; 
   assert.equal(s.f.sent.length, 2);
   assert.equal(s.h.headerOf(s.card, more).claim, "Insiders sold, per the linked posts");
   s.db.close();
+});
+
+test("evidence growth: a header stored before ev is not re-asked at restart; more evidence later is; a refused rewrite keeps the shown header", async () => {
+  const s = setup({ answers: [{ name: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }, { name: "coffeezilla", claim: "Insiders sold their tokens" }] });
+  const input = inputOf(s.card);
+  s.h.headerOf(s.card, input); await s.h.pump();
+  assert.equal(s.f.sent.length, 1);
+  // as stored before this change: the basis has no ev, the hash was made without it
+  const legacy = { ...input.basis }; delete legacy.ev;
+  const st = s.ids.story(s.card.sid);
+  s.ids.setHeader(s.card.sid, { title: st.title, claim: st.claim, hash: headerHash(legacy), by: "model", basis: legacy, at: st.headerAt });
+  s.c.t += MIN_GAP_S * 1000;
+  const more = { ...input, basis: { ...input.basis, ev: (input.basis.ev ?? 0) + 2 } };
+  s.h.headerOf(s.card, more); await s.h.pump();
+  assert.equal(s.f.sent.length, 1, "legacy basis: the same story, not asked again");
+  // written with ev: more evidence after 30 min is asked; the refused answer keeps the shown header
+  s.ids.setHeader(s.card.sid, { title: st.title, claim: st.claim, hash: headerHash(input.basis), by: "model", basis: input.basis, at: Math.floor(s.c.t / 1000) - MIN_GAP_S });
+  s.h.headerOf(s.card, more); await s.h.pump();
+  assert.equal(s.f.sent.length, 2, "more evidence: asked again");
+  assert.deepEqual(s.h.headerOf(s.card, more), { title: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }, "refused: the shown header stays");
+  assert.equal(s.ids.story(s.card.sid).headerHash, headerHash(more.basis), "stored with the new basis: not asked again for it");
+  assert.equal(s.ids.story(s.card.sid).headerAt, Math.floor(s.c.t / 1000) - MIN_GAP_S, "the text's own write time is kept: a re-save is not a fresh header");
+  assert.equal(s.h.stats.rewriteKept, 1);
+  s.db.close();
+});
+
+test("a refused rewrite keeps the shown header only when it still fits: not for coins it shares nothing with, not for a newer story update", async () => {
+  const ans = () => [{ name: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }, { name: "coffeezilla", claim: "Insiders sold their tokens" }];
+  // a basis sharing no coin, named thing or narrative with the shown header
+  const s = setup({ answers: ans() });
+  const input = inputOf(s.card);
+  s.h.headerOf(s.card, input); await s.h.pump();
+  s.c.t += MIN_GAP_S * 1000 + 1000;
+  const other = { ...input, basis: { ...input.basis, mints: ["Zz1", "Zz2", "Zz3"], ents: ["somethingelse"], nids: [999] } };
+  s.h.headerOf(s.card, other); await s.h.pump();
+  assert.equal(s.f.sent.length, 2);
+  assert.equal(s.ids.story(s.card.sid).headerBy, "refused:handle", "an unsupported header is not stored again with the new basis");
+  assert.equal(s.h.headerOf(s.card, other), null);
+  s.db.close();
+  // a job for a newer story update: the old claim says the earlier one
+  const t = setup({ answers: ans() });
+  const tin = inputOf(t.card);
+  t.h.headerOf(t.card, tin); await t.h.pump();
+  t.c.t += MIN_GAP_S * 1000 + 1000;
+  const upd = { ...tin, basis: { ...tin.basis, upd: 77 } };
+  t.h.headerOf(t.card, upd); await t.h.pump();
+  assert.equal(t.f.sent.length, 2, "a new update is asked for");
+  assert.equal(t.ids.story(t.card.sid).headerBy, "refused:handle", "the refused update answer does not mark the update written under the old claim");
+  assert.equal(t.h.stats.rewriteKept ?? 0, 0);
+  t.db.close();
 });
 
 test("refused answers are stored as refused (no header, not asked again on the same basis)", async () => {

@@ -438,6 +438,8 @@ summary.dsc-ln-sum .dsc-ln-m::after { content: "\203A"; flex: none; align-self: 
 a.dsc-upd-who { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
 a.dsc-upd-who:hover, a.dsc-upd-who:focus-visible { color: var(--ink); }
 .dsc-also { margin: 0; display: grid; gap: 2px; justify-items: start; min-width: 0; }
+/* what was known before (`earlier`): a card whose old post no longer leads; one quiet line in the origin's size and ink */
+.dsc-earlier { margin: 0; font-size: var(--fs-2xs); line-height: 16px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 /* the story chart's update ticks, at its foot, and their key */
 .dsc-sc-tick { stroke: var(--muted); stroke-width: 1; }
 .dsc-sc-tmark { display: inline-block; width: 0; height: 6px; border-left: 1px solid var(--muted); }

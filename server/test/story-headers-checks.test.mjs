@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { Db } from "../lib/db.mjs";
 import { StoryIds } from "../lib/story-ids.mjs";
 import { loadConfig } from "../lib/config.mjs";
-import { StoryHeaders, headerInput, checkHeader, buildRequest, thinInput, thinHeader, SYSTEM_TEXT, SYSTEM_TEXT_UPDATES, LOCAL_SYSTEM_TEXT, LOCAL_SYSTEM_TEXT_UPDATES, LOCAL_HEADER_EXAMPLES, HEADER_FIX_HINTS, DATA_META, NOTHING_SAID } from "../lib/story-headers.mjs";
+import { StoryHeaders, headerInput, checkHeader, buildRequest, thinInput, thinHeader, SYSTEM_TEXT, SYSTEM_TEXT_UPDATES, LOCAL_SYSTEM_TEXT, LOCAL_SYSTEM_TEXT_UPDATES, LOCAL_HEADER_EXAMPLES, HEADER_FIX_HINTS, DATA_META, NOTHING_SAID, COUNT_OPEN_RE } from "../lib/story-headers.mjs";
 
 const T0 = 1_770_000_000;
 const quiet = { info() {}, warn() {} };
@@ -164,16 +164,20 @@ test("variant: the local instructions only when chosen, with the few-shot exampl
   assert.equal(loc.system[0].text, LOCAL_SYSTEM_TEXT);
   assert.deepEqual([loc.messages, loc.output_config.format], [std.messages, std.output_config.format]);
   assert.ok(LOCAL_HEADER_EXAMPLES.length >= 4 && LOCAL_HEADER_EXAMPLES.length <= 6);
-  // v3: a group example, and the attribution ending only on the opinion
-  assert.ok(LOCAL_HEADER_EXAMPLES.some((e) => /coins (?:tie|are named)/.test(e.claim) && /; one /.test(e.claim)));
+  // v4: no example opens by counting or naming the coins (count_open), one reads a link-only post's line and quoted text,
+  // and the attribution ending only on the opinion
+  assert.ok(LOCAL_HEADER_EXAMPLES.every((e) => !COUNT_OPEN_RE.test(e.claim)), "no count opening");
+  assert.ok(LOCAL_HEADER_EXAMPLES.some((e) => /quoted text/.test(e.had)));
   assert.equal(LOCAL_HEADER_EXAMPLES.filter((e) => /per the linked post/.test(e.claim)).length, 1);
   assert.match(LOCAL_SYSTEM_TEXT, /The story is all its coins/); assert.match(LOCAL_SYSTEM_TEXT, /Each detail stays with the coin or post that wrote it/);
   for (const e of LOCAL_HEADER_EXAMPLES) assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ name: e.name, claim: e.claim })), e.name);
   assert.ok(!SYSTEM_TEXT.includes("EXAMPLES") && !SYSTEM_TEXT_UPDATES.includes("EXAMPLES"));
   assert.match(LOCAL_SYSTEM_TEXT, /never describe the data or the input/i);
   assert.equal(buildRequest({ model: "claude-sonnet-5-5", input: { ...input, basis: { ...input.basis, upd: 4 } }, variant: "local" }).system[0].text, LOCAL_SYSTEM_TEXT_UPDATES);
-  // the near-empty example is a fact about the coins, not about the data
-  assert.ok(LOCAL_HEADER_EXAMPLES.some((e) => /share the name/.test(e.claim) && !DATA_META.some((w) => new RegExp(`\\b${w}\\b`, "i").test(e.claim))));
+  // the link-only example says what the thing is (from the post's line and quoted text), never about the data; a story
+  // with no text at all gets the server's thin header (STORY_HEADERS_THIN), so no example teaches the shared-name claim
+  assert.ok(LOCAL_HEADER_EXAMPLES.some((e) => /only a link/.test(e.had) && !DATA_META.some((w) => new RegExp(`\\b${w}\\b`, "i").test(e.claim))));
+  assert.ok(!LOCAL_HEADER_EXAMPLES.some((e) => /share the name/.test(e.claim)));
   // StoryHeaders sends it only with variant 'local'
   const a = setup({ card, variant: "local", answers: [{ name: "Dolly", claim: "Dolly the sheep was cloned in Scotland" }] });
   a.h.headerOf(card, input); await a.h.pump();
@@ -212,10 +216,16 @@ test("thin, review: a story whose coins are 'Not read yet' is not thin (its hone
   assert.ok(inM.data.coins.every((c) => c.line == null), "the coin with the line is not among those sent");
   assert.equal(inM.facts.lines, 1);
   assert.equal(thinInput(inM), false);
-  // a third worded post of more than 8 words (only 2 are sent): not thin
-  const in3 = headerInput(dollyCard(), { postsOf: () => [{ handle: "a", text: "Dolly" }, { handle: "b", text: "Dolly sheep" }, { handle: "c", text: "Dolly the sheep was cloned in Scotland in a lab long ago" }] });
-  assert.equal(in3.data.posts.length, 2);
+  // a fourth worded post of more than 8 words (only POSTS_MAX = 3 are sent, the long one ranked first): not thin
+  const in3 = headerInput(dollyCard(), { postsOf: () => [{ handle: "a", text: "Dolly" }, { handle: "b", text: "Dolly sheep" }, { handle: "d", text: "Dolly!" }, { handle: "c", text: "Dolly the sheep was cloned in Scotland in a lab long ago" }] });
+  assert.equal(in3.data.posts.length, 3);
+  assert.equal(in3.data.posts[0].text, "Dolly the sheep was cloned in Scotland in a lab long ago");
   assert.equal(thinInput(in3), false);
+  // a post of a few words whose stored line or quoted text says more: not thin, and sent with them
+  const inL = headerInput(dollyCard(), { postsOf: () => [{ handle: "a", text: "Dolly 👇", line: "Dolly: Quoted post says Dolly the sheep was cloned", quoted: "Dolly the sheep was cloned in Scotland" }] });
+  assert.deepEqual(inL.data.posts, [{ text: "Dolly 👇", line: "Dolly: Quoted post says Dolly the sheep was cloned", quoted: "Dolly the sheep was cloned in Scotland" }]);
+  assert.equal(inL.facts.postLines, 1);
+  assert.equal(thinInput(inL), false);
   // copies: 3 rows, each with one copy and one dust copy, counted as the page counts (6), with n for the page's guard
   const copies = { key: "n:7", kind: "narrative", coinsN: 6, narrative: { id: 7, title: "Dolly" }, coins: ["d1", "d2", "d3"].map((m) => row(m, "Dolly", { copies: [{ mint: `${m}c` }, { mint: `${m}x`, dust: true }] })) };
   const inC = inputOf(copies);

@@ -17,7 +17,8 @@
 // the quoted post, and that post is then read through the same embed call as any other (only its digits enter the
 // URL). Everything else is stored as a kind ("article", "website", "picture") with its host and is never fetched. A
 // link request waits in the same line (behind the pages' own posts), `gapMs` apart, counts toward the same day's
-// budget and stops at half of it; what it found is kept in sqlite (`post_links`). A link that could not be read is
+// budget and stops at a quarter of it (LINK_SHARE), as do the quoted posts it leads to (`low: "link"`); what it found
+// is kept in sqlite (`post_links`). A link that could not be read is
 // tried again after 10 min, 1 h and 6 h, then left. A failing t.co pauses the link reads only, never the post reads.
 // Whatever a quoted post says is a stranger's text like any other: stored through the same flag, shown and sent as data.
 import { performance } from "node:perf_hooks";
@@ -29,6 +30,13 @@ export const XPOST_URL = "https://publish.x.com/oembed";
 export const XPOST_TIMEOUT_MS = 8_000, XPOST_MAX_BYTES = 64 * 1024;
 /** Ids in line at most; requests that are `low` stop at half of it, as they stop at half the day's budget. */
 export const MAX_WAITING = 40;
+/**
+ * The share of the day's budget the link reads (t.co) and the quoted posts they lead to may use (`low: "link"`): on
+ * Dec 3 they took about a third of the low half by 13:00 UTC, and the posts of new coins then went unread.
+ */
+export const LINK_SHARE = 0.25;
+/** Places at the end of the line a full-priority ask with a reserve (Discover's top rows) never takes: kept for coin pages and wake-ups. */
+export const RESERVE_SLOTS = 10;
 /** An id whose fetch failed without an answer worth storing (5xx, timeout, network, redirect, oversize, bad JSON) is not queued again for this long. */
 export const RETRY_MS = 600_000;
 /** A 429 without a usable Retry-After, or the breaker, pauses every fetch this long, doubling each time up to the max; a post or a 404 resets the doubling. */
@@ -133,6 +141,7 @@ export class XPosts {
     this.gapMs = Math.ceil(60_000 / perMin);
     // `queue`: the ids in line, in arrival order; `inFlight`: the one being fetched; `lastAt`: when the last request went out.
     this.queue = []; this.inFlight = null; this.running = false; this.lastAt = -Infinity; this.pausedUntil = 0; this.backoffMs = 0;
+    this.lowIds = new Set(); // the ids in line asked as `low` (a full-priority ask goes in before the first of them)
     this.lru = new Map();    // id → record, least recently used first
     this.failed = new Map(); // id → when its fetch last failed without a storable answer (ms)
     // The breaker: `bad` failed answers in a row, and what each "none" row written for one of them (a 200 that was not
@@ -184,7 +193,7 @@ export class XPosts {
   /** Saves the day's count and ends every wait; no request goes out after this. */
   stop() {
     if (this.stopped) return;
-    this.stopped = true; clearInterval(this.pruneTimer); clearInterval(this.flushTimer); this.flushTouches(Infinity); this.queue.length = 0; this.linkQueue.length = 0;
+    this.stopped = true; clearInterval(this.pruneTimer); clearInterval(this.flushTimer); this.flushTouches(Infinity); this.queue.length = 0; this.lowIds.clear(); this.linkQueue.length = 0;
     this.#save(); this.ac.abort(new Error("stopping")); this.#wake();
   }
   /**
@@ -283,9 +292,11 @@ export class XPosts {
    * already in line or in flight; "busy": the line is full or a pause is on; "budget": the day's requests are spent;
    * "retry": its last fetch failed less than RETRY_MS ago; "stopped": stopping, or no post id. A `low` request (and
    * every recheck of a stored record) is also refused from half the line ("busy") and half the day ("budget") on, so
-   * the posts a family shows first keep the other half.
+   * the posts a family shows first keep the other half. `low: "link"` (a quoted post a link leads to) stops at
+   * LINK_SHARE of the day. `reserve` (a full-priority ask that leaves room for others, e.g. Discover's): refused once
+   * fewer than `reserve` requests of the day are left, so coin pages and wake-ups keep those.
    */
-  canQueue(id, { low = false } = {}) {
+  canQueue(id, { low = false, reserve = 0 } = {}) {
     if (this.stopped || !isId(id)) return "stopped";
     const r = this.#rec(id);
     if (r && r.recheckAt > this.#nowS()) return "cached";
@@ -298,12 +309,25 @@ export class XPosts {
       if (this.queue.length >= MAX_WAITING / 2) return "busy";
       if (this.daily > 0 && this.budget.used >= this.daily / 2) return "budget";
     }
+    if (low === "link" && this.daily > 0 && this.budget.used >= this.daily * LINK_SHARE) return "budget";
+    if (!low && reserve > 0) {
+      // Discover's asks leave room in the line too: the last RESERVE_SLOTS places are for coin pages and wake-ups
+      if (this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return "busy";
+      if (this.daily > 0 && this.budget.used >= this.daily - reserve) return "budget";
+    }
     return "ok";
   }
-  /** canQueue, and on "ok" the id joins the line. */
-  want(id, { low = false } = {}) {
-    const r = this.canQueue(id, { low });
-    if (r === "ok") { this.queue.push(id); this.#pump(); }
+  /**
+   * canQueue, and on "ok" the id joins the line: a `low` ask at its end, a full-priority one before the first `low` id
+   * waiting (so a page's own post is not held behind the low asks already in line).
+   */
+  want(id, { low = false, reserve = 0 } = {}) {
+    const r = this.canQueue(id, { low, reserve });
+    if (r === "ok") {
+      if (low) { this.queue.push(id); this.lowIds.add(id); }
+      else { const i = this.queue.findIndex((x) => this.lowIds.has(x)); if (i < 0) this.queue.push(id); else this.queue.splice(i, 0, id); }
+      this.#pump();
+    }
     return r;
   }
   async #pump() {
@@ -312,12 +336,13 @@ export class XPosts {
     try {
       // One line, one request at a time, `gapMs` apart: the posts first, a link only when no post waits.
       while ((this.queue.length || this.linkQueue.length) && !this.stopped) {
-        if (this.spent()) { this.queue.length = 0; this.linkQueue.length = 0; break; }
+        if (this.spent()) { this.queue.length = 0; this.lowIds.clear(); this.linkQueue.length = 0; break; }
         if (!this.queue.length && this.linkPausedUntil > this.now()) { this.linkQueue.length = 0; break; }
         const at = Math.max(this.lastAt + this.gapMs, this.pausedUntil);
         if (at > this.now()) { await this.sleep(at - this.now(), this.ac.signal); continue; }
         if (this.queue.length) {
           const id = this.queue.shift();
+          this.lowIds.delete(id);
           this.inFlight = id; this.lastAt = this.now();
           try { await this.#fetchOne(id); }
           catch (e) { this.log.warn?.(`posts: ${id}: ${String(e?.message ?? e).slice(0, 160)}`); }
@@ -336,7 +361,7 @@ export class XPosts {
   #pause(wait = null) {
     if (wait == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, XPOST_PAUSE_MAX_MS) : XPOST_PAUSE_MS; wait = this.backoffMs; }
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + wait);
-    this.queue.length = 0; this.linkQueue.length = 0;
+    this.queue.length = 0; this.lowIds.clear(); this.linkQueue.length = 0;
     return wait;
   }
   /** A parsed post or a 404: the endpoint is answering, the run of failed answers is over. */
@@ -464,8 +489,8 @@ export class XPosts {
   /**
    * Whether a read of post `id`'s link would be queued now: "ok", or why not. "nolink": no stored post or no t.co link
    * in its text; "cached": read already, or given up; "queued"; "retry": its last read failed and its next try is not
-   * due; "busy": the link line is full or a pause is on; "budget": half the day's requests are used (link reads never
-   * take the other half: it is the posts'); "stopped".
+   * due; "busy": the link line is full or a pause is on; "budget": LINK_SHARE of the day's requests are used (link reads never
+   * take the rest: it is the posts'); "stopped".
    */
   canQueueLink(id) {
     if (this.stopped || !isId(id)) return "stopped";
@@ -476,7 +501,7 @@ export class XPosts {
     if (this.linkInFlight === id || this.linkQueue.includes(id)) return "queued";
     if (l && l.nextTryAt > this.#nowS()) return "retry";
     if (this.linkQueue.length >= MAX_WAITING / 2 || this.#paused() || this.linkPausedUntil > this.now()) return "busy";
-    if (this.spent() || (this.daily > 0 && this.budget.used >= this.daily / 2)) return "budget";
+    if (this.spent() || (this.daily > 0 && this.budget.used >= this.daily * LINK_SHARE)) return "budget";
     return "ok";
   }
   /** canQueueLink, and on "ok" the post's link joins the line (behind the posts). */
@@ -541,7 +566,7 @@ export class XPosts {
     const prev = this.#linkRec(id);
     this.#linkPut({ postId: id, kind: to.kind, toId: to.kind === "post" ? to.id : null, host: to.kind === "post" ? null : to.host, tries: (prev?.tries ?? 0) + 1, nextTryAt: 0, at: this.#nowS() });
     this.linkStats[to.kind === "post" ? "posts" : to.kind === "article" ? "articles" : to.kind === "picture" ? "pictures" : "websites"]++;
-    if (to.kind === "post") this.want(to.id, { low: true }); // the quoted post's text; nothing is sent when it is stored already
+    if (to.kind === "post") this.want(to.id, { low: "link" }); // the quoted post's text; nothing is sent when it is stored already
   }
   /**
    * The post that starting post `id` quotes, for the post lines: `{ state, kind, host, quoted, chain }`.
@@ -553,7 +578,7 @@ export class XPosts {
    * - `chain`: the post the quoted post itself quotes, `{ id, handle, text, at }`, ONLY when both its link row and its
    *   text are stored already (the quoted post is a starting post we hold too); nothing is ever fetched for it.
    * With `queue` (the default) a link not read yet, one whose retry is due, and a quoted post without stored text are
-   * asked for (low priority, the shared line and day); without it nothing is queued. A flagged text is never given.
+   * asked for (`low: "link"`: the shared line, LINK_SHARE of the day); without it nothing is queued. A flagged text is never given.
    */
   quoteOf(id, { queue = true } = {}) {
     const out = { state: "none", kind: null, host: null, quoted: null, chain: null, retry: false };
@@ -564,11 +589,11 @@ export class XPosts {
     if (l.kind !== "post" || !isId(l.toId)) return out;
     const shown = (pid) => { const r = this.peek(pid); return r && r.state === "ok" && !r.flagged && r.handle && typeof r.text === "string" ? { id: pid, handle: r.handle, text: r.text, at: postTime(pid, this.now()) } : null; };
     if (!this.peek(l.toId)) {
-      const w = queue ? this.want(l.toId, { low: true }) : this.canQueue(l.toId, { low: true });
+      const w = queue ? this.want(l.toId, { low: "link" }) : this.canQueue(l.toId, { low: "link" });
       out.state = w === "retry" || w === "stopped" ? "unread" : "wait"; out.retry = w === "retry";
       return out;
     }
-    if (queue) this.want(l.toId, { low: true }); // a recheck that is due
+    if (queue) this.want(l.toId, { low: "link" }); // a recheck that is due
     out.quoted = shown(l.toId);
     if (!out.quoted) { out.state = "unread"; return out; }
     const l2 = this.#linkRec(l.toId);

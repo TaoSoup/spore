@@ -72,3 +72,18 @@ test("markup: a closed button with the line; also-about only when on the page", 
   assert.match(also, /Also about Trump: Trump coin/);
   assert.equal(renderToStaticMarkup(createElement(L.AlsoAbout, { items, has: () => false, go: () => {} })), "");
 });
+
+test("earlier: an old post whose new coins lead is one quiet 'Earlier' line with its age, its line when stored, and the poster linked to it on X", () => {
+  const e = { at: NOW - 19 * DAY, handle: "toly", postId: "2121576664559993160", subject: "Jensen Huang", happened: "Poster proposes that Jensen wears a white leather jacket" };
+  const v = D.earlierView(e, NOW)!;
+  assert.deepEqual([v.text, v.who, v.href], ["Earlier, 19 d ago: Jensen Huang: Poster proposes that Jensen wears a white leather jacket", "@toly", "https://x.com/i/status/2121576664559993160"]);
+  assert.equal(D.earlierView({ ...e, subject: null, happened: null }, NOW)!.text, "Earlier post, 19 d ago");
+  assert.equal(D.earlierView({ ...e, handle: "not a handle!", postId: "x" }, NOW)!.who, null);
+  assert.equal(D.earlierView({ ...e, postId: "javascript:alert(1)" }, NOW)!.href, null);
+  for (const bad of [undefined, null, { ...e, at: "x" }]) assert.equal(D.earlierView(bad as never, NOW), null);
+  const html = renderToStaticMarkup(createElement(L.EarlierLine, { e: v }));
+  assert.match(html, /class="dsc-earlier"/);
+  assert.match(html, /href="https:\/\/x\.com\/i\/status\/2121576664559993160"/);
+  assert.match(html, /Earlier, 19 d ago: Jensen Huang/);
+  assert.equal(renderToStaticMarkup(createElement(L.EarlierLine, { e: null })), "");
+});

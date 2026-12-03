@@ -11,7 +11,7 @@ import { useId, useState, type ReactNode } from "react";
 import {
   COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NO_POST_TEXT,
   aboutBeside, cardPostHref, copiesMark, dustChip, keySpans, rowDeployer,
-  type AlsoAboutItem, type CueView, type KindView, type OriginPart, type StoryShown, type SubjectLine, type UpdatesView,
+  type AlsoAboutItem, type CueView, type EarlierView, type KindView, type OriginPart, type StoryShown, type SubjectLine, type UpdatesView,
 } from "../lib/discover";
 import type { StoryCard } from "../lib/api";
 import { NARRATIVE_FOOT } from "../lib/narrative";
@@ -234,6 +234,20 @@ export function UpdatesLine({ u }: { u: UpdatesView | null }) {
         </ol>
       )}
     </div>
+  );
+}
+
+/// "Earlier, 19 d ago: <the old post's line> · @handle": a card whose old post no longer leads (its new coins do), one
+/// quiet line under the origin, the handle linked to the post on X. Nothing without it. Text nodes only.
+export function EarlierLine({ e }: { e: EarlierView | null }) {
+  if (!e) return null;
+  return (
+    <p className="dsc-earlier" title={e.title}>
+      <span className="dsc-earlier-t">{e.text}</span>
+      {e.who && (e.href
+        ? <> <span className="dsc-dot" aria-hidden="true">·</span> <a className="dsc-upd-who" href={e.href} target="_blank" rel="noopener noreferrer" title={`Open the post on X. ${NARRATIVE_FOOT}`}>{e.who}</a></>
+        : <> <span className="dsc-dot" aria-hidden="true">·</span> <span className="dsc-upd-who">{e.who}</span></>)}
+    </p>
   );
 }
 

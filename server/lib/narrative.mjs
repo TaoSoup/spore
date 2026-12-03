@@ -331,14 +331,18 @@ export class Narrative {
     ctx.seen.set(id, s);
     return s;
   }
-  /** One post's `{ state, handle, text }` as #post reads it, without a body's memo: the wake-up list (lib/wakeups.mjs) asks through this. */
-  postState(id, { low = false, mayQueue = () => true } = {}) {
+  /**
+   * One post's `{ state, handle, text }` as #post reads it, without a body's memo: the wake-up list (lib/wakeups.mjs)
+   * and the Discover stories (lib/coinrows.mjs #storyPost) ask through this. `low` and `reserve`: the fetcher's
+   * priority (lib/xposts.mjs canQueue).
+   */
+  postState(id, { low = false, reserve = 0, mayQueue = () => true } = {}) {
     const s = { state: "idle", handle: null, text: null };
     const x = this.posts;
     if (!x) return s;
     try {
       const rec = x.peek(id);
-      if (x.canQueue(id, { low }) === "ok" && mayQueue()) x.want(id, { low });
+      if (x.canQueue(id, { low, reserve }) === "ok" && mayQueue()) x.want(id, { low, reserve });
       if (rec?.state === "ok") { s.state = "ok"; s.handle = rec.handle ?? null; s.text = rec.text ?? ""; }
       else s.state = rec ? "none" : x.state(id);
     } catch (e) { this.log.warn?.(`narrative: post ${id}: ${String(e?.message ?? e).slice(0, 160)}`); }

@@ -218,7 +218,8 @@ const cardKey = (block) => `${block?.post?.by ?? ""}\u0000${block?.post?.text ??
  * - the card's post is the story's stored post (stories.post_id); the posts after it are the top coins' own;
  * - an update (basis.upd): `earlier` is the update before it (story_updates), the latest coins those filed under the
  *   story's narrative within LATEST_SLACK_S of the update ("update" when its row is gone: earlier null, none latest).
- * `hashMatch` (in the caller's row): headerHash of the rebuilt basis equals the stored header_hash.
+ * `hashMatch` (in the caller's row): headerHash of the rebuilt basis equals the stored header_hash (a hash stored before
+ * the basis counted its evidence, `ev`, is compared without it).
  */
 export function headerRebuilder(db) {
   const has = (t) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
@@ -451,7 +452,7 @@ export async function runProbe(opts, { fetchFn = globalThis.fetch, clientFactory
       let failedRun = 0;
       for (const r of headRows) {
         const sid = `s:${r.id}`, { input, card, notes } = rebuild(r);
-        const row = { id: sid, at: r.header_at, source: input?.data ?? null, rebuildNotes: notes, hashMatch: input ? headerHash(input.basis) === r.header_hash : false, stored: { title: r.title, claim: r.claim }, local: null, state: null, rejectReasons: [], refused: null, latencyMs: null, requests: 0 };
+        const row = { id: sid, at: r.header_at, source: input?.data ?? null, rebuildNotes: notes, hashMatch: input ? (headerHash(input.basis) === r.header_hash || (r.header_hash != null && headerHash({ ...input.basis, ev: undefined }) === r.header_hash)) : false, stored: { title: r.title, claim: r.claim }, local: null, state: null, rejectReasons: [], refused: null, latencyMs: null, requests: 0 };
         report.headers.push(row);
         if (!input) { row.state = "no_input"; continue; }
         if (failedRun >= HEADER_TRIES) { row.state = "not_run"; continue; }

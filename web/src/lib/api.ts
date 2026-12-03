@@ -461,6 +461,10 @@ export type StoryCard = {
   updates?: StoryUpdates | null;
   /// Other stories on the page about the same `about` (a server with NARRATIVE_UPDATES=on; at most 2): their card keys and titles.
   alsoAbout?: StoryAlsoAbout[] | null;
+  /// What was known before (a newer server; absent otherwise): the card's post is a day or more old while most of its
+  /// buyers are in new coins that do not link it, so those coins lead and the old post's line (its words, when stored)
+  /// is drawn as one quiet "Earlier" line (lib/discover.ts earlierView).
+  earlier?: StoryEarlier | null;
   /// The one "why now" pill (a server with STORY_CUES=on; absent when there is nothing to say): times only, the page
   /// formats them (lib/discover.ts cueView). Nothing is drawn once `until` has passed.
   cue?: StoryCue | null;
@@ -480,6 +484,8 @@ export type StoryUpdate = { at: number; subject: string | null; happened: string
 export type StoryUpdates = { n: number; since: number; latest: StoryUpdate; earlier: StoryUpdate[] };
 /// `title`: null when the other card has neither a header title nor a narrative title (the entry is then not shown).
 export type StoryAlsoAbout = { key: string; title: string | null };
+/// A card's old post (StoryCard.earlier): when it was posted, by whom, its id, and its stored line when there is one.
+export type StoryEarlier = { at: number; handle: string | null; postId: string; subject?: string | null; happened?: string | null };
 export type StoryPart = { kind: "subject" | "narrative" | "entity" | "burst" | "post" | "family" | "child"; key: string; title: string | null; coinsN: number; buyers5m: number };
 export type StoryGate = { pass: boolean; buyers30m: number; lift: number; inflowSol: number; coins5: number; word: { word: string; creators: number } | null; score: number };
 /// Story attention (a newer server; absent on an older one): how many wallets the story draws now, as context, never a

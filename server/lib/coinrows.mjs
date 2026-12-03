@@ -56,7 +56,7 @@ import { loadSubjects, TABLE_URL } from "./subjects.mjs";
 import { coinStoryLine, headerLine, lineVisual, burstHeader } from "./coin-lines.mjs";
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
-import { headerInput, fallbackTitle } from "./story-headers.mjs";
+import { headerInput, fallbackTitle, sharesWord } from "./story-headers.mjs";
 import { LATEST_SLACK_S } from "./story-updates.mjs";
 import { buyerTimes } from "./tag-timing.mjs";
 import { subjectKeyOf } from "./subject-join.mjs";
@@ -117,6 +117,20 @@ export const STORY_ROWS = 1_500, STORY_SCAN = 3_000;
  * The rest of the list is built from memory and stored rows only.
  */
 export const SPEND_CARDS = 20, SPEND_LOOSE = 30, HOT_ROWS = 150;
+/**
+ * Discover's own post reads at full priority (lib/xposts.mjs: not stopped at half the day as `low` asks are): the posts
+ * of the first FIRST_ROWS rows by buyers, and any post two or more of the HOT_ROWS link (a launch wave on one post).
+ * They leave POST_RESERVE requests of the day to the coin pages and wake-ups. On Dec 3 the low half ran out at 13:00 UTC
+ * and no new coin's post was read after it, while the other half went unused.
+ */
+export const FIRST_ROWS = 40, POST_RESERVE = 150;
+/**
+ * Old heads (#staleHead): a card whose post is OLD_POST_S or more old, while FRESH_SHARE or more of its coins' buyers
+ * of the last 5 minutes are in coins launched in the last FRESH_COIN_S that do not link that post, is led by those
+ * new coins' own lines; the old post's line is carried as `earlier` (the page's "Earlier" line), never as the header.
+ * The same age as the event layer's (EVENT_HEADER_MAX_AGE_S, lib/story-events.mjs sourceMaxAgeS).
+ */
+export const OLD_POST_S = 86_400, FRESH_COIN_S = 7_200, FRESH_SHARE = 0.5;
 /** Trending over 1m lists only coins with this many distinct $1+ buyers in the last 60 s. */
 export const FLOOR_1M = 5;
 /** A row is `thin` when its market cap is at least THIN_MCAP_USD and over THIN_RATIO times its real liquidity. */
@@ -395,6 +409,8 @@ export class CoinRows {
     // Burst links (BURST_LINKS, lib/burst-links.mjs; attach({ bursts })): `{ mode, book, vocab }` or null (off). shadow: a
     // second grouping with bursts once a minute on the 5m build, its own memory, diffs stored (detail src "burst"); on: the page's.
     this.bursts = null;
+    // old heads (#staleHead): cards led by their new coins instead of an old post; story headers held back (#storyHeader)
+    this.oldHeadStats = { cards: 0, headerHeld: 0 };
     this.burstStats = { builds: 0, labels: 0, textJoined: 0, cut: 0, headers: 0, errors: 0, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 } };
     this.burstShadow = { mem: null, at: 0, hash: null };
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
@@ -467,7 +483,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null) }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats } }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -614,21 +630,45 @@ export class CoinRows {
     // marked, and the previous update's text goes with them as what was known before
     const nid = card.narrative?.id, nt = upd ? this.narr : null;
     const isLatest = upd ? (mint) => { if (nt?.tagOf?.(mint)?.id !== nid) return false; const at = nt.tagAt?.(mint); return Number.isFinite(at) && at >= upd.latestAt - LATEST_SLACK_S; } : null;
+    // each post with what was read of it (only what is stored; nothing is queued): its stored post line, "Subject:
+    // what happened" (never a "mismatch" line or one describing a picture), and for a post of a few words the text of
+    // the post it quotes. The header writer reads those first (lib/story-headers.mjs headerInput, postRank).
+    const pl = this.lines?.on ? this.lines : null;
+    // A "mismatch" line (the post, its quoted post included, is about something other than the coin) sends neither the
+    // line nor the quoted text.
+    const readOf = (id, mint, text) => {
+      const o = {};
+      let mismatch = false;
+      try {
+        const l = pl ? pl.lineOf(id, mint ?? undefined) : null;
+        mismatch = l?.kind === "mismatch";
+        if (l && !mismatch && !lineVisual(l, POST_VISUAL) && l.subject && l.happened && !this.#quoteGone(pl, xp, id, l)) o.line = `${l.subject}: ${l.happened}`;
+      } catch { /* no line */ }
+      if (!mismatch && wordCount(text) <= THIN_WORDS && xp?.quoteOf) { try { const q = xp.quoteOf(id, { queue: false }); if (typeof q?.quoted?.text === "string") o.quoted = q.quoted.text; } catch { /* not stored */ } }
+      return o;
+    };
     const postsOf = (c) => {
       const out = [], seen = new Set();
       const mark = (o, id, mint) => (upd && (id === upd.latestPostId || (mint && isLatest(mint))) ? { ...o, latest: true } : o);
-      if (c.post?.id && typeof c.post.text === "string") { out.push(mark({ handle: c.post.handle, text: c.post.text }, c.post.id, c.coins?.find((r) => ids.get(r.mint) === c.post.id)?.mint ?? null)); seen.add(c.post.id); }
+      if (c.post?.id && typeof c.post.text === "string") { const m = c.coins?.find((r) => ids.get(r.mint) === c.post.id)?.mint ?? null; out.push(mark({ handle: c.post.handle, text: c.post.text, ...readOf(c.post.id, m, c.post.text) }, c.post.id, m)); seen.add(c.post.id); }
       for (const r of c.coins ?? []) {
         const id = ids.get(r.mint);
         if (!id || seen.has(id) || !xp?.peek) continue;
         seen.add(id);
-        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text }, id, r.mint)); } catch { /* not stored */ }
+        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text, ...readOf(id, r.mint, p.text) }, id, r.mint)); } catch { /* not stored */ }
       }
       return out;
     };
     const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf, ...(upd ? { update: { id: upd.latestId, earlier: upd.earlierHappened, isLatest } } : null) });
     const H = this.links.headers;
-    const h = H?.on ? H.headerOf(card, input, { offer }) : null;
+    // A model's post line on the story (the card's own post read by the post lines: not a coin's line, a batched group
+    // line or a mismatch, and its subject shares a word with the coins' names, the narrative or the named things) stays
+    // the card's line beside a model's header: it was written from the post itself. Not with updates: there the line
+    // follows the latest update. Such a card offers no rewrite (nothing of it would be shown); what is stored is read.
+    const l0 = card.line;
+    const keepPost = !upd && l0?.by === "model" && l0.kind !== "mismatch" && !(l0.chips ?? []).some((c) => c === "coin_line" || c === "ai_group" || c === "story")
+      && sharesWord(l0.subject, [...(card.coins ?? []).flatMap((r) => [r.name, r.symbol]), card.narrative?.title, card.narrative?.about, ...(input.data?.things ?? []).map((t) => t?.name ?? t)].join(" "));
+    const h = H?.on ? H.headerOf(card, input, { offer: offer && !keepPost }) : null;
     // STORY_HEADERS_THIN=on: a story of only same-named coins gets the server's own header (counted facts, no model):
     // drawn as a server line (light, no "AI" badge: the page's lineOf / subjectLine) in place of the coins' name-only
     // header; a model's line, a burst's counts or a post's own words in quote marks stay; `story` says it is the server's
@@ -641,10 +681,21 @@ export class CoinRows {
       return;
     }
     if (h) {
-      // with updates the name stays the story's stable one (its about, else its title); the claim follows the latest update
-      const name = upd ? (typeof card.narrative?.about === "string" && card.narrative.about.trim() ? card.narrative.about.trim() : card.narrative?.title || h.title) : h.title;
-      card.line = { subject: name, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
+      // with updates the name stays the story's stable one: its about when that is grounded in the header or the coins'
+      // names (a word shared), else the header's title; the claim follows the latest update
+      const about = typeof card.narrative?.about === "string" ? card.narrative.about.trim() : "";
+      const name = upd && about && sharesWord(about, [h.title, h.claim, ...(card.coins ?? []).flatMap((r) => [r.name, r.symbol])].join(" ")) ? about : h.title;
       card.story = { id: card.sid, title: name, claim: h.claim, by: "model" };
+      // the post's own line stays (keepPost); the story header is carried in `story`
+      if (keepPost) { this.linkStats.headers.keptPost = (this.linkStats.headers.keptPost ?? 0) + 1; return; }
+      // an old post's card led by its new coins (#staleHead): a header written before the new wave began says the old
+      // story; the new coins' line stays until the header is written again (its evidence grows as they are read)
+      if (!upd && Number.isFinite(card.freshSince)) {
+        let at = null;
+        try { at = this.links.ids?.story?.(card.sid)?.headerAt ?? null; } catch { at = null; }
+        if (!(Number.isFinite(at) && at >= card.freshSince)) { this.oldHeadStats.headerHeld++; return; }
+      }
+      card.line = { subject: name, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
       this.linkStats.headers.model++;
       return;
     }
@@ -1125,14 +1176,15 @@ export class CoinRows {
 
   /**
    * `{ handle, text }` of post `id` when both are stored and may be shown, else null (not fetched yet, gone, refused,
-   * flagged). Asking queues the text's fetch at low priority (lib/xposts.mjs: such asks stop at half its line and half
-   * its day), so a post nobody opened a coin page for still gets its card a little later.
+   * flagged). Asking queues the text's fetch: at low priority (lib/xposts.mjs: such asks stop at half its line and half
+   * its day), so a post nobody opened a coin page for still gets its card a little later; with `first` (the head of the
+   * list, FIRST_ROWS) at full priority, leaving POST_RESERVE requests of the day to others.
    */
-  #storyPost(id, { queue = true } = {}) {
+  #storyPost(id, { queue = true, first = false } = {}) {
     const n = this.model.wakeups?.narrative;
     if (!n?.postState) return null;
     try {
-      const s = n.postState(id, { low: true, mayQueue: () => queue });
+      const s = n.postState(id, first ? { low: false, reserve: POST_RESERVE, mayQueue: () => queue } : { low: true, mayQueue: () => queue });
       if (s.state !== "ok" || !s.handle || n.posts?.peek?.(id)?.flagged) return null;
       // A post without words of its own may still lead a grouped card when its link is a post that has words (the
       // card then gets "Quoted post says ..."): read from what is stored, never queued.
@@ -1465,10 +1517,11 @@ export class CoinRows {
   /**
    * A row's story line (lib/coin-lines.mjs coinStoryLine): the tagger's stored line when the model wrote one (`nt`
    * on), else the server's own from the coin's facts: its description, its linked post's stored text (never fetched
-   * here), whether it has a picture. Memory and at most one indexed read (the tagger's answer, cached by it).
+   * here), whether it has a picture; with neither a model line nor a description, its post's stored line (post lines
+   * on). Memory and at most two indexed reads (the tagger's answer and the post's line, each cached).
    */
   #rowStoryLine(r, ids, nt, posts) {
-    const c = this.model.coins.get(r.mint);
+    const c = this.model.coins.get(r.mint), pl = this.lines?.on ? this.lines : null;
     let meta = null, post = null;
     try { meta = c ? this.model.metaFor(c) : null; } catch { meta = null; }
     const id = ids.get(r.mint);
@@ -1478,9 +1531,51 @@ export class CoinRows {
     // a coin whose name spells out a known ticker as a joke (story links shadow or on: parody_of, lib/entities.mjs): that fact, not "No story"
     let parody = null;
     try { parody = this.links ? nt?.parodyOf?.(r.mint) ?? null : null; } catch { parody = null; }
-    return coinStoryLine(m, { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image), ...(parody ? { parody } : null) });
+    const own = coinStoryLine(m, { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image), ...(parody ? { parody } : null) });
+    // No model line and no words quoted from the coin's description or post: its linked post's stored line (the post lines read
+    // the post, its quoted post included), so a coin whose post is only a link is not "No story stated". Never a
+    // "mismatch" line (written for another coin, or saying the post does not name this one), one describing a picture,
+    // or a "Quoted post says" line whose quoted post can no longer be shown (#quoteGone). Only while the post itself is
+    // stored and readable (not flagged).
+    if (own?.by !== "model" && own?.quote !== true && own?.source !== "description" && !parody && id && post != null && pl) {
+      try {
+        const l = pl.lineOf(id, r.mint);
+        if (l && l.kind !== "mismatch" && l.subject && l.happened && !lineVisual(l, POST_VISUAL) && !this.#quoteGone(pl, posts, id, l)) return { subject: l.subject, happened: l.happened, keys: l.keys ?? [], by: "model", source: "post" };
+      } catch { /* the coin's own */ }
+    }
+    return own;
   }
 
+  /**
+   * The new coins that lead a card instead of its old post (OLD_POST_S, FRESH_COIN_S, FRESH_SHARE), as a Set of mints,
+   * or null when the card keeps its post: no post or no time on it, a post younger than OLD_POST_S, no buyers in the
+   * last 5 minutes, or less than FRESH_SHARE of them in coins launched in the last FRESH_COIN_S that link another post
+   * or none. A card of old coins only (a slow narrative), and new copies of the old post itself, keep it.
+   */
+  #staleHead(card, ids, nowS) {
+    const post = card?.post?.id ? card.post : null;
+    if (!post || !Number.isFinite(post.at) || nowS - post.at < OLD_POST_S) return null;
+    let all = 0, freshB = 0;
+    const fresh = new Set();
+    for (const r of card.coins ?? []) {
+      const b = Number(r.buyers5m) || 0;
+      all += b;
+      if (typeof r.createdAt === "number" && r.createdAt > nowS - FRESH_COIN_S && ids.get(r.mint) !== post.id) { fresh.add(r.mint); freshB += b; }
+    }
+    return fresh.size && all > 0 && freshB >= FRESH_SHARE * all ? fresh : null;
+  }
+  /**
+   * Whether post `id`'s line `l` was written from a quoted post ("via_quoted") that can no longer be shown: the read is
+   * settled without it (deleted, withheld, flagged), or it is another post than the one the line was written with
+   * (as #cardLineOf). Only what is stored is read; a read not settled yet ("wait") or not known keeps the line.
+   */
+  #quoteGone(pl, xp, id, l) {
+    if (!l?.chips?.includes("via_quoted") || !xp?.quoteOf) return false;
+    let q = null;
+    try { q = xp.quoteOf(id, { queue: false }); } catch { return false; }
+    if (!q || q.state === "wait") return false;
+    return !q.quoted || q.quoted.id !== pl.refsOf(id)?.quotedId;
+  }
   /**
    * One listed card's `line` (and `quoted` / `chain`), before the fallback (#cardLine): see #storyGen. `pl`: the post lines, or null (off). `ids`: mint →
    * the post it links. Memory and at most one indexed read; what it queues (a link read, a quoted post's text, a model
@@ -1488,6 +1583,22 @@ export class CoinRows {
    */
   #cardLineOf(pl, xp, card, ids, tf, nowS, spend = true) {
     const model = this.model, post = card.post?.id ? card.post : null;
+    // An old post over new coins that do not link it: they lead, the post's line is what was known before
+    const fresh = this.#staleHead(card, ids, nowS);
+    if (fresh) {
+      let l = null;
+      try { l = pl ? pl.lineOf(post.id, (card.coins ?? []).find((r) => ids.get(r.mint) === post.id)?.mint) : null; } catch { l = null; }
+      card.earlier = { at: post.at, handle: post.handle ?? null, postId: post.id, ...(l && l.kind !== "mismatch" && !lineVisual(l, POST_VISUAL) && !this.#quoteGone(pl, xp, post.id, l) ? { subject: l.subject, happened: l.happened } : null) };
+      const rows = (card.coins ?? []).filter((r) => fresh.has(r.mint));
+      // when the new wave began (its first coin's launch): a story header written before it is not shown (#storyHeader)
+      Object.defineProperty(card, "freshSince", { value: Math.min(...rows.map((r) => r.createdAt)), enumerable: false, configurable: true });
+      const mem = this.memory.get(tf) ?? null, keep = mem?.leadOf(card.key) ?? null;
+      const { line, mint } = headerLine(rows, { keep: fresh.has(keep) ? keep : null, familySymbol: null, grouped: card.kind === "narrative" && !card.subject });
+      if (mint && mint !== keep) mem?.setLead(card.key, mint);
+      if (line) card.line = line;
+      this.oldHeadStats.cards++;
+      return;
+    }
     // A card whose post has no words of its own, or no post: its coins' story lines head it (the counted sentence is gone).
     if (!post || (!pl && wordCount(post.text) === 0)) { const h = this.#coinHead(card, tf, { ids }); if (h) card.line = h; return; }
     // With the post lines off a card with a worded post gets no line here: #cardLine heads it (#fallbackLine).
@@ -1549,14 +1660,19 @@ export class CoinRows {
     const p = yield* this.#pickGen(snap, tf, { max: STORY_ROWS, scan: STORY_SCAN, safety: false, byBuyers: true });
     this.stats.lastStoriesRows = p.rows.length;
     yield "pick";
-    const ids = new Map(), hotPosts = new Set(); // hotPosts: the posts of the first HOT_ROWS rows, whose texts may be queued
+    // hotPosts: the posts of the first HOT_ROWS rows, whose texts may be queued; firstPosts: those asked at full priority
+    // (the first FIRST_ROWS rows' posts, and a post two or more hot rows link)
+    const ids = new Map(), hotPosts = new Set(), firstPosts = new Set(), hotLinks = new Map();
     let n = 0;
     for (const r of p.rows) {
       if ((++n & 31) === 0) yield;
       const c = model.coins.get(r.mint);
       let id = null;
       try { id = c ? postOf(model.metaFor(c)) : null; } catch { id = null; }
-      if (id) { ids.set(r.mint, id); if (n <= HOT_ROWS) hotPosts.add(id); }
+      if (id) {
+        ids.set(r.mint, id);
+        if (n <= HOT_ROWS) { hotPosts.add(id); const k = (hotLinks.get(id) ?? 0) + 1; hotLinks.set(id, k); if (n <= FIRST_ROWS || k >= 2) firstPosts.add(id); }
+      }
       // Poster roles (lib/posters.mjs, POSTER_STATS): the page's coins are queued to be counted by their poster (memory only)
       const ps = model.posters;
       if (ps?.note) { ps.note(r.mint); for (const cp of r.copies ?? []) ps.note(cp.mint); }
@@ -1609,7 +1725,7 @@ export class CoinRows {
       // on: the memory starts where the persisted stories left it (a restart keeps cards, heads, shown posts and holds)
       if (linkMode === "on" && LK.ids) { try { mem.load(LK.ids.memoryRows(snap.nowS), snap.nowS); } catch (e) { this.log.warn?.(`coinrows: story memory not loaded (${e?.code ?? e?.message ?? "error"})`); } }
     }
-    const args = { rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background && hotPosts.has(id) }), wakes, nowMs: p.at,
+    const args = { rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background && hotPosts.has(id), first: firstPosts.has(id) }), wakes, nowMs: p.at,
       tagOf: nt ? (r) => tags.get(r.mint) ?? null : null, newCoins1hOf,
       // keepAll: every card and loose row, not only the listed ones, when something reads the whole grouping (the gate)
       // or compares it with a shadow grouping (STORY_LINKS, BURST_LINKS shadow: both sides must be whole, else every
@@ -1796,7 +1912,8 @@ export class CoinRows {
         // Batched first reads (NARRATIVE_BATCH): the group line a batched read wrote for this card's coins (checked
         // against their own texts, lib/coin-lines.mjs checkGroupLine) heads it while half of those coins are still on it,
         // in place of a header that is not a model's or is one coin's own line; a post's line and a story header stay.
-        if (nt?.quick && (!card.line || card.line.by !== "model" || card.line.chips?.includes("coin_line"))) {
+        // Not on a card led by its new coins over an old post (`earlier`): a group line there was written for the old coins.
+        if (nt?.quick && !card.earlier && (!card.line || card.line.by !== "model" || card.line.chips?.includes("coin_line"))) {
           try {
             const gl = nt.groupLineOf(card.key, (card.coins ?? []).map((r) => r.mint));
             if (gl) card.line = { subject: gl.subject, happened: gl.happened, kind: "event", by: "model", quote: false, chips: ["ai", "ai_group"], ...(gl.keys?.length ? { keys: gl.keys } : null) };

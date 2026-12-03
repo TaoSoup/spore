@@ -8,7 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { linkCodeOf, hasPicture, classifyTarget, TCO_URL, LINK_KINDS, LINK_RETRY_S, LINK_BREAK_AFTER } from "../lib/xposts.mjs";
 import { postTime, parseOembed, TEXT_MAX } from "../lib/narrative.mjs";
-import { XPosts, XPOST_URL, XPOST_MAX_BYTES, MAX_WAITING, RETRY_MS, XPOST_PAUSE_MS, XPOST_PAUSE_MAX_MS, BREAK_AFTER, WAIT_AHEAD, XPOST_LRU, FAILED_MAX, XPOST_TOUCH_S, XPOST_KEEP_S, XPOST_FLUSH_MAX, RECHECK_GONE_S, RECHECK_DENIED_S, RECHECK_NEW_S, RECHECK_OLD_S } from "../lib/xposts.mjs";
+import { XPosts, XPOST_URL, XPOST_MAX_BYTES, MAX_WAITING, LINK_SHARE, RESERVE_SLOTS, RETRY_MS, XPOST_PAUSE_MS, XPOST_PAUSE_MAX_MS, BREAK_AFTER, WAIT_AHEAD, XPOST_LRU, FAILED_MAX, XPOST_TOUCH_S, XPOST_KEEP_S, XPOST_FLUSH_MAX, RECHECK_GONE_S, RECHECK_DENIED_S, RECHECK_NEW_S, RECHECK_OLD_S } from "../lib/xposts.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
@@ -812,11 +812,11 @@ test("26. a failing t.co pauses the link reads only: a 429 or 5 failed reads in 
   b.x.stop();
 });
 
-test("27. the day and the line: link reads stop at half the day's requests, wait behind the posts, and a spent day sends none", async () => {
+test("27. the day and the line: link reads stop at a quarter of the day's requests (LINK_SHARE), wait behind the posts, and a spent day sends none", async () => {
   const ids = Array.from({ length: 6 }, (_, i) => idAt(3600, i + 1));
   const posts = Object.fromEntries(ids.map((id, i) => [id, { handle: "p", text: tco(`L${i}`) }]));
   const links = Object.fromEntries(ids.map((_, i) => [`L${i}`, "https://example.org/"]));
-  const w = linkWorld({ posts, links, opts: { daily: 10 } });
+  const w = linkWorld({ posts, links, opts: { daily: 20 } });
   const { x } = w;
   for (const id of ids.slice(0, 4)) x.want(id);
   await x.idle();
@@ -826,11 +826,37 @@ test("27. the day and the line: link reads stop at half the day's requests, wait
   assert.equal(x.want(ids[4]), "ok");
   await x.idle();
   assert.deepEqual(w.kinds().slice(4), [`post:${ids[4]}`, "link:L0", "link:L1"], "the post before the links");
-  assert.deepEqual([x.snapshot().callsToday, x.canQueueLink(ids[2]), x.wantLink(ids[2]), x.quoteOf(ids[2]).state], [7, "budget", "budget", "wait"], "from half the day on no link is read");
-  assert.equal(x.want(ids[5]), "ok", "the other half of the day is the posts'");
+  assert.deepEqual([x.snapshot().callsToday, x.canQueueLink(ids[2]), x.wantLink(ids[2]), x.quoteOf(ids[2]).state], [7, "budget", "budget", "wait"], "from a quarter of the day on no link is read");
+  assert.equal(x.want(ids[5]), "ok", "the rest of the day is the posts'");
   await x.idle();
   assert.equal(w.kinds().at(-1), `post:${ids[5]}`);
   x.stop();
+});
+
+test("29. priorities: a quoted post a link leads to stops at LINK_SHARE of the day; a full-priority ask with a reserve stops when that many requests are left; it goes in line before the low asks waiting", async () => {
+  assert.equal(LINK_SHARE, 0.25);
+  const id = (n) => idAt(3600, n);
+  const b = make({ opts: { daily: 20 } });
+  for (let n = 0; n < 5; n++) b.x.want(id(n));
+  await b.x.idle();
+  assert.equal(b.x.snapshot().callsToday, 5);
+  assert.deepEqual([b.x.canQueue(id(10), { low: "link" }), b.x.canQueue(id(10), { low: true }), b.x.canQueue(id(10))], ["budget", "ok", "ok"], "a quarter for the link class, half for the low class");
+  for (let n = 5; n < 17; n++) b.x.want(id(n));
+  await b.x.idle();
+  assert.equal(b.x.snapshot().callsToday, 17);
+  assert.deepEqual([b.x.canQueue(id(30), { reserve: 2 }), b.x.canQueue(id(30), { reserve: 3 }), b.x.canQueue(id(30))], ["ok", "budget", "ok"], "a reserve leaves the last requests of the day to others");
+  b.x.stop();
+  // the line: a full-priority ask goes before the low ones waiting, after the full-priority ones already there
+  const clock = fakeClock(NOW_S * 1000), fetch = heldFetch(clock);
+  const { x } = make({ clock, fetch, opts: { daily: 100 } });
+  x.want(id(40)); // in flight, held
+  x.want(id(41), { low: true }); x.want(id(42), { low: true }); x.want(id(43)); x.want(id(44), { low: "link" }); x.want(id(45));
+  assert.deepEqual(x.queue, [id(43), id(45), id(41), id(42), id(44)]);
+  // the last RESERVE_SLOTS places of the line are never taken by a reserve ask (Discover's top rows)
+  for (let n = 50; x.queue.length < MAX_WAITING - RESERVE_SLOTS; n++) x.want(id(n));
+  assert.deepEqual([x.canQueue(id(99), { reserve: 1 }), x.canQueue(id(99))], ["busy", "ok"], "a coin page still gets in");
+  x.stop();
+  assert.equal(x.lowIds.size, 0, "emptied with the line");
 });
 
 test("28. a restart keeps what the links led to; the prune drops a link row with its post; a row this build cannot read is as never read", async () => {

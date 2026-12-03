@@ -1955,6 +1955,20 @@ export function cueShown(cue: unknown, nowS: number, { left = false, line = null
 /// "Also about Trump: <title>": the other stories on the page about the same subject, with the card key to go to.
 /// `about`: the card's own "about" words (its kind's), "" when it has none.
 export type AlsoAboutItem = { key: string; text: string };
+/// A card's old post as drawn (StoryCard.earlier): "Earlier, 19 d ago: Jensen Huang: Poster proposes ...", or without a
+/// stored line "Earlier post, 19 d ago"; `who` the poster's @handle linked to the post on X (`href`, a checked id only).
+export type EarlierView = { text: string; who: string | null; href: string | null; title: string };
+export const EARLIER_TITLE = "This story's post is older. The coins bought now launched after it and do not link it, so they lead.";
+/// The card's "Earlier" line; null without one (an older server) or without a time.
+export function earlierView(e: StoryCard["earlier"], nowS: number): EarlierView | null {
+  if (!e || typeof e !== "object" || !finite(e.at)) return null;
+  const said = (s: unknown) => (typeof s === "string" ? plainText(s).slice(0, UPDATE_TEXT_MAX) : "");
+  const s = said(e.subject), h = said(e.happened);
+  const when = relTime(e.at, nowS);
+  const what = s && h ? `${s}: ${h}` : h || s;
+  const who = typeof e.handle === "string" && HANDLE_OK.test(e.handle) ? `@${e.handle}` : null;
+  return { text: what ? `Earlier${when ? `, ${when}` : ""}: ${what}` : `Earlier post${when ? `, ${when}` : ""}`, who, href: safePostUrl(e.postId), title: EARLIER_TITLE };
+}
 export function alsoAboutView(list: StoryAlsoAbout[] | null | undefined, about: string | null | undefined): AlsoAboutItem[] {
   if (!Array.isArray(list)) return [];
   const a = typeof about === "string" ? plainText(about).slice(0, KIND_ABOUT_MAX) : "";
