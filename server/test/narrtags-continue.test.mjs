@@ -162,12 +162,13 @@ function fakeModel() {
   return m;
 }
 const BATCH_ON = { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 };
-function scene({ cont = true, kind = true, live = cont === true, newer = NARR_ACTIVE, answer } = {}) {
+function scene({ cont = true, kind = true, live = cont === true, newer = NARR_ACTIVE, answer, extra = null, before = null } = {}) {
   const model = fakeModel(), db = new Db(":memory:"), clock = fakeClock(T0 * 1000), client = fakeClient(answer);
   applyTagRules(db, quiet); // what the tagger does at start, done first: the rules version stored, nothing left to clear
   seed(db, { newer }); // before the tagger: its index is read at start
+  before?.(db);
   model.add("w1", "RIP Winston", "farewell to the reddit cat");
-  const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true }, kind, ...(live ? { live: true } : null), ...(cont == null ? null : { continue: cont }) };
+  const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true }, kind, ...(live ? { live: true } : null), ...(cont == null ? null : { continue: cont }), ...extra };
   const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   const run = async () => { t.offer("w1", 30, { hot: true, group: null }); clock.t += 1_000; await t.pump(); clock.t += QUORUM_STALE_MS; await t.pump(); for (let i = 0; i < 4; i++) { clock.t += QUORUM_FILL_MS; await t.pump(); } };
   return { t, db, clock, client, model, run };
@@ -277,3 +278,89 @@ for (const [name, make] of [["Db", () => new Db(":memory:")], ["MemoryTagStore",
     s.close?.();
   });
 }
+
+test("NARRATIVE_ANSWER_CHECKS: on refuses a join to a day-old live story without the coin's own words and drops a line that copies an offered title; shadow only counts; off as before", async () => {
+  const CEO = "nvidia reinstates jensen huang as ceo";
+  const copy = { subject: "leather jacket", happened: "nvidia reinstates jensen huang as ceo", keys: [] };
+  const run = async (answerChecks) => {
+    const store = new MemoryTagStore();
+    seed(store, { newer: 3 });
+    const ceo = store.narrAdd({ title: CEO, theme: "tech", key: titleKey(CEO), at: T0 - 30 * H, kind: "person", about: "Jensen Huang" }); // #5: a day old
+    store.narrTouch(ceo, T0 - H); // filed an hour ago: not OLD
+    store.narrAdd({ title: "fresh cat story here", theme: "animals", key: "fresh cat story here", at: T0 - 2 * H }); // #6: two hours old
+    const client = fakeClient((role, c) => ({ b1: existing(c.n, ceo), j1: existing(c.n, ceo), f1: existing(c.n, 6, { line: copy }), r1: existing(c.n, 6, { line: { subject: "fresh cat", happened: "a fresh cat story here", keys: [] } }) }[c.symbol.toLowerCase()] ?? null));
+    const idx = new NarrRecall().load(store.narrAll());
+    const clock = fakeClock(T0 * 1000);
+    const e = new TagEngine({ store, clientFactory: client, perMin: 600, kind: true, recall: idx, answerChecks, now: clock.now, log: quiet });
+    const r = await e.tag([coin("b1", "Leather Jacket", "the famous leather outfit everyone wants"), coin("j1", "Jensen CEO", "jensen huang back at nvidia"), coin("f1", "Leather Jacket Two", "the jacket is back"), coin("r1", "Fresh Cat", "a fresh cat story here")]);
+    return { e, r, store, ceo };
+  };
+  const on = await run("on");
+  assert.deepEqual(["b1", "j1", "f1", "r1"].map((m) => on.r.done.get(m)), [null, on.ceo, 6, 6], "the bare coin is refused; own words join; a story under a day old takes any coin");
+  assert.equal(on.store.tagGet("f1").line?.dropped, true, "the copied title line is dropped, the tag stands");
+  assert.equal(on.store.tagGet("r1").line?.happened, "a fresh cat story here");
+  assert.deepEqual([on.e.astats.agedRefused, on.e.astats.agedWould, on.e.astats.copyDropped, on.e.astats.copyWould], [1, 0, 1, 0]);
+  assert.deepEqual(on.e.astats.last.map((x) => [x.kind, x.mint]).sort(), [["agedRefused", "b1"], ["copyDropped", "f1"]]);
+  const sh = await run("shadow");
+  assert.deepEqual(["b1", "j1", "f1", "r1"].map((m) => sh.r.done.get(m)), [sh.ceo, sh.ceo, 6, 6]);
+  assert.equal(sh.store.tagGet("f1").line?.happened, copy.happened);
+  assert.deepEqual([sh.e.astats.agedRefused, sh.e.astats.agedWould, sh.e.astats.copyDropped, sh.e.astats.copyWould], [0, 1, 0, 1]);
+  const off = await run(undefined);
+  assert.deepEqual(["b1", "j1", "f1", "r1"].map((m) => off.r.done.get(m)), [off.ceo, off.ceo, 6, 6]);
+  assert.equal(off.e.answerChecks, "off");
+  assert.deepEqual([off.e.astats.agedWould, off.e.astats.copyWould, off.e.astats.last.length], [0, 0, 0]);
+});
+
+test("NarrTags NARRATIVE_ANSWER_CHECKS: every engine gets the mode (needs the index); #agree re-checks a day-old live story on the coin's words; health answerChecks; absent when off", async () => {
+  const recent = (db) => db.narrTouch(1, T0 - H); // Winston: made 80 h ago, filed an hour ago: aged, not OLD
+  const on = scene({ answer: winstonAll, extra: { answerChecks: "on" }, before: recent });
+  assert.deepEqual([on.t.answerChecks, on.t.engine.answerChecks, on.t.quick.answerChecks, on.t.qb.answerChecks], ["on", "on", "on", "on"]);
+  on.client.during = (role) => { if (role === "B") { on.model.mints.get("w1").name = "Farewell"; on.model.meta.get("w1").description = "a sad day"; } };
+  await on.run();
+  assert.deepEqual([on.t.tagOf("w1"), on.db.tagGet("w1").narrativeId], [null, null], "the words left between the reads: refused at #agree");
+  const h = on.t.snapshot().answerChecks;
+  assert.deepEqual([h.mode, h.agedRefused, h.agedWould, h.copyDropped, h.copyWould], ["on", 1, 0, 0, 0]);
+  on.t.stop();
+  const sh = scene({ answer: winstonAll, extra: { answerChecks: "shadow" }, before: recent });
+  sh.client.during = (role) => { if (role === "B") { sh.model.mints.get("w1").name = "Farewell"; sh.model.meta.get("w1").description = "a sad day"; } };
+  await sh.run();
+  assert.equal(sh.t.tagOf("w1")?.id, 1, "shadow: filed as before");
+  assert.deepEqual([sh.t.snapshot().answerChecks.agedRefused, sh.t.snapshot().answerChecks.agedWould], [0, 1]);
+  sh.t.stop();
+  const off = scene({ answer: winstonAll, before: recent });
+  await off.run();
+  assert.equal(off.t.answerChecks, "off");
+  assert.equal("answerChecks" in off.t.snapshot(), false);
+  off.t.stop();
+  const noIdx = scene({ cont: false, answer: winstonAll, extra: { answerChecks: "on" } });
+  assert.equal(noIdx.t.answerChecks, "off", "no recall index: off");
+  noIdx.t.stop();
+});
+
+test("NARRATIVE_ANSWER_CHECKS on with the quorum: both reads refuse a bare coin's join to a day-old live story alike, agreed none with no careful read; counted once", async () => {
+  // the model answers Winston for w1 whatever its text; its own text says nothing of Winston
+  const s = scene({ answer: (role, c) => (c.mint === "w1" || /farewell/i.test(c.name) ? existing(c.n, 1) : null), newer: 3, extra: { answerChecks: "on" }, before: (db) => db.narrTouch(1, T0 - H) }); // Winston in the list: no words to recall it by
+  s.model.mints.get("w1").name = "Farewell";
+  s.model.meta.get("w1").description = "a sad day for all of us";
+  await s.run();
+  assert.deepEqual([s.t.tagOf("w1"), s.db.tagGet("w1").narrativeId, s.db.tagGet("w1").qs], [null, null, Q.AGREED]);
+  assert.equal(s.client.of("C").length, 0, "no disagreement, no careful read");
+  const h = s.t.snapshot().answerChecks;
+  assert.deepEqual([h.agedRefused, h.agedWould], [1, 0], "one coin, one story: counted once");
+  s.t.stop();
+});
+
+test("NARRATIVE_ANSWER_CHECKS on: a line its picture grounds is counted (copyPicture), never dropped", async () => {
+  const png = () => { const b = Buffer.alloc(45, 7); Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(b, 0); b.writeUInt32BE(13, 8); b.write("IHDR", 12, "latin1"); b.writeUInt32BE(256, 16); b.writeUInt32BE(256, 20); return b; };
+  const CEO = "nvidia reinstates jensen huang as ceo";
+  const store = new MemoryTagStore();
+  seed(store, { newer: 3 });
+  const ceo = store.narrAdd({ title: CEO, theme: "tech", key: titleKey(CEO), at: T0 - 2 * H, kind: "person", about: "Jensen Huang" }); // under a day old
+  const line = { subject: "Jensen Huang", happened: "Nvidia reinstates Jensen Huang as CEO", keys: [] };
+  const client = fakeClient((role, c) => (c.symbol === "PIC" ? existing(c.n, ceo, { line }) : null));
+  const e = new TagEngine({ store, clientFactory: client, perMin: 600, kind: true, pictures: true, recall: new NarrRecall().load(store.narrAll()), answerChecks: "on", now: fakeClock(T0 * 1000).now, log: quiet });
+  const r = await e.tag([coin("pic", "Big News", null, { picture: png() })]);
+  assert.equal(r.done.get("pic"), ceo);
+  assert.equal(store.tagGet("pic").line?.happened, line.happened, "kept");
+  assert.deepEqual([e.astats.copyPicture, e.astats.copyDropped], [1, 0]);
+});

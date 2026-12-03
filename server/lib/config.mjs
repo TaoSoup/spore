@@ -280,6 +280,13 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const narrUpdRaw = oneOf("NARRATIVE_UPDATES", "off", ["off", "on"]);
   if (narrUpdRaw === "on" && !narrTags.on) errors.push("NARRATIVE_UPDATES=on needs NARRATIVES=on (story updates are recorded from the narrative tagger's filings)");
   narrTags.updates = narrTags.on && narrUpdRaw === "on";
+  // SUBJECT_UPDATES=off|on (default off; needs NARRATIVE_UPDATES=on): a subject card (two or more narratives about one
+  // subject) shows its narratives' updates as one timeline (lib/story-updates.mjs #merged: the newest first, a story's
+  // opening counted), its latest update's post leads it as on a narrative card, and its header is told what was known
+  // before. Off: only narrative cards show updates.
+  const subjUpdRaw = oneOf("SUBJECT_UPDATES", "off", ["off", "on"]);
+  if (subjUpdRaw === "on" && !narrTags.updates) errors.push("SUBJECT_UPDATES=on needs NARRATIVE_UPDATES=on (a subject card shows its narratives' recorded updates)");
+  narrTags.subjectUpdates = narrTags.updates && subjUpdRaw === "on";
   // ALIAS_STRICT=off|shadow|on (Fable plan step 4a, default off): entity aliases used as join keys must be distinctive
   // (lib/alias-rule.mjs aliasDistinctive: 2+ words only as a spelling of the entity's own name, glued or as initials,
   // never another name: "elizabeth warren", "hal finney" for Peanut the Squirrel; or one word holding a 5+ letter word of the
@@ -307,6 +314,14 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   if (subjectJoinRaw !== "off" && !narrTags.continue) errors.push(`SUBJECT_JOIN=${subjectJoinRaw} needs NARRATIVE_CONTINUE=on (subject joins use the story index and the narrative's about)`);
   else if (subjectJoinRaw === "on" && narrTags.aliasStrict !== "on") errors.push("SUBJECT_JOIN=on needs ALIAS_STRICT=on (a loose alias such as \"warren\" would let another person's coin into a subject's story)");
   narrTags.subjectJoin = narrTags.continue ? subjectJoinRaw : "off";
+  // NARRATIVE_ANSWER_CHECKS=off|shadow|on (default off; needs NARRATIVE_CONTINUE=on, whose index it reads): code checks on
+  // every reader's answers (lib/narr-recall.mjs continueGuard `aged`, copiesTitle). A join to a story made a day ago or
+  // more (JOIN_AGE_S) stands only when the coin's own words carry one of its anchors, even while the story is live; a
+  // coin's story line that restates an offered story's title its own words do not carry is dropped (the tag stays).
+  // shadow: counted in health (narrTags.answerChecks), nothing changed.
+  const answerChecksRaw = oneOf("NARRATIVE_ANSWER_CHECKS", "off", ["off", "shadow", "on"]);
+  if (answerChecksRaw !== "off" && !narrTags.continue) errors.push(`NARRATIVE_ANSWER_CHECKS=${answerChecksRaw} needs NARRATIVE_CONTINUE=on (it reads the narratives' recall index)`);
+  narrTags.answerChecks = narrTags.continue ? answerChecksRaw : "off";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of

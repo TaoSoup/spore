@@ -113,6 +113,7 @@ export class StoryUpdates {
     this.on = true;
     this.waves = new Map(); // narrative id → an unwritten wave { at, folds, n, lead, post, prevId }
     this.memo = new Map(); // card key → { t (ms), n, since, rows (newest first) }
+    this.rowKey = new Map(); this.quietMemo = new Map(); // update row id → its narrative key (subject timelines, #merged); a subject's quiet spells (#quietOf)
     this.tried = new Map(); // update id → when a text fill last failed (ms)
     this.resumed = new Set(); // narrative ids whose unwritten wave was looked for in the stored filings since start (#resume)
     this.stats = { opened: 0, waves: 0, raised: 0, backfilled: 0, folded: 0, resumed: 0, textFilled: 0, headerTexts: 0, errors: 0, lastError: null };
@@ -240,10 +241,37 @@ export class StoryUpdates {
     return v;
   }
 
-  /** The post id of narrative `narrId`'s latest update when its card shows updates (UPDATES_MIN or more), else null. */
+  /**
+   * The post id of the latest update when the card shows updates (UPDATES_MIN or more), else null: of narrative `narrId`,
+   * or with an array (a subject card, SUBJECT_UPDATES) of the subject's narratives' updates together (#merged).
+   */
   latestPostId(narrId) {
-    const m = this.#read(updateKey(narrId));
+    const m = Array.isArray(narrId) ? this.#merged(narrId) : this.#read(updateKey(narrId));
     return m.n >= UPDATES_MIN ? m.rows[0]?.post_id ?? null : null;
+  }
+  /**
+   * A subject's updates (a subject card: its narratives `nids`): every narrative's updates on one timeline, as #read
+   * gives one narrative's: `{ n, since, rows }`, rows newest first (then the larger id), at most EARLIER_MAX + 1, each
+   * row remembering its narrative (`key` through `rowKey`). A narrative's first filing is an update of the subject too,
+   * so a subject whose stories each opened once still has a timeline (the Jensen Huang CEO return, then the hearing).
+   */
+  #merged(nids) {
+    const ids = [...new Set((nids ?? []).map(Number).filter((x) => Number.isInteger(x) && x > 0))];
+    let n = 0, since = null;
+    const rows = [], keyOf = new Map();
+    for (const id of ids) {
+      const key = updateKey(id), m = this.#read(key);
+      if (!m.n) continue;
+      n += m.n;
+      if (Number.isFinite(m.since) && (since == null || m.since < since)) since = m.since;
+      for (const r of m.rows) { keyOf.set(r.id, key); rows.push(r); }
+    }
+    rows.sort((a, b) => (Number(b.at) || 0) - (Number(a.at) || 0) || (Number(b.id) || 0) - (Number(a.id) || 0));
+    const shown = rows.slice(0, EARLIER_MAX + 1);
+    // headerWritten's lookup (a header comes back later): the rows shown now move to the back, the oldest leave first
+    for (const r of shown) { this.rowKey.delete(r.id); this.rowKey.set(r.id, keyOf.get(r.id)); }
+    while (this.rowKey.size > MEMO_MAX * 4) this.rowKey.delete(this.rowKey.keys().next().value);
+    return { n, since, rows: shown, ids, keyOf };
   }
 
   /**
@@ -255,9 +283,11 @@ export class StoryUpdates {
    * lib/story-cues.mjs): the result also has `quietS`, the latest update's time minus the narrative's newest filing
    * before it (null: no earlier filing), one indexed read per card, kept in the 30 s memo.
    */
-  cardUpdates(key, { postView = () => null, coinLine = () => null, quiet = false } = {}) {
-    if (typeof key !== "string" || !/^n:\d+$/.test(key)) return null;
-    const m = this.#read(key);
+  cardUpdates(key, { postView = () => null, coinLine = () => null, quiet = false, nids = null } = {}) {
+    // a subject card (SUBJECT_UPDATES): its narratives' updates on one timeline; `latestNid` names the narrative of the latest
+    const subject = Array.isArray(nids) && nids.length > 0 && !(typeof key === "string" && /^n:\d+$/.test(key));
+    if (!subject && (typeof key !== "string" || !/^n:\d+$/.test(key))) return null;
+    const m = subject ? this.#merged(nids) : this.#read(key);
     if (m.n < UPDATES_MIN || !m.rows.length) return null;
     const latest = m.rows[0];
     if (!latest.happened && !(this.now() - (this.tried.get(latest.id) ?? -Infinity) < TEXT_RETRY_MS)) {
@@ -276,9 +306,23 @@ export class StoryUpdates {
       try { post = u.post_id ? postView(u.post_id) ?? null : null; } catch { post = null; }
       return { at: u.at, subject: u.subject ?? null, happened: u.happened ?? null, post, coins: u.coins };
     };
-    const out = { view: { n: m.n, since: m.since, latest: view(latest), earlier: m.rows.slice(1, 1 + EARLIER_MAX).map(view) }, latestId: latest.id, latestAt: latest.at, earlierHappened: m.rows[1]?.happened ?? null };
-    if (quiet) out.quietS = this.#quiet(m, key, latest.at);
+    const lkey = subject ? m.keyOf.get(latest.id) ?? null : key;
+    const out = { view: { n: m.n, since: m.since, latest: view(latest), earlier: m.rows.slice(1, 1 + EARLIER_MAX).map(view) }, latestId: latest.id, latestAt: latest.at, earlierHappened: m.rows[1]?.happened ?? null, latestNid: lkey ? Number(lkey.slice(2)) : null };
+    if (quiet) out.quietS = subject ? this.#quietOf(m.ids, latest.at) : this.#quiet(m, key, latest.at);
     return out;
+  }
+  /** The quiet spell before update time `at` of a subject (its narratives `ids`): `at` minus the newest filing before it of any of them, or null. */
+  #quietOf(ids, at) {
+    const k = `${ids.join(",")}@${at}`;
+    if (this.quietMemo.has(k)) return this.quietMemo.get(k);
+    let prev = null;
+    try {
+      if (typeof this.db.updFilingBefore === "function") for (const id of ids) { const p = this.db.updFilingBefore(id, at); if (Number.isFinite(p) && p < at && (prev == null || p > prev)) prev = p; }
+    } catch (e) { this.stats.errors++; this.stats.lastError = e?.code ?? e?.name ?? "error"; prev = null; }
+    const s = prev == null ? null : at - prev;
+    this.quietMemo.set(k, s);
+    if (this.quietMemo.size > MEMO_MAX) this.quietMemo.delete(this.quietMemo.keys().next().value);
+    return s;
   }
   /** The quiet spell before update time `at` of story `key` (memo `m`): `at` minus the newest filing before it, or null. */
   #quiet(m, key, at) {
@@ -294,7 +338,8 @@ export class StoryUpdates {
 
   /** A header rewritten for update `id` (lib/story-headers.mjs): its checked name and claim become the update's text. */
   headerWritten(id, key, name, claim) {
-    try { this.db.updateText(id, { subject: name, happened: claim, by: "header" }); this.stats.headerTexts++; if (key) this.#forget(key); }
+    // a subject card's header writes onto the narrative row it read (rowKey), whose memo is the one to drop
+    try { this.db.updateText(id, { subject: name, happened: claim, by: "header" }); this.stats.headerTexts++; const k = this.rowKey.get(id) ?? key; if (k) this.#forget(k); }
     catch (e) { this.stats.errors++; this.stats.lastError = e?.code ?? e?.name ?? "error"; }
   }
 

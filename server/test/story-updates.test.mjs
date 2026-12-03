@@ -240,6 +240,29 @@ test("cardUpdates: nothing under 2 updates or for another key; earlier at most 4
   db.close();
 });
 
+test("SUBJECT_UPDATES: a subject card's narratives on one timeline (each story's opening counted), newest first; its latest post, narrative and quiet spell; the header write drops the right memo; a subject key without nids, or a narrative key, reads as before", () => {
+  const db = new Db(":memory:"), clock = fakeClock(T0 * 1000);
+  const P1 = idAt(T0 - 9 * 86_400), P2 = idAt(T0 - 2 * H);
+  const up = new StoryUpdates({ db, now: clock.now, log: quiet });
+  // narrative 101: the CEO return, 9 days ago; 3728: the hearing, today (one update each)
+  db.updateOpen({ story_key: "n:101", at: T0 - 9 * 86_400, coins: 30, post_id: P1, subject: "Jensen Huang", happened: "Nvidia reinstates Jensen Huang as CEO", by: "post" });
+  const hid = db.updateOpen({ story_key: "n:3728", at: T0 - 2 * H, coins: 12, post_id: P2, subject: "Jensen Huang", happened: "Jensen Huang testifies before the Senate", by: "post" });
+  db.tagSet({ mint: "old1", narrativeId: 101, at: T0 - 9 * 86_400 + 60 });
+  db.tagSet({ mint: "old2", narrativeId: 3728, at: T0 - 5 * H });
+  assert.equal(up.cardUpdates("n:101"), null, "one narrative alone: one update, nothing shown");
+  assert.equal(up.cardUpdates("s:jensen huang"), null, "a subject key without nids: nothing");
+  const v = up.cardUpdates("s:jensen huang", { nids: [101, 3728], quiet: true, postView: (id) => ({ id }) });
+  assert.deepEqual([v.view.n, v.view.since, v.view.latest.happened, v.view.latest.post, v.view.earlier.map((u) => u.happened), v.latestNid, v.latestId], [2, T0 - 9 * 86_400, "Jensen Huang testifies before the Senate", { id: P2 }, ["Nvidia reinstates Jensen Huang as CEO"], 3728, hid]);
+  assert.equal(v.earlierHappened, "Nvidia reinstates Jensen Huang as CEO", "the header is told what was known before");
+  assert.equal(v.quietS, 3 * H, "quiet: since the newest filing of any of its narratives before the latest update");
+  assert.equal(up.latestPostId([101, 3728]), P2);
+  assert.equal(up.latestPostId([101]), null);
+  // a header written for the hearing update lands on its row, and that narrative's memo is dropped
+  up.headerWritten(hid, "s:jensen huang", "Jensen Huang hearing", "Jensen Huang answers senators on Nvidia");
+  assert.equal(up.cardUpdates("s:jensen huang", { nids: [3728, 101] }).view.latest.happened, "Jensen Huang answers senators on Nvidia");
+  db.close();
+});
+
 // ---------------------------------------------------------------- the header
 test("headerInput with an update: earlier as data, the latest coins and posts marked, basis.upd (not hashed); without one byte for byte as before; the instructions gain the rule once", () => {
   const card = { key: "n:1", coinsN: 2, narrative: { id: 1, title: WIN }, post: null, coins: [{ mint: "a", name: "Winston", symbol: "WIN", tf: { buyers: 9 }, narrative: { id: 1, title: WIN }, storyLine: { subject: "Winston", happened: "a memorial", source: "post" } }, { mint: "b", name: "Winnie", symbol: "WNE", tf: { buyers: 3 }, narrative: { id: 1, title: WIN } }] };

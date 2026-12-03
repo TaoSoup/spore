@@ -4,7 +4,7 @@
 // date, the replay's "as of" rows, and the one guard every filing path uses. Pure: no store, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { NarrRecall, continueGuard, anchorStemsOf, coinStems, textStemsOf, isUmbrella, rowsBefore, stemUsable, RECALL_DF_MAX, RECALL_PER_COIN, CONTINUE_OLD_S } from "../lib/narr-recall.mjs";
+import { NarrRecall, continueGuard, anchorStemsOf, coinStems, textStemsOf, isUmbrella, rowsBefore, stemUsable, RECALL_DF_MAX, RECALL_PER_COIN, CONTINUE_OLD_S, JOIN_AGE_S, copiesTitle } from "../lib/narr-recall.mjs";
 
 const T = 1_764_500_000, H = 3_600;
 const WINSTON = { id: 1803, title: "winston the viral reddit cat", about: "Winston", kind: "animal", created: T - 80 * H, seen: T - 76 * H, liveAt: null };
@@ -137,4 +137,37 @@ test("subject index (SUBJECT_JOIN): the first narrative of a subject is its one 
   assert.equal(again.subjectStory("warren buffett"), 20, "sorted by when the about was set");
   r.retitle(30, "buffett trumpet");
   assert.equal(r.primaryOf(30), 20);
+});
+
+test("NARRATIVE_ANSWER_CHECKS aged: a live story a day old or older takes a coin only on its own words; shadow only says so", () => {
+  // CEO: made 30 h ago, filed an hour ago (not OLD); a recent story stays free
+  const CEO = { id: 3700, title: "jensen huang returns as nvidia ceo", about: "Jensen Huang", kind: "person", created: T - 30 * H, seen: T - H, liveAt: null };
+  const r = new NarrRecall().load([CEO, LUNA]);
+  const bare = coin("Leather Jacket", "JACKET", "the jacket"), own = coin("Jensen CEO", "JCEO", "jensen is back at nvidia");
+  assert.equal(JOIN_AGE_S, 24 * H);
+  assert.equal(r.isAged(3700, T), true);
+  assert.equal(r.isAged(2766, T), false, "two hours old");
+  assert.equal(r.isOld(3700, T), false);
+  assert.deepEqual(continueGuard({ id: 3700, coin: bare, recall: r, nowS: T }), { ok: true, why: null, old: false, recalled: false }, "off by default");
+  assert.deepEqual(continueGuard({ id: 3700, coin: bare, recall: r, nowS: T, aged: "on" }), { ok: false, why: "aged_no_words", old: false, recalled: false });
+  assert.deepEqual(continueGuard({ id: 3700, coin: bare, recall: r, nowS: T, aged: "shadow" }), { ok: true, why: null, old: false, recalled: false, agedWould: true });
+  assert.deepEqual(continueGuard({ id: 3700, coin: own, recall: r, nowS: T, aged: "on" }), { ok: true, why: null, old: false, recalled: false }, "the coin's own words carry the story");
+  assert.equal(continueGuard({ id: 2766, coin: bare, recall: r, nowS: T, aged: "on" }).ok, true, "a story under a day old: no word test");
+  // a replay judges age at its own time
+  assert.equal(new NarrRecall({ at: T - 10 * H }).load([CEO]).isAged(3700, T), false);
+  // an OLD story keeps its own reasons (no_anchor), aged or not
+  const r2 = new NarrRecall().load([WINSTON]);
+  assert.equal(continueGuard({ id: 1803, coin: bare, recall: r2, nowS: T, aged: "on" }).why, "no_anchor");
+});
+
+test("copiesTitle: a line that says every word of an offered title the coin's own words mostly lack", () => {
+  const title = "nvidia reinstates jensen huang as ceo";
+  const line = { subject: "Jensen Huang", happened: "Nvidia reinstates Jensen Huang as CEO" };
+  const bare = coinStems(coin("Leather Jacket", "JACKET", "the jacket"));
+  assert.equal(copiesTitle(line, [title], bare), title);
+  assert.equal(copiesTitle(line, [title], coinStems(coin("Jensen CEO", "JCEO", "nvidia brings jensen huang back"))), null, "the coin says it itself");
+  assert.equal(copiesTitle({ subject: "Jensen Huang", happened: "testifies to congress" }, [title], bare), null, "not every title word");
+  assert.equal(copiesTitle(line, ["jensen huang"], bare), null, "a title of fewer than 3 words is not checked");
+  assert.equal(copiesTitle(null, [title], bare), null);
+  assert.equal(copiesTitle(line, [null, "", title], null), title, "junk titles skipped; no coin words");
 });

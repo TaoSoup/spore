@@ -216,6 +216,11 @@ test("cardEvent: curated beats unlisted; the 6 h hold; a newer story update keep
   assert.equal(ce.would, null, "after 6 h a model's line stays");
   ce = cardEvent({ ...card(), line: { by: "server", subject: "Warren", happened: "Two coins" } }, [H()], opt(T0 + EVENT_HEADER_HOLD_S + 1));
   assert.equal(ce.would?.h.key, "bufet", "after 6 h it still fills a card without a model's line");
+  // a subject card (SUBJECT_UPDATES gives it updates) tied by 2 coins: a newer update keeps its line too
+  const sc = { key: "t:warren buffett", coins: [{ mint: "m1" }, { mint: "m2" }], line: { by: "model", subject: "Warren Buffett", happened: "x" } };
+  assert.equal(cardEvent(sc, [H()], opt(T0 + 600, { latestAt: T0 + 300 })).would, null);
+  assert.equal(cardEvent(sc, [H()], opt(T0 + 600, { latestAt: T0 - 300 })).would?.tie, "coins");
+  assert.equal(cardEvent(sc, [H()], opt(T0 + 600)).would?.tie, "coins", "no updates (SUBJECT_UPDATES off): as before");
 });
 
 test("applyEventHeader: the narrative's about as subject, the AI story chips, the source on card.event; a death keeps the quiet (personal) kind", () => {

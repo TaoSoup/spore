@@ -336,6 +336,14 @@ test("subject blocks (rule 2c): narratives of one story subject fold into one ca
   assert.ok(g.loose.some((r) => r.mint === "n3"), "and a one-coin quiet narrative stays loose");
   assert.ok(g.cards.some((c) => c.key === "n:23") && !g.cards.some((c) => c.key === "t:gta"), "a subject reached by one narrative: the narrative card, as before");
   assert.ok(!g.cards.some((c) => c.key === "n:925" || c.key === "n:1021"), "no Jensen narrative card beside the block");
+  // SUBJECT_UPDATES: the card knows every narrative of its subject (not sent), and with subjectUpdates its latest update's post is asked with them
+  assert.deepEqual([...j.subject.nids].sort((x, y) => x - y), [513, 925, 1021]);
+  assert.ok(!JSON.stringify(j).includes("nids"), "never sent");
+  const asked = [];
+  groupStories({ rows, nowMs: NOW_MS, tagOf: tagsOf(tags), subjectOf, updatePostOf: (x) => { asked.push(x); return null; } });
+  assert.ok(!asked.some(Array.isArray), "off: a subject card asks nothing");
+  groupStories({ rows, nowMs: NOW_MS, tagOf: tagsOf(tags), subjectOf, subjectUpdates: true, updatePostOf: (x) => { asked.push(x); return null; } });
+  assert.deepEqual(asked.filter(Array.isArray).map((x) => [...x].sort((p, q) => p - q)), [[513, 925, 1021]]);
   const off = groupStories({ rows, nowMs: NOW_MS, tagOf: tagsOf(tags) });
   assert.deepEqual(groupStories({ rows, nowMs: NOW_MS, tagOf: tagsOf(tags), subjectOf: () => { throw new Error("x"); } }), off, "a failing subjectOf changes nothing");
 });

@@ -43,6 +43,13 @@ export const RECALL_DF_MAX = 12;
 export const RECALL_PER_COIN = 3, RECALL_MAX = 16;
 /** A story last filed and last listed longer ago than this (s) is OLD: a join to it is checked by continueGuard. */
 export const CONTINUE_OLD_S = 6 * 3_600;
+/**
+ * NARRATIVE_ANSWER_CHECKS (`aged` in continueGuard): a story made this long ago (s) or longer takes a coin only when the
+ * coin's own words (name, ticker, description, site, x, its post) carry one of its anchors, however recently it was
+ * filed under (a story that keeps taking bare coins never goes OLD). TITLE_COPY_MIN: a title of this many usable words
+ * or more can be copied (copiesTitle).
+ */
+export const JOIN_AGE_S = 86_400, TITLE_COPY_MIN = 3;
 /** Shortest anchor or coin stem (letters). */
 export const STEM_MIN = 3;
 
@@ -107,6 +114,26 @@ export function anchorStemsOf({ title, about } = {}) {
     for (const w of titleKey(cleanText(src, 200)).split(" ")) { if (!w) continue; const s = stemWord(w); if (stemUsable(s)) out.add(s); }
   }
   return [...out];
+}
+/**
+ * The title a coin's story line copies (NARRATIVE_ANSWER_CHECKS), or null: of `titles` (the narratives the request
+ * offered), one of TITLE_COPY_MIN+ usable words (its anchors before the df cut) every one of which the line ("subject:
+ * happened") carries, while the coin's own words (`coinStemSet`, coinStems) carry fewer than half of them. The line then
+ * says the story's title, not what the coin's own text says (Dec 3: "Nvidia reinstates Jensen Huang as CEO" on a coin
+ * whose text said nothing of it).
+ */
+export function copiesTitle(line, titles, coinStemSet) {
+  if (!line || typeof line !== "object") return null;
+  const ls = new Set(textStemsOf(`${line.subject ?? ""} ${line.happened ?? ""}`));
+  if (!ls.size) return null;
+  const own = coinStemSet instanceof Set ? coinStemSet : new Set();
+  for (const t of titles ?? []) {
+    if (typeof t !== "string" || !t) continue;
+    const ts = textStemsOf(t);
+    if (ts.length < TITLE_COPY_MIN || !ts.every((s) => ls.has(s))) continue;
+    if (ts.filter((s) => own.has(s)).length * 2 < ts.length) return t;
+  }
+  return null;
 }
 /** Whether a narrative is an umbrella (lib/entities.mjs umbrellaKey on titleKey(about), and on its title's words). */
 export function isUmbrella({ title, about } = {}) {
@@ -179,6 +206,8 @@ export class NarrRecall {
   lastAt(id) { const n = this.narr.get(id); return n ? Math.max(n.seen, n.liveAt ?? 0) : null; }
   /** Whether narrative `id` is OLD at `nowS` (the index's own `at` in a replay): neither filed nor listed in CONTINUE_OLD_S. */
   isOld(id, nowS) { const t = this.lastAt(id); return t != null && t < (this.at ?? nowS) - CONTINUE_OLD_S; }
+  /** Whether narrative `id` was made JOIN_AGE_S or more before `nowS` (the index's own `at` in a replay). */
+  isAged(id, nowS) { const c = this.narr.get(id)?.created; return Number.isFinite(c) && c > 0 && c <= (this.at ?? nowS) - JOIN_AGE_S; }
   /** The anchors of narrative `id` that pass the df cut. */
   anchors(id) { const n = this.narr.get(id); return n ? n.stems.filter((s) => (this.df.get(s) ?? 0) <= this.dfMax) : []; }
   /** Whether a coin's stems (`stems`: a Set, coinStems) carry an anchor of narrative `id`. */
@@ -224,12 +253,20 @@ export class NarrRecall {
  * `{ ok, why, old, recalled }`: `why` "not_recalled" | "no_anchor" | "name_only" | "umbrella" when refused; `old` whether the story was
  * OLD; `recalled` whether `id` was recalled for the coin. Without an index every answer stands.
  */
-export function continueGuard({ id, coin, recall, nowS, recalledFor = null, recalled = null, stems = null }) {
+export function continueGuard({ id, coin, recall, nowS, recalledFor = null, recalled = null, stems = null, aged = "off" }) {
   if (!recall) return { ok: true, why: null, old: false, recalled: false };
   const rec = !!recalledFor?.has(id);
   if (recalled?.has(id) && !rec) return { ok: false, why: "not_recalled", old: recall.isOld(id, nowS), recalled: false };
   const old = recall.isOld(id, nowS);
-  if (!old) return { ok: true, why: null, old: false, recalled: rec };
+  if (!old) {
+    // NARRATIVE_ANSWER_CHECKS (`aged`): a story a day old or older, still live, takes a coin only on the coin's own words.
+    // shadow: the answer stands, `agedWould` says it would not have
+    if ((aged === "on" || aged === "shadow") && recall.isAged(id, nowS) && !recall.carries(id, stems ?? coinStems(coin))) {
+      if (aged === "on") return { ok: false, why: "aged_no_words", old: false, recalled: rec };
+      return { ok: true, why: null, old: false, recalled: rec, agedWould: true };
+    }
+    return { ok: true, why: null, old: false, recalled: rec };
+  }
   if (recall.umbrella(id)) return { ok: false, why: "umbrella", old: true, recalled: rec };
   if (!recall.carries(id, stems ?? coinStems(coin))) return { ok: false, why: "no_anchor", old: true, recalled: rec };
   // A coin with little more than a name joins an OLD story only when its own text beyond the name and ticker (its

@@ -197,7 +197,8 @@ export const POST_LINK_MIN_COINS = 2, POST_LINK_SHARE = 0.6;
  * Event headers (EVENT_HEADERS, Fable plan step 5; lib/story-events.mjs eventHeader): for EVENT_HEADER_HOLD_S after a
  * row was sourced its header leads (over a model's, a group's, a burst's or the server's header) on the cards tied to
  * it by the source post or its coins, and on one card tied by subject (eventLeads: the named-thing card, else the
- * narrative card with the most buyers), except a narrative card whose latest story update is newer than the source.
+ * narrative card with the most buyers), except a card (a narrative's, or a subject's with SUBJECT_UPDATES) whose latest
+ * story update is newer than the source.
  * Other cards tied by subject, and every tied card after the hold, get it only when their line is not a model's. None
  * after EVENT_HEADER_MAX_AGE_S from the post's own time (or the sourcing): "reports" is no longer news by then.
  */
@@ -259,7 +260,8 @@ export function cardEvent(card, active, { ids, subjectOf, nowS, upd = null, lead
   const age = nowS - (best.h.sourcedAt ?? nowS);
   const strong = best.tie !== "subject" || lead?.get?.(best.h.key) === card.key;
   let leads;
-  if (age < EVENT_HEADER_HOLD_S && strong) leads = !(/^n:\d+$/.test(String(card.key ?? "")) && Number.isFinite(upd?.latestAt) && upd.latestAt > best.h.sourcedAt);
+  // `upd` is only ever a narrative card's, or a subject card's with SUBJECT_UPDATES: either way a newer update keeps its line
+  if (age < EVENT_HEADER_HOLD_S && strong) leads = !(Number.isFinite(upd?.latestAt) && upd.latestAt > best.h.sourcedAt);
   else leads = card.line?.by !== "model";
   return { ties, would: leads ? best : null };
 }
@@ -633,7 +635,8 @@ export class CoinRows {
     const xp = this.model.wakeups?.narrative?.posts ?? null;
     // story updates (`upd`, NARRATIVE_UPDATES: the card shows updates): the coins and posts of the latest update are
     // marked, and the previous update's text goes with them as what was known before
-    const nid = card.narrative?.id, nt = upd ? this.narr : null;
+    // the narrative of the latest update (a subject card's latest may be any of its narratives'), else the card's own
+    const nid = upd?.latestNid ?? card.narrative?.id, nt = upd ? this.narr : null;
     const isLatest = upd ? (mint) => { if (nt?.tagOf?.(mint)?.id !== nid) return false; const at = nt.tagAt?.(mint); return Number.isFinite(at) && at >= upd.latestAt - LATEST_SLACK_S; } : null;
     // each post with what was read of it (only what is stored; nothing is queued): its stored post line, "Subject:
     // what happened" (never a "mismatch" line or one describing a picture), and for a post of a few words the text of
@@ -1744,7 +1747,7 @@ export class CoinRows {
       // a wide parent (lib/wakeups.mjs wideParent: WBTC, USDC, a stock token): its family and children glue no story
       ...(typeof this.model.wakeups?.wideParent === "function" ? { wideOf: (m) => this.model.wakeups.wideParent(m) } : null),
       // story updates (NARRATIVE_UPDATES): a narrative card showing updates keeps its latest update's post first
-      ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id) } : null),
+      ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id), subjectUpdates: nt.subjectUpdates === true } : null),
       // story heads (STORY_HEAD_FRESH, STORY_POST_UNREAD): a young post over an old one; coins sharing an unread post (no
       // record of it stored: never fetched, so neither gone nor flagged; xposts state "wait" or "idle")
       ...(this.heads ? { headFresh: this.heads.fresh, unreadPosts: this.heads.unread, unreadPostOf: (id) => { const s = this.model.wakeups?.narrative?.posts?.state?.(id); return s === "wait" || s === "idle"; } } : null) };
@@ -1892,7 +1895,9 @@ export class CoinRows {
       const postView = (id) => { const x = this.#storyPost(id, { queue: false }); return x && (wordCount(x.text) > 0 || x.quotes === true) ? { id, handle: x.handle, text: x.text, at: postTime(id, atMs), url: postUrl(id) } : null; };
       const coinLine = (mint) => nt.storyLineOf(mint)?.line ?? null;
       for (const card of g.cards) {
-        try { const cu = UP.cardUpdates(card.key, { postView, coinLine, ...(CU ? { quiet: true } : null) }); if (cu) { card.updates = cu.view; updOf.set(card, { ...cu, latestPostId: cu.view.latest.post?.id ?? null }); } }
+        // a subject card (SUBJECT_UPDATES): every narrative of its subject, on one timeline
+        const nids = nt.subjectUpdates === true && Array.isArray(card.subject?.nids) && card.subject.nids.length ? card.subject.nids : null;
+        try { const cu = UP.cardUpdates(card.key, { postView, coinLine, ...(CU ? { quiet: true } : null), ...(nids ? { nids } : null) }); if (cu) { card.updates = cu.view; updOf.set(card, { ...cu, latestPostId: cu.view.latest.post?.id ?? null }); } }
         catch (e) { this.log.warn?.(`coinrows: story updates ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
       }
       yield "updates";

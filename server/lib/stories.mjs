@@ -314,7 +314,7 @@ export const UNREAD_POST_MIN = 2;
  * (`sticky`) is read for every row in the first step, so a build that records into the same memory while this one is
  * paused changes nothing here.
  */
-export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off" } = {}) {
+export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, subjectUpdates = false, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off" } = {}) {
   // a wide parent (lib/wakeups.mjs wideParent: many children, or many launched in a day): its family and its children glue nothing
   const wideMemo = new Map();
   const wide = (m) => { if (typeof m !== "string") return false; if (!wideMemo.has(m)) { let v = false; try { v = !!wideOf(m); } catch { v = false; } wideMemo.set(m, v); } return wideMemo.get(m); };
@@ -970,6 +970,8 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       // updates, else null): that post is kept first, over the remembered one, while a coin of the card links it
       let keepPost = prior != null ? priorOf.get(prior).postId ?? null : null;
       if (updatePostOf && P.kind === "narrative") { try { keepPost = updatePostOf(P.n.id) ?? keepPost; } catch { /* the remembered post */ } }
+      // a subject card (`subjectUpdates`, SUBJECT_UPDATES=on): the latest update of any of its narratives, asked with their ids
+      else if (updatePostOf && subjectUpdates && P.kind === "subject" && P.nids?.size) { try { keepPost = updatePostOf([...P.nids]) ?? keepPost; } catch { /* the remembered post */ } }
       const common = { post: bestPost(out.filter((_, k) => !guest.has(idx[k])), keepPost), family, buyers5m: t.buyers5m, coinsN: t.coinsN, newN, olderN: idx.length - newN, coins };
       // its kind and about (NARRATIVE_KIND) once the narrative has one; without one the narrative reads as before
       if (P.kind === "narrative") card = { kind: "narrative", key: P.key, narrative: { id: P.n.id, title: P.n.title, theme: P.n.theme, newCoins1h: newCoins(P.n.id), ...(P.n.kind ? { kind: P.n.kind, about: P.n.about ?? null } : null) }, ...common };
@@ -1018,6 +1020,8 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
           subject: { key: P.key, title: P.s.title, angles: angles.map(({ id, title, buyers5m, coinsN }) => ({ id, title, buyers5m, coinsN })) },
           ...common,
         };
+        // every narrative of the subject (not sent): lib/coinrows.mjs reads their updates as one timeline (SUBJECT_UPDATES)
+        Object.defineProperty(card.subject, "nids", { value: [...(P.nids ?? [])], enumerable: false, configurable: true });
       }
     } else if (P.kind === "child") {
       // a parent coin and its children launched during its story, when nothing else holds them: a family card under its
