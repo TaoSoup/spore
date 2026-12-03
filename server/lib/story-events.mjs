@@ -13,8 +13,8 @@
 //     a name word (lib/name-features.mjs features: whole words, camelCase parts, known-token splits, ticker words)
 //     folded (accents off, lower case, doubled letters collapsed: buffet = buffett) that is not a standing figure, a
 //     generic or filler word (scripts/story-groups.mjs anchorOk, NEVER lists, NOT_SUBJECT), not an event word, and not
-//     common (its baseline share at most commonShare, 2e-4), and that no blocked-word check flags (flagText on the word,
-//     its forms and the burst's three commonest full names). Name variety counts names with digits removed and doubled
+//     common (its baseline share at most commonShare, 2e-4). Nothing is blocked for its words (owner, Dec 3: no subject is
+//     ever held back for crude or offensive text). Name variety counts names with digits removed and doubled
 //     letters folded (ScamFarm...520 / ...519 are one name). A second tier takes commoner words (share up to
 //     commonShare2, 2e-3) only with minUnits2 (25) units, minNames2 (8) names, ratio2 (8) x e and tailMax2 (1e-12). For
 //     the first windowS after start the window's launch count is at least the baseline's launches per window (an empty
@@ -26,12 +26,21 @@
 //     description only while its launch is recent (pastS). "rip" alone and "dead" are never event words (rip runs at
 //     16-67 launches a day without a death; Dead Internet, dead cat bounce). It counts from wordsMinUnits units, never
 //     for a common word (share above commonShare2). Evidence only: never shown alone.
-//  3. SOURCED: a stored post line (lib/post-lines.mjs) of kind "event" (or "personal", the line kind deaths had before
-//     commit 655f623, only when its subject field names the subject). Who said it is the post's author, or, for a line
+//  3. SOURCED: a settled post line (lib/post-lines.mjs) of kind "event" only: the model judged from the post itself that
+//     it is world news (Dec 3: what happened to or was done by people, animals or organisations other than the poster's
+//     own project). The poster's own announcement ("announce": its own coin, launch, product, community event,
+//     giveaway), a claim, a pitch and the poster's own life ("personal") never source, whoever posts them. Lines stored
+//     before Dec 3 carry "event" for both news and announcements (never asked again). "personal" sourced through the
+//     line's own subject field until Dec 3 (deaths were "personal" before 655f623); it is the poster's own life only
+//     now, so a personal line about the poster's dog never names a burst row; cfg.legacyPersonal (replays of lines
+//     stored before 655f623 only) keeps that old allowance. Who said it is the post's author, or, for a line
 //     the model wrote from the quoted post (source "quoted"), the quoted post's author. Curated: a news account on
-//     data/known-posters.json (news_type "curated"). Independent: no linking coin names the author as its own X account,
-//     its measured role is not self or coin_account, its handle does not hold the subject's words (@GremlinDotFun for
-//     gremlin, @GennyKitApp for GennyKit), and the post is linked by coins of 2+ different launching wallets or the
+//     data/known-posters.json (news_type "curated"); the list is only a hint, never needed: it lets one line count
+//     without the independence checks and the second handle, and its announcements count no more than anyone's. A line
+//     the model wrote from a quoted post that is the quoted account's own launch is "announce" too (both prompts say
+//     so), never news. Independent: no linking coin names the author as its own X account, its measured role is not
+//     self or coin_account, its handle does not hold the subject's words (@GremlinDotFun for gremlin, @GennyKitApp for
+//     GennyKit), and the post is linked by coins of 2+ different launching wallets or the
 //     author's role is "source". An author linked by one wallet only is "weak": it needs a second such handle
 //     (independentHandles, 2). An author with no poster rows yet is re-checked on the 5-s tick for retryS before it is
 //     settled as unknown. A line names a row through its subject field: one word that is the row's key, or two or more
@@ -62,7 +71,6 @@ import { anchorOk } from "../scripts/story-groups.mjs";
 import { NEVER } from "../scripts/subject-replay.mjs";
 import { STANDING_ASSETS } from "./entities.mjs";
 import { roleOf } from "./posters.mjs";
-import { flagText } from "./narrative.mjs";
 
 export const MODES = Object.freeze(["off", "shadow"]);
 
@@ -74,10 +82,11 @@ export const EVENTS_DEFAULTS = Object.freeze({
   pendingS: 6 * 3600, retryS: 600, retryMax: 500, gluedKnownUnits: 3,
   flushMs: 5000, flushMax: 200, keepDays: 14, trimEveryMs: 3600_000, trimChunk: 2000,
   ringMax: 50_000, subjectsMax: 50_000, rowsMax: 5000, sprayMax: 20_000, mintsMax: 20_000, linesMax: 12, pastS: 3600, slowMs: 2,
+  legacyPersonal: false,
 });
 
-/** Post line kinds that can source an event ("personal" only through the line's own subject field). */
-export const EVENT_KINDS = Object.freeze(["event", "personal"]);
+/** Post line kinds that can source an event: world news only (never "announce", the poster's own; cfg.legacyPersonal adds "personal" for old replays). */
+export const EVENT_KINDS = Object.freeze(["event"]);
 /** A later line naming the subject with one of these words calls its news a rumour (rumour, hoax ...). */
 export const RUMOUR_RE = /(?<![\p{L}\p{N}])(?:rumou?rs?|rumou?red|hoax(?:es)?|debunk(?:ed|s)?|(?:is|still) alive|not dead|fake death)(?![\p{L}\p{N}])/iu;
 /** A denial only within 4 words of a death word ("denied reports he died"; never "SEC denied the ETF"). */
@@ -287,9 +296,9 @@ export class StoryEvents {
    * of, isNews); `posters` ({ handleOf(postId), posterOf(postId, handle) → { rows: [{ own, creator }], role },
    * roleOf(handle) }); `now()` ms.
    */
-  constructor({ mode = "off", db = null, base = () => null, known = null, posters = null, flag = flagText, now = Date.now, log = console, cfg = {} } = {}) {
+  constructor({ mode = "off", db = null, base = () => null, known = null, posters = null, now = Date.now, log = console, cfg = {} } = {}) {
     this.mode = mode === "shadow" || mode === "on" ? "shadow" : "off";
-    Object.assign(this, { db, base: typeof base === "function" ? base : () => null, known, posters, flag: typeof flag === "function" ? flag : () => false, now, log });
+    Object.assign(this, { db, base: typeof base === "function" ? base : () => null, known, posters, now, log });
     this.pendingLines = new Map();                    // joined subject fold → { at, handles: Set, lines: [] }: independent lines about a subject with no coin evidence yet
     this.retry = [];                                  // { l, until }: lines whose author had no poster rows yet, re-checked on the tick
     this.startS = null;                               // the first launch seen (the window's warm-up)
@@ -305,9 +314,9 @@ export class StoryEvents {
     this.timers = []; this.started = false; this.stopped = false;
     this.stats = {
       launches: 0, descriptions: 0, staleDescriptions: 0, ignored: 0, stale: 0, errors: 0, lastError: null, sprayFolded: 0, secondFolded: 0,
-      subjects: 0, common: 0, noBase: 0, tests: 0, flagged: 0, fewNames: 0, warmFloor: 0,
+      subjects: 0, common: 0, noBase: 0, tests: 0, fewNames: 0, warmFloor: 0,
       bursts: 0, bursts2: 0, aliases: 0, words: 0, wordsCommon: 0, wordHits: 0,
-      lines: { seen: 0, eventKind: 0, matched: 0, curated: 0, independent: 0, weak: 0, weakQuorum: 0, notIndependent: 0, selfNamed: 0, unknownPoster: 0, retried: 0, retryLater: 0, quoted: 0, quotedUnknown: 0,
+      lines: { seen: 0, eventKind: 0, announce: 0, matched: 0, curated: 0, independent: 0, weak: 0, weakQuorum: 0, notIndependent: 0, selfNamed: 0, unknownPoster: 0, retried: 0, retryLater: 0, quoted: 0, quotedUnknown: 0,
         newRows: 0, pending: 0, standing: 0, notInSentence: 0, curatedMention: 0, withdrawn: 0, rumourVotes: 0, rumourBeforeSource: 0, reinstated: 0 },
       rowsWritten: 0, writeErrors: 0, flushMs: 0, flushMaxMs: 0, trimmed: 0, restored: 0,
       add: { maxMs: 0, over1ms: 0, slow: [] }, caps: { ring: 0, subjects: 0, rows: 0, retry: 0 },
@@ -549,7 +558,6 @@ export class StoryEvents {
     if (n < (tier === 1 ? c.ratio : c.ratio2) * Math.max(e, 1)) return;
     const tail = poissonTail(n, e);
     if (tail > (tier === 1 ? c.tailMax : c.tailMax2)) return;
-    if (this.#flagged(S, true)) return;
     const why = { units: n, names: S.vnames.size, e: Number(e.toPrecision(4)), tail: Number(tail.toPrecision(3)), C: b.C, share: Number(b.share.toPrecision(3)), windowLaunches: NW, ...(NW > this.nw ? { warmFloor: true } : null), ...(tier === 2 ? { tier: 2 } : null) };
     this.stats.bursts++; if (tier === 2) this.stats.bursts2++;
     let row = row0;
@@ -583,7 +591,6 @@ export class StoryEvents {
     if (S.wunits.size < this.cfg.wordsMinUnits) return;
     let row = this.#rowOf(S.fold);
     if (row?.words_at != null) return;
-    if (!row && this.#flagged(S)) return;
     // a common word beside RIP is not a personal name (no new row for it; a row that already exists keeps the evidence).
     // The bar is commonShare2, not commonShare: a name already in the news the day before ("caine", 8.7e-4 on Dec 2) stays.
     if (!row) { const b = this.#baseOf(S); if (b && b.share > this.cfg.commonShare2) { this.stats.wordsCommon++; return; } }
@@ -620,30 +627,6 @@ export class StoryEvents {
     const a = row.evidence.aliases[S.fold] ??= { at: nowS, raw: top(S.raws) };
     if (why && a.burstAt == null) { a.burstAt = nowS; a.burst = why; }
     this.aliasOf.set(S.fold, row.key);
-  }
-  /** A subject whose word or forms (and, for a burst, its three commonest full names) a blocked-word check flags (flagText) never gets a row. */
-  #flagged(S, names = false) {
-    let bad = false;
-    try {
-      bad = !!this.flag(S.fold) || [...S.raws.keys()].some((r) => this.flag(r)) || (names && this.#flaggedNames(S));
-    } catch { bad = false; }
-    if (bad) this.stats.flagged++;
-    return bad;
-  }
-  /**
-   * Whether half or more of the subject's launches carry a full name a blocked-word check flags (the ScamFarm...Drill
-   * spam). One crude name among many ("Dicks Out for Hakimi" beside "Justice for Hakimi") does not sink a real cluster.
-   * Each name is judged once per subject (S.flagNames).
-   */
-  #flaggedNames(S) {
-    const memo = S.flagNames ??= new Map();
-    let bad = 0, all = 0;
-    for (const [nk, n] of S.names) {
-      let f = memo.get(nk);
-      if (f === undefined) { f = !!this.flag(S.nameRaw.get(nk) ?? nk); memo.set(nk, f); }
-      all += n; if (f) bad += n;
-    }
-    return all > 0 && bad * 2 >= all;
   }
   #rowOf(f) { return this.rows.get(this.aliasOf.get(f) ?? f) ?? null; }
 
@@ -718,7 +701,9 @@ export class StoryEvents {
       const kind = typeof l.kind === "string" ? l.kind : null;
       const subjText = String(l.subject ?? ""), happened = String(l.happened ?? "");
       const rumour = isRumour(happened);
-      const evKind = EVENT_KINDS.includes(kind);
+      const legacy = kind === "personal" && this.cfg.legacyPersonal === true;
+      const evKind = EVENT_KINDS.includes(kind) || legacy;
+      if (kind === "announce" && !retry) S.announce++;
       if (!evKind && !rumour) return null;
       if (!retry) { S.seen++; if (evKind) S.eventKind++; }
       // which recorded subjects the line names (match "subject" or "sentence")
@@ -750,8 +735,8 @@ export class StoryEvents {
         for (const [r, match] of rows) this.#rumour(r, ev, match, at);
         if (!evKind) return null;
       }
-      // "personal" (the kind deaths had before 655f623) only through the line's own subject field
-      if (kind === "personal") for (const [r, m] of [...rows]) if (m !== "subject") rows.delete(r);
+      // legacy "personal" (the kind deaths had before 655f623; cfg.legacyPersonal) only through the line's own subject field
+      if (legacy) for (const [r, m] of [...rows]) if (m !== "subject") rows.delete(r);
       if (rows.size) { S.matched++; if (!rumour) for (const [r, m] of rows) this.#applyLine(r, ev, m, at); return null; }
       if (!who.newsType || rumour) return null;
       // a line about a subject no coin evidence named yet: a curated news account starts its row; independent (or weak)
@@ -786,7 +771,6 @@ export class StoryEvents {
       const name = subjText.trim().slice(0, 60);
       const fake = this.#subject(joined, at);
       fake.raws.set(name || joined, 1);
-      if (this.#flagged(fake)) return null;
       const r = this.#newRow(fake, at);
       if (!r) return null;
       r.subject = name || r.subject;

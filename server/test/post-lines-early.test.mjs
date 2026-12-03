@@ -136,7 +136,7 @@ test("early posts stay under the day's cap: a spent ledger sends nothing", async
 
 test("kind teaching: a public figure's or famous animal's death told by others is an event in both instructions; personal is the poster's own life", () => {
   for (const [name, text] of [["SYSTEM_TEXT", SYSTEM_TEXT], ["LOCAL_SYSTEM_TEXT", LOCAL_SYSTEM_TEXT]]) {
-    assert.match(text, /death, an illness, an arrest or a resignation|death, illness, arrest or resignation of a public figure or a famous animal/, name);
+    assert.match(text, /death, an illness, an arrest, a lawsuit or a resignation|death, illness, arrest or resignation of a public figure or a famous animal/, name);
     assert.match(text, /personal: the poster's own life only/, name);
     assert.doesNotMatch(text, /personal: illness, death/, `${name}: the old teaching is gone`);
   }

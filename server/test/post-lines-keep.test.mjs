@@ -120,11 +120,15 @@ test("variant and batch: the local instructions only when chosen, with the examp
   assert.deepEqual([loc.messages, loc.output_config.format, loc.max_tokens], [std.messages, std.output_config.format, std.max_tokens]);
   assert.ok(!SYSTEM_TEXT.includes("EXAMPLES"));
   assert.match(LOCAL_SYSTEM_TEXT, /9-15 words/); assert.match(LOCAL_SYSTEM_TEXT, /A question stays a question/); assert.match(LOCAL_SYSTEM_TEXT, /"ig" stays "IG"/); assert.match(LOCAL_SYSTEM_TEXT, /Keep every name, number and who-did-what/); assert.match(LOCAL_SYSTEM_TEXT, /Never describe the post, the card, the data or the input/);
-  // the examples: 8 to 12, the four common kinds, each in the text, each passing the checks, its keys and the keep check
-  assert.ok(LOCAL_LINE_EXAMPLES.length >= 8 && LOCAL_LINE_EXAMPLES.length <= 14);
+  // the examples: 8 to 15, the five common kinds (announce since Dec 3), each in the text, each passing the checks, its keys and the keep check
+  assert.ok(LOCAL_LINE_EXAMPLES.length >= 8 && LOCAL_LINE_EXAMPLES.length <= 15);
   // v3: every example inside the asked local length
   for (const e of LOCAL_LINE_EXAMPLES) assert.ok(e.happened.split(/\s+/).length <= 15, e.subject);
-  assert.deepEqual([...new Set(LOCAL_LINE_EXAMPLES.map((e) => e.kind))].sort(), ["claim", "event", "personal", "pitch"]);
+  assert.deepEqual([...new Set(LOCAL_LINE_EXAMPLES.map((e) => e.kind))].sort(), ["announce", "claim", "event", "personal", "pitch"]);
+  // Dec 3: one announce example, its post from the project's own account ('by' is what makes it the poster's own)
+  const own = LOCAL_LINE_EXAMPLES.filter((e) => e.kind === "announce");
+  assert.equal(own.length, 1); assert.equal(own[0].post.by, "ShadeTerminal");
+  assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ post: own[0].post })), "the example shows who posted it");
   for (const e of LOCAL_LINE_EXAMPLES) {
     const t = postText(e.post.text);
     assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ subject: e.subject, happened: e.happened, kind: e.kind, keys: e.keys })), e.subject);

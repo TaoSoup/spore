@@ -62,8 +62,17 @@ import { flagText } from "./narrative.mjs";
 import { knownReader } from "./posters.mjs";
 export { sayText };
 
-/** What a line can be. Fixed here; the model picks from this list and anything else fails the checks. "thin": nothing is stated, no sentence is kept. */
-export const KINDS = Object.freeze(["event", "claim", "pitch", "personal", "mismatch", "thin"]);
+/**
+ * What a line can be. Fixed here; the model picks from this list and anything else fails the checks. "thin": nothing is
+ * stated, no sentence is kept. "event" is world news (what happened to or was done by people, animals or organisations
+ * other than the poster's own project); "announce" (Dec 3) is the poster's own announcement: its own coin, launch,
+ * product, project, community event or giveaway. Rows stored before Dec 3 are not asked again: their "event" holds both.
+ * The page shows an "announce" line exactly as an "event" line (lineOf hands it out as "event", shownKind); only the
+ * event detector (lib/story-events.mjs, from the settled result) tells them apart: an announcement never sources news.
+ */
+export const KINDS = Object.freeze(["event", "announce", "claim", "pitch", "personal", "mismatch", "thin"]);
+/** The kind a card carries for a stored kind: "announce" shows as "event" (the page knows the six older kinds). */
+export const shownKind = (k) => (k === "announce" ? "event" : k);
 /** The caps of the two fields (characters), and of the sentence in words. */
 export const SUBJECT_MAX = 24, HAPPENED_MAX = 90, WORDS_MAX = 18;
 /** What the writer is asked for: well under the caps, because a model cannot count characters (the Nov 26 replay: 23 of
@@ -692,7 +701,8 @@ subject, happened, kind (one of ${KINDS.join(", ")}; see THE KINDS) and keys (ru
 11. KEYS. 1 to ${KEYS_MAX} short phrases of 1 to ${KEY_WORDS_MAX} words, copied word for word from happened, that a reader should catch first: the names and the concrete thing or change that is new ("Elon Musk changes his profile picture to a dog": ["profile picture", "dog"]; "Poster says Cupsey changed his name to Top Floor Boss on a stream": ["Cupsey", "Top Floor Boss"]). Never filler words, never the whole sentence, never anything not in happened. [] for kind thin.
 
 THE KINDS
-- event: the poster announces its own thing ("Poster announces ...") or the post plainly states a checkable fact. News told by others about a public figure, a famous animal or an organisation is an event, also when it is a death, an illness, an arrest or a resignation ("Warren Buffett has died"): one neutral clause, no adjectives. Only when the post plainly states it as news: a rumour, an unconfirmed report or a question ("RIP X?", "reports say X died") is a claim ("Poster says") or a pitch ("Poster asks"), never a bare fact.
+- event: world news: the post plainly states a checkable fact about people, animals or organisations other than the poster's own project or coin. News told by others about a public figure, a famous animal or an organisation is an event, also when it is a death, an illness, an arrest, a lawsuit or a resignation ("Warren Buffett has died", "Pumpfun was sued"): one neutral clause, no adjectives. Only when the post plainly states it as news: a rumour, an unconfirmed report or a question ("RIP X?", "reports say X died") is a claim ("Poster says") or a pitch ("Poster asks"), never a bare fact. "Reportedly", "in talks", "expected to" or "could" make it a claim, also when they are in the quoted post ("Quoted post says X and Y are reportedly near a merger": claim). A private person's own story (a neighbour, a rescued pet) told by someone else is a claim, not world news.
+- announce: the poster's own announcement: its own coin, product, tool, project, community event or giveaway, also when the poster is that project's own account ("Poster announces a Doge Day 2026 meetup in Austin"; "Shade Terminal is live" posted by Shade Terminal's account). Written like an event: one neutral clause. A bare "coin is live" or contract-address post is still noise (rule 5): kind thin. For a line written from the quoted post, the test is the quoted post's author: the quoted account's own launch, product or giveaway is announce. Others reporting what a company or a person launched is an event, not announce.
 - claim: an opinion or something that cannot be checked from the text. Must carry "Poster says / argues" or "Quoted post says / argues" ("said", "argued" for a source with age_days over 7).
 - pitch: a question or a proposal. Must carry "Poster asks / proposes" or the quoted forms ("asked", "proposed" for an old source). A question stays a question.
 - personal: the poster's own life only: their own illness, a death in their own family, their own pet. One neutral clause, no adjectives, no detail beyond the bare fact, and nothing about the coin. The death of someone the world knows, told by others, is never personal: it is an event.
@@ -735,12 +745,14 @@ export const REPLY_SCHEMA = Object.freeze({
  * Few-shot lines for the 'local' instructions (LOCAL_SYSTEM_TEXT): stored Claude Sonnet lines of the live server
  * (post_lines, state 'ok') with their posts (x_posts), picked from a list of candidates that does not overlap the items
  * the local text probe judges (scripts/local-text-probe.mjs). Chosen to keep numbers and names, one per kind of the
- * common four and more of event / claim / pitch; the post texts are cut to what the line needs (links out; the Brian
+ * common five and more of event / claim / pitch; the post texts are cut to what the line needs (links out; the Brian
  * post lost a clause about a price move the line leaves out). Each passes checkLine and the keep check (keepMissing)
  * against its own text (test/post-lines-keep.test.mjs). Never sent to Claude (the standard instructions have no examples).
  * Dec 2: the Dahuang line (a famous dog's death told by others) was stored as "personal" and taught the local model that
  * a public figure's death is personal (every Warren Buffett line that day was); it is an "event" now, and the one
  * "personal" example (Biscuit) is written here, not stored: the poster's own pet. No stored line was a clean case.
+ * Dec 3: the one "announce" example (Shade Terminal, from its own account) is written here too, not stored (the stored
+ * lines predate the kind); its post carries 'by' because who posted it is what makes the news the poster's own.
  */
 export const LOCAL_LINE_EXAMPLES = Object.freeze([
   { post: { text: "NEW - NVIDIA is launching a massive AI infrastructure buildout in Israel, deploying more than 200,000 of its most advanced Blackwell and Rubin GPUs across new AI factories coming online through 2030.", age_days: 0 }, subject: "NVIDIA", happened: "Poster says NVIDIA will deploy over 200,000 advanced GPUs in Israel by 2030", kind: "event", keys: ["NVIDIA", "200,000 advanced GPUs", "Israel"] },
@@ -756,6 +768,7 @@ export const LOCAL_LINE_EXAMPLES = Object.freeze([
   { post: { text: "New AI series going viral on Threads? Name is \"The Everhalls\"", age_days: 0 }, subject: "The Everhalls", happened: "Poster asks if an AI series named The Everhalls is spreading on Threads", kind: "pitch", keys: ["The Everhalls", "Threads"] },
   { post: { text: "A new viral \"awkward dog\" meme template just dropped. Over 2.2 mil views in a single day. Virall all over different socials like X, Reddit, IG and more", age_days: 0 }, subject: "Awkward dog meme", happened: "Poster says an awkward dog meme got 2.2 million views on X, Reddit and IG", kind: "claim", keys: ["awkward dog meme", "2.2 million views", "IG"] },
   { post: { text: "this dog is going crazy viral in china. Hao Shuai announced on social media that Dahuang (大黄), the dog who played \"Batu\" (八筒) in the film Hachikō: A Dog's Story (the Chinese adaptation of the Hachiko story), has passed away.", age_days: 0 }, subject: "Dahuang", happened: "Hao Shuai announces Dahuang, the dog who played Batu in a Hachiko film, died", kind: "event", keys: ["Hao Shuai", "Dahuang", "Hachiko film"] },
+  { post: { by: "ShadeTerminal", text: "Shade Terminal is now live. Split your Hyperliquid orders across wallets in one click.", age_days: 0 }, subject: "Shade Terminal", happened: "Poster announces Shade Terminal is live and splits Hyperliquid orders across wallets", kind: "announce", keys: ["Shade Terminal", "Hyperliquid orders"] },
   { post: { text: "My dog Biscuit passed away this morning after 14 years with our family. Thank you all for the kind messages", age_days: 0 }, subject: "Biscuit", happened: "Poster says their dog Biscuit died after 14 years with the family", kind: "personal", keys: ["Biscuit", "14 years"] },
 ]);
 
@@ -784,7 +797,8 @@ FOR EACH CARD
 - subject: who or what the story is about: 1 to 3 words, at most ${SUBJECT_MAX} characters, the fullest name the texts write (a person, animal, product, project, event or meme). Never what the poster does ("Sending 10%"), never a number, never a ticker. If the texts name nothing, the coin's name.
 - happened: one sentence of ${LOCAL_WORDS_MIN}-${LOCAL_WORDS_MAX} words, at most ${HAPPENED_MAX} characters, no final stop (a longer line is refused). Keep every name, number and who-did-what from the post. Drop adjectives first, then lesser details. Actor first, active voice.
 - kind: one of ${KINDS.join(", ")}:
-  event: the poster announces its own thing (a launch, a product, a giveaway), or the post reports news of a named organisation or person. The death, illness, arrest or resignation of a public figure or a famous animal, told by others, is an event. Only when the post plainly states it as news: a rumour, an unconfirmed report or a question ("RIP X?", "reports say X died") is a claim ("Poster says") or a pitch ("Poster asks"). A meme, a trend, view counts or what a character is like are a claim.
+  event: world news: the post reports what happened to or was done by a named person, animal or organisation other than the poster's own project ("Warren Buffett has died", "Pumpfun was sued"). The death, illness, arrest or resignation of a public figure or a famous animal, told by others, is an event. Only when the post plainly states it as news: a rumour, an unconfirmed report or a question ("RIP X?", "reports say X died") is a claim ("Poster says") or a pitch ("Poster asks"). "Reportedly", "in talks", "expected to" or "could" make it a claim, also in the quoted post. A private person's own story (a neighbour, a rescued pet) told by someone else is a claim. A meme, a trend, view counts or what a character is like are a claim.
+  announce: the poster's own thing: its own coin, product, tool, project, community event or giveaway, also when post.by is that project's own account ("Poster announces a Doge Day 2026 meetup in Austin"). A bare "coin is live" or contract-address post is noise: thin. For a line from the quoted post, judge quoted.by: the quoted account's own launch or product is announce. Others reporting what a company or a person launched is an event.
   claim: an opinion or something the text cannot prove. happened starts "Poster says" or "Poster argues".
   pitch: a question or a proposal. happened has "Poster asks" or "Poster proposes"; a question stays a question.
   personal: the poster's own life only: their own illness, a death in their own family, their own pet. One plain clause, nothing about a coin. A famous person's or animal's death is an event, never personal.
@@ -1070,7 +1084,7 @@ export class PostLines {
     const r = this.#rec(id);
     if (r?.state !== "ok") return null;
     if (r.kind === "mismatch" && mint !== undefined && r.coin !== mint) return null;
-    return { subject: r.subject, happened: r.happened, kind: r.kind, by: "model", quote: false, chips: (r.chips?.length ? r.chips : ["ai"]).filter((c) => CHIPS.includes(c)), ...(r.keys?.length ? { keys: [...r.keys] } : null) };
+    return { subject: r.subject, happened: r.happened, kind: shownKind(r.kind), by: "model", quote: false, chips: (r.chips?.length ? r.chips : ["ai"]).filter((c) => CHIPS.includes(c)), ...(r.keys?.length ? { keys: [...r.keys] } : null) };
   }
   /** How post `id` was settled: "ok", "thin", "rejected", "gave-up", or null (off, or not settled yet). */
   stateOf(id) {

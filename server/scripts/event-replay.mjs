@@ -4,18 +4,23 @@
 // (first coin, burst, event words, sourced, withdrawn) and the pass marks of the Dec 2 replay.
 //
 //   node --disable-warning=ExperimentalWarning scripts/event-replay.mjs [--db=<file>] [--hypothetical-news=cnnbrk[,h2]]
-//        [--from=<unix s>] [--to=<unix s>] [--base-hours=48] [--json] [--all]
+//        [--from=<unix s>] [--to=<unix s>] [--base-hours=48] [--json] [--all] [--legacy-personal] [--kinds=<file.json>]
 //
 // --db: default C:/Dev/sporepad/local/event-replay/dec2.sqlite (tables wave_launches, name_counts, post_lines, x_posts,
 // poster_coins). --hypothetical-news: HYPOTHETICAL, labelled as such in the output: those handles count as curated news
 // accounts, and each of their stored posts gets an injected line of kind "event" (its own text as the sentence) at the
 // time the post was read (x_posts.fetched_at). --all: list every row, not only bursts and sourced ones.
+// --legacy-personal: lines of kind "personal" source through their own subject field, as before Dec 3 (deaths were
+// "personal" before commit 655f623; the Dec 2 file's Buffett deaths are). --kinds: a JSON object { post_id: kind } that
+// replaces the stored kind of those lines (a re-read under the Dec 3 kinds, which split "announce" off "event"; stored
+// lines from before Dec 3 carry "event" for both); the output says how many were replaced.
 //
 // The baseline: per feature the distinct creators summed over the --base-hours name_counts hours before the first replayed hour
 // (when the file has name_hours, the launches of those hours; otherwise the launches are estimated as the median launches
 // per replayed hour x the baseline hours, said in the output). Descriptions are not in a saved replay file: event words
 // come from names and tickers only.
 import { DatabaseSync } from "node:sqlite";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { StoryEvents, roleFromRows, postTime } from "../lib/story-events.mjs";
 import { Baseline } from "../lib/name-counts.mjs";
@@ -25,7 +30,7 @@ import { knownReader } from "../lib/posters.mjs";
 export const DEFAULT_DB = "C:/Dev/sporepad/local/event-replay/dec2.sqlite";
 
 export function parseArgs(argv) {
-  const o = { db: DEFAULT_DB, hypothetical: [], from: null, to: null, baseHours: 48, json: false, all: false };
+  const o = { db: DEFAULT_DB, hypothetical: [], from: null, to: null, baseHours: 48, json: false, all: false, legacyPersonal: false, kinds: null };
   for (const a of argv) {
     const [k, v] = a.replace(/^--/, "").split("=");
     if (k === "db") o.db = v;
@@ -35,6 +40,8 @@ export function parseArgs(argv) {
     else if (k === "base-hours") o.baseHours = Number(v);
     else if (k === "json") o.json = true;
     else if (k === "all") o.all = true;
+    else if (k === "legacy-personal") o.legacyPersonal = true;
+    else if (k === "kinds") o.kinds = v;
   }
   return o;
 }
@@ -87,8 +94,12 @@ export function readReplay(file, { from = null, to = null, baseHours = 48, hypot
   } finally { db.close(); }
 }
 
-/** Runs the detector over a read replay; `hypothetical`: handles treated as curated news, with injected event lines. */
-export function replay(data, { hypothetical = [], cfg = {} } = {}) {
+/**
+ * Runs the detector over a read replay; `hypothetical`: handles treated as curated news, with injected event lines;
+ * `kinds`: { post_id: kind } replacing stored kinds (counted in `rekinded`); `legacyPersonal`: cfg.legacyPersonal.
+ */
+export function replay(data, { hypothetical = [], cfg = {}, kinds = null, legacyPersonal = false } = {}) {
+  if (legacyPersonal) cfg = { ...cfg, legacyPersonal: true };
   let clock = data.fromT * 1000;
   const features = {};
   for (const x of data.feats) features[x.f] = { C: Number(x.c), W: Number(x.w), known: false };
@@ -116,7 +127,12 @@ export function replay(data, { hypothetical = [], cfg = {} } = {}) {
   // the stream: launches, stored lines, injected hypothetical lines; by time (launches first within a second)
   const items = [];
   for (const l of data.launches) items.push({ t: l.t, o: 0, l });
-  for (const x of data.lines) items.push({ t: x.at, o: 1, x: { postId: x.post_id, handle: x.handle, subject: x.subject, happened: x.happened, kind: x.kind, at: x.at, source: x.source ?? null, quotedId: x.quoted_id ?? null } });
+  let rekinded = 0;
+  for (const x of data.lines) {
+    const k = kinds && Object.hasOwn(kinds, x.post_id) && typeof kinds[x.post_id] === "string" ? kinds[x.post_id] : x.kind;
+    if (k !== x.kind) rekinded++;
+    items.push({ t: x.at, o: 1, x: { postId: x.post_id, handle: x.handle, subject: x.subject, happened: x.happened, kind: k, at: x.at, source: x.source ?? null, quotedId: x.quoted_id ?? null } });
+  }
   const injected = [];
   if (hyp.size) for (const p of data.posts) if (hyp.has(String(p.handle ?? "").toLowerCase())) {
     const x = { postId: p.id, handle: p.handle, subject: "", happened: String(p.text ?? "").slice(0, 400), kind: "event", at: p.fetched_at, hypothetical: true };
@@ -132,7 +148,7 @@ export function replay(data, { hypothetical = [], cfg = {} } = {}) {
   }
   clock += (ev.cfg.retryS + 1) * 1000; ev.tick(); // settles the lines still waiting for their author's poster rows
   // rows dropped from memory after holdS (72 h) would not be in list(): replays are shorter than that
-  return { rows: ev.list(), stats: ev.snapshot(), injected };
+  return { rows: ev.list(), stats: ev.snapshot(), injected, rekinded };
 }
 
 const CASES = [
@@ -146,14 +162,15 @@ const CASES = [
   { name: "Jimmy Buffett / Margaritaville", re: /margarit|jimmy\s*buff/i, folds: ["margaritavile", "jimy"], expect: "never joined to Warren Buffett (negative case)" },
 ];
 
-export function report(res, data, { hypothetical = [], all = false } = {}) {
+export function report(res, data, { hypothetical = [], all = false, legacyPersonal = false, kinds = null } = {}) {
   const out = [];
   const say = (s = "") => out.push(s);
   say(`replay ${iso(data.fromT)} -> ${iso(data.toT)} UTC: ${data.launches.length} launches, ${data.lines.length} stored post lines (state ok)`);
   say(`baseline: ${data.feats.length} features over ${data.hours} name_counts hours before the replay; ${data.baseLaunches} launches${data.estimated ? " (ESTIMATED: median launches per replayed hour x hours; the file has no name_hours)" : ""}`);
+  say(`kinds: ${kinds ? `${res.rekinded ?? 0} stored line kind(s) replaced from --kinds` : "as stored"}; "personal" lines ${legacyPersonal ? "source through their subject field (--legacy-personal)" : "never source"}; "announce" lines never source`);
   if (hypothetical.length) say(`HYPOTHETICAL: ${hypothetical.join(", ")} treated as curated news, ${res.injected.length} injected event line(s) at their posts' read times`);
   const s = res.stats;
-  say(`stats: launches ${s.launches}, spray-folded ${s.sprayFolded}, same-second-folded ${s.secondFolded}, burst tests ${s.tests}, common ${s.common}, bursts ${s.bursts} (tier 2 ${s.bursts2}, aliases ${s.aliases}), few-names ${s.fewNames}, flagged ${s.flagged}, warm-floor tests ${s.warmFloor}, word rows ${s.words} (common skipped ${s.wordsCommon}), lines event-kind ${s.lines.eventKind} matched ${s.lines.matched} curated ${s.lines.curated} independent ${s.lines.independent} weak ${s.lines.weak} (quorums ${s.lines.weakQuorum}) not-independent ${s.lines.notIndependent} self-named ${s.lines.selfNamed} unknown-poster ${s.lines.unknownPoster} (retried later ${s.lines.retryLater}) quoted ${s.lines.quoted} (author unknown ${s.lines.quotedUnknown}) pending ${s.lines.pending} new-rows ${s.lines.newRows} curated-mentions ${s.lines.curatedMention} rumour votes ${s.lines.rumourVotes} withdrawn ${s.lines.withdrawn}; add max ${s.add.maxMs} ms, over 1 ms ${s.add.over1ms}`);
+  say(`stats: launches ${s.launches}, spray-folded ${s.sprayFolded}, same-second-folded ${s.secondFolded}, burst tests ${s.tests}, common ${s.common}, bursts ${s.bursts} (tier 2 ${s.bursts2}, aliases ${s.aliases}), few-names ${s.fewNames}, warm-floor tests ${s.warmFloor}, word rows ${s.words} (common skipped ${s.wordsCommon}), lines event-kind ${s.lines.eventKind} announce ${s.lines.announce} matched ${s.lines.matched} curated ${s.lines.curated} independent ${s.lines.independent} weak ${s.lines.weak} (quorums ${s.lines.weakQuorum}) not-independent ${s.lines.notIndependent} self-named ${s.lines.selfNamed} unknown-poster ${s.lines.unknownPoster} (retried later ${s.lines.retryLater}) quoted ${s.lines.quoted} (author unknown ${s.lines.quotedUnknown}) pending ${s.lines.pending} new-rows ${s.lines.newRows} curated-mentions ${s.lines.curatedMention} rumour votes ${s.lines.rumourVotes} withdrawn ${s.lines.withdrawn}; add max ${s.add.maxMs} ms, over 1 ms ${s.add.over1ms}`);
   if (s.add.slow?.length) say(`slow adds: ${s.add.slow.map((x) => `${x.ms} ms (window ${x.window}, ring ${x.ring}, subjects ${x.subjects}${x.compacted ? ", compacted" : ""})`).join("; ")}`);
   const rows = res.rows.sort((a, b) => (a.first_burst_at ?? a.words_at ?? a.sourced_at ?? 0) - (b.first_burst_at ?? b.words_at ?? b.sourced_at ?? 0));
   const line = (r) => {
@@ -184,7 +201,8 @@ export function report(res, data, { hypothetical = [], all = false } = {}) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const o = parseArgs(process.argv.slice(2));
   const data = readReplay(o.db, o);
-  const res = replay(data, { hypothetical: o.hypothetical });
-  if (o.json) console.log(JSON.stringify({ stats: res.stats, rows: res.rows, injected: res.injected }, null, 1));
-  else console.log(report(res, data, o));
+  const kinds = o.kinds ? JSON.parse(readFileSync(o.kinds, "utf8")) : null;
+  const res = replay(data, { hypothetical: o.hypothetical, kinds, legacyPersonal: o.legacyPersonal });
+  if (o.json) console.log(JSON.stringify({ stats: res.stats, rows: res.rows, injected: res.injected, rekinded: res.rekinded }, null, 1));
+  else console.log(report(res, data, { ...o, kinds }));
 }

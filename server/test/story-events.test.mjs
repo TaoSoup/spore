@@ -16,13 +16,13 @@ const T0 = 1_796_172_000; // Dec 2 2026, 00:40 UTC
 /** Poster rows: a post linked by coins of `n` different wallets, none naming the handle as its own. */
 const linked = (n, role = null) => ({ rows: Array.from({ length: n }, (_, i) => ({ own: 0, creator: `lw${i}` })), role });
 /** A detector on a fake clock with a ready baseline of 50,000 launches (`features`: { word: C }). */
-function make({ features = {}, known = {}, posters = {}, handles = {}, db = null, mode = "shadow", cfg = {}, flag = () => false } = {}) {
+function make({ features = {}, known = {}, posters = {}, handles = {}, db = null, mode = "shadow", cfg = {} } = {}) {
   const clock = { ms: T0 * 1000 };
   const f = {};
   for (const [w, C] of Object.entries(features)) f[w] = { C, W: C, known: false };
   const base = Baseline.of({ launches: 50_000, hours: 48, at: clock.ms, features: f, needHours: 0, needLaunches: 0, staleMs: Infinity });
   const ev = new StoryEvents({
-    mode, db, base: () => base, now: () => clock.ms, flag,
+    mode, db, base: () => base, now: () => clock.ms,
     known: { of: (h) => known[String(h).toLowerCase()] ?? null },
     posters: {
       handleOf: (id) => handles[id] ?? null,
@@ -122,19 +122,15 @@ test("burst: a common word (its baseline share above commonShare) and a single s
   assert.equal(b.ev.list().length, 0);
 });
 
-test("burst: names that differ only by digits are one name; a burst whose names are mostly flagged gets no row", () => {
+test("burst: names that differ only by digits are one name; crude or offensive names never hold a subject back (nothing is blocked)", () => {
   const a = make();
   for (let i = 0; i < 12; i++) launch(a.ev, a.clock, { name: ["ScamFarmDrill520", "ScamFarmDrill519", "ScamFarmDrill77", "ScamFarmDrill1"][i % 4], symbol: "PUMP", creator: `f${i}`, dt: 130 });
   assert.equal(a.ev.list().length, 0);
   assert.ok(a.ev.snapshot().fewNames > 0);
-  // half or more of the launches under a flagged full name: no row; one crude name among many: the row stands
-  const bad = (t) => /\bbadword\b/i.test(String(t));
-  const b = make({ flag: bad });
+  // crude words in every name: the subject still gets its row
+  const b = make();
   for (let i = 0; i < 10; i++) launch(b.ev, b.clock, { name: ["Zorblax badword", "Zorblax badword two", "Zorblax Inu", "Zorblax Moon", "Zorblax badword x"][i % 5], creator: `b${i}`, dt: 100 });
-  assert.equal(b.ev.list().length, 0);
-  const c = make({ flag: bad });
-  for (let i = 0; i < 10; i++) launch(c.ev, c.clock, { name: ["Justice for Zorblax", "Zorblax Inu", "Zorblax Moon", "Happy Zorblax", "Zorblax badword"][i % 5], creator: `b${i}`, dt: 100 });
-  assert.ok(row(c.ev, "zorblax")?.first_burst_at);
+  assert.ok(row(b.ev, "zorblax")?.first_burst_at);
 });
 
 test("burst: a commoner word bursts only on the second tier (25+ units, 8+ names, 8x)", () => {
@@ -283,14 +279,51 @@ test("retry: a line whose author has no poster rows yet is re-checked on the tic
   assert.equal(b.ev.retry.length, 0); assert.equal(b.ev.snapshot().lines.unknownPoster, 1); assert.equal(row(b.ev, b.key).sourced_at, null);
 });
 
-test("sourced: a claim line never sources; a personal line only through its own subject field", () => {
+test("sourced: a claim, a pitch or a personal line never sources; legacyPersonal (old replays) keeps personal through its own subject field", () => {
   const posters = { fan: linked(2) };
   const { ev, key } = buffettRow({ posters });
   ev.line({ postId: "1", handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett loved Coca-Cola", kind: "claim", at: T0 + 400 });
-  ev.line({ postId: "2", handle: "fan", subject: "My dog", happened: "Poster says Warren Buffett has died and so did my dog", kind: "personal", at: T0 + 410 });
-  assert.equal(row(ev, key).sourced_at, null);
+  ev.line({ postId: "2", handle: "fan", subject: "Warren Buffett", happened: "Poster asks if Warren Buffett has died", kind: "pitch", at: T0 + 405 });
   ev.line({ postId: "3", handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett passed away at 96", kind: "personal", at: T0 + 420 });
-  assert.equal(row(ev, key).sourced_at, T0 + 420);
+  assert.equal(row(ev, key).sourced_at, null, "personal is the poster's own life since Dec 3: never news");
+  assert.equal(ev.snapshot().lines.eventKind, 0);
+  const o = buffettRow({ posters, cfg: { legacyPersonal: true } });
+  o.ev.line({ postId: "2", handle: "fan", subject: "My dog", happened: "Poster says Warren Buffett has died and so did my dog", kind: "personal", at: T0 + 410 });
+  assert.equal(row(o.ev, o.key).sourced_at, null);
+  o.ev.line({ postId: "3", handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett passed away at 96", kind: "personal", at: T0 + 420 });
+  assert.equal(row(o.ev, o.key).sourced_at, T0 + 420);
+  assert.equal(EVENTS_DEFAULTS.legacyPersonal, false);
+});
+
+test("sourced: the model's kind decides, not a list: the poster's own announcement never sources, world news from an unlisted independent author does", () => {
+  // no curated list at all: an independent author's world-news line sources
+  const posters = { fan: linked(3), b: linked(2), c: linked(2), reuters: linked(3) };
+  const a = buffettRow({ posters, known: {} });
+  a.ev.line({ postId: "1", handle: "fan", subject: "Warren Buffett", happened: "Poster announces a Warren Buffett coin with fees to charity", kind: "announce", at: T0 + 400 });
+  assert.equal(row(a.ev, a.key).sourced_at, null, "an announcement names the row but is not news");
+  a.ev.line({ postId: "2", handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett died at 96", kind: "event", at: T0 + 420 });
+  assert.equal(row(a.ev, a.key).sourced_at, T0 + 420); assert.equal(row(a.ev, a.key).news_type, "independent");
+  assert.equal(a.ev.snapshot().lines.announce, 1); assert.equal(a.ev.snapshot().lines.eventKind, 1);
+  // a curated news account's own announcement is no source either: the list is a hint, the kind decides
+  const known = { reuters: { handle: "Reuters", label: "Reuters", type: "news" } };
+  const c = buffettRow({ posters, known });
+  c.ev.line({ postId: "3", handle: "Reuters", subject: "Warren Buffett", happened: "Reuters announces a Warren Buffett tribute series", kind: "announce", at: T0 + 400 });
+  assert.equal(row(c.ev, c.key).sourced_at, null);
+  // a line written from a quoted post that is the quoted account's own announcement (the prompts judge quoted.by): the
+  // quoted author is credited as for news, but "announce" never sources, also for an independent quoted author
+  const q = buffettRow({ posters: { quoter: linked(3), founder: linked(3) }, handles: { q9: "founder" }, known: {} });
+  q.ev.line({ postId: "p9", handle: "quoter", subject: "Warren Buffett", happened: "Quoted post announces a Warren Buffett tribute coin", kind: "announce", at: T0 + 400, source: "quoted", quotedId: "q9" });
+  assert.equal(row(q.ev, q.key).sourced_at, null); assert.equal(q.ev.snapshot().lines.announce, 1);
+  q.ev.line({ postId: "p10", handle: "quoter", subject: "Warren Buffett", happened: "Quoted post says Warren Buffett died", kind: "event", at: T0 + 420, source: "quoted", quotedId: "q9" });
+  assert.equal(row(q.ev, q.key).sourced_at, T0 + 420, "the same quoted author's world-news line does source");
+  // a subject no coin named: two independent handles announcing never pool into a row; two reporting it as news do
+  const d = make({ posters });
+  d.ev.line({ postId: "4", handle: "b", subject: "Shade Terminal", happened: "Poster announces Shade Terminal is live", kind: "announce", at: T0 });
+  d.ev.line({ postId: "5", handle: "c", subject: "Shade Terminal", happened: "Poster announces Shade Terminal is live", kind: "announce", at: T0 + 30 });
+  assert.equal(d.ev.list().length, 0); assert.equal(d.ev.snapshot().lines.pending, 0);
+  d.ev.line({ postId: "6", handle: "b", subject: "Shade Terminal", happened: "Poster says Shade Terminal was hacked", kind: "event", at: T0 + 60 });
+  d.ev.line({ postId: "7", handle: "c", subject: "Shade Terminal", happened: "Poster says Shade Terminal was hacked overnight", kind: "event", at: T0 + 90 });
+  assert.equal(row(d.ev, "shadeterminal")?.news_type, "independent");
 });
 
 test("a subject no coin named: two handles must share the whole subject; own accounts never count; a curated account alone is", () => {

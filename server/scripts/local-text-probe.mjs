@@ -47,7 +47,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
-import { PostLines, planOf, postBlock, BATCH, LOCAL_LINE_EXAMPLES } from "../lib/post-lines.mjs";
+import { PostLines, planOf, postBlock, BATCH, LOCAL_LINE_EXAMPLES, shownKind } from "../lib/post-lines.mjs";
 import { StoryHeaders, headerInput, headerHash, readReply as readHeaderReply, LOCAL_HEADER_EXAMPLES } from "../lib/story-headers.mjs";
 import { coinStoryLine, storedLine, COIN_LINE_VERSION } from "../lib/coin-lines.mjs";
 import { GAVE_UP, estimateInputTokens } from "../lib/narrtags.mjs";
@@ -166,8 +166,8 @@ export function spreadOf(xs) {
 
 const tally = (m, k) => { m[k] = (m[k] ?? 0) + 1; };
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
-/** A post line as a judge reads it. */
-export const lineText = (l) => (l && l.kind !== "thin" && l.subject ? `${l.subject}: ${l.happened ?? ""} [${l.kind}]` : NO_OUTPUT);
+/** A post line as a judge reads it: the kind as the page shows it (shownKind: a new "announce" reads "event", as stored lines from before Dec 3 carry it). */
+export const lineText = (l) => (l && l.kind !== "thin" && l.subject ? `${l.subject}: ${l.happened ?? ""} [${shownKind(l.kind)}]` : NO_OUTPUT);
 /** A story header as a judge reads it. */
 export const headerText = (h) => (h && h.title && h.claim ? `${h.title}: ${h.claim}` : NO_OUTPUT);
 
@@ -501,6 +501,7 @@ export async function runProbe(opts, { fetchFn = globalThis.fetch, clientFactory
       "Post lines: each offer is built from stored data only (x_posts, post_links, meta, mints, coins, coin_tags/narratives as the hint); a link the server never read counts as unread, so the post is asked without its quoted post (links.quotedDiffers counts posts whose stored line was written with a different quoted post).",
       "Story headers: the stored row keeps only the basis (top coins, specific named things, narratives, update); the input is rebuilt from today's stored coin lines, named things, narratives and posts (rebuildNotes and hashMatch say where it could not follow the server).",
       "The local model is asked through Ollama with the production system text, data and JSON schema; cache marks, thinking and effort (Claude only) are left out.",
+      "Kinds: lines stored before Dec 3 carry \"event\" for both world news and the poster's own announcements, so a local \"announce\" against a stored \"event\" in kindsStored / kindsLocal is no disagreement (the judge pairs show both as the page does, shownKind).",
     ];
   } finally { db.close(); }
   report.runMs = Math.round(clock() - t0);
