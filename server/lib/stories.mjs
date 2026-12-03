@@ -295,6 +295,18 @@ export function groupStories(opts = {}) {
 
 /** Longest stretch (ms) groupStoriesGen runs before it yields, checked between items (one item is never split). */
 export const GROUP_STEP_MS = 4;
+/**
+ * STORY_HEAD_FRESH (`headFresh`): a post this old (s, from its id) or older heads a grouped card only when no coin of the
+ * card links a younger one that may lead (the old-post rule of lib/coinrows.mjs OLD_POST_S and the event layers).
+ */
+export const HEAD_OLD_S = 86_400;
+/**
+ * STORY_POST_UNREAD (`unreadPosts`): coins that link the same X post nothing is stored of yet (`unreadPostOf`: never
+ * fetched, so neither gone nor flagged) are one story once this many of them (copies folded) are on the page: "on" labels
+ * them as that post's story (its key, so the card keeps it once the text is read); "shadow" only counts what would be
+ * (`stats.unread`).
+ */
+export const UNREAD_POST_MIN = 2;
 
 /**
  * groupStories as a generator for lib/sliced.mjs runSliced: it yields a label ("group:<phase>") at least every
@@ -302,7 +314,7 @@ export const GROUP_STEP_MS = 4;
  * (`sticky`) is read for every row in the first step, so a build that records into the same memory while this one is
  * paused changes nothing here.
  */
-export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, wideOf = () => false } = {}) {
+export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off" } = {}) {
   // a wide parent (lib/wakeups.mjs wideParent: many children, or many launched in a day): its family and its children glue nothing
   const wideMemo = new Map();
   const wide = (m) => { if (typeof m !== "string") return false; if (!wideMemo.has(m)) { let v = false; try { v = !!wideOf(m); } catch { v = false; } wideMemo.set(m, v); } return wideMemo.get(m); };
@@ -384,16 +396,41 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   const famLabel = (i, w) => { famOf.set(i, w.mint); label(i, "family", w.mint); };
   const famOf = new Map(), kids = new Set(); // the waking families with a coin of theirs on the page
   const ownPost = live.map(() => null); // index → the post it links itself, when that post may be shown (its `why`)
+  // STORY_POST_UNREAD: post id → the indices that link it while nothing of it is stored (UNREAD_POST_MIN)
+  const unreadAt = new Map(), unreadOk = new Set(); // unreadOk: the unread posts labelled as stories ("on")
+  const unreadMemo = new Map();
+  const unreadQ = (id) => {
+    if (unreadPosts !== "on" && unreadPosts !== "shadow") return false;
+    const k = String(id);
+    if (!unreadMemo.has(k)) { let v = false; try { v = !!unreadPostOf?.(id); } catch { v = false; } unreadMemo.set(k, v); }
+    return unreadMemo.get(k);
+  };
   for (let i = 0; i < live.length; i++) {
     if (due()) { yield "group:labels"; t0 = performance.now(); }
     const row = live[i];
     const own = postIdOf(row) ?? null;
     if (own != null && post(own)) { label(i, "post", own); ownPost[i] = own; }
+    else if (own != null && unreadQ(own)) { let a = unreadAt.get(String(own)); if (!a) unreadAt.set(String(own), a = { id: own, idx: [] }); a.idx.push(i); }
     const wake = row.parent?.mint && !wide(row.parent.mint) ? wakes.get(row.parent.mint) ?? null : null;
     if (wake) { famLabel(i, wake); kids.add(wake.mint); }
     const t = tags.get(row.mint);
     if (t && subjOfN.has(t.id)) label(i, "subject", subjOfN.get(t.id), { s: subj.get(subjOfN.get(t.id)).s, nids: subj.get(subjOfN.get(t.id)).nids });
     else if (t && nrows.has(t.id)) label(i, "narrative", t.id, { n: t });
+  }
+  // STORY_POST_UNREAD: the unread posts UNREAD_POST_MIN+ coins link (copies folded) are those coins' story; `unread`
+  // counts them, their coins, and the coins no other label holds (that would leave the loose list)
+  let unread = null;
+  if (unreadAt.size) {
+    unread = { mode: unreadPosts, posts: 0, coins: 0, loose: 0 };
+    for (const a of unreadAt.values()) {
+      if (foldCopies(a.idx.map((i) => live[i])).length < UNREAD_POST_MIN) continue;
+      unread.posts++; unread.coins += a.idx.length;
+      for (const i of a.idx) if (!lab[i].size) unread.loose++; // no post, family, narrative or subject label (named things and bursts come later)
+      if (unreadPosts !== "on") continue;
+      unreadOk.add(String(a.id));
+      for (const i of a.idx) { label(i, "post", a.id); ownPost[i] = a.id; }
+    }
+    if (!unread.posts) unread = null;
   }
   // The waking family's parent coin itself takes its family's label, when a coin of that family is on the page (alone it
   // would join nothing).
@@ -440,7 +477,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   // subject's; an unread coin, or no tagging at all, keeps it; a tag read to another narrative or to none does not).
   const stands = (h, row) => {
     switch (h?.how) {
-      case "post": { const own = postIdOf(row) ?? null; return own != null && h.postId != null && String(own) === String(h.postId) && !!post(own); }
+      case "post": { const own = postIdOf(row) ?? null; return own != null && h.postId != null && String(own) === String(h.postId) && (!!post(own) || unreadOk.has(String(own))); }
       // a family coin held in a post's card (the family sided with its chosen post): only while a coin of the same family
       // on the page still links that post itself (famPosts), so a remembered placement never glues the family to a post alone
       case "family": case "child": {
@@ -485,7 +522,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     // a post that may not be shown any more (flagged, gone) holds nothing; nor does a reason that no longer stands
     let ok = false;
     try { ok = stands(h, row); } catch { ok = false; }
-    if ((c.head.kind === "post" && !post(c.head.id)) || !ok) { released++; continue; }
+    if ((c.head.kind === "post" && !post(c.head.id) && !unreadOk.has(String(c.head.id))) || !ok) { released++; continue; }
     const k = h.key;
     stk[i] = k; hold[i] = h; priorOf.set(k, c);
     let set = held.get(k);
@@ -742,15 +779,24 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   // most 5-minute buyers, then the mint: a minor member's post never heads the card while a bigger coin's can. A post that is only a link or a picture never leads a grouped card: it says nothing about the story, and the
   // card's counted line says more.
   // With sticky groups (`keep`) the post the card showed before comes first while a coin of the card still links it.
+  // STORY_HEAD_FRESH (`headFresh`): a post HEAD_OLD_S or older (from its id) leads only when no coin of the card links a
+  // younger post that may lead, the remembered one included (`stats.headFresh`: cards where that changed the post).
+  let headSwaps = 0;
   const bestPost = (b, keep = null) => {
     const ord = [...b].sort((x, y) => mcapOf(y) - mcapOf(x) || (y.buyers5m ?? 0) - (x.buyers5m ?? 0) || byMint(x.mint, y.mint));
     if (keep != null) { const k = ord.findIndex((r) => (postIdOf(r) ?? null) === keep); if (k > 0) ord.unshift(...ord.splice(k, 1)); }
+    let first = null;
     for (const r of ord) {
       const own = postIdOf(r) ?? null;
       const p = own != null ? post(own) : null;
-      if (p && (wordCount(p.text) > 0 || p.quotes === true)) return { id: own, handle: p.handle, text: p.text, at: postTime(own, nowMs), url: postUrl(own) };
+      if (!(p && (wordCount(p.text) > 0 || p.quotes === true))) continue;
+      const at = postTime(own, nowMs), out = { id: own, handle: p.handle, text: p.text, at, url: postUrl(own) };
+      if (!headFresh) return out;
+      const old = at == null || nowMs / 1000 - at >= HEAD_OLD_S; // no time (an id from before 2010, or ahead): never the younger
+      if (!old) { if (first) headSwaps++; return out; }
+      first ??= out;
     }
-    return null;
+    return first;
   };
   const newCoins = (id) => { try { return Number(newCoins1hOf(id)) || 0; } catch { return 0; } };
   // Whether the coin `i` carries, now, the evidence of a remembered story `head` (headOf; sticky groups, head of the
@@ -788,7 +834,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     if (!h || stk[i] == null) return null;
     const mk = (kind, id, extra) => ({ kind, key: storyKey(kind, id), id, idx: new Set(), from: i, ...extra });
     switch (h.how) {
-      case "post": return h.postId != null && post(h.postId) ? mk("post", h.postId) : null;
+      case "post": return h.postId != null && (post(h.postId) || unreadOk.has(String(h.postId))) ? mk("post", h.postId) : null;
       case "family": case "child": {
         if (typeof h.parent !== "string" || wide(h.parent)) return null;
         const self = row.mint === h.parent;
@@ -988,9 +1034,11 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       const p = P.kind === "post" ? post(P.id) : null;
       // With tagging: the narrative every coin of the card shares, else null. Without: no such field.
       const one = tagOf ? out.reduce((s, r) => (s === undefined ? r.narrative ?? null : s && r.narrative?.id === s.id ? s : null), undefined) ?? null : undefined;
+      // an unread post's story (STORY_POST_UNREAD=on): its id, time and address, no handle or text yet (`unread`)
+      const stub = !p && P.kind === "post" && unreadOk.has(String(P.id));
       card = {
         kind: P.kind, key: P.key,
-        post: p ? { id: P.id, handle: p.handle, text: p.text, at: postTime(P.id, nowMs), url: postUrl(P.id) } : null,
+        post: p ? { id: P.id, handle: p.handle, text: p.text, at: postTime(P.id, nowMs), url: postUrl(P.id) } : stub ? { id: P.id, handle: null, text: "", at: postTime(P.id, nowMs), url: postUrl(P.id), unread: true } : null,
         family, buyers5m: t.buyers5m, coinsN: t.coinsN, coins,
         ...(one === undefined ? null : { narrative: one }),
       };
@@ -1024,7 +1072,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     cards, ...(keepAll ? { all: cards, looseAll: folded } : {}), loose: folded, dust: dustLeft.slice(0, DUST_MAX), themes: cardThemes(cards), hidden: { dust: dustLeft.length, cards: 0, loose: 0 },
     // counters (not part of the body): coins in a card by name (guests), remembered coins let go because their reason no
     // longer stands, coins swept out of a card for want of a reason (0 by construction)
-    stats: { byName: guest.size, released, noWhy, ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null) },
+    stats: { byName: guest.size, released, noWhy, ...(headSwaps ? { headFresh: headSwaps } : null), ...(unread ? { unread } : null), ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null) },
     // with sticky groups, for the caller's memory (never sent): `placed` every coin of every card with a firm reason
     // (copies included, the cards not listed too; guests never) → { key (its card's), how, ref, nid, postId, parent,
     // nids? }; `kept` each card's key → { head (headOf), postId (the post it shows) }; `liveKeys` the key of every label

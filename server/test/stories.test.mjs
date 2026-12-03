@@ -3,7 +3,7 @@
 // (lead by liquidity), the card totals, order and caps. Plain rows and look-ups: no index, no sqlite, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { groupStories, dustWhy, foldCopies, copyKey, totals, DUST_MAX, NEW_S } from "../lib/stories.mjs";
+import { groupStories, dustWhy, foldCopies, copyKey, totals, DUST_MAX, NEW_S, HEAD_OLD_S, UNREAD_POST_MIN } from "../lib/stories.mjs";
 import { PAPER_RATIO, TINY_USD } from "../lib/rowshared.mjs";
 import { BurstBook, burstStems, nameWords, textStems } from "../lib/burst-links.mjs";
 import { WordBursts } from "../lib/word-bursts.mjs";
@@ -630,4 +630,67 @@ test("burst links, the $Everything case: a coin named Everything whose post says
   assert.deepEqual(by.get("b:vamp"), ["v0", "v1", "v2"]);
   assert.equal(g.stats.bursts.textJoined, 0);
   assert.equal(g.stats.bursts.cut, 0);
+});
+
+test("STORY_HEAD_FRESH: a grouped card's post a day old or older leads only when no coin links a younger one; off, the runner's post leads as before", () => {
+  const OLD = idAt(NOW_S - 19 * 86_400, 1), FRESH = idAt(NOW_S - 3_600, 2), OLDER = idAt(NOW_S - 30 * 86_400, 3);
+  const posts = { [OLD]: { handle: "toly", text: "Jensen the White" }, [FRESH]: { handle: "AutismCapital", text: "a closeup of Jensen Huang's notes during the hearing" }, [OLDER]: { handle: "x", text: "an older post" } };
+  const rows = [row("a", { mcapUsd: 400_000, liqUsd: 40_000, buyers5m: 30 }), row("b", { buyers5m: 20 }), row("c", { buyers5m: 5 })];
+  const links = { a: OLD, b: FRESH };
+  const run = (headFresh, l = links) => groupStories({ rows, postIdOf: (r) => l[r.mint] ?? null, postOf: (id) => posts[id] ?? null, nowMs: NOW_MS, tagOf: tagsOf({ a: AI, b: AI, c: AI }), headFresh });
+  assert.equal(HEAD_OLD_S, 86_400);
+  const off = run(false), on = run(true);
+  assert.equal(off.cards[0].post.id, OLD, "off: the biggest coin's post, whatever its age");
+  assert.equal(on.cards[0].post.id, FRESH, "on: the younger post leads");
+  assert.equal(on.cards[0].key, off.cards[0].key, "the card's key does not change");
+  assert.equal(on.stats.headFresh, 1);
+  assert.equal(off.stats.headFresh, undefined);
+  // every post old: the runner's still leads
+  const allOld = run(true, { a: OLD, b: OLDER });
+  assert.equal(allOld.cards[0].post.id, OLD);
+  assert.equal(allOld.stats.headFresh, undefined);
+});
+
+test("STORY_POST_UNREAD: coins linking the same post nothing is stored of are one story (on) or counted (shadow); gone or flagged posts, one coin, or copies of one coin make none", () => {
+  const U = idAt(NOW_S - 300, 4), G = idAt(NOW_S - 400, 5);
+  const rows = [row("a", { buyers5m: 30 }), row("b", { buyers5m: 20 }), row("c", { buyers5m: 10 }), row("d", { buyers5m: 9 }), row("e", { buyers5m: 8 }), row("f", { buyers5m: 7 })];
+  const links = { a: U, b: U, c: U, d: G, e: G, f: idAt(NOW_S - 500, 6) };
+  const unread = new Set([U, idAt(NOW_S - 500, 6)]); // G was fetched: gone or flagged (postOf null, not unread)
+  const run = (unreadPosts) => groupStories({ rows, postIdOf: (r) => links[r.mint] ?? null, postOf: () => null, nowMs: NOW_MS, unreadPosts, unreadPostOf: (id) => unread.has(id) });
+  assert.equal(UNREAD_POST_MIN, 2);
+  const off = run("off"), shadow = run("shadow"), on = run("on");
+  assert.deepEqual([off.cards.length, off.loose.length], [0, 6]);
+  assert.equal(off.stats.unread, undefined);
+  assert.deepEqual({ ...shadow, stats: { ...shadow.stats, unread: undefined } }, { ...off, stats: { ...off.stats, unread: undefined } }, "shadow: the page is as off");
+  assert.deepEqual(shadow.stats.unread, { mode: "shadow", posts: 1, coins: 3, loose: 3 });
+  assert.equal(on.cards.length, 1);
+  const c = on.cards[0];
+  assert.deepEqual([c.kind, c.key, mints(c.coins).sort()], ["post", U, ["a", "b", "c"]]);
+  assert.deepEqual(c.post, { id: U, handle: null, text: "", at: NOW_S - 300, url: `https://x.com/i/status/${U}`, unread: true });
+  assert.deepEqual(mints(on.loose).sort(), ["d", "e", "f"], "a fetched post that may not be shown, and one coin alone, make no card");
+  assert.ok(c.coins.every((r) => r.why?.how === "post"));
+  // copies of one coin (same ticker and picture) count once
+  const copies = [row("a", { symbol: "SAME", image: "img-same", buyers5m: 30 }), row("b", { symbol: "SAME", image: "img-same", buyers5m: 20 })];
+  const g = groupStories({ rows: copies, postIdOf: () => U, postOf: () => null, nowMs: NOW_MS, unreadPosts: "on", unreadPostOf: () => true });
+  assert.equal(g.cards.length, 0);
+  // once the text is read, the card keeps the same key
+  const read = groupStories({ rows, postIdOf: (r) => links[r.mint] ?? null, postOf: (id) => (id === U ? { handle: "AutismCapital", text: "notes" } : null), nowMs: NOW_MS, unreadPosts: "on", unreadPostOf: (id) => unread.has(id) && id !== U });
+  assert.deepEqual([read.cards[0].key, read.cards[0].post.handle, read.cards[0].post.unread], [U, "AutismCapital", undefined]);
+});
+
+test("story heads review: a post with no time never beats a dated old one; an unread post's card holds its coins across builds (sticky)", () => {
+  // headFresh: an id from before 2010 (no time) is not the younger post
+  const OLD = idAt(NOW_S - 3 * 86_400, 1), EARLY = "1110302988";
+  const posts = { [OLD]: { handle: "a", text: "three days ago" }, [EARLY]: { handle: "halfin", text: "Running bitcoin" } };
+  const rows = [row("a", { mcapUsd: 400_000, liqUsd: 40_000 }), row("b")];
+  const g = groupStories({ rows, postIdOf: (r) => ({ a: OLD, b: EARLY })[r.mint], postOf: (id) => posts[id] ?? null, nowMs: NOW_MS, tagOf: tagsOf({ a: AI, b: AI }), headFresh: true });
+  assert.equal(g.cards[0].post.id, OLD);
+  assert.equal(g.stats.headFresh, undefined);
+  // sticky: coins kept in an unread post's card are not let go while the post stays unread
+  const U = idAt(NOW_S - 300, 4), mem = new StoryMemory();
+  const urows = [row("u1", { buyers5m: 30 }), row("u2", { buyers5m: 20 })];
+  const run = (t) => groupStories({ rows: urows, postIdOf: () => U, postOf: () => null, nowMs: t * 1000, unreadPosts: "on", unreadPostOf: () => true, sticky: mem.view(t) });
+  const g1 = run(NOW_S); mem.record(g1, NOW_S);
+  const g2 = run(NOW_S + 60);
+  assert.deepEqual([g2.cards.length, g2.cards[0].key, g2.stats.released], [1, U, 0]);
 });

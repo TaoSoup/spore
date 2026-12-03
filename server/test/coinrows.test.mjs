@@ -552,6 +552,18 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     assert.deepEqual([(await app.get("/api/stories?tf=1h")).body.tf, (await app.get("/api/stories?tf=1h")).body.floor5m, (await app.get("/api/stories?tf=2m")).status], ["1h", 0, 400]);
     assert.deepEqual((await app.get("/api/discover")).body.families.map((f) => f.parent.mint), [PAR]);
     assert.equal((await app.get("/api/health")).body.coinRows.storiesBuilt, 2);
+    // STORY_POST_UNREAD: LOOSE links the post nothing is stored of too. Shadow counts it, on makes it one story
+    links(L, UNSEEN);
+    const again = async (heads) => { w.rows.attach({ heads }); w.clock.t += 6_000; w.wk.forget(); w.rows.story.clear(); return (await app.get("/api/stories")).body; };
+    const sh = await again({ fresh: false, unread: "shadow" });
+    assert.ok(!sh.cards.some((c) => c.key === UNSEEN), "shadow: no card");
+    assert.deepEqual((await app.get("/api/health")).body.coinRows.storyHeads.last.unread, { mode: "shadow", posts: 1, coins: 2, loose: 2 });
+    const on = await again({ fresh: false, unread: "on" });
+    const uc = on.cards.find((c) => c.key === UNSEEN);
+    assert.deepEqual([uc?.kind, uc?.coins.map((r) => r.symbol).sort(), uc?.post], ["post", ["LOOSE", "UNSEEN"], { id: UNSEEN, handle: null, text: "", at: T0 - 400, url: postUrl(UNSEEN), unread: true }]);
+    assert.ok(on.loose.some((r) => r.symbol === "FLAG"), "a flagged post still makes no card");
+    w.rows.attach({ heads: null });
+    assert.equal((await app.get("/api/health")).body.coinRows.storyHeads, undefined);
   } finally { await app.close(); }
   w.close();
 });
@@ -1922,7 +1934,9 @@ test("post lines as header evidence: a coin whose post is only a link shows the 
   c = (await w.rows.stories("5m")).cards[0]; // story ids are assigned by the 5m build
   if (c.sid && (c.coinsN ?? 0) >= 2) {
     assert.ok(seen, "the header was asked");
-    assert.deepEqual(seen.data.posts[0], { text: "https://t.co/Ab12", line: `${LINE.subject}: ${LINE.happened}`, quoted: QUOTED.text });
+    const { age, ...p0 } = seen.data.posts[0];
+    assert.deepEqual(p0, { text: "https://t.co/Ab12", line: `${LINE.subject}: ${LINE.happened}`, quoted: QUOTED.text });
+    assert.match(age, /^\d+ (min|h|d)$/, "each post's age goes with it");
     assert.ok(seen.basis.ev >= 1);
     assert.deepEqual([c.line.subject, c.line.happened, c.line.chips.includes("story")], [LINE.subject, LINE.happened, false], "the post's own line stays");
     assert.deepEqual([c.story.title, c.story.claim, c.story.by], ["Lumen", "Lumen is a new game where players build cities on Mars", "model"]);

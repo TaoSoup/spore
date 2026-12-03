@@ -389,7 +389,8 @@ export type StoryWhy = { how: StoryWhyHow; ref: string | null };
 export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number };
 export type DustReason = "paper" | "tiny";
 export type DustRow = StoryRow & { reason: DustReason };
-export type StoryPost = { id: string; handle: string | null; text: string | null; at: number | null; url: string };
+/// `unread`: a post nothing is stored of yet (STORY_POST_UNREAD=on): the coins share it; no handle or text until it is read.
+export type StoryPost = { id: string; handle: string | null; text: string | null; at: number | null; url: string; unread?: boolean };
 export type StoryFamily = { mint: string; symbol: string | null; image: string | null; startedAt: number | null };
 /// `kind` "narrative" (key "n:<id>"): the coins that share one narrative, two or more of them; `narrative.newCoins1h`
 /// counts every tagged coin of it created in the last 60 min, `post` is the usable post of its most-bought coin that has

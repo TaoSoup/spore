@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Db } from "../lib/db.mjs";
 import { StoryIds } from "../lib/story-ids.mjs";
-import { StoryHeaders, headerInput, headerHash, materialChange, checkHeader, fallbackTitle, buildRequest, MIN_GAP_S, postRank, sharesWord, COUNT_OPEN_RE, HEADER_FIX_HINTS, POSTS_MAX, thinInput } from "../lib/story-headers.mjs";
+import { StoryHeaders, headerInput, ageText, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, headerHash, materialChange, checkHeader, fallbackTitle, buildRequest, MIN_GAP_S, postRank, sharesWord, COUNT_OPEN_RE, HEADER_FIX_HINTS, POSTS_MAX, thinInput } from "../lib/story-headers.mjs";
 
 const T0 = 1_770_000_000;
 const quiet = { info() {}, warn() {} };
@@ -265,4 +265,17 @@ test("a stored header is not served once no member carries its basis (no coin, n
   assert.equal(s.h.stats.unsupported, 1);
   assert.equal(s.h.headerOf(s.card, { ...moved, basis: { ...moved.basis, mints: ["other1", "usd1"] } })?.title, "World Liberty Financial", "one coin of it is back");
   s.db.close();
+});
+
+test("post ages: each post goes to the header writer with how long ago it was made; both instructions treat a post days old as background", () => {
+  assert.deepEqual([ageText(T0 - 30, T0), ageText(T0 - 40 * 60, T0), ageText(T0 - 5 * 3_600, T0), ageText(T0 - 19 * 86_400, T0), ageText(null, T0), ageText(T0, null)], ["1 min", "40 min", "5 h", "19 d", null, null]);
+  const card = wlfiCard();
+  const posts = [{ handle: "a", text: "Insiders sold their tokens, per this thread about World Liberty Financial", at: T0 - 19 * 86_400 }, { handle: "b", text: "World Liberty Financial insiders sold again today, says the report", at: T0 - 600 }, { handle: "c", text: "no time on this World Liberty Financial post at all here" }];
+  const input = headerInput(card, { refsOf: (m) => refs[m] ?? [], specific: () => true, postsOf: () => posts, nowS: T0 });
+  assert.deepEqual(input.data.posts.map((p) => p.age ?? null), ["19 d", "10 min", null]);
+  assert.equal(headerInput(card, { refsOf: (m) => refs[m] ?? [], specific: () => true, postsOf: () => posts }).data.posts.some((p) => "age" in p), false, "no clock: no ages");
+  assert.equal(headerHash(input.basis), headerHash(headerInput(card, { refsOf: (m) => refs[m] ?? [], specific: () => true, postsOf: () => posts, nowS: T0 + 3_600 }).basis), "an age moving on never changes the hash (no rewrite)");
+  assert.match(SYSTEM_TEXT, /7\. A post whose age is in days is background/);
+  assert.match(LOCAL_SYSTEM_TEXT, /9\. A post whose age is in days \("19 d"\) is old news/);
+  for (const s of [SYSTEM_TEXT, LOCAL_SYSTEM_TEXT]) assert.match(s, /\{text, line, quoted, age\}/);
 });

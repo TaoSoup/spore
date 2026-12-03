@@ -384,6 +384,11 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // changes; on: the card carries `cue`. No hard dependency: without NARRATIVE_UPDATES there are no Update / Back cues,
   // and without EVENT_HEADERS=on News is held (counted as newsHeld).
   const storyCues = { mode: oneOf("STORY_CUES", "off", ["off", "shadow", "on"]) };
+  // STORY_HEAD_FRESH=off|on and STORY_POST_UNREAD=off|shadow|on (lib/stories.mjs HEAD_OLD_S, UNREAD_POST_MIN; default
+  // off). HEAD_FRESH: a grouped card's post is a day old or older only when none of its coins links a younger one that
+  // may lead (the card's key, story id and series do not change). POST_UNREAD: coins linking the same X post nothing is
+  // stored of yet are one story under that post's key; shadow counts what would be (health coinRows.storyHeads).
+  const storyHeads = { fresh: oneOf("STORY_HEAD_FRESH", "off", ["off", "on"]) === "on", unread: oneOf("STORY_POST_UNREAD", "off", ["off", "shadow", "on"]) };
   // POSTER_STATS=on|off (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md 1; default on): who posted the posts coins link,
   // counted from stored rows only (the coins that link each handle's posts, their deployers): a measured role per handle
   // and the curated labels of data/known-posters.json beside Discover's origin line. No network, no model, no spend.
@@ -488,5 +493,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

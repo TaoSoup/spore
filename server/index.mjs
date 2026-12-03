@@ -125,6 +125,9 @@ if (storyEvents && cfg.eventHeaders.mode !== "off") { model.coinRows?.attach({ e
 // Story cues (STORY_CUES=shadow|on, lib/story-cues.mjs; Fable plan step 6): one quiet "why now" pill per Discover story
 // card (News, Back, Update; New counted only). shadow: computed and counted in health; on: sent as `cue`.
 if (cfg.storyCues.mode !== "off") { model.coinRows?.attach({ cues: { mode: cfg.storyCues.mode, store: db } }); log.info(`story cues: ${cfg.storyCues.mode}${cfg.storyCues.mode === "on" ? " (pills sent on Discover cards; New counted only)" : " (counted in health; no card changes)"}${cfg.storyCues.mode === "on" && cfg.eventHeaders.mode !== "on" ? "; News held while EVENT_HEADERS is not on" : ""}`); }
+// Story heads (STORY_HEAD_FRESH=on, STORY_POST_UNREAD=shadow|on): a young post heads a grouped card over an old one;
+// coins linking the same unread post are one story (shadow: counted in health coinRows.storyHeads)
+if (cfg.storyHeads.fresh || cfg.storyHeads.unread !== "off") { model.coinRows?.attach({ heads: cfg.storyHeads }); log.info(`story heads: fresh ${cfg.storyHeads.fresh ? "on" : "off"}, unread posts ${cfg.storyHeads.unread}`); }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.

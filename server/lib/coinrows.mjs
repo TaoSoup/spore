@@ -427,7 +427,12 @@ export class CoinRows {
   /** `links`: story links (lib/config.mjs storyLinks) `{ mode: "off" | "shadow" | "on", ids (lib/story-ids.mjs, on), headers (lib/story-headers.mjs, on) }`, or null. */
   /** `events`: event headers (EVENT_HEADERS shadow / on) `{ mode, source }`, `source` lib/story-events.mjs StoryEvents (headers, noteCards), or null. */
   /** `cues`: story cues (STORY_CUES shadow / on; lib/story-cues.mjs) `{ mode, store }`, `store` with narrCreatedAt(id) (lib/db.mjs Db), or null. */
-  attach({ holders, narr, lines, links, bursts, events, cues } = {}) {
+  /** `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread: "off" | "shadow" | "on" (STORY_POST_UNREAD) }` (lib/stories.mjs headFresh, unreadPosts), or null. */
+  attach({ holders, narr, lines, links, bursts, events, cues, heads } = {}) {
+    if (heads !== undefined) {
+      this.heads = heads && (heads.fresh === true || heads.unread === "shadow" || heads.unread === "on") ? { fresh: heads.fresh === true, unread: heads.unread === "shadow" || heads.unread === "on" ? heads.unread : "off" } : null;
+      this.headStats = this.heads ? { fresh: this.heads.fresh, unread: this.heads.unread, builds: 0, headSwaps: 0, unreadPosts: 0, unreadCoins: 0, unreadLoose: 0, last: null } : null;
+    }
     if (cues !== undefined) {
       this.cues = cues && (cues.mode === "shadow" || cues.mode === "on") ? cues : null;
       this.cueStats = this.cues ? { mode: this.cues.mode, builds: 0, cards: 0, news: 0, back: 0, update: 0, new: 0, none: 0, sent: 0, newsHeld: 0, raw: { news: 0, back: 0, update: 0, new: 0 }, errors: 0, last: [] } : null;
@@ -483,7 +488,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats } }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -650,16 +655,17 @@ export class CoinRows {
     const postsOf = (c) => {
       const out = [], seen = new Set();
       const mark = (o, id, mint) => (upd && (id === upd.latestPostId || (mint && isLatest(mint))) ? { ...o, latest: true } : o);
-      if (c.post?.id && typeof c.post.text === "string") { const m = c.coins?.find((r) => ids.get(r.mint) === c.post.id)?.mint ?? null; out.push(mark({ handle: c.post.handle, text: c.post.text, ...readOf(c.post.id, m, c.post.text) }, c.post.id, m)); seen.add(c.post.id); }
+      const nowMs = this.now(), atOf = (id) => { try { return postTime(id, nowMs); } catch { return null; } };
+      if (c.post?.id && typeof c.post.text === "string") { const m = c.coins?.find((r) => ids.get(r.mint) === c.post.id)?.mint ?? null; out.push(mark({ handle: c.post.handle, text: c.post.text, at: atOf(c.post.id), ...readOf(c.post.id, m, c.post.text) }, c.post.id, m)); seen.add(c.post.id); }
       for (const r of c.coins ?? []) {
         const id = ids.get(r.mint);
         if (!id || seen.has(id) || !xp?.peek) continue;
         seen.add(id);
-        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text, ...readOf(id, r.mint, p.text) }, id, r.mint)); } catch { /* not stored */ }
+        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text, at: atOf(id), ...readOf(id, r.mint, p.text) }, id, r.mint)); } catch { /* not stored */ }
       }
       return out;
     };
-    const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf, ...(upd ? { update: { id: upd.latestId, earlier: upd.earlierHappened, isLatest } } : null) });
+    const input = headerInput(card, { refsOf: lf.refsOfMint, specific: lf.specific, postsOf, nowS: Math.floor(this.now() / 1000), ...(upd ? { update: { id: upd.latestId, earlier: upd.earlierHappened, isLatest } } : null) });
     const H = this.links.headers;
     // A model's post line on the story (the card's own post read by the post lines: not a coin's line, a batched group
     // line or a mismatch, and its subject shares a word with the coins' names, the narrative or the named things) stays
@@ -1128,7 +1134,7 @@ export class CoinRows {
    * wake, tags: mint → { id, title, theme }, answered: mint → true, subjects: narrative id → { key, title, quiet } |
    * null, newCoins1h: narrative id → n, texts: mint → NarrTags.describe (no picture), refs: mint → [{ id, name, kind,
    * how }], specific: entity id → bool, parody: mint → { ticker }, started: mint → unix s, wide: [the page's coin and parent
-   * mints that are wide parents (lib/wakeups.mjs wideParent), read now] }`; null when there are no stories.
+   * mints that are wide parents (lib/wakeups.mjs wideParent), read now], unread: [linked post ids nothing is stored of (never fetched), read now] }`; null when there are no stories.
    */
   async storiesSnapshot(tf) {
     if (!this.storyIn.has(tf)) await this.stories(tf);
@@ -1139,6 +1145,9 @@ export class CoinRows {
     const ids = {}, posts = {}, wakes = {}, tags = {}, answered = {}, subjects = {}, newCoins1h = {}, texts = {}, refs = {}, specific = {}, parody = {}, started = {};
     const post = (id) => { if (id != null && !(id in posts)) posts[id] = this.#storyPost(id, { queue: false }); };
     for (const [m, id] of s.ids) { ids[m] = id; post(id); }
+    // the linked posts nothing is stored of (never fetched: not gone, not flagged), for scripts/head-replay.mjs
+    const unread = [];
+    { const xs = this.model.wakeups?.narrative?.posts; for (const id of new Set(s.ids.values())) { let st = null; try { st = xs?.state?.(id) ?? null; } catch { st = null; } if (st === "wait" || st === "idle") unread.push(id); } }
     for (const [m, w] of s.wakes ?? new Map()) { wakes[m] = w; post(w?.postId ?? null); }
     for (const [m, t] of s.tags) tags[m] = { id: t.id, title: t.title, theme: t.theme };
     const ask = (f, fb) => { try { return f(); } catch { return fb; } };
@@ -1171,7 +1180,7 @@ export class CoinRows {
       subjects[t.id] = sj && typeof sj.key === "string" ? { key: sj.key, title: sj.title, quiet: !!sj.quiet } : null;
       newCoins1h[t.id] = s.nc1h?.has(t.id) ? s.nc1h.get(t.id) : ask(() => nt.newCoins1h(t.id, s.nowS), 0);
     }
-    return { v: 1, at: s.at, nowS: s.nowS, tf, links: s.links, tagging: !!nt, rows, ids, posts, wakes, tags, answered, subjects, newCoins1h, texts, refs, specific, parody, started, wide };
+    return { v: 1, at: s.at, nowS: s.nowS, tf, links: s.links, tagging: !!nt, rows, ids, posts, wakes, tags, answered, subjects, newCoins1h, texts, refs, specific, parody, started, wide, unread };
   }
 
   /**
@@ -1268,7 +1277,7 @@ export class CoinRows {
       passing++;
       // the title by the card's kind: a post or family card may carry its coins' shared narrative too
       const title = card.kind === "narrative" ? card.subject?.title ?? card.narrative?.title ?? null
-        : card.kind === "post" ? (card.post ? `@${card.post.handle}: ${String(card.post.text ?? "").slice(0, 120)}` : card.narrative?.title ?? null)
+        : card.kind === "post" ? (card.post?.handle ? `@${card.post.handle}: ${String(card.post.text ?? "").slice(0, 120)}` : card.narrative?.title ?? (card.post?.unread ? `unread post ${card.post.id}` : null))
         : card.family ? `$${card.family.symbol ?? "?"} family` : card.narrative?.title ?? null;
       try { if (model.db?.storyGatePut?.({ key: card.key, hour, at: snap.nowS, mode: this.storyGate.mode, title, v })) this.gateStats.recorded++; }
       catch (e) { this.log.warn?.(`coinrows: story gate record: ${e?.code ?? e?.message ?? e}`); }
@@ -1735,7 +1744,10 @@ export class CoinRows {
       // a wide parent (lib/wakeups.mjs wideParent: WBTC, USDC, a stock token): its family and children glue no story
       ...(typeof this.model.wakeups?.wideParent === "function" ? { wideOf: (m) => this.model.wakeups.wideParent(m) } : null),
       // story updates (NARRATIVE_UPDATES): a narrative card showing updates keeps its latest update's post first
-      ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id) } : null) };
+      ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id) } : null),
+      // story heads (STORY_HEAD_FRESH, STORY_POST_UNREAD): a young post over an old one; coins sharing an unread post (no
+      // record of it stored: never fetched, so neither gone nor flagged; xposts state "wait" or "idle")
+      ...(this.heads ? { headFresh: this.heads.fresh, unreadPosts: this.heads.unread, unreadPostOf: (id) => { const s = this.model.wakeups?.narrative?.posts?.state?.(id); return s === "wait" || s === "idle"; } } : null) };
     // what this grouping was given, as of this build, kept by reference for GET /api/stories/snapshot (storiesSnapshot;
     // eval tooling): the answers, named things, starts, subjects and new-coin counts are this build's memos
     this.storyIn.set(tf, { at: p.at, nowS: snap.nowS, rows: p.rows, ids, tags, wakes, nt, links: linkMode, answered, lf, subj, nc1h });
@@ -1750,6 +1762,12 @@ export class CoinRows {
     // Sticky groups (lib/stories.mjs head 6): what this build placed where is kept for the next one (the gate's
     // background build of 5m too: it groups the same rows, and keeps the memory going while nobody looks).
     mem.record(g, snap.nowS);
+    if (this.headStats && !background) {
+      const h = this.headStats, u = g.stats?.unread ?? null;
+      h.builds++; h.headSwaps += g.stats?.headFresh ?? 0;
+      if (u) { h.unreadPosts += u.posts; h.unreadCoins += u.coins; h.unreadLoose += u.loose; }
+      h.last = { at: snap.nowS, tf, headSwaps: g.stats?.headFresh ?? 0, unread: u };
+    }
     if (LK) {
       const st = this.linkStats;
       st.builds++;
