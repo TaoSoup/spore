@@ -208,3 +208,32 @@ test("one key, one card: a prior card whose coins moved on and new coins under i
   // a, b, c re-read as frog queen: their reason is gone, they go there
   assert.deepEqual(shape(build(mem, NOW_S + 180, rows, { tags: { a: N2, b: N2, c: N2, d: N1, e: N1 } })), [["n:11", ["d", "e"], null], ["n:12", ["a", "b", "c"], null]]);
 });
+
+test("family holds: a family remembered beside its chosen post leaves it once no coin of the family links that post; a wide parent holds nothing", () => {
+  const P = "P1", Z = idAt(NOW_S - 700, 3);
+  const posts = { ...POSTS, [Z]: { handle: "z", text: "the family's post" } };
+  const wakes = new Map([[P, { mint: P, symbol: "PONE", image: null, startedAt: NOW_S - 600, postId: Z }]]);
+  const run = (mem, nowS, rows, links, wideOf) => {
+    const g = groupStories({ rows, postIdOf: (r) => links[r.mint] ?? null, postOf: (id) => posts[id] ?? null, wakes, nowMs: nowS * 1000, ...(wideOf ? { wideOf } : null), ...(mem ? { sticky: mem.view(nowS) } : null) });
+    assert.equal(g.stats.noWhy, 0);
+    if (mem) mem.record(g, nowS);
+    return g;
+  };
+  const fam = (m, o = {}) => row(m, { parent: { mint: P, symbol: "PONE", image: null }, ...o });
+  const all = [fam("a", { buyers5m: 30 }), fam("b"), fam("c"), row("d", { buyers5m: 5 })];
+  const mem = new StoryMemory();
+  // a (a child) and d (no relation) link Z: the family sides with Z, b and c come along
+  const g1 = run(mem, NOW_S, all, { a: Z, d: Z });
+  assert.deepEqual(shape(g1), [[Z, ["a", "b", "c", "d"], [Z, P]]]);
+  // a leaves the page: no coin of the family links Z any more, so b and c are not held beside d's post
+  const rest = all.filter((r) => r.mint !== "a");
+  const g2 = run(mem, NOW_S + 60, rest, { d: Z });
+  assert.deepEqual(shape(g2), [[Z, ["d"], null], [P, ["b", "c"], null]]);
+  assert.deepEqual(shape(g2), shape(run(null, NOW_S + 60, rest, { d: Z })), "the same as with no memory");
+  // a family held under its own key, then counted wide: released, nothing glues
+  const mem2 = new StoryMemory();
+  const own = [fam("b"), fam("c")];
+  assert.deepEqual(shape(run(mem2, NOW_S, own, {})), [[P, ["b", "c"], null]]);
+  const g3 = run(mem2, NOW_S + 60, own, {}, (m) => m === P);
+  assert.deepEqual([g3.cards.length, mints(g3.loose).sort()], [0, ["b", "c"]]);
+});

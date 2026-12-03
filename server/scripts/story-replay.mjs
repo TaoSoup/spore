@@ -94,6 +94,8 @@ export function linksOf(s, side = null, umbrella = UMBRELLA_NAMES) {
 /** groupStories over snapshot `s` (`links`: linksOf's, or null for the page as today), with `sticky` (a StoryMemory view) or none. */
 export function groupSnapshot(s, { links = null, sticky = null } = {}) {
   const tags = s.tags ?? {}, tagging = s.tagging ?? Object.keys(tags).length > 0;
+  // the wide parents (lib/wakeups.mjs wideParent) the snapshot saw; an older snapshot has none (its wakes may still name one)
+  const wide = new Set(Array.isArray(s.wide) ? s.wide : []);
   return groupStories({
     rows: s.rows, postIdOf: (r) => s.ids?.[r.mint] ?? null, postOf: (id) => s.posts?.[id] ?? null,
     wakes: new Map(Object.entries(s.wakes ?? {})), nowMs: Number.isFinite(s.at) ? s.at : s.nowS * 1000,
@@ -101,7 +103,7 @@ export function groupSnapshot(s, { links = null, sticky = null } = {}) {
     newCoins1hOf: (id) => s.newCoins1h?.[id] ?? 0,
     subjectOf: tagging ? (t) => s.subjects?.[t.id] ?? null : null,
     answeredOf: (r) => !!s.answered?.[r.mint],
-    keepAll: true, sticky, links: links ? { refsOf: links.refsOf, specific: links.specific, startedOf: links.startedOf } : null,
+    keepAll: true, sticky, wideOf: (m) => wide.has(m), links: links ? { refsOf: links.refsOf, specific: links.specific, startedOf: links.startedOf } : null,
   });
 }
 

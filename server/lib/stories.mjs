@@ -6,10 +6,12 @@
 // 1. The bot-dust floor (dustWhy): dust rows leave the cards and the loose list and are returned apart with a reason.
 // 2. Labels. Each coin left gets every story it belongs to, each a label keyed like the story (storyKey below):
 //    - the X post it links, when that post's handle and text are stored and may be shown, whatever its parent;
-//    - its family, when that family is waking up (live, not silent; `wakes`): the label of the family's chosen post when
-//      that post may be shown (the family's coins are that post's story, as the 5-minute series files them), else the
-//      family's own (the parent's mint); the family's parent coin itself carries that label too, when a coin of the
-//      family is on the page (alone it would join nothing);
+//    - its family, when that family is waking up (live, not silent; `wakes`) and its parent is not a wide one
+//      (`wideOf`: a pair coin with WIDE_PARENT_KIDS+ children, lib/wakeups.mjs: WBTC, USDC, PUMP, a stock token; its
+//      children share a trading pair, not a story): the family's own label (the parent's mint). The post the family's
+//      Discover card shows is NOT given to its coins: a post labels only the coins that link it themselves, so one
+//      chosen post never glues a family's other coins to its story. The family's parent coin itself carries the family
+//      label too, when a coin of the family is on the page (alone it would join nothing);
 //    - with narrative tags (lib/narrtags.mjs: a language model's reading of the coins' public text, which can be wrong):
 //      its narrative, when two or more coins on the page share it (copies folded count once); or, with `subjectOf`, its
 //      subject ("t:..."), when its narrative is one of two or more narratives of one story subject (subjects/table.json,
@@ -154,13 +156,13 @@ export function parseStoryKey(key) {
  * The story a coin's trade is filed under, by the cards' own precedence (groupStories below): its narrative when that
  * narrative holds 2+ coins (`narrativeCoins`: the caller's count of them; lib/attention.mjs passes 2 while the narrative
  * is "on": 2+ of its non-dust coins, copies folded, with a $1+ buyer in the last hour, held an hour after); else the post it links, when that post may be shown (`postOk`); else its
- * family, when that family is waking (live, not silent: `family` given), under the family's chosen post when that post
- * may be shown, else under the parent's mint; else null (no story). Pure.
+ * family, when that family is waking (live, not silent: `family` given), (its parent not a wide one), under the parent's
+ * mint (the family's chosen post labels only the coins that link it: groupStories); else null (no story). Pure.
  */
 export function coinStoryKey({ narrativeId = null, narrativeCoins = 0, postId = null, postOk = false, family = null } = {}) {
   if (narrativeId != null && narrativeCoins >= 2) return storyKey("narrative", narrativeId);
   if (postId != null && postOk) return storyKey("post", postId);
-  if (family?.mint) return family.postId != null && family.postOk ? storyKey("post", family.postId) : storyKey("family", family.mint);
+  if (family?.mint) return storyKey("family", family.mint);
   return null;
 }
 
@@ -299,7 +301,10 @@ export const GROUP_STEP_MS = 4;
  * (`sticky`) is read for every row in the first step, so a build that records into the same memory while this one is
  * paused changes nothing here.
  */
-export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null } = {}) {
+export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, wideOf = () => false } = {}) {
+  // a wide parent (WIDE_PARENT_KIDS+ children, lib/wakeups.mjs wideParent): its family and its children glue nothing
+  const wideMemo = new Map();
+  const wide = (m) => { if (typeof m !== "string") return false; if (!wideMemo.has(m)) { let v = false; try { v = !!wideOf(m); } catch { v = false; } wideMemo.set(m, v); } return wideMemo.get(m); };
   let t0 = performance.now();
   const due = () => performance.now() - t0 >= GROUP_STEP_MS;
   const posts = new Map(); // post id → { handle, text } | null, asked once
@@ -372,10 +377,10 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     L.idx.add(i); lab[i].add(key);
   };
   const unlabel = (L, i) => { L.idx.delete(i); lab[i].delete(L.key); };
-  // A waking family's label: its chosen post's when that post may be shown (the family's coins are then that post's
-  // story, as the 5-minute series files them: coinStoryKey), else the parent's mint. `famOf`: index → the waking family's
-  // mint (the card's `family`).
-  const famLabel = (i, w) => { famOf.set(i, w.mint); if (w.postId != null && post(w.postId)) label(i, "post", w.postId); else label(i, "family", w.mint); };
+  // A waking family's label: the parent's mint (as the 5-minute series files it: coinStoryKey). The family's chosen post
+  // is not given to its coins: a post labels only the coins that link it themselves. `famOf`: index → the waking
+  // family's mint (the card's `family`). A wide parent's family labels nothing.
+  const famLabel = (i, w) => { famOf.set(i, w.mint); label(i, "family", w.mint); };
   const famOf = new Map(), kids = new Set(); // the waking families with a coin of theirs on the page
   const ownPost = live.map(() => null); // index → the post it links itself, when that post may be shown (its `why`)
   for (let i = 0; i < live.length; i++) {
@@ -383,7 +388,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     const row = live[i];
     const own = postIdOf(row) ?? null;
     if (own != null && post(own)) { label(i, "post", own); ownPost[i] = own; }
-    const wake = row.parent?.mint ? wakes.get(row.parent.mint) ?? null : null;
+    const wake = row.parent?.mint && !wide(row.parent.mint) ? wakes.get(row.parent.mint) ?? null : null;
     if (wake) { famLabel(i, wake); kids.add(wake.mint); }
     const t = tags.get(row.mint);
     if (t && subjOfN.has(t.id)) label(i, "subject", subjOfN.get(t.id), { s: subj.get(subjOfN.get(t.id)).s, nids: subj.get(subjOfN.get(t.id)).nids });
@@ -391,7 +396,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   }
   // The waking family's parent coin itself takes its family's label, when a coin of that family is on the page (alone it
   // would join nothing).
-  for (let i = 0; i < live.length; i++) { const self = wakes.get(live[i].mint) ?? null; if (self && kids.has(self.mint) && !famOf.has(i)) famLabel(i, self); }
+  for (let i = 0; i < live.length; i++) { const self = wide(live[i].mint) ? null : wakes.get(live[i].mint) ?? null; if (self && kids.has(self.mint) && !famOf.has(i)) famLabel(i, self); }
   // Whether the tagger has read a coin (a tag, or answered "none"); an error counts as read.
   const answeredRow = (row) => { try { return tags.has(row.mint) || unsure.has(row.mint) || !!answeredOf(row); } catch { return true; } };
   // Story links (lib/story-links.mjs): each coin's stored named things, asked once per row.
@@ -435,7 +440,13 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   const stands = (h, row) => {
     switch (h?.how) {
       case "post": { const own = postIdOf(row) ?? null; return own != null && h.postId != null && String(own) === String(h.postId) && !!post(own); }
-      case "family": case "child": return h.parent != null && (row.parent?.mint === h.parent || row.mint === h.parent);
+      // a family coin held in a post's card (the family sided with its chosen post): only while a coin of the same family
+      // on the page still links that post itself (famPosts), so a remembered placement never glues the family to a post alone
+      case "family": case "child": {
+        if (h.parent == null || wide(h.parent) || !(row.parent?.mint === h.parent || row.mint === h.parent)) return false;
+        const pk = typeof h.key === "string" ? parseStoryKey(h.key) : null;
+        return h.how !== "family" || pk?.kind !== "post" || !!famPosts.get(h.parent)?.has(String(pk.id));
+      }
       // a named thing: the coin still carries it (its refs read again may not)
       case "entity": case "parody": return Number.isInteger(h.eid) && refsOfRow(row).some((r) => r?.id === h.eid);
       // a burst: still open, and the coin still carries its stem (name or text)
@@ -456,6 +467,12 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   // the memory as of now, for every row (holdOf / cardOf read once each, in this step): another build may record into
   // it while this one is paused
   if (sticky) sticky = frozenSticky(sticky, live);
+  // parent mint → the posts its family's coins on the page link themselves (the parent coin's own included)
+  const famPosts = new Map();
+  for (let i = 0; i < live.length; i++) {
+    if (ownPost[i] == null) continue;
+    for (const pm of [live[i].parent?.mint, live[i].mint]) { if (typeof pm !== "string") continue; let s = famPosts.get(pm); if (!s) famPosts.set(pm, s = new Set()); s.add(String(ownPost[i])); }
+  }
   yield "group:memory"; t0 = performance.now();
   if (sticky) for (let i = 0; i < live.length; i++) {
     if (due()) { yield "group:sticky"; t0 = performance.now(); }
@@ -496,8 +513,9 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     if (typeof links.specific === "function") { const memo = new Map(); specific = (id) => { if (!memo.has(id)) { let v = false; try { v = !!links.specific(id); } catch { v = false; } memo.set(id, v); } return memo.get(id); }; }
     const ll = linkLabels({ live, refsOf: refsOfRow, specific, startedOf, inStory: (i) => lab[i].size > 0 || stk[i] != null, copyKeyOf: (i) => ck[i] });
     for (const b of ll.entity) { for (const i of b.idx.keys()) label(i, "entity", b.e.id, { e: b.e }); hows.set(storyKey("entity", b.e.id), b.idx); }
-    for (const k of ll.child) { label(k.pi, "child", k.parent.mint, { p: k.parent }); childParent.add(k.pi); for (const i of k.idx) label(i, "child", k.parent.mint, { p: k.parent }); }
-    Object.assign(linkStats, ll.stats);
+    let childN = 0;
+    for (const k of ll.child) { if (wide(k.parent?.mint)) continue; childN++; label(k.pi, "child", k.parent.mint, { p: k.parent }); childParent.add(k.pi); for (const i of k.idx) label(i, "child", k.parent.mint, { p: k.parent }); }
+    Object.assign(linkStats, ll.stats, { child: childN });
     yield "group:links"; t0 = performance.now();
   }
   // Burst links (lib/burst-links.mjs, `bursts`): a stem bursting now that 2+ coins (copies folded) of 2+ deployers carry in
@@ -608,11 +626,18 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       const out = new Set();
       if (per.size >= 2) {
         // the side the link belongs to: its own coins' identity (a post the coins link themselves), else the parent's
-        // (a family, a child label), else the identity that holds most of its coins (a tie: none)
+        // (a family, a child label), else, for a waking family, the identity of its chosen post when one of its coins
+        // here links that post itself (the post never labels the family's other coins: only this side is picked), else
+        // the identity that holds most of its coins (a tie: none)
         let home = strong.length ? idOf(strong[0]) : -1;
         if (home < 0 && L && (L.kind === "child" || L.kind === "family" || L.kind === "post")) {
           const pm = L.kind === "post" ? [...L.idx].map((i) => famOf.get(i)).find((m) => m != null) : L.id, p = pm != null ? indexOf.get(pm) : undefined;
           if (p !== undefined) home = idOf(p);
+        }
+        if (home < 0 && L?.kind === "family") {
+          const fp = wakes.get(L.id)?.postId ?? null;
+          const j = fp == null ? undefined : [...members].find((i) => ownPost[i] != null && String(ownPost[i]) === String(fp));
+          if (j !== undefined) home = idOf(j);
         }
         if (home < 0) {
           // a burst: the identity with most coins named for the word (a coin whose text only carries it counts less)
@@ -728,7 +753,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   };
   const newCoins = (id) => { try { return Number(newCoins1hOf(id)) || 0; } catch { return 0; } };
   // Whether the coin `i` carries, now, the evidence of a remembered story `head` (headOf; sticky groups, head of the
-  // file 6): a post it links itself (or its waking family's chosen post), the family's parent, its tag (an unread coin:
+  // file 6): a post it links itself, the family's parent (not a wide one), its tag (an unread coin:
   // the tag it is held for), a named thing it carries, a bursting word it carries.
   const carries = (head, i) => {
     if (!head) return false;
@@ -737,13 +762,11 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       switch (head.kind) {
         case "post": {
           if (head.id == null) return false;
-          if (ownPost[i] != null && String(ownPost[i]) === String(head.id)) return true;
-          const f = famOf.get(i), w = f != null ? wakes.get(f) : null;
-          return w?.postId != null && String(w.postId) === String(head.id);
+          return ownPost[i] != null && String(ownPost[i]) === String(head.id);
         }
         case "family": case "child": {
           const pm = head.kind === "child" ? head.p?.mint : head.id;
-          return pm != null && (row.parent?.mint === pm || row.mint === pm);
+          return pm != null && !wide(pm) && (row.parent?.mint === pm || row.mint === pm);
         }
         case "entity": return Number.isInteger(head.e?.id) && refsOfRow(row).some((r) => r?.id === head.e.id);
         case "burst": return typeof head.b?.stem === "string" && carriedOf(row).has(head.b.stem);
@@ -766,7 +789,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     switch (h.how) {
       case "post": return h.postId != null && post(h.postId) ? mk("post", h.postId) : null;
       case "family": case "child": {
-        if (typeof h.parent !== "string") return null;
+        if (typeof h.parent !== "string" || wide(h.parent)) return null;
         const self = row.mint === h.parent;
         const w = wakes.get(h.parent);
         return mk("child", h.parent, { p: { mint: h.parent, symbol: w?.symbol ?? (self ? row.symbol : row.parent?.symbol) ?? null, image: w?.image ?? (self ? row.image : row.parent?.image) ?? null } });

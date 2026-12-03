@@ -226,10 +226,18 @@ function rollState(t) {
   return { a: [], h: 0, w: new Map(), c: new Map(), exN: 0, exC: 0, allN: 0, pend: new Map(), pendAt: new Map(), promoT: t };
 }
 
+/**
+ * A wide parent: a pair coin with this many children or more (WBTC, USDC, PUMP, a stock token: launchpads pair thousands
+ * of unrelated coins against them). Its wake-up stays on the Discover list, but its family is never story glue: its
+ * children share a trading pair, not a story (lib/stories.mjs `wideOf`, lib/attention.mjs). Dec 3: 60 parents had
+ * 1,000+ children (WBTC 14.7k); a meme parent's family of riffs is far smaller.
+ */
+export const WIDE_PARENT_KIDS = 1000;
+
 export class Wakeups {
-  /** `model`: the index (read only); `hub`: the SSE hub `wake` events go to; `narrative`: lib/narrative.mjs for post texts and copies (optional); `now` in ms. */
-  constructor({ model, hub = null, narrative = null, now = Date.now, log = console } = {}) {
-    this.model = model; this.hub = hub; this.narrative = narrative; this.now = now; this.log = log;
+  /** `model`: the index (read only); `hub`: the SSE hub `wake` events go to; `narrative`: lib/narrative.mjs for post texts and copies (optional); `now` in ms; `wideKids`: WIDE_PARENT_KIDS. */
+  constructor({ model, hub = null, narrative = null, now = Date.now, log = console, wideKids = WIDE_PARENT_KIDS } = {}) {
+    this.model = model; this.hub = hub; this.narrative = narrative; this.now = now; this.log = log; this.wideKids = wideKids;
     this.parents = new Map(); // parent mint → state
     this.open = new Set();    // parents with an open bucket
     this.waking = new Set();  // parents with a wake-up listed (live or cooling)
@@ -855,16 +863,22 @@ export class Wakeups {
     return this.#live(w, Math.max(this.#complete(nowS), P.lastK)) ? "live" : "cooling";
   }
   /**
-   * The wake-up of parent `mint` now, `{ startedAt, live, silent, postId }`, or null (none, or already over). O(1): one
+   * The wake-up of parent `mint` now, `{ startedAt, live, silent, postId, wide }`, or null (none, or already over). O(1): one
    * Map read, plus a look into the newest list builds (one per timeframe) for the post the family's card showed
-   * (`postId`, null when no build named one). lib/attention.mjs files a trade under the family's story with this.
+   * (`postId`, null when no build named one; `wide`: wideParent). lib/attention.mjs files a trade under the family's
+   * story with this (not a wide one's).
    */
   wakeOf(mint, nowS = this.#nowS()) {
     const P = this.parents.get(mint), w = P?.wake;
     if (!w || this.#over(w, nowS)) return null;
     let postId = null;
     for (const h of this.hits.values()) { const f = h?.built?.get(mint); if (f && f.startedAt === w.startedAt && f.post?.id) { postId = f.post.id; break; } }
-    return { startedAt: w.startedAt, live: this.#live(w, Math.max(this.#complete(nowS), P.lastK)), silent: !!w.silent, postId };
+    return { startedAt: w.startedAt, live: this.#live(w, Math.max(this.#complete(nowS), P.lastK)), silent: !!w.silent, postId, wide: this.wideParent(mint) };
+  }
+  /** Whether parent `mint` is a wide one (WIDE_PARENT_KIDS+ children in the index): its family is no story glue. O(1). */
+  wideParent(mint) {
+    const n = this.model?.children?.get?.(mint)?.size ?? 0;
+    return Number.isFinite(this.wideKids) && n >= this.wideKids;
   }
   /** The waking parents in the list's order: live first, newest start first, then cooling ones; `skipOver` leaves out wake-ups already over (no tick ran). */
   #order(nowS, skipOver = false) {
@@ -1090,13 +1104,14 @@ export class Wakeups {
   /**
    * The families a story card may name (GET /api/stories, lib/coinrows.mjs): parent mint → `{ mint, symbol, image,
    * startedAt, postId }` for every wake-up that is live and not silent, from the list's own build over `tf` (every
-   * family it built, also past the 12 listed). `postId`: the post that family's card shows, or null.
+   * family it built, also past the 12 listed), a wide parent's left out (wideParent). `postId`: the post that family's
+   * card shows, or null.
    */
   async storyWakes(tf = TF_DEFAULT) {
     await this.serve(tf);
     const out = new Map();
     for (const [mint, f] of this.hits.get(tf)?.built ?? []) {
-      if (f.state === "live" && !f.silent) out.set(mint, { mint, symbol: f.parent?.symbol ?? null, image: f.parent?.image ?? null, startedAt: f.startedAt, postId: f.post?.id ?? null });
+      if (f.state === "live" && !f.silent && !this.wideParent(mint)) out.set(mint, { mint, symbol: f.parent?.symbol ?? null, image: f.parent?.image ?? null, startedAt: f.startedAt, postId: f.post?.id ?? null });
     }
     return out;
   }

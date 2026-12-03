@@ -1076,7 +1076,8 @@ export class CoinRows {
    * links (the mode), tagging (the tagger was on), rows, ids: mint → post id, posts: post id → { handle, text, quotes? } | null, wakes: parent mint →
    * wake, tags: mint → { id, title, theme }, answered: mint → true, subjects: narrative id → { key, title, quiet } |
    * null, newCoins1h: narrative id → n, texts: mint → NarrTags.describe (no picture), refs: mint → [{ id, name, kind,
-   * how }], specific: entity id → bool, parody: mint → { ticker }, started: mint → unix s }`; null when there are no stories.
+   * how }], specific: entity id → bool, parody: mint → { ticker }, started: mint → unix s, wide: [the page's coin and parent
+   * mints that are wide parents (lib/wakeups.mjs wideParent), read now] }`; null when there are no stories.
    */
   async storiesSnapshot(tf) {
     if (!this.storyIn.has(tf)) await this.stories(tf);
@@ -1098,7 +1099,9 @@ export class CoinRows {
     for (const r of rows) { page.add(r.mint); for (const c of r.copies ?? []) page.add(c.mint); }
     for (const m of page) mints.add(m);
     for (const r of rows) if (r.parent?.mint) mints.add(r.parent.mint);
+    const wk = this.model.wakeups, wide = [];
     for (const m of mints) {
+      if (typeof wk?.wideParent === "function" && ask(() => wk.wideParent(m), false)) wide.push(m);
       const st = memo ? memo.started.get(m) ?? null : sid?.startedOf ? ask(() => sid.startedOf(m, s.nowS), null) : null;
       if (Number.isFinite(st)) started[m] = st;
       if (!nt || !page.has(m)) continue;
@@ -1117,7 +1120,7 @@ export class CoinRows {
       subjects[t.id] = sj && typeof sj.key === "string" ? { key: sj.key, title: sj.title, quiet: !!sj.quiet } : null;
       newCoins1h[t.id] = s.nc1h?.has(t.id) ? s.nc1h.get(t.id) : ask(() => nt.newCoins1h(t.id, s.nowS), 0);
     }
-    return { v: 1, at: s.at, nowS: s.nowS, tf, links: s.links, tagging: !!nt, rows, ids, posts, wakes, tags, answered, subjects, newCoins1h, texts, refs, specific, parody, started };
+    return { v: 1, at: s.at, nowS: s.nowS, tf, links: s.links, tagging: !!nt, rows, ids, posts, wakes, tags, answered, subjects, newCoins1h, texts, refs, specific, parody, started, wide };
   }
 
   /**
@@ -1197,7 +1200,9 @@ export class CoinRows {
       vals = yield* storyGateGen({
         cards, trades: this.a, from: this.h, end: this.a.length, nowS: snap.nowS, solUsd: model.solUsd, cfg: this.storyGate.cfg,
         creatorOf: (m) => model.coins.get(m)?.creator ?? null,
-        liftOf: (k) => att?.liftOf?.(k, snap.nowS) ?? null,
+        // a card of two or more stories (a family beside its chosen post): its keys summed, as its attention is (cardAttention:
+        // a subject card is not summed, its coins are filed under the subject key too)
+        liftOf: (k, card) => (!card?.subject && Array.isArray(card?.keys) && card.keys.length > 1 && att?.liftOfKeys ? att.liftOfKeys(card.keys, snap.nowS) : att?.liftOf?.(k, snap.nowS)) ?? null,
         wordsOf: (card) => { const w = new Set(); for (const r of card.coins ?? []) for (const x of launchWords(r.name, r.symbol)) w.add(x); return [...w]; },
         creatorsOf: (w) => wb?.creators(w, snap.nowS) ?? 0,
       });
@@ -1611,6 +1616,8 @@ export class CoinRows {
       // unlisted coin would count as moved)
       subjectOf, keepAll: !!this.storyGate || linkMode !== "off" || this.bursts?.mode === "shadow",
       answeredOf: nt ? (r) => answered.has(r.mint) : undefined,
+      // a wide parent (lib/wakeups.mjs wideParent: WBTC, USDC, a stock token): its family and children glue no story
+      ...(typeof this.model.wakeups?.wideParent === "function" ? { wideOf: (m) => this.model.wakeups.wideParent(m) } : null),
       // story updates (NARRATIVE_UPDATES): a narrative card showing updates keeps its latest update's post first
       ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id) } : null) };
     // what this grouping was given, as of this build, kept by reference for GET /api/stories/snapshot (storiesSnapshot;

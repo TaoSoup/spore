@@ -80,7 +80,7 @@ async function serveApp(w) {
 }
 
 // ---------------------------------------------------------------- the story key
-test("story keys: one function for cards and series; narrative 2+ coins, else the coin's post, else its waking family (under its post when shown)", () => {
+test("story keys: one function for cards and series; narrative 2+ coins, else the coin's post, else its waking family (under the parent's mint, never its post)", () => {
   assert.deepEqual([storyKey("narrative", 7), storyKey("post", "1987238502124409321"), storyKey("family", PAR)], ["n:7", "1987238502124409321", PAR]);
   assert.throws(() => storyKey("loose", 1));
   assert.deepEqual([parseStoryKey("n:7"), parseStoryKey("1987238502124409321"), parseStoryKey(PAR)], [{ kind: "narrative", id: 7 }, { kind: "post", id: "1987238502124409321" }, { kind: "family", id: PAR }]);
@@ -90,7 +90,7 @@ test("story keys: one function for cards and series; narrative 2+ coins, else th
     [{ narrativeId: 7, narrativeCoins: 2, postId: "11", postOk: true, family: fam }, "n:7"],
     [{ narrativeId: 7, narrativeCoins: 1, postId: "11", postOk: true, family: fam }, "11"],
     [{ narrativeId: 7, narrativeCoins: 1, postId: "11", postOk: false, family: fam }, PAR],
-    [{ postId: "11", postOk: false, family: { mint: PAR, postId: "22", postOk: true } }, "22"],
+    [{ postId: "11", postOk: false, family: { mint: PAR, postId: "22", postOk: true } }, PAR],
     [{ postId: "11", postOk: false, family: { mint: PAR, postId: "22", postOk: false } }, PAR],
     [{ narrativeId: 7, narrativeCoins: 1 }, null],
     [{}, null],
@@ -691,4 +691,21 @@ test("merged cards: a multiple only when every member with buyers has one: summe
   a = w.att.cardAttention(card, nowS);
   assert.deepEqual([a.multiple, a.buyers5m.last], [3, 6], "Y had no buyer in the hour: X's normal alone");
   w.end();
+});
+
+test("liftOfKeys: a card of two or more stories gets its members' lift inputs summed for the story gate", () => {
+  const A = "n:1", B = "n:2", C = "n:3", D = "n:4", T = "t:huang";
+  const L = { [A]: { last30: 12, base30: 4, old: true }, [B]: { last30: 8, base30: null, old: false }, [C]: { last30: 3, base30: null, old: true }, [D]: null, [T]: { last30: 20, base30: 10, old: true } };
+  const fake = { liftOf: (k) => L[k] ?? null };
+  const lk = (keys) => Attention.prototype.liftOfKeys.call(fake, keys, 0);
+  assert.deepEqual(lk([A]), L[A], "one key: liftOf");
+  assert.deepEqual(lk([A, A]), L[A], "duplicates count once");
+  assert.deepEqual(lk([A, B]), { last30: 20, base30: 4, old: true }, "a young member with no normal counts 0");
+  assert.deepEqual(lk([A, C]), { last30: 15, base30: null, old: true }, "an older member's unknown normal makes the sum unknown");
+  assert.deepEqual(lk([B, D]), { last30: 8, base30: 0, old: false }, "a member with no fresh state is left out");
+  assert.equal(lk([D, "n:99"]), null);
+  assert.equal(lk([]), null);
+  // a subject key ("t:...") has no series of its own (its coins are filed under their own keys too): never summed
+  assert.deepEqual(lk([T, A]), L[A]);
+  assert.deepEqual(lk([T, A, B]), { last30: 20, base30: 4, old: true });
 });

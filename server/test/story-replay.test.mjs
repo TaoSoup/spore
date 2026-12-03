@@ -221,3 +221,10 @@ test("story-snapshot: arguments, this machine only, one file per snapshot", asyn
     await assert.rejects(takeSnapshot({ out: dir, fetchFn: async () => ({ ok: false, status: 404 }) }), /404/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("groupSnapshot: the snapshot's wide parents glue nothing in the replay, as on the page", () => {
+  const r = (mint, o = {}) => ({ mint, name: `${mint} coin`, symbol: mint, image: null, buyers5m: 5, mcapUsd: 1e4, liqUsd: 5e3, tf: { buyers: 5, volUsd: 100 }, parent: null, ...o });
+  const s = { v: 1, at: 1_770_000_000_000, nowS: 1_770_000_000, rows: [r("a", { parent: { mint: "W" } }), r("b", { parent: { mint: "W" } })], wakes: { W: { mint: "W", symbol: "WBTC", startedAt: 1, postId: null } } };
+  assert.deepEqual(groupSnapshot(s).cards.map((c) => c.key), ["W"], "an older snapshot (no wide list) groups as before");
+  assert.deepEqual(groupSnapshot({ ...s, wide: ["W"] }).cards.length, 0);
+});

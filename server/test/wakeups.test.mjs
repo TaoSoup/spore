@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Wakeups, BUCKET_S, BASE_BUCKETS, REFIRE_S, DROP_S, GRACE_S, LIST_MAX, COINS_MAX, WAKE_TTL_MS, SET_MAX, MIN_SEEN, FACT_UNKNOWN_MS, DEAD_SOLD_S, QUIET_SCAN, ROLL_S, ROLL_MAX, EXISTING_S, HELD_UNTIL_S } from "../lib/wakeups.mjs";
+import { Wakeups, BUCKET_S, BASE_BUCKETS, REFIRE_S, DROP_S, GRACE_S, LIST_MAX, COINS_MAX, WAKE_TTL_MS, SET_MAX, MIN_SEEN, FACT_UNKNOWN_MS, DEAD_SOLD_S, QUIET_SCAN, ROLL_S, ROLL_MAX, EXISTING_S, HELD_UNTIL_S, WIDE_PARENT_KIDS } from "../lib/wakeups.mjs";
 import { Narrative, postUrl, postTime } from "../lib/narrative.mjs";
 import { createApp } from "../lib/api.mjs";
 import { EventHub } from "../lib/events.mjs";
@@ -1049,5 +1049,25 @@ test("cost: cold creator facts on a slow database stay in slices (trending, the 
   assert.ok(tr.lastTrendMs >= 50 * READ_MS && tr.trendMaxSliceMs < 40, `trending: longest slice ${tr.trendMaxSliceMs} ms`);
   assert.ok(s.lastBuildMs >= N * READ_MS && s.maxSliceMs < 40, `list: longest slice ${s.maxSliceMs} ms`);
   assert.ok(q.quietMaxSliceMs < 40, `quiet: longest slice ${q.quietMaxSliceMs} ms`);
+  w.close();
+});
+
+test("wide parents: a pair coin with WIDE_PARENT_KIDS+ children stays on the list but is no story family (storyWakes leaves it out, wakeOf says wide)", async () => {
+  assert.equal(WIDE_PARENT_KIDS, 1000);
+  const w = three();
+  w.burst(K0, 50, w.E);
+  const at = closeAt(K0);
+  await w.list(at);
+  // PAR has its three children E0-E2: narrow at the default
+  assert.equal(w.model.children.get(PAR).size, 3);
+  assert.deepEqual([[...(await w.wk.storyWakes()).keys()], w.wk.wakeOf(PAR, at)?.wide, w.wk.wideParent(PAR)], [[PAR], false, false]);
+  // the same family counted wide (3+ children)
+  w.wk.wideKids = 3;
+  w.wk.forget();
+  assert.deepEqual([[...(await w.wk.storyWakes()).keys()], w.wk.wakeOf(PAR, at)?.wide, w.wk.wideParent(PAR)], [[], true, true]);
+  assert.equal((await w.list(at)).families.length, 1, "its wake-up is still listed on Discover");
+  // no gate at all (Infinity) and a parent the index never saw
+  w.wk.wideKids = Infinity;
+  assert.deepEqual([w.wk.wideParent(PAR), w.wk.wideParent("nobody")], [false, false]);
   w.close();
 });

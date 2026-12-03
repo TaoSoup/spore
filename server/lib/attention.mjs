@@ -537,7 +537,7 @@ export class Attention {
       if (q && q !== SOL_MINT) {
         let w = null;
         try { w = wk?.wakeOf?.(q, nowS) ?? null; } catch { w = null; }
-        if (w && w.live && !w.silent) fam = { mint: q, postId: w.postId ?? null, postOk: w.postId != null && this.#postOk(w.postId, nowS), startedAt: w.startedAt };
+        if (w && w.live && !w.silent && !w.wide) fam = { mint: q, postId: w.postId ?? null, postOk: w.postId != null && this.#postOk(w.postId, nowS), startedAt: w.startedAt };
       }
       const nb = C.b?.size ?? 0, dust = this.#dustOf(c, C, nb, px) != null;
       if (tagId != null) { tags.add(tagId); if (nb > 0 && !dust) this.#narrSaw(tagId, this.#copyKeyOf(m), K); }
@@ -953,6 +953,27 @@ export class Attention {
     // never "no history"; a younger story is set against the floor
     const first = S.start?.firstBuyersAt;
     return { last30: att.last30, base30: S.base30?.median ?? null, old: !fin(first) || nowS - first >= MIN_HISTORY_S };
+  }
+
+  /**
+   * The story gate's lift inputs for a card of two or more stories (lib/stories.mjs `keys`, as cardAttention sums
+   * them, and like it: only keys with a series of their own, parseStoryKey; a "t:" subject key is no series, and its
+   * coins are also filed under their own keys, so a subject card is the caller's to leave to liftOf): its members' liftOf summed. `last30` the fresh members' sum; `base30` their normals summed, a member under
+   * 6 h old with none counting 0, null when an older member's normal is not known; `old` when any member is. null when
+   * no member has fresh state. One key: liftOf.
+   */
+  liftOfKeys(keys, nowS = this.#nowS()) {
+    const ks = [...new Set((keys ?? []).filter((k) => typeof k === "string" && parseStoryKey(k) != null))];
+    if (ks.length <= 1) return ks.length ? this.liftOf(ks[0], nowS) : null;
+    const ms = ks.map((k) => this.liftOf(k, nowS)).filter(Boolean);
+    if (!ms.length) return null;
+    let last30 = 0, base30 = 0, known = true, old = false;
+    for (const L of ms) {
+      if (fin(L.last30)) last30 += L.last30;
+      if (L.old) old = true;
+      if (fin(L.base30)) base30 += L.base30; else if (L.old) known = false;
+    }
+    return { last30, base30: known ? base30 : null, old };
   }
 
   /**

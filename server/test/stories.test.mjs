@@ -20,8 +20,9 @@ const row = (mint, o = {}) => ({
   tf: { p0: 0.00004, chg: 25, volUsd: 200, buys: 12, sells: 3, buyers: 10, holding: 8 }, liqUsd: 5_000, spark: null, safety: null, graduated: false, thin: false, parent: null, family: null, ...o,
 });
 const under = (p) => ({ mint: p, symbol: p, image: `img-${p}` });
-const group = (rows, { links = {}, posts = {}, wakes = [] } = {}) => groupStories({
+const group = (rows, { links = {}, posts = {}, wakes = [], wideOf } = {}) => groupStories({
   rows, postIdOf: (r) => links[r.mint] ?? null, postOf: (id) => posts[id] ?? null, wakes: new Map(wakes.map((w) => [w.mint, w])), nowMs: NOW_MS,
+  ...(wideOf ? { wideOf } : null),
 });
 const mints = (rows) => rows.map((r) => r.mint);
 
@@ -108,29 +109,49 @@ test("a family card: coins under a waking family with no post of their own; a fa
 
 // Changed with the linking step: y (family P1, linking post 8) joined its family's card, post 8 one of its stories. Changed
 // again with the identities (lib/stories.mjs 3b): a family is a weaker link and y has a post of its own, so y is post 8's card.
-test("merge: a waking family whose chosen post may be shown has no card of its own; the post's card carries the family", () => {
+test("merge: a waking family joins its chosen post's card only through a coin that links that post itself", () => {
   const wake = { mint: "P1", symbol: "PONE", image: "img-P1", startedAt: 500, postId: "7" };
   const rows = [row("a", { parent: under("P1"), buyers5m: 40 }), row("b", { parent: under("P1"), buyers5m: 20 }), row("x", { parent: under("P9"), buyers5m: 9 }), row("y", { parent: under("P1"), buyers5m: 3 })];
   const links = { a: "7", x: "7", y: "8" };
   const posts = { 7: { handle: "h", text: "t" }, 8: { handle: "other", text: "t8" } };
   const g = group(rows, { links, posts, wakes: [wake] });
-  // b links nothing: it comes with its family; x is under another parent; y links another post: a story of its own.
-  // The family's coins are post 7's story (the series files them there): P1 is no key of its own.
+  // b links nothing: it comes with its family (a links the family's post 7, so the family sides with post 7); x is under
+  // another parent; y links another post: a story of its own. The family keeps its own key (the series files b there).
   assert.deepEqual(g.cards.map((c) => [c.kind, c.key, c.buyers5m, c.coinsN, mints(c.coins), c.family?.mint ?? null, c.post?.handle ?? null, c.keys]), [
-    ["post", "7", 69, 3, ["a", "b", "x"], "P1", "h", undefined],
+    ["post", "7", 69, 3, ["a", "b", "x"], "P1", "h", ["7", "P1"]],
     ["post", "8", 3, 1, ["y"], "P1", "other", undefined],
   ]);
   assert.deepEqual(g.stats.bridges, { cut: 1, held: 0 });
-  // a family and its shown post alone, the parent coin on the page too: one story, a card of one key as before
+  // a family whose coins link no post, the parent coin on the page too: the family's own card; its chosen post (one none
+  // of these coins links) neither labels nor heads it
   const solo = group([row("a", { parent: under("P1"), buyers5m: 4 }), row("b", { parent: under("P1"), buyers5m: 2 }), row("P1", { buyers5m: 40 })], { posts, wakes: [wake] });
-  assert.deepEqual(solo.cards.map((c) => [c.kind, c.key, mints(c.coins), c.family?.mint, "keys" in c, "parts" in c]), [["post", "7", ["a", "b", "P1"], "P1", false, false]]);
+  assert.deepEqual(solo.cards.map((c) => [c.kind, c.key, mints(c.coins), c.family?.mint, c.post ?? null, "keys" in c, "parts" in c]), [["family", "P1", ["a", "b", "P1"], "P1", null, false, false]]);
   // the family's post is not stored (or flagged): the coins linking it stay with the family, under y's post (post > family)
   const g2 = group(rows, { links, posts: { 8: posts[8] }, wakes: [wake] });
   assert.deepEqual(g2.cards.map((c) => [c.kind, c.key, mints(c.coins), c.post?.id ?? null, c.family?.mint ?? null, c.keys]), [["post", "8", ["a", "b", "y"], "8", "P1", ["8", "P1"]]]);
   assert.deepEqual(mints(g2.loose), ["x"]);
-  // two families showing the same post: one card, named after the family that brought more buyers (then the mint)
+  // two families showing the same post, no coin linking it: the post glues nothing, each family is its own card
   const g3 = group([row("a", { parent: under("P1"), buyers5m: 5 }), row("b", { parent: under("P2"), buyers5m: 6 })], { posts, wakes: [wake, { mint: "P2", symbol: "PTWO", image: null, startedAt: 600, postId: "7" }] });
-  assert.deepEqual([g3.cards.length, g3.cards[0].key, g3.cards[0].family, g3.cards[0].coinsN], [1, "7", { mint: "P2", symbol: "PTWO", image: null, startedAt: 600 }, 2]);
+  assert.deepEqual(g3.cards.map((c) => [c.key, mints(c.coins), c.post?.id ?? null]), [["P2", ["b"], null], ["P1", ["a"], null]]);
+  // the same, a coin of each family linking post 7: one card under post 7, carrying both families' keys
+  const g4 = group([row("a", { parent: under("P1"), buyers5m: 5 }), row("a2", { parent: under("P1"), buyers5m: 1 }), row("b", { parent: under("P2"), buyers5m: 6 }), row("b2", { parent: under("P2"), buyers5m: 1 })], { links: { a: "7", b: "7" }, posts, wakes: [wake, { mint: "P2", symbol: "PTWO", image: null, startedAt: 600, postId: "7" }] });
+  assert.deepEqual(g4.cards.map((c) => [c.key, mints(c.coins).sort(), [...(c.keys ?? [])].sort(), c.family?.mint]), [["7", ["a", "a2", "b", "b2"], ["7", "P1", "P2"], "P2"]]);
+});
+
+test("wide parents: a pair coin with thousands of children (WBTC, USDC) glues no story", () => {
+  const W = "WBTC1", wake = { mint: W, symbol: "WBTC", image: null, startedAt: 500, postId: "7" };
+  const posts = { 7: { handle: "Polymarket", text: "trump coins" } };
+  const rows = [row("lmeow", { parent: under(W), buyers5m: 9 }), row("prawns", { parent: under(W), buyers5m: 8 }), row("trump1", { parent: under(W), buyers5m: 7 }), row("shoebill", { parent: under(W), buyers5m: 6 })];
+  const links = { trump1: "7" };
+  // as before the fix: one family card glues the four coins under the family's chosen post
+  const narrow = group(rows, { links, posts, wakes: [wake] });
+  assert.deepEqual(narrow.cards.map((c) => [c.key, mints(c.coins).length]), [["7", 4]]);
+  // wide: nothing glues; the coin that links the post keeps that post's card, alone, and names no family
+  const g = group(rows, { links, posts, wakes: [wake], wideOf: (m) => m === W });
+  assert.deepEqual(g.cards.map((c) => [c.key, mints(c.coins), c.family]), [["7", ["trump1"], null]]);
+  assert.deepEqual(mints(g.loose).sort(), ["lmeow", "prawns", "shoebill"]);
+  // a throwing wideOf reads as narrow (never breaks a build)
+  assert.equal(group(rows, { links, posts, wakes: [wake], wideOf: () => { throw new Error("x"); } }).cards.length, 1);
 });
 
 test("copies: same ticker (any case) and same image fold into the row with the most liquidity; the others are listed, never ranked as real", () => {

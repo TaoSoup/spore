@@ -23,7 +23,8 @@ export const STORY_DEFAULTS = Object.freeze({
 /**
  * `cards`: `[{ key, coins: [{ mint, name, symbol, copies? }], narrative? }]`; `trades`: the held trades `{ m, t, b, u, v }`
  * (mint, time s, is buy, wallet, USD value), oldest first, from `from` to `end` (exclusive) in the array; `nowS`;
- * `solUsd`; `creatorOf(mint)`; `liftOf(key)`: `{ last30, base30 }` (base30 null with no normal) or null;
+ * `solUsd`; `creatorOf(mint)`; `liftOf(key, card)`: `{ last30, base30 }` (base30 null with no normal) or null (a card of
+ * two or more keys: the caller sums them, lib/attention.mjs liftOfKeys);
  * `wordsOf(card)`: its distinctive words; `creatorsOf(word)`: distinct creators in the hour. Returns Map key → value.
  */
 export function* storyGateGen({ cards, trades, from = 0, end = trades.length, nowS, solUsd, creatorOf = () => null, liftOf = () => null, wordsOf = () => [], creatorsOf = () => 0, cfg = {} }) {
@@ -64,7 +65,7 @@ export function* storyGateGen({ cards, trades, from = 0, end = trades.length, no
     for (const w of wordsOf(card) ?? []) { const k = creatorsOf(w); if (k > 0 && (!word || k > word.creators)) word = { word: w, creators: k }; }
     // the lift: the series' last 30 minutes against its normal; a story under 6 h old with no normal against the floor;
     // no series state, or an older story whose normal is not known (not computed yet, too few seen windows): unknown
-    const L = liftOf(card.key);
+    const L = liftOf(card.key, card);
     const last30 = L && Number.isFinite(L.last30) ? L.last30 : null;
     const base30 = L && Number.isFinite(L.base30) ? L.base30 : null;
     const known = last30 != null && (base30 != null || L.old === false);
