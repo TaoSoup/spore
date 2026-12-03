@@ -562,6 +562,12 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     const uc = on.cards.find((c) => c.key === UNSEEN);
     assert.deepEqual([uc?.kind, uc?.coins.map((r) => r.symbol).sort(), uc?.post], ["post", ["LOOSE", "UNSEEN"], { id: UNSEEN, handle: null, text: "", at: T0 - 400, url: postUrl(UNSEEN), unread: true }]);
     assert.ok(on.loose.some((r) => r.symbol === "FLAG"), "a flagged post still makes no card");
+    // BURST_DATED and STANDING_AFFAIRS alone attach the heads; health carries their counters
+    await again({ fresh: false, unread: "off", dated: "shadow", affairs: "on" });
+    const hs = (await app.get("/api/health")).body.coinRows.storyHeads;
+    assert.deepEqual([hs.dated, hs.undatedWould, hs.undatedHeld, hs.affairs, hs.affairNarratives], ["shadow", 0, 0, "on", 0]);
+    await again({ fresh: false, unread: "off", dated: "bogus", affairs: "off" });
+    assert.equal((await app.get("/api/health")).body.coinRows.storyHeads, undefined, "nothing on: no heads");
     w.rows.attach({ heads: null });
     assert.equal((await app.get("/api/health")).body.coinRows.storyHeads, undefined);
   } finally { await app.close(); }

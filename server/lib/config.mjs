@@ -403,7 +403,11 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // off). HEAD_FRESH: a grouped card's post is a day old or older only when none of its coins links a younger one that
   // may lead (the card's key, story id and series do not change). POST_UNREAD: coins linking the same X post nothing is
   // stored of yet are one story under that post's key; shadow counts what would be (health coinRows.storyHeads).
-  const storyHeads = { fresh: oneOf("STORY_HEAD_FRESH", "off", ["off", "on"]) === "on", unread: oneOf("STORY_POST_UNREAD", "off", ["off", "shadow", "on"]) };
+  // BURST_DATED=off|shadow|on (lib/stories.mjs; default off): a coin with no launch time joins a name burst but does not
+  // count toward making it (2 coins, 2 deployers) or its deployers and span. STANDING_AFFAIRS=off|shadow|on (lib/stories.mjs
+  // AFFAIR_GAP_S; default off): a standing figure's curated subject (Jensen Huang, the White House) glues only its newest
+  // affair's narratives. shadow: counted (health coinRows.storyHeads), the page unchanged.
+  const storyHeads = { fresh: oneOf("STORY_HEAD_FRESH", "off", ["off", "on"]) === "on", unread: oneOf("STORY_POST_UNREAD", "off", ["off", "shadow", "on"]), dated: oneOf("BURST_DATED", "off", ["off", "shadow", "on"]), affairs: oneOf("STANDING_AFFAIRS", "off", ["off", "shadow", "on"]) };
   // POSTER_STATS=on|off (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md 1; default on): who posted the posts coins link,
   // counted from stored rows only (the coins that link each handle's posts, their deployers): a measured role per handle
   // and the curated labels of data/known-posters.json beside Discover's origin line. No network, no model, no spend.

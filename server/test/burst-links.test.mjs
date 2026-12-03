@@ -347,3 +347,35 @@ test("burstLabels nested stems: a coin leaves the shorter label only for a longe
   ];
   assert.deepEqual(shape(run(a, ["ada", "canada"])), [["ada", [[0, "name"], [1, "name"]]], ["canada", [[2, "name"], [3, "name"]]]]);
 });
+
+test("burstLabels BURST_DATED: an undated coin joins a made label but does not count toward its 2 coins and 2 deployers; shadow counts only", () => {
+  const live = [
+    { name: "Ignore It", symbol: "IGNORE", creator: "A", dated: true }, // new
+    { name: "He Tryna Ignore", symbol: "TRYNA", creator: "B", dated: false }, // 16 days old, no launch time
+    { name: "Ignore Coin", symbol: "IGN", creator: "C", dated: true },
+  ];
+  const stem = burstStems("Ignore It", "IGNORE").find((x) => /^ignor/.test(x.stem)).stem;
+  const args = (rows, o = {}) => ({ live: rows, bursts: [{ stem, since: NOW_S }], windowS: 600, stemsOf: (i) => burstStems(rows[i].name, rows[i].symbol), wordsOf: (i) => nameWords(rows[i].name, rows[i].symbol), creatorOf: (i) => rows[i].creator, ...o });
+  const dated = (rows) => (i) => rows[i].dated;
+  const two = live.slice(0, 2);
+  assert.equal(burstLabels(args(two)).labels.length, 1, "off: as before, the old coin is the second carrier");
+  const on = burstLabels(args(two, { datedOf: dated(two), datedMode: "on" }));
+  assert.deepEqual([on.labels.length, on.stats.undatedHeld, on.stats.undatedWould], [0, 1, 0]);
+  const sh = burstLabels(args(two, { datedOf: dated(two), datedMode: "shadow" }));
+  assert.deepEqual([sh.labels.length, sh.stats.undatedHeld, sh.stats.undatedWould], [1, 0, 1]);
+  // two dated carriers make it; the undated one still joins by its name
+  const all = burstLabels(args(live, { datedOf: dated(live), datedMode: "on" }));
+  assert.deepEqual([all.labels.length, [...all.labels[0].idx.keys()], all.stats.undatedHeld], [1, [0, 1, 2], 0]);
+  assert.equal("undatedWould" in burstLabels(args(two)).stats, false, "off: no new counters");
+});
+
+test("burstLabels BURST_DATED: an undated exact carrier does not let two dated affix carriers make a label", () => {
+  const rows = [{ name: "Ignore", symbol: "IGN", creator: "O", dated: false }, { name: "Ignoreverse", symbol: "IGV", creator: "A", dated: true }, { name: "Ignorecoin", symbol: "IGC", creator: "B", dated: true }];
+  const stem = burstStems("Ignore", "IGN").find((x) => /^ignor/.test(x.stem)).stem;
+  const a = (o = {}) => ({ live: rows, bursts: [{ stem, since: NOW_S }], windowS: 600, stemsOf: (i) => burstStems(rows[i].name, rows[i].symbol), wordsOf: (i) => nameWords(rows[i].name, rows[i].symbol), creatorOf: (i) => rows[i].creator, known: (w) => ["verse", "coin"].includes(w), ...o });
+  assert.equal(burstLabels(a()).labels.length, 1, "off: made, by the old exact carrier");
+  const on = burstLabels(a({ datedOf: (i) => rows[i].dated, datedMode: "on" }));
+  assert.deepEqual([on.labels.length, on.stats.undatedHeld], [0, 1]);
+  const sh = burstLabels(a({ datedOf: (i) => rows[i].dated, datedMode: "shadow" }));
+  assert.deepEqual([sh.labels.length, sh.stats.undatedWould, sh.labels[0].undatedWould], [1, 1, true]);
+});

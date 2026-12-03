@@ -307,6 +307,35 @@ export const HEAD_OLD_S = 86_400;
  * (`stats.unread`).
  */
 export const UNREAD_POST_MIN = 2;
+/**
+ * STANDING_AFFAIRS (`affairs`: off | shadow | on): a curated subject label (`subjectOf`) of a standing figure
+ * (`standingOf(subject)`: lib/subject-join.mjs standingKey, e.g. Jensen Huang, the White House) glues only the narratives of
+ * its newest affair: narratives made (`narrCreatedOf(id)`, unix s) within AFFAIR_GAP_S of the next one in a chain from the
+ * newest. The older affairs' narratives are their own stories again (n: cards). A narrative with no creation time stays out
+ * of the affair. "shadow" counts the narratives and coins that would leave (`stats.affairs`); "on" applies it.
+ */
+export const AFFAIR_GAP_S = 6 * 3_600;
+/**
+ * BURST_DATED (`burstDated`: off | shadow | on): a coin with no launch time (`createdAt` null: its first stored trade is
+ * only an upper bound, and trades are trimmed after a day) may join a burst by its name, but does not count toward the 2
+ * coins and 2 deployers that make the burst, nor its deployers and span on the card. "shadow" counts the bursts that
+ * would not be made (`stats.bursts.undatedWould`).
+ */
+export const BURST_DATED_MODES = Object.freeze(["off", "shadow", "on"]);
+/** The newest affair of narratives `nids` (`createdOf(id)` → unix s or null): `{ keep: Set, left: [ids] }` (AFFAIR_GAP_S). */
+export function newestAffair(nids, createdOf) {
+  const dated = [], left = [];
+  for (const id of nids) { let c = null; try { c = createdOf(id); } catch { c = null; } if (Number.isFinite(c)) dated.push([id, c]); else left.push(id); }
+  dated.sort((a, b) => b[1] - a[1] || b[0] - a[0]);
+  // a chain from the newest: the first gap longer than AFFAIR_GAP_S ends the affair, every older narrative leaves
+  const keep = new Set();
+  let prev = null, cut = false;
+  for (const [id, c] of dated) {
+    if (!cut && prev != null && prev - c > AFFAIR_GAP_S) cut = true;
+    if (cut) left.push(id); else { keep.add(id); prev = c; }
+  }
+  return { keep, left };
+}
 
 /**
  * groupStories as a generator for lib/sliced.mjs runSliced: it yields a label ("group:<phase>") at least every
@@ -314,7 +343,7 @@ export const UNREAD_POST_MIN = 2;
  * (`sticky`) is read for every row in the first step, so a build that records into the same memory while this one is
  * paused changes nothing here.
  */
-export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, subjectUpdates = false, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off" } = {}) {
+export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, subjectUpdates = false, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off", affairs = "off", narrCreatedOf = null, standingOf = null, burstDated = "off" } = {}) {
   // a wide parent (lib/wakeups.mjs wideParent: many children, or many launched in a day): its family and its children glue nothing
   const wideMemo = new Map();
   const wide = (m) => { if (typeof m !== "string") return false; if (!wideMemo.has(m)) { let v = false; try { v = !!wideOf(m); } catch { v = false; } wideMemo.set(m, v); } return wideMemo.get(m); };
@@ -356,6 +385,11 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   // Which subjects hold two or more narratives (not quiet), and which narratives outside them hold two or more coins
   // (copies folded count once): only those are labels.
   const subj = new Map(), subjOfN = new Map(); // subject key → { s, nids }; narrative id → subject key (kept)
+  const affairStats = { mode: affairs, subjects: 0, narratives: 0, coins: 0 }; // STANDING_AFFAIRS: what leaves (or would)
+  // STANDING_AFFAIRS=on: subject key → the narratives its affair cut sent out this build. A remembered hold or head of that
+  // subject never takes them back (stands, carries)
+  const affairCut = new Map();
+  const cutOut = (key, id) => affairCut.get(key)?.has(id) === true;
   if (subjectOf && tags.size) {
     const asked = new Map();
     for (const row of live) {
@@ -368,6 +402,21 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       let b = subj.get(s.key);
       if (!b) subj.set(s.key, b = { s, nids: new Set() });
       b.nids.add(t.id);
+    }
+    // STANDING_AFFAIRS: a standing figure's subject glues its newest affair only
+    if ((affairs === "on" || affairs === "shadow") && typeof narrCreatedOf === "function" && typeof standingOf === "function") {
+      for (const [, b] of subj) {
+        if (b.nids.size < 2) continue;
+        let st = false;
+        try { st = !!standingOf(b.s); } catch { st = false; }
+        if (!st) continue;
+        const { keep, left } = newestAffair([...b.nids], narrCreatedOf);
+        if (!left.length) continue;
+        affairStats.subjects++; affairStats.narratives += left.length;
+        const gone = new Set(left);
+        for (const row of live) { const t = tags.get(row.mint); if (t && gone.has(t.id)) affairStats.coins++; }
+        if (affairs === "on") { b.nids = keep; affairCut.set(b.s.key, gone); }
+      }
     }
     for (const [k, b] of subj) if (b.nids.size < 2) subj.delete(k); else for (const id of b.nids) subjOfN.set(id, k);
   }
@@ -491,6 +540,8 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       case "burst": return typeof h.ref === "string" && carriedOf(row).has(h.ref);
       case "narrative": case "subject": {
         const t = tags.get(row.mint);
+        // STANDING_AFFAIRS=on: a subject hold of a narrative the affair cut sent out does not stand (it is its own story now)
+        if (h.how === "subject" && typeof h.key === "string" && affairCut.has(h.key) && (t ? cutOut(h.key, t.id) : cutOut(h.key, h.nid))) return false;
         if (t) return t.id === h.nid || (h.how === "subject" && Array.isArray(h.nids) && h.nids.includes(t.id));
         return !tagOf || !answeredRow(row);
       }
@@ -532,6 +583,21 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   yield "group:held"; t0 = performance.now();
   const ck = live.map((r) => copyKey(r) ?? `\0${r.mint}`); // copies are one coin
   const distinct = (idx) => { const s = new Set(); for (const i of idx) s.add(ck[i]); return s.size; };
+  // BURST_DATED: a burst label the cuts left with fewer than 2 dated coins (copies folded) of 2 deployers among its name
+  // carriers is no burst any more (on: dropped; shadow: counted once a label)
+  const datedSeen = new Set();
+  const datedPrune = (Ls) => {
+    if (!dated || !burstStats) return;
+    for (const L of Ls) {
+      if (L.kind !== "burst" || !L.idx.size || datedSeen.has(L.key)) continue;
+      const hw = bHows.get(L.key), ks = new Set(), cs = new Set();
+      for (const i of L.idx) { if (!dated(i) || (hw && hw.get(i) !== "name")) continue; ks.add(ck[i]); const c = bOf(live[i]).creator; if (c) cs.add(c); }
+      if (ks.size >= 2 && cs.size >= 2) continue;
+      datedSeen.add(L.key);
+      if (burstDated === "on") { for (const i of [...L.idx]) unlabel(L, i); burstStats.undatedHeld = (burstStats.undatedHeld ?? 0) + 1; }
+      else burstStats.undatedWould = (burstStats.undatedWould ?? 0) + 1;
+    }
+  };
   // Story links (lib/story-links.mjs, `links`): a specific named thing two or more coins carry ("e:<id>"), and a parent
   // coin in a story with its children launched since that story began ("c:<parent mint>"). Both are guarded below like
   // a narrative. A child's story start: the persisted story's (links.startedOf), else when its card was first placed
@@ -561,9 +627,11 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   const burstStats = bursts ? { labels: 0, textJoined: 0, cut: 0 } : null;
   const bHows = new Map(); // burst label key → Map<index, "name" | "text">
   const tOf = (r) => (Number.isFinite(r.createdAt) ? r.createdAt : Number.isFinite(r.firstSeenAt) ? r.firstSeenAt : null);
+  // BURST_DATED: a coin's launch time only when it is known (its first stored trade is not one)
+  const dated = burstDated === "on" || burstDated === "shadow" ? (i) => Number.isFinite(live[i]?.createdAt) : null;
   if (bursts && bOpen.length) {
-    const bl = burstLabels({ live, bursts: bOpen, windowS: bWindow, stemsOf: (i) => bOf(live[i]).stems, wordsOf: (i) => bOf(live[i]).words, textStemsOf: (i) => bOf(live[i]).text, creatorOf: (i) => bOf(live[i]).creator, timeOf: (i) => tOf(live[i]), known: knownWord, copyKeyOf: (i) => ck[i] });
-    for (const b of bl.labels) { for (const i of b.idx.keys()) label(i, "burst", b.stem, { b: { stem: b.stem, since: b.since, word: b.word ?? b.stem } }); bHows.set(storyKey("burst", b.stem), b.idx); }
+    const bl = burstLabels({ live, bursts: bOpen, windowS: bWindow, stemsOf: (i) => bOf(live[i]).stems, wordsOf: (i) => bOf(live[i]).words, textStemsOf: (i) => bOf(live[i]).text, creatorOf: (i) => bOf(live[i]).creator, timeOf: (i) => tOf(live[i]), known: knownWord, copyKeyOf: (i) => ck[i], ...(dated ? { datedOf: dated, datedMode: burstDated } : null) });
+    for (const b of bl.labels) { for (const i of b.idx.keys()) label(i, "burst", b.stem, { b: { stem: b.stem, since: b.since, word: b.word ?? b.stem } }); bHows.set(storyKey("burst", b.stem), b.idx); if (b.undatedWould) datedSeen.add(storyKey("burst", b.stem)); }
     Object.assign(burstStats, bl.stats);
     yield "group:bursts"; t0 = performance.now();
   }
@@ -618,6 +686,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
   yield "group:guard"; t0 = performance.now();
   for (const [L, i] of cuts) { if (linkStats && (L.kind === "entity" || L.kind === "child") && L.idx.has(i)) linkStats.cut++; if (burstStats && L.kind === "burst" && L.idx.has(i)) burstStats.cut++; unlabel(L, i); }
   for (const L of labels.values()) if (GUARDED.has(L.kind) && distinct(L.idx) < 2) for (const i of [...L.idx]) unlabel(L, i); // too few coins left to be a story
+  datedPrune(labels.values());
   for (const [k, L] of labels) if (!L.idx.size) labels.delete(k);
   // 3b. Identities (head of the file): a weaker link never joins two stories that each have their own identity.
   const bridges = { cut: 0, held: 0 };
@@ -696,6 +765,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
       if (it.set && !it.set.size) held.delete(it.k);
     }
     for (const L of touched) if (GUARDED.has(L.kind) && distinct(L.idx) < 2) for (const i of [...L.idx]) unlabel(L, i);
+    datedPrune(touched);
     for (const [k, L] of labels) if (!L.idx.size) labels.delete(k);
   }
   yield "group:identity"; t0 = performance.now();
@@ -818,7 +888,8 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
         case "entity": return Number.isInteger(head.e?.id) && refsOfRow(row).some((r) => r?.id === head.e.id);
         case "burst": return typeof head.b?.stem === "string" && carriedOf(row).has(head.b.stem);
         case "narrative": case "subject": {
-          const ok = (id) => (head.kind === "narrative" ? id === head.n?.id : (head.nids ?? []).includes(id));
+          const sk = head.kind === "subject" ? (typeof head.key === "string" ? head.key : head.id) : null;
+          const ok = (id) => (head.kind === "narrative" ? id === head.n?.id : (head.nids ?? []).includes(id) && !cutOut(sk, id));
           const t = tags.get(row.mint);
           if (t) return ok(t.id);
           return !!h && (h.how === "narrative" || h.how === "subject") && ok(h.nid);
@@ -993,7 +1064,8 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
         const lead = carried.map((i) => out[idx.indexOf(i)]).filter((r) => r.narrative && !r.byName)
           .sort((x, y) => (y.buyers5m ?? 0) - (x.buyers5m ?? 0) || byMint(x.mint, y.mint))[0]?.narrative ?? (P.remembered ? P.n ?? null : null);
         const nm = hw ? carried.filter((i) => hw.get(i) === "name") : [], deps = new Set(), times = [];
-        for (const i of nm) { const c = bOf(live[i]).creator; if (c) deps.add(c); const t = tOf(live[i]); if (t != null) times.push(t); }
+        // BURST_DATED=on: an undated coin is in the card but not among its deployers or its span
+        for (const i of nm) { if (burstDated === "on" && !Number.isFinite(live[i]?.createdAt)) continue; const c = bOf(live[i]).creator; if (c) deps.add(c); const t = tOf(live[i]); if (t != null) times.push(t); }
         const b = P.b ?? P.head?.b ?? { stem: String(P.id), since: null };
         const word = typeof b.word === "string" && b.word ? b.word : b.stem; // the written word (lib/burst-links.mjs shownWord): the stem is only a key
         card = {
@@ -1076,7 +1148,7 @@ export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = ()
     cards, ...(keepAll ? { all: cards, looseAll: folded } : {}), loose: folded, dust: dustLeft.slice(0, DUST_MAX), themes: cardThemes(cards), hidden: { dust: dustLeft.length, cards: 0, loose: 0 },
     // counters (not part of the body): coins in a card by name (guests), remembered coins let go because their reason no
     // longer stands, coins swept out of a card for want of a reason (0 by construction)
-    stats: { byName: guest.size, released, noWhy, ...(headSwaps ? { headFresh: headSwaps } : null), ...(unread ? { unread } : null), ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null) },
+    stats: { byName: guest.size, released, noWhy, ...(headSwaps ? { headFresh: headSwaps } : null), ...(unread ? { unread } : null), ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null), ...(affairs === "on" || affairs === "shadow" ? { affairs: affairStats } : null) },
     // with sticky groups, for the caller's memory (never sent): `placed` every coin of every card with a firm reason
     // (copies included, the cards not listed too; guests never) → { key (its card's), how, ref, nid, postId, parent,
     // nids? }; `kept` each card's key → { head (headOf), postId (the post it shows) }; `liveKeys` the key of every label

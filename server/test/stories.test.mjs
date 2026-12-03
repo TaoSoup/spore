@@ -702,3 +702,118 @@ test("story heads review: a post with no time never beats a dated old one; an un
   const g2 = run(NOW_S + 60);
   assert.deepEqual([g2.cards.length, g2.cards[0].key, g2.stats.released], [1, U, 0]);
 });
+
+test("STANDING_AFFAIRS: newestAffair chains narratives from the newest while each is made within AFFAIR_GAP_S of the next; undated ones leave", async () => {
+  const { newestAffair, AFFAIR_GAP_S } = await import("../lib/stories.mjs");
+  const H = 3_600, T = 1_800_000_000, made = { 1: T - 30 * 24 * H, 2: T - 5 * 24 * H, 3: T - 3 * H, 4: T - H, 5: null };
+  assert.equal(AFFAIR_GAP_S, 6 * H);
+  const r = newestAffair([1, 2, 3, 4, 5], (id) => made[id]);
+  assert.deepEqual([[...r.keep].sort(), r.left.sort()], [[3, 4], [1, 2, 5]]);
+  // a chain: 8 h apart overall, each step under 6 h
+  const c = newestAffair([7, 8, 9], (id) => ({ 7: T, 8: T - 4 * H, 9: T - 8 * H })[id]);
+  assert.deepEqual([[...c.keep].sort(), c.left], [[7, 8, 9], []]);
+  assert.deepEqual(newestAffair([1], () => { throw new Error("x"); }), { keep: new Set(), left: [1] });
+});
+
+test("STANDING_AFFAIRS on groupStories: a standing figure's subject card keeps its newest affair; older narratives are their own cards again; shadow counts; other subjects untouched", async () => {
+  const { subjectMatcher } = await import("../lib/subjects.mjs");
+  const H = 3_600, nowS = Math.floor(NOW_MS / 1000);
+  const OLD1 = { id: 1021, title: "nvidia reinstates jensen huang ceo", theme: "tech" }, OLD2 = { id: 101, title: "stand with jensen huang", theme: "tech" };
+  const HEAR = { id: 3728, title: "jensen huang senate testimony", theme: "tech" }, HEAR2 = { id: 3730, title: "jensen huang affair hearing", theme: "tech" };
+  const G1 = { id: 23, title: "gta 6 trailer", theme: "games" }, G2 = { id: 24, title: "gta 6 delay", theme: "games" };
+  const subjectOf = subjectMatcher({ subjects: [{ key: "t:huang-jensen", title: "Jensen Huang", anchors: ["jensen", "huang"] }, { key: "t:gta", title: "GTA 6", anchors: ["gta"] }] });
+  const made = { 1021: nowS - 30 * 24 * H, 101: nowS - 40 * 24 * H, 3728: nowS - 5 * H, 3730: nowS - 2 * H, 23: nowS - 90 * 24 * H, 24: nowS - H };
+  const rows = [row("o1", { buyers5m: 30 }), row("o2", { buyers5m: 20 }), row("p1", { buyers5m: 8 }), row("p2", { buyers5m: 7 }), row("h1", { buyers5m: 10 }), row("h2", { buyers5m: 9 }), row("g1", { buyers5m: 5 }), row("g2", { buyers5m: 4 })];
+  const tags = { o1: OLD1, o2: OLD1, p1: OLD2, p2: OLD2, h1: HEAR, h2: HEAR2, g1: G1, g2: G2 };
+  const standingOf = (s) => s?.title === "Jensen Huang";
+  const base = { rows, nowMs: NOW_MS, tagOf: tagsOf(tags), subjectOf, standingOf, narrCreatedOf: (id) => made[id] };
+  const off = groupStories({ rows, nowMs: NOW_MS, tagOf: tagsOf(tags), subjectOf });
+  const j0 = off.cards.find((c) => c.key === "t:huang-jensen");
+  assert.deepEqual([...j0.subject.nids].sort((a, b) => a - b), [101, 1021, 3728, 3730], "off: every Jensen narrative in one card");
+  const on = groupStories({ ...base, affairs: "on" });
+  const j = on.cards.find((c) => c.key === "t:huang-jensen");
+  assert.deepEqual([...j.subject.nids].sort((a, b) => a - b), [3728, 3730], "the hearing affair only");
+  assert.deepEqual(j.coins.map((r) => r.mint).sort(), ["h1", "h2"]);
+  assert.ok(on.cards.some((c) => c.key === "n:1021") && on.cards.some((c) => c.key === "n:101"), "the older affairs are their own stories again");
+  assert.ok(on.cards.some((c) => c.key === "t:gta"), "a subject that is no standing figure keeps every narrative");
+  assert.deepEqual(on.stats.affairs, { mode: "on", subjects: 1, narratives: 2, coins: 4 });
+  const sh = groupStories({ ...base, affairs: "shadow" });
+  assert.deepEqual(sh.cards.map((c) => [c.key, c.coinsN]), off.cards.map((c) => [c.key, c.coinsN]), "shadow: the page as off");
+  assert.deepEqual(sh.stats.affairs, { mode: "shadow", subjects: 1, narratives: 2, coins: 4 });
+  assert.equal("affairs" in off.stats, false);
+  // the newest affair of one narrative: the subject label falls apart, each narrative its own (the hearing's lone coin loose)
+  const one = groupStories({ ...base, affairs: "on", narrCreatedOf: (id) => ({ ...made, 3728: nowS - 50 * H })[id] });
+  assert.ok(!one.cards.some((c) => c.key === "t:huang-jensen"));
+  // no creation times or no standing test: nothing changes
+  assert.deepEqual(groupStories({ ...base, affairs: "on", narrCreatedOf: null }).cards.map((c) => c.key), off.cards.map((c) => c.key));
+});
+
+test("BURST_DATED on groupStories: an undated coin does not make a burst card; with two dated carriers it joins but is not among its deployers or span", () => {
+  const a = row("a", { name: "Ignore Moon", symbol: "IGN", buyers5m: 30, createdAt: B_NOW - 120, creator: "A" });
+  const old = row("old", { name: "Tryna Ignore", symbol: "TRY", buyers5m: 10, createdAt: null, firstSeenAt: B_NOW - 30, creator: "B" }); // 16 days old, no launch time
+  const c = row("c", { name: "Ignore Frog", symbol: "ICN", buyers5m: 5, createdAt: B_NOW - 400, creator: "C" });
+  const stem = burstStems("Ignore Moon", "IGN", bBase().vocab()).find((x) => /^ignor/.test(x.stem))?.stem;
+  assert.ok(stem, "the word stems");
+  const bursts = { ...burstsOf(bookOf([])), open: [{ stem, since: B_NOW - 60 }] };
+  const card = (g) => g.cards.find((x) => x.key === `b:${stem}`) ?? null;
+  const g0 = bGroup([a, old], { bursts, links: {} });
+  assert.deepEqual(mints(card(g0)?.coins ?? []).sort(), ["a", "old"], "off: the old coin is the second carrier");
+  const on = groupStories({ rows: [a, old], nowMs: NOW_MS, bursts, burstDated: "on" });
+  assert.equal(card(on), null);
+  assert.equal(on.stats.bursts.undatedHeld, 1);
+  const sh = groupStories({ rows: [a, old], nowMs: NOW_MS, bursts, burstDated: "shadow" });
+  assert.deepEqual([mints(card(sh)?.coins ?? []).sort(), sh.stats.bursts.undatedWould, card(sh).burst.deployers], [["a", "old"], 1, 2], "shadow: the page as off");
+  const three = groupStories({ rows: [a, old, c], nowMs: NOW_MS, bursts, burstDated: "on" });
+  const b = card(three);
+  assert.deepEqual(mints(b.coins).sort(), ["a", "c", "old"], "two dated carriers make it; the undated coin joins by its name");
+  assert.deepEqual([b.burst.deployers, b.burst.spanS], [2, 280], "not among its deployers, and its first trade is no launch time");
+});
+
+test("BURST_DATED: a burst label the chaining guard leaves with one dated coin and the undated one is no burst (on); shadow counts it once", () => {
+  const a = row("a", { name: "Ignore Moon", symbol: "IGN", buyers5m: 30, createdAt: B_NOW - 120, creator: "A" });
+  const old = row("old", { name: "Tryna Ignore", symbol: "TRY", buyers5m: 10, createdAt: null, firstSeenAt: B_NOW - 30, creator: "B" });
+  const c = row("c", { name: "Ignore Frog", symbol: "ICN", buyers5m: 5, createdAt: B_NOW - 400, creator: "C" });
+  const f1 = row("f1", { name: "Frog One", creator: "G", createdAt: B_NOW - 150 }), f2 = row("f2", { name: "Frog Two", creator: "H", createdAt: B_NOW - 150 });
+  const N = { id: 7, title: "frog", theme: "animals" }, tags = { c: N, f1: N, f2: N };
+  const stem = burstStems("Ignore Moon", "IGN", bBase().vocab()).find((x) => /^ignor/.test(x.stem)).stem;
+  const bursts = { ...burstsOf(bookOf([])), open: [{ stem, since: B_NOW - 60 }] };
+  const rows = [a, old, c, f1, f2];
+  const go = (burstDated) => groupStories({ rows, nowMs: NOW_MS, bursts, tagOf: (r) => tags[r.mint] ?? null, ...(burstDated ? { burstDated } : null) });
+  const card = (g) => g.cards.find((x) => x.key === `b:${stem}`) ?? null;
+  const off = go(null);
+  assert.deepEqual(mints(card(off)?.coins ?? []).sort(), ["a", "old"], "off: c is cut as a lone bridge, a + the old coin stay a burst");
+  const on = go("on");
+  assert.equal(card(on), null);
+  assert.equal(on.stats.bursts.undatedHeld, 1);
+  assert.deepEqual(mints(on.cards.find((x) => x.key === "n:7").coins).sort(), mints(off.cards.find((x) => x.key === "n:7").coins).sort(), "the frog story as off");
+  const sh = go("shadow");
+  assert.deepEqual([mints(card(sh).coins).sort(), sh.stats.bursts.undatedWould], [["a", "old"], 1]);
+});
+
+test("STANDING_AFFAIRS with sticky memory: a remembered subject card does not take the older affair back, nor keep an affair a newer one replaced", async () => {
+  const { subjectMatcher } = await import("../lib/subjects.mjs");
+  const H = 3_600, nowS = Math.floor(NOW_MS / 1000);
+  const subjectOf = subjectMatcher({ subjects: [{ key: "t:huang-jensen", title: "Jensen Huang", anchors: ["jensen", "huang"] }] });
+  const N = (id, title) => ({ id, title, theme: "tech" });
+  const OLD = N(1021, "nvidia reinstates jensen huang ceo"), HEAR = N(3728, "jensen huang senate testimony"), HEAR2 = N(3730, "jensen huang affair hearing");
+  const NEW1 = N(3800, "jensen huang resigns"), NEW2 = N(3801, "jensen huang resignation letter");
+  const made = { 1021: nowS - 30 * 24 * H, 3728: nowS - 5 * H, 3730: nowS - 2 * H, 3800: nowS + 4.5 * H, 3801: nowS + 4.6 * H };
+  const tags = { o1: OLD, h1: HEAR, h2: HEAR2, j1: NEW1, j2: NEW2 };
+  const at = (s, extra = {}) => ({ nowMs: s * 1000, tagOf: (r) => tags[r.mint] ?? null, subjectOf, standingOf: (x) => x?.title === "Jensen Huang", narrCreatedOf: (id) => made[id], ...extra });
+  const jensen = (g) => mints(g.cards.find((c) => c.key === "t:huang-jensen")?.coins ?? []).sort();
+  // 1. a memory made with the switch off holds the old affair's coin in the subject card
+  const mem = new StoryMemory();
+  const r1 = [row("o1", { buyers5m: 30 }), row("h1", { buyers5m: 10 }), row("h2", { buyers5m: 9 })];
+  const g0 = groupStories({ rows: r1, ...at(nowS), sticky: mem.view(nowS) });
+  assert.deepEqual(jensen(g0), ["h1", "h2", "o1"]);
+  mem.record(g0, nowS);
+  for (let k = 1; k <= 3; k++) {
+    const g = groupStories({ rows: r1, ...at(nowS + k * 60, { affairs: "on" }), sticky: mem.view(nowS + k * 60) });
+    assert.deepEqual(jensen(g), ["h1", "h2"], `build ${k}: the old affair's coin is let go`);
+    mem.record(g, nowS + k * 60);
+  }
+  // 2. a newer affair: the hearing coins leave the subject card (their own stories now)
+  const t2 = nowS + 5 * H, r2 = [...r1, row("j1", { buyers5m: 40 }), row("j2", { buyers5m: 35 })];
+  const g2 = groupStories({ rows: r2, ...at(t2, { affairs: "on" }), sticky: mem.view(t2) });
+  assert.deepEqual(jensen(g2), ["j1", "j2"]);
+});

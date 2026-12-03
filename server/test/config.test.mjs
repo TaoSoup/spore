@@ -383,3 +383,14 @@ test("IMG_DIR: defaults to DATA_DIR/img, can be set apart", () => {
     assert.equal(loadConfig({ DATA_DIR: join(dir, "d"), META_DIR: join(dir, "m"), IMG_DIR: join(dir, "elsewhere") }, { here: dir }).imgDir, join(dir, "elsewhere"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("BURST_DATED and STANDING_AFFAIRS: off by default, shadow or on, anything else refused; they ride in storyHeads", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).storyHeads, { fresh: false, unread: "off", dated: "off", affairs: "off" });
+    assert.deepEqual(loadConfig({ ...base, BURST_DATED: "shadow", STANDING_AFFAIRS: "on" }, { here: dir }).storyHeads, { fresh: false, unread: "off", dated: "shadow", affairs: "on" });
+    assert.throws(() => loadConfig({ ...base, BURST_DATED: "1" }, { here: dir }), /BURST_DATED="1" must be one of off, shadow, on/);
+    assert.throws(() => loadConfig({ ...base, STANDING_AFFAIRS: "yes" }, { here: dir }), /STANDING_AFFAIRS="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

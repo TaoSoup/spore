@@ -338,8 +338,11 @@ export function shownWord(stem, byCoin) {
  * Returns `{ labels: [{ stem, word, since, idx: Map<index, "name" | "text"> }], stats: { labels, textJoined } }` by
  * stem (`word`: shownWord, the written word for headers and titles; stemsOf's `word`).
  */
-export function burstLabels({ live = [], bursts = [], windowS = BURST_LINK_DEFAULTS.windowS, stemsOf = () => [], wordsOf = () => [], textStemsOf = () => [], creatorOf = () => null, timeOf = () => null, known = () => false, copyKeyOf = (i) => i } = {}) {
-  const stats = { labels: 0, textJoined: 0 };
+export function burstLabels({ live = [], bursts = [], windowS = BURST_LINK_DEFAULTS.windowS, stemsOf = () => [], wordsOf = () => [], textStemsOf = () => [], creatorOf = () => null, timeOf = () => null, known = () => false, copyKeyOf = (i) => i, datedOf = null, datedMode = "off" } = {}) {
+  // BURST_DATED (`datedOf(i)`: whether coin i's launch time is known; `datedMode` shadow | on): only dated coins count
+  // toward the 2 coins and 2 deployers; an undated one still joins a made label. shadow: `undatedWould` counts the labels
+  // made that would not be
+  const stats = { labels: 0, textJoined: 0, ...(datedOf ? { undatedWould: 0, undatedHeld: 0 } : null) };
   if (!bursts.length || !live.length) return { labels: [], stats };
   const open = new Map(bursts.map((b) => [b.stem, b]));
   const call = (f, i, d) => { try { return f(i) ?? d; } catch { return d; } };
@@ -386,11 +389,21 @@ export function burstLabels({ live = [], bursts = [], windowS = BURST_LINK_DEFAU
     const creators = new Set();
     for (const i of set) { const c = call(creatorOf, i, null); if (c) creators.add(c); }
     if (creators.size < 2) continue;
+    let would = false;
+    if (datedOf) {
+      const ds = [...set].filter((i) => call(datedOf, i, true) !== false), dc = new Set();
+      for (const i of ds) { const c = call(creatorOf, i, null); if (c) dc.add(c); }
+      // and one of them an exact carrier (an affix carrier never counts alone, so neither beside an undated exact one)
+      if (!ex.some((i) => call(datedOf, i, true) !== false) || new Set(ds.map((i) => copyKeyOf(i))).size < 2 || dc.size < 2) {
+        if (datedMode === "on") { stats.undatedHeld++; continue; }
+        stats.undatedWould++; would = true;
+      }
+    }
     const idx = new Map([...set].sort((x, y) => x - y).map((i) => [i, "name"]));
     // name beats text: a coin of this label by name leaves a longer label it only joined by text
     const written = new Map(); // copy key → the written word (copies one coin)
     for (const i of ex.sort((x, y) => x - y)) { const w = wordOf.get(`${stem} ${i}`), k = copyKeyOf(i); if (w && !written.has(k)) written.set(k, w); }
-    made.set(stem, { stem, word: shownWord(stem, written), since: b.since ?? null, idx });
+    made.set(stem, { stem, word: shownWord(stem, written), since: b.since ?? null, idx, ...(would ? { undatedWould: true } : null) });
     stats.labels++;
   }
   // Text joins come after every label is made: name beats text, for any word. A coin under a made label by name (its own

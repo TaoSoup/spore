@@ -59,7 +59,8 @@ import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle, sharesWord } from "./story-headers.mjs";
 import { LATEST_SLACK_S } from "./story-updates.mjs";
 import { buyerTimes } from "./tag-timing.mjs";
-import { subjectKeyOf } from "./subject-join.mjs";
+import { subjectKeyOf, standingKey } from "./subject-join.mjs";
+import { entityKey } from "./entities.mjs";
 import { cardCue, eventIsDeath } from "./story-cues.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
@@ -429,11 +430,17 @@ export class CoinRows {
   /** `links`: story links (lib/config.mjs storyLinks) `{ mode: "off" | "shadow" | "on", ids (lib/story-ids.mjs, on), headers (lib/story-headers.mjs, on) }`, or null. */
   /** `events`: event headers (EVENT_HEADERS shadow / on) `{ mode, source }`, `source` lib/story-events.mjs StoryEvents (headers, noteCards), or null. */
   /** `cues`: story cues (STORY_CUES shadow / on; lib/story-cues.mjs) `{ mode, store }`, `store` with narrCreatedAt(id) (lib/db.mjs Db), or null. */
-  /** `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread: "off" | "shadow" | "on" (STORY_POST_UNREAD) }` (lib/stories.mjs headFresh, unreadPosts), or null. */
+  /**
+   * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
+   * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
+   */
   attach({ holders, narr, lines, links, bursts, events, cues, heads } = {}) {
     if (heads !== undefined) {
-      this.heads = heads && (heads.fresh === true || heads.unread === "shadow" || heads.unread === "on") ? { fresh: heads.fresh === true, unread: heads.unread === "shadow" || heads.unread === "on" ? heads.unread : "off" } : null;
-      this.headStats = this.heads ? { fresh: this.heads.fresh, unread: this.heads.unread, builds: 0, headSwaps: 0, unreadPosts: 0, unreadCoins: 0, unreadLoose: 0, last: null } : null;
+      const m3 = (v) => (v === "shadow" || v === "on" ? v : "off");
+      this.heads = heads && (heads.fresh === true || [heads.unread, heads.dated, heads.affairs].some((v) => m3(v) !== "off")) ? { fresh: heads.fresh === true, unread: m3(heads.unread), dated: m3(heads.dated), affairs: m3(heads.affairs) } : null;
+      this.headStats = this.heads ? { fresh: this.heads.fresh, unread: this.heads.unread, builds: 0, headSwaps: 0, unreadPosts: 0, unreadCoins: 0, unreadLoose: 0, last: null,
+        ...(this.heads.dated !== "off" ? { dated: this.heads.dated, undatedWould: 0, undatedHeld: 0 } : null),
+        ...(this.heads.affairs !== "off" ? { affairs: this.heads.affairs, affairBuilds: 0, affairNarratives: 0, affairCoins: 0, lastAffairs: null } : null) } : null;
     }
     if (cues !== undefined) {
       this.cues = cues && (cues.mode === "shadow" || cues.mode === "on") ? cues : null;
@@ -1750,7 +1757,11 @@ export class CoinRows {
       ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id), subjectUpdates: nt.subjectUpdates === true } : null),
       // story heads (STORY_HEAD_FRESH, STORY_POST_UNREAD): a young post over an old one; coins sharing an unread post (no
       // record of it stored: never fetched, so neither gone nor flagged; xposts state "wait" or "idle")
-      ...(this.heads ? { headFresh: this.heads.fresh, unreadPosts: this.heads.unread, unreadPostOf: (id) => { const s = this.model.wakeups?.narrative?.posts?.state?.(id); return s === "wait" || s === "idle"; } } : null) };
+      ...(this.heads ? { headFresh: this.heads.fresh, unreadPosts: this.heads.unread, unreadPostOf: (id) => { const s = this.model.wakeups?.narrative?.posts?.state?.(id); return s === "wait" || s === "idle"; } } : null),
+      // BURST_DATED; STANDING_AFFAIRS (a standing figure's subject: lib/subject-join.mjs standingKey of its title; when each
+      // narrative was made: the tagger's store, memoised for this build)
+      ...(this.heads && this.heads.dated !== "off" ? { burstDated: this.heads.dated } : null),
+      ...(this.heads && this.heads.affairs !== "off" && typeof nt?.db?.narrCreatedAt === "function" ? { affairs: this.heads.affairs, standingOf: (s) => standingKey(entityKey(String(s?.title ?? ""))), narrCreatedOf: (() => { const memo = new Map(); return (id) => { if (!memo.has(id)) { let c = null; try { c = nt.db.narrCreatedAt(id); } catch { c = null; } memo.set(id, c); } return memo.get(id); }; })() } : null) };
     // what this grouping was given, as of this build, kept by reference for GET /api/stories/snapshot (storiesSnapshot;
     // eval tooling): the answers, named things, starts, subjects and new-coin counts are this build's memos
     this.storyIn.set(tf, { at: p.at, nowS: snap.nowS, rows: p.rows, ids, tags, wakes, nt, links: linkMode, answered, lf, subj, nc1h });
@@ -1770,6 +1781,9 @@ export class CoinRows {
       h.builds++; h.headSwaps += g.stats?.headFresh ?? 0;
       if (u) { h.unreadPosts += u.posts; h.unreadCoins += u.coins; h.unreadLoose += u.loose; }
       h.last = { at: snap.nowS, tf, headSwaps: g.stats?.headFresh ?? 0, unread: u };
+      const bs = g.stats?.bursts, af = g.stats?.affairs;
+      if (h.dated && bs) { h.undatedWould += bs.undatedWould ?? 0; h.undatedHeld += bs.undatedHeld ?? 0; }
+      if (h.affairs && af) { h.affairBuilds++; h.affairNarratives += af.narratives; h.affairCoins += af.coins; h.lastAffairs = { at: snap.nowS, tf, subjects: af.subjects, narratives: af.narratives, coins: af.coins }; }
     }
     if (LK) {
       const st = this.linkStats;
