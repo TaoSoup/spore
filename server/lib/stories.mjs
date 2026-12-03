@@ -7,8 +7,9 @@
 // 2. Labels. Each coin left gets every story it belongs to, each a label keyed like the story (storyKey below):
 //    - the X post it links, when that post's handle and text are stored and may be shown, whatever its parent;
 //    - its family, when that family is waking up (live, not silent; `wakes`) and its parent is not a wide one
-//      (`wideOf`: a pair coin with WIDE_PARENT_KIDS+ children, lib/wakeups.mjs: WBTC, USDC, PUMP, a stock token; its
-//      children share a trading pair, not a story): the family's own label (the parent's mint). The post the family's
+//      (`wideOf`: a pair coin with WIDE_PARENT_KIDS+ children or WIDE_PARENT_LAUNCHES_24H+ launched in a day,
+//      lib/wakeups.mjs: WBTC, USDC, PUMP, a stock token, a new launchpad pair; its children share a trading pair, not a
+//      story): the family's own label (the parent's mint). The post the family's
 //      Discover card shows is NOT given to its coins: a post labels only the coins that link it themselves, so one
 //      chosen post never glues a family's other coins to its story. The family's parent coin itself carries the family
 //      label too, when a coin of the family is on the page (alone it would join nothing);
@@ -302,7 +303,7 @@ export const GROUP_STEP_MS = 4;
  * paused changes nothing here.
  */
 export function* groupStoriesGen({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, wideOf = () => false } = {}) {
-  // a wide parent (WIDE_PARENT_KIDS+ children, lib/wakeups.mjs wideParent): its family and its children glue nothing
+  // a wide parent (lib/wakeups.mjs wideParent: many children, or many launched in a day): its family and its children glue nothing
   const wideMemo = new Map();
   const wide = (m) => { if (typeof m !== "string") return false; if (!wideMemo.has(m)) { let v = false; try { v = !!wideOf(m); } catch { v = false; } wideMemo.set(m, v); } return wideMemo.get(m); };
   let t0 = performance.now();

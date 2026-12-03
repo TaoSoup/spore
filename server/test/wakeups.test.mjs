@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Wakeups, BUCKET_S, BASE_BUCKETS, REFIRE_S, DROP_S, GRACE_S, LIST_MAX, COINS_MAX, WAKE_TTL_MS, SET_MAX, MIN_SEEN, FACT_UNKNOWN_MS, DEAD_SOLD_S, QUIET_SCAN, ROLL_S, ROLL_MAX, EXISTING_S, HELD_UNTIL_S, WIDE_PARENT_KIDS } from "../lib/wakeups.mjs";
+import { Wakeups, BUCKET_S, BASE_BUCKETS, REFIRE_S, DROP_S, GRACE_S, LIST_MAX, COINS_MAX, WAKE_TTL_MS, SET_MAX, MIN_SEEN, FACT_UNKNOWN_MS, DEAD_SOLD_S, QUIET_SCAN, ROLL_S, ROLL_MAX, EXISTING_S, HELD_UNTIL_S, WIDE_PARENT_KIDS, WIDE_PARENT_LAUNCHES_24H, WIDE_RATE_TTL_S } from "../lib/wakeups.mjs";
 import { Narrative, postUrl, postTime } from "../lib/narrative.mjs";
 import { createApp } from "../lib/api.mjs";
 import { EventHub } from "../lib/events.mjs";
@@ -1070,4 +1070,37 @@ test("wide parents: a pair coin with WIDE_PARENT_KIDS+ children stays on the lis
   w.wk.wideKids = Infinity;
   assert.deepEqual([w.wk.wideParent(PAR), w.wk.wideParent("nobody")], [false, false]);
   w.close();
+});
+
+test("wide parents: WIDE_PARENT_LAUNCHES_24H+ children launched in the trailing 24 h make an outside token (a new launchpad pair) wide, under WIDE_PARENT_KIDS; a launched coin's family never by its rate", () => {
+  assert.deepEqual([WIDE_PARENT_LAUNCHES_24H, WIDE_RATE_TTL_S], [80, 60]);
+  // the parent is an outside token (no coins row of its own), as STRK, USDC or a stock token
+  const w = world({ parent: false });
+  const T = NOW_S;
+  w.wk.wideLaunches = 5;
+  // 4 children launched in the last day, 3 older ones: narrow
+  for (let i = 0; i < 4; i++) w.coin(mintN(500 + i), `N${i}`, { createdAt: T - 3600 * (i + 1) });
+  for (let i = 0; i < 3; i++) w.coin(mintN(600 + i), `O${i}`, { createdAt: T - DAY - 10 * (i + 1) });
+  assert.equal(w.model.children.get(PAR).size, 7);
+  assert.equal(w.wk.wideParent(PAR, T), false);
+  // a fifth launch: the cached answer is dropped (the parent gained a child), wide now
+  w.coin(mintN(504), "N4", { createdAt: T - 60 });
+  assert.equal(w.wk.wideParent(PAR, T), true);
+  // a day later those launches are old: narrow again once the cache is past its time (not before)
+  assert.equal(w.wk.wideParent(PAR, T + 30), true, "cached");
+  assert.equal(w.wk.wideParent(PAR, T + DAY + 61), false);
+  // a launch time after nowS (clock skew) or unknown does not count
+  const w2 = world({ parent: false }); w2.wk.wideLaunches = 2;
+  w2.coin(mintN(700), "F", { createdAt: T + 500 }); w2.coin(mintN(701), "U", { createdAt: null }); w2.coin(mintN(702), "K", { createdAt: T - 5 });
+  assert.equal(w2.wk.wideParent(PAR, T), false);
+  // a launched coin of the index as the parent (a hot meme's riffs): never wide by its rate, only by WIDE_PARENT_KIDS
+  const w3 = world(); w3.wk.wideLaunches = 2;
+  for (let i = 0; i < 4; i++) w3.coin(mintN(800 + i), `R${i}`, { createdAt: T - 60 * (i + 1) });
+  assert.deepEqual([w3.model.coins.has(PAR), w3.wk.wideParent(PAR, T)], [true, false]);
+  w3.wk.wideKids = 4; assert.equal(w3.wk.wideParent(PAR, T), true);
+  w3.close();
+  // off: Infinity or 0
+  w.wk.wideLaunches = Infinity; assert.equal(w.wk.wideParent(PAR, T), false);
+  w.wk.wideLaunches = 0; assert.equal(w.wk.wideParent(PAR, T), false);
+  w.close(); w2.close();
 });

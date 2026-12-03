@@ -233,11 +233,23 @@ function rollState(t) {
  * 1,000+ children (WBTC 14.7k); a meme parent's family of riffs is far smaller.
  */
 export const WIDE_PARENT_KIDS = 1000;
+/**
+ * Or, for a parent that is no launched coin of the index itself (an outside token: a pair, a stock, a bridged coin),
+ * this many children launched in the trailing 24 h: a new launchpad pair, still under WIDE_PARENT_KIDS (Dec 3: STRK
+ * HsRpHQn6, 521 children, 293 launched in 24 h, 240 of them in one hour). A launched coin's family is never wide by its
+ * rate: a hot meme's riffs come as fast (14 days to Dec 3, peak 24 h: Conga 554, 4CHAN 472, Snowball 301, TikTok 254,
+ * against STRK's 298), and every one of the 34 parents with 80+ launches in that time that had a coins row was such a
+ * family, while all 48 without one were pair or outside tokens (PUMP, USDC, WBTC, xStocks, ZEC, DOGE, PEPE, WOJAK).
+ * Read at most every WIDE_RATE_TTL_S per parent.
+ */
+export const WIDE_PARENT_LAUNCHES_24H = 80;
+export const WIDE_RATE_TTL_S = 60;
 
 export class Wakeups {
   /** `model`: the index (read only); `hub`: the SSE hub `wake` events go to; `narrative`: lib/narrative.mjs for post texts and copies (optional); `now` in ms; `wideKids`: WIDE_PARENT_KIDS. */
-  constructor({ model, hub = null, narrative = null, now = Date.now, log = console, wideKids = WIDE_PARENT_KIDS } = {}) {
+  constructor({ model, hub = null, narrative = null, now = Date.now, log = console, wideKids = WIDE_PARENT_KIDS, wideLaunches = WIDE_PARENT_LAUNCHES_24H } = {}) {
     this.model = model; this.hub = hub; this.narrative = narrative; this.now = now; this.log = log; this.wideKids = wideKids;
+    this.wideLaunches = wideLaunches; this.wideRate = new Map(); // parent mint → { at, n (its children then), wide } (wideParent's launch count)
     this.parents = new Map(); // parent mint → state
     this.open = new Set();    // parents with an open bucket
     this.waking = new Set();  // parents with a wake-up listed (live or cooling)
@@ -873,12 +885,27 @@ export class Wakeups {
     if (!w || this.#over(w, nowS)) return null;
     let postId = null;
     for (const h of this.hits.values()) { const f = h?.built?.get(mint); if (f && f.startedAt === w.startedAt && f.post?.id) { postId = f.post.id; break; } }
-    return { startedAt: w.startedAt, live: this.#live(w, Math.max(this.#complete(nowS), P.lastK)), silent: !!w.silent, postId, wide: this.wideParent(mint) };
+    return { startedAt: w.startedAt, live: this.#live(w, Math.max(this.#complete(nowS), P.lastK)), silent: !!w.silent, postId, wide: this.wideParent(mint, nowS) };
   }
-  /** Whether parent `mint` is a wide one (WIDE_PARENT_KIDS+ children in the index): its family is no story glue. O(1). */
-  wideParent(mint) {
-    const n = this.model?.children?.get?.(mint)?.size ?? 0;
-    return Number.isFinite(this.wideKids) && n >= this.wideKids;
+  /**
+   * Whether parent `mint` is a wide one: WIDE_PARENT_KIDS+ children in the index, or, when it is no launched coin of the
+   * index (model.coins), WIDE_PARENT_LAUNCHES_24H+ of them launched in the 24 h before `nowS` (a new launchpad pair). Its family is no story glue. The launch count walks the
+   * parent's children (under WIDE_PARENT_KIDS, so at most that many), once per WIDE_RATE_TTL_S or when it gains a child.
+   */
+  wideParent(mint, nowS = this.#nowS()) {
+    const kids = this.model?.children?.get?.(mint), n = kids?.size ?? 0;
+    if (Number.isFinite(this.wideKids) && n >= this.wideKids) return true;
+    const L = this.wideLaunches;
+    if (!Number.isFinite(L) || L <= 0 || n < L || this.model.coins?.has?.(mint)) return false;
+    const c = this.wideRate.get(mint);
+    if (c && c.n === n && nowS >= c.at && nowS - c.at < WIDE_RATE_TTL_S) return c.wide;
+    const since = nowS - 86_400;
+    let k = 0;
+    for (const m of kids) { const t = this.model.coins?.get(m)?.createdAt; if (Number.isFinite(t) && t > since && t <= nowS && ++k >= L) break; }
+    const wide = k >= L;
+    if (this.wideRate.size >= 4096) this.wideRate.clear();
+    this.wideRate.set(mint, { at: nowS, n, wide });
+    return wide;
   }
   /** The waking parents in the list's order: live first, newest start first, then cooling ones; `skipOver` leaves out wake-ups already over (no tick ran). */
   #order(nowS, skipOver = false) {
