@@ -365,6 +365,17 @@ CREATE TABLE IF NOT EXISTS story_updates (
   lead_mint TEXT, coins INTEGER NOT NULL, "by" TEXT NOT NULL, basis TEXT
 );
 CREATE INDEX IF NOT EXISTS story_updates_key ON story_updates(story_key, at);
+-- Subject joins (lib/subject-join.mjs, SUBJECT_JOIN shadow / on; Fable plan step 4): per coin and rule, a join of the
+-- coin into a subject's one story (rule subject_new: a new answer whose about is an existing subject; subject_existing:
+-- an answer for a narrative whose subject's story is another; name: same full name and ticker as a coin a model filed
+-- under 6 h ago). to_id: the story joined; from_id: the narrative answered (subject_existing) or the precedent's
+-- narrative; units: the precedent's launch units (name); applied: 1 when filed so (on), 0 when only recorded (shadow).
+-- Kept 14 days. No rows while the setting is off.
+CREATE TABLE IF NOT EXISTS story_joins (
+  mint TEXT NOT NULL, rule TEXT NOT NULL, at INTEGER NOT NULL, to_id INTEGER, from_id INTEGER, title TEXT, about TEXT,
+  units INTEGER, applied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (mint, rule)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS story_joins_at ON story_joins(at);
 `;
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -666,7 +677,13 @@ export class Db {
       narrRecent: p("SELECT id, title, theme, kind, about FROM narratives WHERE merged_into IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
       narrRecentLive: p("SELECT id, title, theme, kind, about FROM narratives WHERE merged_into IS NULL ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?"),
       narrLive: p("UPDATE narratives SET live_at = ?1 WHERE id = ?2 AND (live_at IS NULL OR live_at < ?1)"),
-      narrAll: p("SELECT id, title, kind, about, created_at, last_seen_at, live_at FROM narratives WHERE merged_into IS NULL ORDER BY id"),
+      narrAll: p("SELECT id, title, kind, about, created_at, last_seen_at, live_at, kind_at FROM narratives WHERE merged_into IS NULL ORDER BY id"),
+      storyJoinPut: p("INSERT INTO story_joins (mint, rule, at, to_id, from_id, title, about, units, applied) VALUES (:mint, :rule, :at, :to_id, :from_id, :title, :about, :units, :applied) ON CONFLICT(mint, rule) DO UPDATE SET at = excluded.at, to_id = excluded.to_id, from_id = excluded.from_id, title = excluded.title, about = excluded.about, units = excluded.units, applied = excluded.applied"),
+      storyJoinsRecent: p("SELECT mint, rule, at, to_id, from_id, title, about, units, applied FROM story_joins WHERE at >= ? ORDER BY at DESC LIMIT ?"),
+      storyJoinsTrim: p("DELETE FROM story_joins WHERE at < ?"),
+      // the NameBook's start (lib/subject-join.mjs): coins launched since ? (coins_created) with a stored narrative
+      nameBookRows: p(`SELECT c.mint AS mint, c.creator AS creator, c.created_at AS created_at, m.name AS name, m.symbol AS symbol, t.narrative_id AS narrative_id, COALESCE(t.filed_at, t.tagged_at) AS at
+        FROM coins c JOIN coin_tags t ON t.mint = c.mint LEFT JOIN mints m ON m.mint = c.mint WHERE c.created_at > ?`),
       narrGet: p("SELECT id, title, theme, kind, about FROM narratives WHERE id = ?"),
       narrByKey: p("SELECT id, title, theme, kind, about, merged_into FROM narratives WHERE key = ?"),
       narrSeen: p("SELECT last_seen_at FROM narratives WHERE id = ?"),
@@ -1212,7 +1229,23 @@ export class Db {
    * seen, liveAt }]` (times unix s; `liveAt` null when never listed), oldest id first. Read once at start, never by a
    * request.
    */
-  narrAll() { return this.q.narrAll.all().map((r) => ({ id: Number(r.id), title: r.title, about: r.about ?? null, kind: r.kind ?? null, created: Number(r.created_at), seen: Number(r.last_seen_at), liveAt: r.live_at == null ? null : Number(r.live_at) })); }
+  narrAll() { return this.q.narrAll.all().map((r) => ({ id: Number(r.id), title: r.title, about: r.about ?? null, kind: r.kind ?? null, created: Number(r.created_at), seen: Number(r.last_seen_at), liveAt: r.live_at == null ? null : Number(r.live_at), kindAt: r.kind_at == null ? null : Number(r.kind_at) })); }
+  // ---------------------------------------------------------------- subject joins (lib/subject-join.mjs, SUBJECT_JOIN)
+  /** One join made or recorded (`{ mint, rule, at, to_id, from_id, title, about, units, applied }`), replacing the coin's row of that rule. */
+  storyJoinPut(r) { this.q.storyJoinPut.run({ mint: r.mint, rule: r.rule, at: r.at, to_id: r.to_id ?? null, from_id: r.from_id ?? null, title: r.title ?? null, about: r.about ?? null, units: r.units ?? null, applied: r.applied ? 1 : 0 }); }
+  /** Joins at or after `sinceS`, newest first. */
+  storyJoinsRecent(sinceS, limit = 1_000) { return this.q.storyJoinsRecent.all(sinceS, limit).map((r) => ({ mint: r.mint, rule: r.rule, at: Number(r.at), to_id: r.to_id == null ? null : Number(r.to_id), from_id: r.from_id == null ? null : Number(r.from_id), title: r.title ?? null, about: r.about ?? null, units: r.units == null ? null : Number(r.units), applied: Number(r.applied) })); }
+  /** Rows older than `cutS`; returns rows deleted. */
+  storyJoinsTrim(cutS) { return Number(this.q.storyJoinsTrim.run(cutS).changes); }
+  /**
+   * The NameBook's start: coins launched after `createdSinceS` (the coins_created index; never a scan of coin_tags,
+   * which has no index on its time) whose stored answer was filed or read at or after `atSinceS`, with the narrative
+   * they stand under (null: none). `byCode` from story_joins rows of rule name applied by code.
+   */
+  nameBookRows(createdSinceS, atSinceS) {
+    const code = new Set(this.storyJoinsRecent(atSinceS, 100_000).filter((r) => r.rule === "name" && r.applied).map((r) => r.mint));
+    return this.q.nameBookRows.all(createdSinceS).filter((r) => Number(r.at) >= atSinceS).map((r) => ({ mint: r.mint, name: r.name ?? null, symbol: r.symbol ?? null, creator: r.creator ?? null, createdAt: r.created_at == null ? null : Number(r.created_at), at: Number(r.at), storyId: r.narrative_id == null ? null : Number(r.narrative_id), byCode: code.has(r.mint) }));
+  }
   narrGet(id) { const r = this.q.narrGet.get(id); return r ? narrRow(r) : null; }
   /** The narrative with title key `key`; a merged narrative's key (narrMerge: an alias) leads to the one it was merged into. */
   narrByKey(key) { const r = this.q.narrByKey.get(key); if (r?.merged_into != null) return this.narrGet(Number(r.merged_into)); return r ? narrRow(r) : null; }

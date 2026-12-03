@@ -33,6 +33,7 @@ import { Posters, knownReader } from "./lib/posters.mjs";
 import { Profiles } from "./lib/profiles.mjs";
 import { Holders } from "./lib/holders.mjs";
 import { NarrTags, applyTagRules } from "./lib/narrtags.mjs";
+import { commonFromBaseline } from "./lib/alias-rule.mjs";
 import { PostLines } from "./lib/post-lines.mjs";
 import { StoryIds } from "./lib/story-ids.mjs";
 import { StoryHeaders } from "./lib/story-headers.mjs";
@@ -184,7 +185,8 @@ const holders = cfg.holders ? new Holders({ model, rpc: rpc.lane("holders"), log
 // the switch nothing is constructed: no client, no timer, and /api/stories answers as before.
 // Answers made under older tagging rules are deleted once (a few thousand rows at most), with the tagger on or off.
 applyTagRules(db, log);
-const narrTags = cfg.narrTags.on ? new NarrTags({ model, db, cfg: cfg.narrTags, posts: narrative?.posts ?? null, images, log }) : null;
+// ALIAS_STRICT: a one-word alias that launch names use commonly (the waves' name baseline, share >= 2e-4) is no join key
+const narrTags = cfg.narrTags.on ? new NarrTags({ model, db, cfg: cfg.narrTags.aliasStrict !== "off" ? { ...cfg.narrTags, aliasCommon: commonFromBaseline(() => nameCounts?.base ?? null) } : cfg.narrTags, posts: narrative?.posts ?? null, images, log }) : null;
 // Post lines (lib/post-lines.mjs): only with POST_LINES=on beside a running tagger. One model-written "subject: what
 // happened" line per starting post on Discover, on the tagger's model, key file and day's spend (one cap for both).
 const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, keep: cfg.postLines.keep === true, route: cfg.postLines.local === true ? narrTags.localRoute : null, log,

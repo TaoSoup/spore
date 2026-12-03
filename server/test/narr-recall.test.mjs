@@ -119,3 +119,22 @@ test("recall ranking: a story the coin's own name carries comes first; rare shar
   const plain = { mint: "m2", name: "Fees", symbol: "FEE", description: "diamond holder launchpad" };
   assert.equal(r.recall(plain)[0], 2349, "no name match: the rarer shared words decide (diamond is carried by one story)");
 });
+
+test("subject index (SUBJECT_JOIN): the first narrative of a subject is its one story; an older narrative that gets its about later does not take over; the same after a reload", () => {
+  const rows = [
+    { id: 10, title: "old untitled saga", about: null, kind: null, created: T - 10 * H, seen: T - 10 * H, liveAt: null, kindAt: null },
+    { id: 20, title: "warren buffett tribute", about: "Warren Buffett", kind: "person", created: T - 5 * H, seen: T - H, liveAt: null, kindAt: T - 5 * H },
+    { id: 30, title: "buffett playing trumpet", about: "Warren Buffett", kind: "person", created: T - 4 * H, seen: T - H, liveAt: null, kindAt: T - 4 * H },
+    { id: 40, title: "buffett alone", about: "Buffett", kind: "person", created: T - 3 * H, seen: T - H, liveAt: null, kindAt: T - 3 * H },
+  ];
+  const r = new NarrRecall().load(rows);
+  assert.equal(r.subjectStory("warren buffett"), 20);
+  assert.equal(r.primaryOf(30), 20); assert.equal(r.primaryOf(20), 20); assert.equal(r.primaryOf(40), 40, "one word: no subject");
+  r.setKind(10, "person", "Warren Buffett", T);
+  assert.equal(r.subjectStory("warren buffett"), 20, "first come, first kept");
+  assert.equal(r.primaryOf(10), 20);
+  const again = new NarrRecall().load([{ ...rows[0], kind: "person", about: "Warren Buffett", kindAt: T }, ...rows.slice(1)].reverse());
+  assert.equal(again.subjectStory("warren buffett"), 20, "sorted by when the about was set");
+  r.retitle(30, "buffett trumpet");
+  assert.equal(r.primaryOf(30), 20);
+});

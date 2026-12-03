@@ -271,8 +271,8 @@ for (const [name, make] of [["Db", () => new Db(":memory:")], ["MemoryTagStore",
     s.narrAdd({ title: WINSTON, theme: "animals", key: titleKey(WINSTON), at: T0 + 5, kind: "animal", about: "Winston" });
     s.narrTouch(1, T0 + 9); s.narrLive([2], T0 + 20);
     assert.deepEqual(s.narrAll(), [
-      { id: 1, title: "zorblax saga", about: null, kind: null, created: T0, seen: T0 + 9, liveAt: null },
-      { id: 2, title: WINSTON, about: "Winston", kind: "animal", created: T0 + 5, seen: T0 + 5, liveAt: T0 + 20 },
+      { id: 1, title: "zorblax saga", about: null, kind: null, created: T0, seen: T0 + 9, liveAt: null, kindAt: null },
+      { id: 2, title: WINSTON, about: "Winston", kind: "animal", created: T0 + 5, seen: T0 + 5, liveAt: T0 + 20, kindAt: T0 + 5 },
     ]);
     s.close?.();
   });

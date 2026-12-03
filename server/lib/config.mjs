@@ -280,6 +280,33 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const narrUpdRaw = oneOf("NARRATIVE_UPDATES", "off", ["off", "on"]);
   if (narrUpdRaw === "on" && !narrTags.on) errors.push("NARRATIVE_UPDATES=on needs NARRATIVES=on (story updates are recorded from the narrative tagger's filings)");
   narrTags.updates = narrTags.on && narrUpdRaw === "on";
+  // ALIAS_STRICT=off|shadow|on (Fable plan step 4a, default off): entity aliases used as join keys must be distinctive
+  // (lib/alias-rule.mjs aliasDistinctive: 2+ words only as a spelling of the entity's own name, glued or as initials,
+  // never another name: "elizabeth warren", "hal finney" for Peanut the Squirrel; or one word holding a 5+ letter word of the
+  // entity's key, never a pronoun, a common word or a first name alone: "warren", "buffet", "him", "currency" are no
+  // aliases of Warren Buffett). on: a loose stored alias is not used (the name gets its own entity), a loose span is not
+  // written as an alias, and an offered entity id is taken by its words only when every strong word of the ref is a word
+  // of the entity's key ("Elizabeth Warren" is not Warren Buffett). shadow: as off, the loose ones counted in health
+  // (`narrTags.refs.aliasStrict`). Stored rows are left as they are (scripts/alias-clean.mjs, dry-run by default). It
+  // needs STORY_LINKS shadow or on (the named things).
+  const aliasStrictRaw = oneOf("ALIAS_STRICT", "off", ["off", "shadow", "on"]);
+  if (aliasStrictRaw !== "off" && !narrTags.refs) errors.push(`ALIAS_STRICT=${aliasStrictRaw} needs STORY_LINKS=shadow or on (aliases belong to the named things)`);
+  narrTags.aliasStrict = narrTags.refs ? aliasStrictRaw : "off";
+  // SUBJECT_JOIN=off|shadow|on (Fable plan step 4, fixes 1 and 4; lib/subject-join.mjs, default off): a reading whose
+  // checked about is an existing distinctive subject (2+ words, not a standing figure) goes into that subject's one story
+  // (the first narrative that carried it, never an umbrella title; an OLD one only when the coin's text carries its
+  // anchors) instead of making a new one, and an answer for a later narrative of that
+  // subject goes there too (a new event becomes an update of the story); a coin every read filed under nothing joins the
+  // story of an identical coin (same full name of 2+ strong words, or one word naming the story's subject, and same
+  // ticker) a model filed under 6 h ago, when the copies agree (copies launched under 30 s apart are one launch unit; a
+  // coin joined by code is never evidence). on also
+  // offers that same-name story to the model first. shadow: every would-join is written to story_joins (applied 0) and
+  // counted in health (`narrTags.subjectJoin`), nothing is filed differently. It needs NARRATIVE_CONTINUE=on (the subject
+  // index and the about); on needs ALIAS_STRICT=on (a loose alias would let "Warren" stand for Warren Buffett).
+  const subjectJoinRaw = oneOf("SUBJECT_JOIN", "off", ["off", "shadow", "on"]);
+  if (subjectJoinRaw !== "off" && !narrTags.continue) errors.push(`SUBJECT_JOIN=${subjectJoinRaw} needs NARRATIVE_CONTINUE=on (subject joins use the story index and the narrative's about)`);
+  else if (subjectJoinRaw === "on" && narrTags.aliasStrict !== "on") errors.push("SUBJECT_JOIN=on needs ALIAS_STRICT=on (a loose alias such as \"warren\" would let another person's coin into a subject's story)");
+  narrTags.subjectJoin = narrTags.continue ? subjectJoinRaw : "off";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of

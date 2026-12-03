@@ -175,3 +175,39 @@ test("umbrellas are decided by fixed rules over counted rows: a NEVER or standin
   assert.equal(ents2.specific(wlf, T0 + 601), false);
   assert.equal(ents2.df(424242, T0).umbrella, true, "an unknown id never links");
 });
+
+test("ALIAS_STRICT: a stored loose alias (warren -> Warren Buffett) is used under off and shadow, ignored under on; a loose span is not written under on; an offered id by a shared word only when the ref's strong words are the entity's", () => {
+  const seed = (mode) => {
+    const ents = new EntityStore({ aliasMode: mode });
+    const wb = ents.resolve("Warren Buffett", "person", { nowS: T0 });
+    ents.db.aliasAdd("warren", wb.id); ents.db.aliasAdd("him", wb.id);
+    return { ents, id: wb.id };
+  };
+  for (const mode of ["off", "shadow"]) {
+    const { ents, id } = seed(mode);
+    assert.equal(ents.resolve("Warren", "person", { nowS: T0 + 1 }).id, id, mode);
+    assert.equal(ents.resolve("Elizabeth Warren", "person", { offeredId: id, nowS: T0 + 2 }).id, id, `${mode}: today's loose word join`);
+  }
+  const sh = seed("shadow").ents;
+  sh.resolve("Warren", "person", { nowS: T0 + 1 });
+  assert.equal(sh.snapshot().aliasStrict.aliasLoose, 1);
+  const { ents, id } = seed("on");
+  const w = ents.resolve("Warren", "person", { nowS: T0 + 1 });
+  assert.notEqual(w.id, id); assert.equal(w.created, true);
+  assert.equal(ents.resolve("Warren", "person", { nowS: T0 + 2 }).id, w.id, "the same entity next time (by its key)");
+  assert.notEqual(ents.resolve("Elizabeth Warren", "person", { offeredId: id, nowS: T0 + 3 }).id, id, "Elizabeth Warren is refused as Warren Buffett");
+  assert.notEqual(ents.resolve("Jimmy Buffett", "person", { offeredId: id, nowS: T0 + 3 }).id, id);
+  assert.equal(ents.resolve("Buffett", "person", { offeredId: id, nowS: T0 + 4 }).id, id, "his surname agrees");
+  assert.equal(ents.resolve("Warren Buffett", "person", { offeredId: id, nowS: T0 + 4 }).id, id);
+  // a loose span ("him") never becomes an alias under on; a distinctive one does
+  ents.resolve("Warren Buffett", "person", { span: "Oracle", nowS: T0 + 5 });
+  assert.equal(ents.db.entByAlias("oracle"), null);
+  ents.resolve("Warren Buffett", "person", { span: "WarrenBuffett", nowS: T0 + 6 });
+  assert.equal(ents.db.entByAlias("warrenbuffett"), id);
+  assert.ok(ents.snapshot().aliasStrict.aliasNotWritten >= 1);
+  // off: every answer exactly as without the setting
+  const a = new EntityStore(), b = new EntityStore({ aliasMode: "off" });
+  for (const s of [a, b]) { s.resolve("Warren Buffett", "person", { span: "Warren", nowS: T0 }); s.resolve("Warren", "person", { nowS: T0 + 1 }); }
+  assert.deepEqual([...a.db.aliases], [...b.db.aliases]);
+  assert.equal(b.snapshot().aliasStrict, undefined);
+});

@@ -126,6 +126,7 @@ import { EntityStore, checkRef, checkParody, checkAbout, ENT_ACTIVE } from "./en
 import { sameOutcome, normOutcome, pickB, rng, Q, qUnsure } from "./quorum.mjs";
 import { NarrRecall, continueGuard, coinStems, RECALL_MAX, RECALL_PER_COIN } from "./narr-recall.mjs";
 import { StoryUpdates, foldOf, planUpdates, updateKey } from "./story-updates.mjs";
+import { SubjectJoin, NAME_JOIN_WINDOW_S } from "./subject-join.mjs";
 import { TagTiming } from "./tag-timing.mjs";
 import { LocalRoute, ollamaClientFactory } from "./local-model.mjs";
 
@@ -988,7 +989,10 @@ export class MemoryTagStore {
   /** Narratives `ids` listed on Discover at `atS` (never moved back); how many changed (Db.narrLive). */
   narrLive(ids, atS) { let k = 0; for (const id of ids ?? []) { const n = this.narr.get(id); if (n && (n.liveAt == null || n.liveAt < atS)) { n.liveAt = atS; k++; } } return k; }
   /** Every narrative for the recall index (Db.narrAll). */
-  narrAll() { return [...this.narr.values()].sort((a, b) => a.id - b.id).map((n) => ({ id: n.id, title: n.title, about: n.about ?? null, kind: n.kind ?? null, created: n.created ?? 0, seen: n.seen ?? 0, liveAt: n.liveAt ?? null })); }
+  narrAll() { return [...this.narr.values()].sort((a, b) => a.id - b.id).map((n) => ({ id: n.id, title: n.title, about: n.about ?? null, kind: n.kind ?? null, created: n.created ?? 0, seen: n.seen ?? 0, liveAt: n.liveAt ?? null, kindAt: n.kindAt ?? null })); }
+  /** Subject joins (SUBJECT_JOIN, Db.storyJoinPut): one row per coin and rule, in memory. */
+  storyJoinPut(r) { this.joins ??= new Map(); this.joins.set(`${r.mint}|${r.rule}`, { ...r }); }
+  storyJoinsRecent(sinceS = 0) { return [...(this.joins?.values() ?? [])].filter((r) => r.at >= sinceS).sort((a, b) => b.at - a.at); }
   narrGet(id) { const n = this.narr.get(id); return n ? (n.kind ? { id: n.id, title: n.title, theme: n.theme, kind: n.kind, about: n.about ?? null } : { id: n.id, title: n.title, theme: n.theme }) : null; }
   narrByKey(key) { const id = this.keys.get(key); return id == null ? null : this.narrGet(id); }
   narrAdd({ title, theme, key, at, kind = null, about = null }) { const id = this.nextId++; this.narr.set(id, { id, title, theme, key, created: at, seen: at, ...(kind ? { kind, about: about ?? null, kindAt: at } : null) }); this.keys.set(key, id); return id; }
@@ -1089,8 +1093,13 @@ export class TagEngine {
    * also carries the narrative kind (`nk`, `about`; checkAbout), stored on the narrative once. `now` (ms) is injectable for tests.
    * `recall` (NARRATIVE_CONTINUE=on): a lib/narr-recall.mjs NarrRecall over the same store's narratives (see tag()).
    */
-  constructor({ store, model = DEFAULT_MODEL, clientFactory, dailyUsd = 1, perMin = PER_MIN, price = null, badRunPause = BAD_RUN_PAUSE, pictures = false, entities = null, kind = false, live = false, recall = null, quick = false, share = null, quorum = false, vote = false, snapOf = null, updates = null, now = Date.now, log = console } = {}) {
+  constructor({ store, model = DEFAULT_MODEL, clientFactory, dailyUsd = 1, perMin = PER_MIN, price = null, badRunPause = BAD_RUN_PAUSE, pictures = false, entities = null, kind = false, live = false, recall = null, quick = false, share = null, quorum = false, vote = false, snapOf = null, updates = null, subjectJoin = null, now = Date.now, log = console } = {}) {
     this.badRunPause = Math.max(1, badRunPause); this.pictures = !!pictures; this.entities = entities; this.kind = !!kind;
+    // `subjectJoin` (SUBJECT_JOIN shadow / on, lib/subject-join.mjs SubjectJoin, needs `recall`): fix 4 (an answer whose
+    // about is an existing distinctive subject, or one for a narrative whose subject's one story is another, goes into
+    // that story) and fix 1 (a coin filed under nothing joins the story of an identical coin a model filed under 6 h ago).
+    // Shadow records what would join and files as before; on applies. Null: off, every request and row as without it.
+    this.sj = recall && subjectJoin && subjectJoin.mode !== "off" ? subjectJoin : null;
     // `updates(narrId, mint, prevSeenS, nowS)` (NARRATIVE_UPDATES=on, docs/STORY-UPDATES-SPEC.md 1): NarrTags' one filing
     // helper, called for every coin this engine files under a narrative, with the narrative's last filing time read
     // before narrTouch moves it (null: made by this filing). Null: off, not a read more.
@@ -1253,7 +1262,13 @@ export class TagEngine {
           if (!c || c.reline || (c.careful && c.prevId != null)) continue;
           const st = coinStems(c);
           stemsOf.set(c.mint, st);
-          const ids = this.recall.recall(c, { exclude: shown, max: RECALL_PER_COIN, stems: st });
+          let ids = this.recall.recall(c, { exclude: shown, max: RECALL_PER_COIN, stems: st });
+          // SUBJECT_JOIN=on (fix 1, the offer): the story an identical coin (same name and ticker) was filed under by a
+          // model in the last 6 h goes first in this coin's recalled ids when the list does not show it (any name)
+          if (this.sj?.on) {
+            const same = this.sj.offerFor(c, Math.floor(this.now() / 1000));
+            if (same != null && !shown.has(same) && this.recall.has(same)) ids = [same, ...ids.filter((x) => x !== same)].slice(0, RECALL_PER_COIN);
+          }
           if (ids.length) lists.push([c.mint, ids]);
         }
         const mineOf = new Map();
@@ -1386,10 +1401,14 @@ export class TagEngine {
     const kindAsked = (a) => this.kind && (a.kind === "new" || (a.kind === "existing" && listedKind.get(a.id) === false));
     const kinded = new Set(), aboutCount = { kept: 0, dropped: 0, last: null };
     // `{ nk, about }` of answer `a` for coin `c` after checkAbout (`named`: its refs that passed checkRef), or null when not asked
+    // (kindRaw: checked, not counted; tallyAbout counts one: SUBJECT_JOIN's first reads check the about before they know
+    // the outcome and count it only for an outcome that is not none, as without it)
+    const kindRaw = (a, c, pic, named) => (kindAsked(a) ? checkAbout({ nk: a.nk, about: a.about }, c, { picture: pic, refs: named }) : null);
+    const tallyAbout = (k) => { if (!k) return; if (k.about) aboutCount.kept++; else if (k.why) { aboutCount.dropped++; aboutCount.last = k.why; } };
     const kindOf = (a, c, pic, named) => {
-      if (!kindAsked(a)) return null;
-      const k = checkAbout({ nk: a.nk, about: a.about }, c, { picture: pic, refs: named });
-      if (k.about) aboutCount.kept++; else if (k.why) { aboutCount.dropped++; aboutCount.last = k.why; }
+      const k = kindRaw(a, c, pic, named);
+      if (!k) return null;
+      tallyAbout(k);
       return { nk: k.nk, about: k.about };
     };
     const setKind = (id, k) => { if (id != null && k && this.store.narrKindSet?.(id, k.nk, k.about, nowS)) { kinded.add(id); note(() => this.recall.setKind(id, k.nk, k.about)); } };
@@ -1404,7 +1423,7 @@ export class TagEngine {
         if (!r) { refCount.dropped++; refCount.last = ck.why ?? "name"; continue; }
         refCount.kept++; rows.push({ id: r.id, how: "ref", span: ck.ref.span });
         // the entity's stored name (checkAbout uses it for an `about` that names this thing)
-        if (named) { let nm = ck.ref.name; try { nm = this.entities.db.entGet?.(r.id)?.name ?? nm; } catch { /* the ref's own name */ } named.push({ name: nm }); }
+        if (named) { let nm = ck.ref.name; try { nm = this.entities.db.entGet?.(r.id)?.name ?? nm; } catch { /* the ref's own name */ } named.push({ name: nm, kind: ck.ref.kind }); }
       }
       const p = checkParody(a.parody, c);
       if (p.parody) {
@@ -1439,7 +1458,10 @@ export class TagEngine {
         if (!a) { missed.push(c.mint); return; }
         const pic = this.pictures && hasPicture(c);
         // A second read (the quorum's vote): only the coin's outcome, through the same checks; nothing is stored.
-        if (this.vote) { votes.set(c.mint, this.#outcomeOf(a, c, titles, pic, count, guard)); done.set(c.mint, null); return; }
+        // (SUBJECT_JOIN: an answer for a narrative whose subject's one story is another counts as that story; the second
+        // read carries no about and no refs, so no subject is found here from a new title: NarrTags #sameVote matches a
+        // new title against the first read's subject join)
+        if (this.vote) { votes.set(c.mint, this.#outcomeOf(a, c, titles, pic, count, guard, this.sj ? {} : null)); done.set(c.mint, null); return; }
         // The story line: kept when it passes the checks; "" or no line is "nothing stated" (null); a line that fails is
         // stored as dropped, so the server's own line may quote the coin's text instead. Never a reason to drop the tag.
         const ck = checkCoinLine(a.line, c, { picture: pic });
@@ -1478,10 +1500,16 @@ export class TagEngine {
         // filed under nothing and no narrative made or touched, until a second read agrees (NarrTags #agree) or the
         // careful read decides. A retitle it suggests is not applied.
         if (this.quorum && !c.careful) {
-          const o = this.#outcomeOf(a, c, titles, pic, count, guard);
+          // SUBJECT_JOIN: the about is checked first, so a new title whose subject has its one story becomes that story
+          // (on; shadow: marked, recorded at the agreement), and two first reads with different titles agree
+          // (shadow: the stored pending outcome may carry the would-join, `sj`; nothing else differs)
+          const r0 = this.sj ? kindRaw(a, c, pic, named) : null;
+          const o = this.#outcomeOf(a, c, titles, pic, count, guard, this.sj ? { about: r0?.about ?? null, named } : null);
           // the narrative kind waits with the outcome (sameOutcome compares the tag only) for #agree to store it
-          const k = o.kind !== "none" ? kindOf(a, c, pic, named) : null;
+          let k = null;
+          if (o.kind !== "none") { if (this.sj) { tallyAbout(r0); k = r0 ? { nk: r0.nk, about: r0.about } : null; } else k = kindOf(a, c, pic, named); }
           if (k) { o.nk = k.nk; o.about = k.about; }
+          if (this.sj) note(() => this.sj.note(c, null, nowS));
           this.store.tagSet({ mint: c.mint, narrativeId: null, at: nowS, model: by, asks: (c.asks ?? 0) + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !descText(c.description), hadImg: pic, line, lineV: COIN_LINE_VERSION, refsV: refs ? REFS_VERSION : 0, quick: this.quick, qs: Q.PENDING, pend: o });
           pended.set(c.mint, o); done.set(c.mint, null);
           return;
@@ -1490,7 +1518,15 @@ export class TagEngine {
         // name again) is filed only under a title that names it by its name or ticker (titleFitsName). The coin it is
         // priced in does not stand in for text. A coin sent with its picture is not guarded: the picture is its evidence.
         const fits = (title) => pic || saysSubject(c) || titleFitsName(title, c);
-        let id = null, madeNow = false;
+        let id = null, madeNow = false, byCode = false;
+        // SUBJECT_JOIN (lib/subject-join.mjs): the narrative an answer files under, sent on to its subject's one story
+        // when that is another (fix 4; on: applied, shadow: recorded only). A read naming another person is left as is.
+        const sjMove = (nid) => {
+          const r = this.sj && nid != null ? this.sj.forExisting(nid, named, c, nowS) : null;
+          if (!r?.to) return nid;
+          this.sj.record({ mint: c.mint, rule: "subject_existing", to: r.to, from: nid, at: nowS }, note);
+          return this.sj.on ? r.to : nid;
+        };
         // Then the continuation guard (NARRATIVE_CONTINUE; off: it passes): a refused join is "none".
         if (a.kind === "existing") {
           if (!fits(titles.get(a.id))) count.forced++;
@@ -1499,6 +1535,7 @@ export class TagEngine {
             setKind(id, kindOf(a, c, pic, named));
             // The first suggestion that is not the listed title again counts; an echo is no suggestion (nothing refused).
             if (a.retitle && !wider.has(id) && titleKey(a.retitle) !== titleKey(titles.get(id))) wider.set(id, a.retitle);
+            id = sjMove(id);
           }
         }
         else if (a.kind === "new") {
@@ -1507,7 +1544,13 @@ export class TagEngine {
           else if (!fits(a.title)) count.forced++;
           else {
             const have = this.store.narrByKey(key), k = kindOf(a, c, pic, named);
-            if (have) { if (guard(have.id, c, { merge: true })) { id = have.id; count.merged++; setKind(id, k); } }
+            // SUBJECT_JOIN (fix 4): a new title whose checked about is a distinctive subject that already has its one
+            // story goes into that story, no narrative made (never an umbrella story; an OLD one only when the coin's
+            // text carries its anchors: SubjectJoin.fits); a new event there becomes an update of it (NARRATIVE_UPDATES)
+            const sjNew = !have && this.sj && k?.about ? this.sj.forNew(k.about, named, c, nowS) : null;
+            if (sjNew?.to != null) this.sj.record({ mint: c.mint, rule: "subject_new", to: sjNew.to, title: a.title, about: k.about, at: nowS }, note);
+            if (have) { if (guard(have.id, c, { merge: true })) { id = have.id; count.merged++; setKind(id, k); id = sjMove(id); } }
+            else if (sjNew?.to != null && this.sj.on) id = sjNew.to;
             else {
               id = this.store.narrAdd({ title: a.title, theme: a.theme, key, at: nowS, ...(k ? { kind: k.nk, about: k.about } : null) }); count.added++; if (k) this.stats.kindsSet++;
               const made = id; madeNow = true;
@@ -1515,6 +1558,15 @@ export class TagEngine {
             }
           }
         }
+        // SUBJECT_JOIN (fix 1): a coin this read files under nothing joins the story an identical coin (same full name
+        // and ticker, a name of 2+ strong words) was filed under by a model under 6 h ago, when its copies agree on one
+        // story and it is no umbrella (lib/subject-join.mjs NameBook); only when the model answered none (no story, or a
+        // new title with no words): never over a model answer the guard or the name check refused
+        if (id == null && this.sj && a.kind !== "existing" && !(a.kind === "new" && titleKey(a.title))) {
+          const r = this.sj.forName(c, nowS);
+          if (r.to != null) { this.sj.record({ mint: c.mint, rule: "name", to: r.to, title: r.from ?? null, units: r.units, at: nowS }, note); if (this.sj.on) { id = r.to; byCode = true; } }
+        }
+        if (this.sj) { const sid = id, bc = byCode; note(() => this.sj.note(c, sid, nowS, bc)); }
         // story updates (NARRATIVE_UPDATES): the narrative's last filing is read before narrTouch moves it
         if (id != null && this.updates) { let prev = null; if (!madeNow) { try { prev = this.store.narrSeen(id); } catch { prev = null; } } this.updates(id, c.mint, prev, nowS); }
         if (id != null) { this.store.narrTouch(id, nowS); filed.set(id, (filed.get(id) ?? 0) + 1); const t = id; note(() => this.recall.touch(t, nowS)); }
@@ -1563,16 +1615,30 @@ export class TagEngine {
    * batch's forced / merged counters. `guard(id, c, { merge })`: the continuation guard (NARRATIVE_CONTINUE, tag()'s;
    * omitted: none), applied to a listed id and to the narrative a new title merges into: refused, the outcome is none.
    */
-  #outcomeOf(a, c, titles, pic, count, guard = null) {
+  #outcomeOf(a, c, titles, pic, count, guard = null, sx = null) {
     const fits = (title) => pic || saysSubject(c) || titleFitsName(title, c);
-    if (a.kind === "existing") { if (fits(titles.get(a.id))) return !guard || guard(a.id, c) ? { kind: "existing", id: a.id } : { kind: "none" }; count.forced++; return { kind: "none" }; }
+    // SUBJECT_JOIN (`sx`: `{ about, named }` of this read, the about checked; null: off): an outcome for a narrative whose
+    // subject's one story is another, and a new title whose about is a subject with its one story, become that story
+    // (on) or carry the would-join (`sj`, shadow); #agree records it when the coin is filed
+    const nowS = Math.floor(this.now() / 1000);
+    const move = (o) => {
+      if (!sx || !this.sj || o.kind !== "existing") return o;
+      const r = this.sj.forExisting(o.id, sx.named ?? null, c, nowS);
+      if (!r.to) return o;
+      const sj = { rule: "subject_existing", to: r.to, from: o.id };
+      return this.sj.on ? { kind: "existing", id: r.to, sj } : { ...o, sj };
+    };
+    if (a.kind === "existing") { if (fits(titles.get(a.id))) return !guard || guard(a.id, c) ? move({ kind: "existing", id: a.id }) : { kind: "none" }; count.forced++; return { kind: "none" }; }
     if (a.kind === "new") {
       const key = titleKey(a.title);
       if (!key) return { kind: "none" };
       if (!fits(a.title)) { count.forced++; return { kind: "none" }; }
       const have = this.store.narrByKey(key);
-      if (have) { if (guard && !guard(have.id, c, { merge: true })) return { kind: "none" }; count.merged++; return { kind: "existing", id: have.id }; }
-      return { kind: "new", key, title: a.title, theme: a.theme };
+      if (have) { if (guard && !guard(have.id, c, { merge: true })) return { kind: "none" }; count.merged++; return move({ kind: "existing", id: have.id }); }
+      const o = { kind: "new", key, title: a.title, theme: a.theme };
+      const r = sx?.about && this.sj ? this.sj.forNew(sx.about, sx.named ?? null, c, nowS) : null;
+      if (r?.to != null) { const sj = { rule: "subject_new", to: r.to, title: a.title, about: sx.about }; return this.sj.on ? { kind: "existing", id: r.to, sj } : { ...o, sj }; }
+      return o;
     }
     return { kind: "none" };
   }
@@ -1666,7 +1732,7 @@ export class NarrTags {
     if (!why && !localOn && !priceOf(this.modelId, cfg)) why = `no price is known for model ${cleanText(this.modelId, 60)} (set NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M)`;
     if (why) { log.warn?.(`narrtags: NARRATIVES=on but ${why}; narrative tags stay off`); return; }
     // Named things (cfg.refs: STORY_LINKS shadow or on): asked for in the same requests, stored beside the tags.
-    this.entities = cfg.refs ? new EntityStore({ db, now }) : null;
+    this.entities = cfg.refs ? new EntityStore({ db, now, ...(cfg.aliasStrict && cfg.aliasStrict !== "off" ? { aliasMode: cfg.aliasStrict, common: cfg.aliasCommon ?? null } : null) }) : null;
     const claudeFactory = clientFactory ?? (localOn ? null : anthropicClientFactory(cfg.keyFile));
     // `localFactory` (tests pass a fake Ollama client): the local client; one LocalRoute for every engine, so they switch together
     this.localRoute = localMode === "off" ? null : new LocalRoute({ mode: localMode, model: cfg.local.model, url: cfg.local.url, numCtx: cfg.local.numCtx, claudeFactory,
@@ -1686,21 +1752,27 @@ export class NarrTags {
     // recall index over every narrative (lib/narr-recall.mjs, read once here from Db.narrAll, then kept up to date where
     // the engines, #agree and seenOnPage write), shared by all three engines so the two quorum reads recall alike.
     // `cont`: counters of #agree's re-check. A store that cannot be read leaves it off (one log line).
-    this.recall = null; this.cont = null;
+    this.recall = null; this.cont = null; this.sj = null;
     // It needs live stories too (cfg.live, as lib/config.mjs requires): an OLD story is one neither filed nor listed on
     // Discover lately, and without NARRATIVE_LIVE nothing says a story is listed, so every story on the page that no coin
     // was filed under for CONTINUE_OLD_S (a quiet spell, a tagger pause) would count as old.
     if (cfg.continue && this.kind && cfg.live) {
-      try { this.recall = new NarrRecall().load(db.narrAll()); this.cont = { agreeRefused: 0, agreeOld: 0 }; }
-      catch (e) { this.recall = null; log.warn?.(`narrtags: NARRATIVE_CONTINUE=on but the narratives could not be read for recall (${e?.code ?? e?.name ?? "error"}); story continuations stay off`); }
+      // Subject joins (cfg.subjectJoin: SUBJECT_JOIN shadow / on, needs NARRATIVE_CONTINUE; lib/subject-join.mjs): the
+      // recall index also keys each narrative by its subject (with the entity aliases), and all engines and #agree share
+      // one SubjectJoin (its NameBook of recent reads by name and ticker). Off: null, nothing read or written.
+      const sjMode = cfg.subjectJoin === "shadow" || cfg.subjectJoin === "on" ? cfg.subjectJoin : "off";
+      this.sj = sjMode === "off" ? null : new SubjectJoin({ mode: sjMode, store: db, entities: this.entities, common: cfg.aliasCommon ?? null, coinInfo: (m) => { const c = this.model?.coins?.get(m); return c ? { creator: c.creator ?? null, createdAt: c.createdAt ?? null } : null; }, log });
+      const sjRef = this.sj;
+      try { this.recall = new NarrRecall(sjRef ? { subjectOf: (about) => sjRef.subjectOf(about).key } : {}).load(db.narrAll()); this.cont = { agreeRefused: 0, agreeOld: 0 }; if (this.sj) this.sj.recall = this.recall; }
+      catch (e) { this.recall = null; this.sj = null; log.warn?.(`narrtags: NARRATIVE_CONTINUE=on but the narratives could not be read for recall (${e?.code ?? e?.name ?? "error"}); story continuations stay off`); }
     }
-    const recall = this.recall;
+    const recall = this.recall, subjectJoin = this.sj;
     // Story updates (cfg.updates: NARRATIVE_UPDATES=on, docs/STORY-UPDATES-SPEC.md): every filing of a coin under a
     // narrative, by any engine or #agree, goes through #noteFiling, which records the story's dated updates
     // (lib/story-updates.mjs, story_updates rows); the cards read them (lib/coinrows.mjs). Off: null, nothing read or written.
     this.updates = cfg.updates ? new StoryUpdates({ db, coinInfo: (m) => this.#coinInfo(m), now, log }) : null;
     const updates = this.updates ? (id, mint, prevSeenS, nowS) => this.#noteFiling(id, mint, prevSeenS, nowS) : null;
-    this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: priceFor(cfg), pictures: this.pics.on, entities: this.entities, kind: this.kind, live, recall, updates, now, log });
+    this.engine = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: priceFor(cfg), pictures: this.pics.on, entities: this.entities, kind: this.kind, live, recall, updates, subjectJoin, now, log });
     this.on = true;
     // The timing log (cfg.timing: NARRATIVE_TIMING=on, docs/TAG-SPEED-SPEC.md): per coin, when each step of its filing
     // happened (lib/tag-timing.mjs), noted in memory and written in one transaction every few seconds (sweep). Off: null.
@@ -1714,14 +1786,14 @@ export class NarrTags {
       else {
         const size = Math.min(BATCH, Math.max(4, Number.isInteger(b.size) ? b.size : 16));
         this.batch = { model: bModel, size, carefulBuyers: b.carefulBuyers ?? 25, carefulAfterS: b.carefulAfterS ?? 600, carefulShare: Math.min(1, Math.max(0, b.carefulShare ?? 0.5)) };
-        this.quick = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: this.entities, kind: this.kind, live, recall, quick: true, updates, now, log });
+        this.quick = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: this.entities, kind: this.kind, live, recall, quick: true, updates, subjectJoin, now, log });
         this.engine.share = { usd: (cfg.dailyUsd ?? 1) * this.batch.carefulShare };
         // The quorum: a second cheap read of every first read (the batch model, the plain first-read instructions, no
         // group blocks, no pictures, no named things, card-mates in different requests), offered the same narratives;
         // the first read's answers wait as pending until it agrees. Its spend goes to the day's row (one cap).
         if (cfg.quorum?.on) {
           this.quick.quorum = true;
-          this.qb = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: null, live, recall, vote: true, snapOf: this.quick, updates, now, log });
+          this.qb = new TagEngine({ store: db, model: bModel, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: bPrice, pictures: false, entities: null, live, recall, vote: true, snapOf: this.quick, updates, subjectJoin, now, log });
           // Fast second reads (cfg.quorum.fast, NARRATIVE_QUORUM_FAST): the lane (#fastPump) sends them as soon as they
           // wait, QUORUM_FAST_GAP_MS apart at least: the engine's own minute limit is raised so it never spaces them wider.
           if (cfg.quorum.fast) {
@@ -1746,6 +1818,13 @@ export class NarrTags {
     if (!this.on || this.started || this.stopped) return this;
     this.started = true;
     try { for (const r of this.db.tagRecentCreated(Math.floor(this.now() / 1000) - NEW_S)) this.#noteNew(r.id, r.mint, r.createdAt); } catch (e) { this.log.warn?.(`narrtags: recent tags not loaded (${e?.code ?? "error"})`); }
+    // SUBJECT_JOIN: the NameBook starts from the coins launched in the last day whose answer was stored in the last 6 h
+    // (the coins_created index; a coin launched earlier and read lately is missed until it is read again)
+    if (this.sj && typeof this.db.nameBookRows === "function") {
+      const nowS = Math.floor(this.now() / 1000);
+      try { const n = this.sj.fill(this.db.nameBookRows(nowS - 86_400, nowS - NAME_JOIN_WINDOW_S)); this.log.info?.(`narrtags: SUBJECT_JOIN=${this.sj.mode}: ${n} recent reads loaded by name and ticker`); }
+      catch (e) { this.log.warn?.(`narrtags: SUBJECT_JOIN=${this.sj.mode}: recent reads not loaded (${e?.code ?? "error"}); name joins see reads from now on`); }
+    }
     this.timer = setInterval(() => { this.sweep(); this.pump(); }, TICK_MS); this.timer.unref?.();
     // story updates: narratives filed or listed in the last 7 days get their rows from their stored filings, a few a step
     this.updates?.startBackfill();
@@ -1905,6 +1984,8 @@ export class NarrTags {
     }
     // named things: rows older than lib/entities.mjs KEEP_DAYS go, at most once an hour
     if (this.entities && t - this.trimmedAt >= TRIM_MS) { this.trimmedAt = t; this.entities.trim(Math.floor(t / 1000)); }
+    // SUBJECT_JOIN: story_joins kept 14 days; the NameBook drops reads older than twice its window
+    if (this.sj && t - (this.sjTrimmedAt ?? 0) >= TRIM_MS) { this.sjTrimmedAt = t; const s = Math.floor(t / 1000); this.sj.book.prune(s); try { this.db.storyJoinsTrim?.(s - 14 * 86_400); } catch { /* next time */ } }
   }
   /**
    * `tagging` of the stories body; with `paused: { reason, since }` while the first reads are paused (TagEngine
@@ -1988,6 +2069,8 @@ export class NarrTags {
       // refused by the guard (the reads' and #agree's re-check), joins to an OLD story that stood; the recall index's df
       // distribution (`index`: the measured counts behind RECALL_DF_MAX)
       ...(this.recall ? { continue: this.#continueSnapshot() } : null),
+      // subject joins (SUBJECT_JOIN shadow / on): joins made (on) or that would be made (shadow) per rule, refusals per reason, the NameBook's size
+      ...(this.sj ? { subjectJoin: this.sj.snapshot() } : null),
       // story updates (NARRATIVE_UPDATES=on): since start, origin updates opened, waves written, filings that raised an
       // update, narratives whose rows were rebuilt from their stored filings
       ...(this.updates ? { updates: this.updates.snapshot() } : null),
@@ -2434,6 +2517,15 @@ export class NarrTags {
     this.careOpenMemo = { at: t, open };
     return open;
   }
+  /**
+   * SUBJECT_JOIN=on: the second read's new title `b` agrees with first read `a` that the subject join sent into its
+   * subject's story (`first.sj`, rule subject_new) when it is the same title (titleKey): the second read carries no about,
+   * so it cannot make the same join itself. Off / shadow: false (shadow keeps the first read's new title, sameOutcome).
+   */
+  #sameVote(a, b, first) {
+    const j = first?.sj;
+    return !!(this.sj?.on && j?.rule === "subject_new" && a?.kind === "existing" && a.id === j.to && b?.kind === "new" && b.key && b.key === titleKey(j.title ?? ""));
+  }
   /** A disagreement left unsure because the careful share or the day's cap is spent: counted once per coin. */
   #capStop(mint) {
     if (this.capSeen.has(mint)) return;
@@ -2467,10 +2559,35 @@ export class NarrTags {
       wasOld = g.old;
       return nid;
     };
+    // SUBJECT_JOIN: the join this agreement makes (on) or would make (shadow): the first read's (`first.sj`, marked by
+    // #outcomeOf), else one found now (a subject's story made since, with the coin's stored refs), else (agreed none)
+    // the same name and ticker (fix 1). The subject's story passes SubjectJoin.fits again (no umbrella; an OLD story only
+    // when the coin's text carries its anchors). Memory (counts, the NameBook) follows once the transaction stands.
+    const sj = this.sj, sjc = sj ? this.describe(mint) : null, after = [], defer = (f) => after.push(f);
+    let mark = null, byCode = false;
+    if (sj) {
+      mark = first?.sj && Number.isInteger(first.sj.to) ? first.sj : null;
+      if (mark && sj.fits(mark.to, sjc, nowS)) mark = null;
+      if (!mark && a.kind !== "none") {
+        let refs = null;
+        try { refs = this.entities ? this.entities.refsOf(mint) : null; } catch { refs = null; }
+        if (a.kind === "existing") { const r = sj.forExisting(a.id, refs, sjc, nowS); if (r.to) mark = { rule: "subject_existing", to: r.to, from: a.id }; }
+        else if (a.kind === "new" && k?.about && !this.db.narrByKey(a.key)) { const r = sj.forNew(k.about, refs, sjc, nowS); if (r.to != null) mark = { rule: "subject_new", to: r.to, title: a.title, about: k.about }; }
+      }
+      if (mark && !this.recall?.has(mark.to)) mark = null;
+    }
     try {
       const write = () => {
-        if (a.kind === "existing") id = recheck(this.db.narrGet(a.id) ? a.id : null);
+        if (mark && sj.on) id = this.db.narrGet(mark.to) ? mark.to : null;
+        else if (a.kind === "existing") id = recheck(this.db.narrGet(a.id) ? a.id : null);
         else if (a.kind === "new") { const have = this.db.narrByKey(a.key); if (have) id = recheck(have.id); else { id = this.db.narrAdd({ title: a.title, theme: THEMES.includes(a.theme) ? a.theme : "other", key: a.key, at: nowS, ...k }); made = true; kinded = !!k; } }
+        if (mark) sj.record({ mint, rule: mark.rule, to: mark.to, from: mark.from ?? null, title: mark.title ?? null, about: mark.about ?? null, at: nowS }, defer);
+        // fix 1: an agreed "none" joins the story of an identical coin a model filed under 6 h ago
+        if (id == null && sj && sjc && a.kind === "none") {
+          const r = sj.forName(sjc, nowS);
+          if (r.to != null) { sj.record({ mint, rule: "name", to: r.to, title: r.from ?? null, units: r.units, at: nowS }, defer); if (sj.on) { id = r.to; byCode = true; } }
+        }
+        if (sj && sjc) { const sid = id, bc = byCode; defer(() => sj.note(sjc, sid, nowS, bc)); }
         if (id != null && k && !made && this.db.narrKindSet?.(id, k.kind, k.about, nowS)) kinded = true;
         // story updates (NARRATIVE_UPDATES): the narrative's last filing is read before narrTouch moves it
         if (id != null && this.updates) { let prev = null; if (!made) { try { prev = this.db.narrSeen(id); } catch { prev = null; } } this.#noteFiling(id, mint, prev, nowS); }
@@ -2481,6 +2598,7 @@ export class NarrTags {
       };
       if (typeof this.db.transaction === "function") this.db.transaction(write); else write();
     } catch { this.qstats.storeFailed++; return; }
+    for (const f of after) { try { f(); } catch { /* memory misses one change */ } }
     if (this.recall) {
       // the index follows what was written
       try {
@@ -2561,7 +2679,7 @@ export class NarrTags {
         if (!v) { again(c); continue; }
         if (tm) tm.note(c.mint, { second_done: this.now() });
         const a = normOutcome(c.qe.a, narrBy), b = normOutcome(v, narrBy);
-        if (sameOutcome(a, b)) this.#agree(c.mint, a, c.qe.a); else this.#disagree(c.mint, c.qe.a);
+        if (sameOutcome(a, b) || this.#sameVote(a, b, c.qe.a)) this.#agree(c.mint, a, c.qe.a); else this.#disagree(c.mint, c.qe.a);
       }
       return true;
     }

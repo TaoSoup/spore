@@ -35,6 +35,7 @@ import { evidenceOf } from "./coin-lines.mjs";
 import { flagText } from "./narrative.mjs";
 import { cleanText, REF_KINDS, REFS_MAX, REFS_VERSION, NARR_KINDS, ABOUT_MAX } from "./narrtags.mjs";
 import { NEVER } from "../scripts/subject-replay.mjs";
+import { aliasDistinctive, wordsAgree } from "./alias-rule.mjs";
 
 export { REF_KINDS, REFS_MAX, REFS_VERSION, NARR_KINDS, ABOUT_MAX };
 /** Entities listed in a request's <things> block (the most recently seen). */
@@ -49,6 +50,8 @@ export const NAME_MAX = 60, SPAN_MAX = 60, SPAN_MIN = 2;
 export const DF_WINDOW = 7, DF_DAYS = 4, DF_DAY_COINS = 3, DF_SHARE = 0.02, DF_MIN_TOTAL = 500, DF_WARM_DAYS = 3;
 /** Real assets every other coin names, umbrellas by name like the standing people (no counting needed on day one). */
 export const STANDING_ASSETS = Object.freeze(["bitcoin", "btc", "ethereum", "eth"]);
+/** Alias modes (ALIAS_STRICT, lib/alias-rule.mjs); loose-join samples kept for health. */
+export const ALIAS_MODES = Object.freeze(["off", "shadow", "on"]), ALIAS_SAMPLES = 50;
 /** How long specific() remembers an answer (ms); coins whose refs stay in memory; how long rows are kept (days). */
 export const DF_MEMO_MS = 600_000, REFS_LRU = 50_000, KEEP_DAYS = 14;
 /** The entity id under which entity_days counts every coin read with refs that day (and the coin_refs marker row of a read). */
@@ -206,8 +209,16 @@ export class MemoryEntityDb {
  * The entity table and the per-coin refs. `db`: lib/db.mjs Db or MemoryEntityDb (the default). `now` (ms) injectable.
  */
 export class EntityStore {
-  constructor({ db = null, now = Date.now } = {}) {
+  /**
+   * `aliasMode` (ALIAS_STRICT): "off" as before; "shadow" as before, counting the loose alias hits, aliases not written
+   * and loose offered ids that "on" would refuse (health); "on": only a distinctive alias (lib/alias-rule.mjs
+   * aliasDistinctive) is used or written as a join key, and an offered id is taken by its words only when the ref's
+   * strong words are all words of the entity's key (wordsAgree). `common(word)`: the launch-name baseline test.
+   */
+  constructor({ db = null, now = Date.now, aliasMode = "off", common = null } = {}) {
     this.db = db ?? new MemoryEntityDb(); this.now = now;
+    this.aliasMode = ALIAS_MODES.includes(aliasMode) ? aliasMode : "off"; this.common = typeof common === "function" ? common : null;
+    this.astats = { aliasLoose: 0, aliasNotWritten: 0, offerLoose: 0, last: [] };
     this.cache = new Map(); // mint -> [{ id, name, kind, how, span }]; least recently used first
     this.names = new Map(); // id -> { id, name, kind, key }
     this.memo = new Map(); // id -> { at, df }
@@ -232,12 +243,29 @@ export class EntityStore {
   #agrees(id, key, sk) {
     const e = this.#ent(id);
     if (!e) return false;
-    for (const k of [key, sk]) if (k && (k === e.key || this.db.entByAlias(k) === id)) return true;
-    const own = new Set(e.key.split(" ").filter((w) => (w.match(/\p{L}/gu) ?? []).length >= 3 && !NEVER_WORDS.has(w)));
-    if ([key, sk].some((k) => k && k.split(" ").some((w) => own.has(w)))) return true;
     // the entity's initials, 3+ of them ("WLF" for World Liberty Financial)
     const ini = e.key.includes(" ") ? acronymOf(e.key).toLowerCase() : "";
-    return ini.length >= 3 && [key, sk].some((k) => k === ini);
+    const byIni = ini.length >= 3 && [key, sk].some((k) => k === ini);
+    const old = () => {
+      for (const k of [key, sk]) if (k && (k === e.key || this.db.entByAlias(k) === id)) return true;
+      const own = new Set(e.key.split(" ").filter((w) => (w.match(/\p{L}/gu) ?? []).length >= 3 && !NEVER_WORDS.has(w)));
+      if ([key, sk].some((k) => k && k.split(" ").some((w) => own.has(w)))) return true;
+      return byIni;
+    };
+    if (this.aliasMode === "off") return old();
+    // ALIAS_STRICT: an alias only when distinctive; the words only when every strong word of the ref is the entity's
+    const strict = [key, sk].some((k) => k && (k === e.key || (this.db.entByAlias(k) === id && this.#aliasOk(k, e)) || wordsAgree(k, e))) || byIni;
+    const was = old();
+    if (was && !strict) this.#loose("offerLoose", key, e);
+    return this.aliasMode === "on" ? strict : was;
+  }
+  /** Whether alias `k` may stand for entity `e` as a join key (lib/alias-rule.mjs aliasDistinctive with the baseline). */
+  #aliasOk(k, e) { return !!e && aliasDistinctive(k, e, { common: this.common }).ok; }
+  /** A loose join that ALIAS_STRICT=on refuses (shadow: would refuse): counted, the last ALIAS_SAMPLES kept for health. */
+  #loose(what, alias, e) {
+    this.astats[what]++;
+    this.astats.last.push({ what, alias, entity: e?.id ?? null, key: e?.key ?? null });
+    if (this.astats.last.length > ALIAS_SAMPLES) this.astats.last.shift();
   }
   /**
    * The entity a name is filed under, made when new: `{ id, created }`, or null for a name with no key. `offeredId` (an
@@ -252,14 +280,24 @@ export class EntityStore {
     const sk0 = span ? entityKey(span) : "";
     let id = null, created = false;
     if (offeredId > 0 && this.has(offeredId)) { if (this.#agrees(offeredId, key, sk0)) id = offeredId; else this.stats.offerRefused++; }
-    if (id == null) id = this.db.entByAlias(key);
+    if (id == null) {
+      const hit = this.db.entByAlias(key);
+      // ALIAS_STRICT: a loose alias ("warren" for Warren Buffett) is no join key: "on" files the name under its own entity
+      // (entAdd returns the entity of that key when one exists); the stored alias row is left as it is
+      if (hit != null && this.aliasMode !== "off" && !this.#aliasOk(key, this.#ent(hit))) { this.#loose("aliasLoose", key, this.#ent(hit)); id = this.aliasMode === "on" ? null : hit; }
+      else id = hit;
+    }
     if (id == null) {
       id = this.db.entAdd({ name, kind: REF_KINDS.includes(kind) ? kind : "org", key, at: nowS });
       this.db.aliasAdd(key, id); created = true; this.stats.created++;
     }
     const sk = sk0;
     if (sk && sk !== key) {
-      if ((sk.match(/\p{L}/gu) ?? []).length >= 3 && !neverKey(sk) && this.db.entByAlias(sk) == null) { this.db.aliasAdd(sk, id); this.stats.aliased++; }
+      const free = (sk.match(/\p{L}/gu) ?? []).length >= 3 && !neverKey(sk) && this.db.entByAlias(sk) == null;
+      // ALIAS_STRICT: the span's key becomes an alias only when distinctive for the entity (shadow: written, counted)
+      const strictOk = this.aliasMode === "off" || !free || this.#aliasOk(sk, this.#ent(id));
+      if (!strictOk) this.#loose("aliasNotWritten", sk, this.#ent(id));
+      if (free && (strictOk || this.aliasMode === "shadow")) { this.db.aliasAdd(sk, id); this.stats.aliased++; }
       else if (this.db.entByAlias(sk) !== id) this.stats.aliasRefused++;
     }
     this.db.entTouch(id, nowS);
@@ -334,6 +372,9 @@ export class EntityStore {
   snapshot(nowS = Math.floor(this.now() / 1000)) {
     let entities = null, aliases = null, days = null;
     try { entities = this.db.entCount(); aliases = this.db.aliasCount(); days = this.db.entDaysOf(ALL, dayOf(nowS - (DF_WINDOW - 1) * 86_400)).length; } catch { /* unknown */ }
-    return { entities, aliases, days, created: this.stats.created, aliased: this.stats.aliased, aliasRefused: this.stats.aliasRefused, offerRefused: this.stats.offerRefused, specificAsked: this.stats.specificAsked, umbrella: this.stats.umbrella };
+    const out = { entities, aliases, days, created: this.stats.created, aliased: this.stats.aliased, aliasRefused: this.stats.aliasRefused, offerRefused: this.stats.offerRefused, specificAsked: this.stats.specificAsked, umbrella: this.stats.umbrella };
+    // ALIAS_STRICT shadow / on: loose alias hits, aliases not written, loose offered ids (refused under on), the last samples
+    if (this.aliasMode !== "off") out.aliasStrict = { mode: this.aliasMode, aliasLoose: this.astats.aliasLoose, aliasNotWritten: this.astats.aliasNotWritten, offerLoose: this.astats.offerLoose, last: this.astats.last.slice(-10) };
+    return out;
   }
 }

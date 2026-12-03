@@ -35,6 +35,7 @@ import { umbrellaKey, STANDING_ASSETS } from "./entities.mjs";
 import { NEVER } from "../scripts/subject-replay.mjs";
 import { STOP } from "../scripts/story-groups.mjs";
 import { NAME_FILLER, FUNCTION_WORDS, SUFFIXES } from "./name-features.mjs";
+import { subjectKeyOf } from "./subject-join.mjs";
 
 /** A stem carried by more narratives than this is no anchor (starting value; health reports the measured distribution). */
 export const RECALL_DF_MAX = 12;
@@ -124,16 +125,23 @@ export class NarrRecall {
   /**
    * `dfMax`: RECALL_DF_MAX; `at` (unix s, replays): the time "old" is judged at, instead of the caller's now.
    */
-  constructor({ dfMax = RECALL_DF_MAX, at = null } = {}) {
+  constructor({ dfMax = RECALL_DF_MAX, at = null, subjectOf = null } = {}) {
     this.dfMax = dfMax; this.at = Number.isFinite(at) ? at : null;
+    // The subject index (SUBJECT_JOIN, lib/subject-join.mjs, fix 4): each narrative's subject key (`subjectOf(about)` ->
+    // key or "": lib/subject-join.mjs subjectKeyOf, with the entity aliases when the tagger gives them), and per subject
+    // its PRIMARY narrative: the first that carried it (first come, first kept; load() sorts by when the about was set,
+    // so a restart gives the same primary). Read only by the subject joins.
+    this.subjectOf = typeof subjectOf === "function" ? subjectOf : (about) => subjectKeyOf(about).key;
+    this.primary = new Map(); // subject key -> narrative id
     this.narr = new Map(); // id → { id, title, about, kind, created, seen, liveAt, stems: [candidate anchors], umbrella }
     this.df = new Map(); // stem → narratives carrying it
     this.byStem = new Map(); // stem → Set<id>
   }
   /** The index from `rows` (`[{ id, title, about, kind, created, seen, liveAt }]`); replaces what it held. */
   load(rows) {
-    this.narr.clear(); this.df.clear(); this.byStem.clear();
-    for (const r of rows ?? []) this.put(r);
+    this.narr.clear(); this.df.clear(); this.byStem.clear(); this.primary.clear();
+    const t = (r) => Number(r?.kindAt ?? r?.created) || 0;
+    for (const r of [...(rows ?? [])].sort((a, b) => t(a) - t(b) || Number(a?.id) - Number(b?.id))) this.put(r);
     return this;
   }
   get size() { return this.narr.size; }
@@ -145,12 +153,22 @@ export class NarrRecall {
     if (!Number.isInteger(id) || id <= 0) return;
     const had = this.narr.get(id);
     if (had) this.#unindex(had);
-    const n = { id, title: String(r.title ?? ""), about: typeof r.about === "string" && r.about ? r.about : null, kind: r.kind ?? null, created: Number(r.created) || 0, seen: Number(r.seen) || 0, liveAt: Number.isFinite(Number(r.liveAt)) && r.liveAt != null ? Number(r.liveAt) : null };
+    const n = { id, title: String(r.title ?? ""), about: typeof r.about === "string" && r.about ? r.about : null, kind: r.kind ?? null, created: Number(r.created) || 0, seen: Number(r.seen) || 0, liveAt: Number.isFinite(Number(r.liveAt)) && r.liveAt != null ? Number(r.liveAt) : null, kindAt: r.kindAt != null && Number.isFinite(Number(r.kindAt)) ? Number(r.kindAt) : null };
     n.stems = anchorStemsOf(n); n.umbrella = isUmbrella(n);
+    n.subject = had && had.about === n.about ? had.subject ?? "" : this.#subjectOf(n.about);
     this.narr.set(id, n); this.#index(n);
+    // an umbrella title (it holds a standing word) is never a subject's one story
+    if (n.subject && !n.umbrella && !this.primary.has(n.subject)) this.primary.set(n.subject, id);
   }
   /** Its kind and about, set once (narrKindSet). */
-  setKind(id, kind, about = null) { const n = this.narr.get(id); if (!n || n.kind || !kind) return; this.put({ ...n, kind, about: about ?? null }); }
+  setKind(id, kind, about = null, at = null) { const n = this.narr.get(id); if (!n || n.kind || !kind) return; this.put({ ...n, kind, about: about ?? null, kindAt: at ?? n.kindAt }); }
+  #subjectOf(about) { if (!about) return ""; try { return this.subjectOf(about) || ""; } catch { return ""; } }
+  /** The subject's one story (its primary narrative), or null. */
+  subjectStory(key) { return key ? this.primary.get(key) ?? null : null; }
+  /** The subject key of narrative `id` ("" when none joins by code). */
+  subjectOfId(id) { return this.narr.get(id)?.subject ?? ""; }
+  /** The primary narrative of narrative `id`'s subject (its one story), or `id` itself when it has no subject. */
+  primaryOf(id) { const s = this.subjectOfId(id); return s ? this.primary.get(s) ?? id : id; }
   /** A new title (narrRetitle). */
   retitle(id, title) { const n = this.narr.get(id); if (n && title) this.put({ ...n, title }); }
   /** Filed at `at` (narrTouch: never back). */
