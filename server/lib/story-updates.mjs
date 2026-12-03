@@ -251,9 +251,11 @@ export class StoryUpdates {
    * than UPDATES_MIN updates). `view` is what the card carries: `{ n, since, latest: { at, subject, happened, post,
    * coins }, earlier: [up to EARLIER_MAX, newest first] }`. `postView(id)`: the card's post shape for a post id, or
    * null; `coinLine(mint)`: a coin's own stored story line `{ subject, happened }` or null. A latest update without text
-   * takes its lead coin's post line, else that coin's own line (stored once; no model call).
+   * takes its lead coin's post line, else that coin's own line (stored once; no model call). `quiet` (STORY_CUES,
+   * lib/story-cues.mjs): the result also has `quietS`, the latest update's time minus the narrative's newest filing
+   * before it (null: no earlier filing), one indexed read per card, kept in the 30 s memo.
    */
-  cardUpdates(key, { postView = () => null, coinLine = () => null } = {}) {
+  cardUpdates(key, { postView = () => null, coinLine = () => null, quiet = false } = {}) {
     if (typeof key !== "string" || !/^n:\d+$/.test(key)) return null;
     const m = this.#read(key);
     if (m.n < UPDATES_MIN || !m.rows.length) return null;
@@ -274,7 +276,20 @@ export class StoryUpdates {
       try { post = u.post_id ? postView(u.post_id) ?? null : null; } catch { post = null; }
       return { at: u.at, subject: u.subject ?? null, happened: u.happened ?? null, post, coins: u.coins };
     };
-    return { view: { n: m.n, since: m.since, latest: view(latest), earlier: m.rows.slice(1, 1 + EARLIER_MAX).map(view) }, latestId: latest.id, latestAt: latest.at, earlierHappened: m.rows[1]?.happened ?? null };
+    const out = { view: { n: m.n, since: m.since, latest: view(latest), earlier: m.rows.slice(1, 1 + EARLIER_MAX).map(view) }, latestId: latest.id, latestAt: latest.at, earlierHappened: m.rows[1]?.happened ?? null };
+    if (quiet) out.quietS = this.#quiet(m, key, latest.at);
+    return out;
+  }
+  /** The quiet spell before update time `at` of story `key` (memo `m`): `at` minus the newest filing before it, or null. */
+  #quiet(m, key, at) {
+    if (m.quiet && m.quiet.at === at) return m.quiet.s;
+    let s = null;
+    try {
+      const prev = typeof this.db.updFilingBefore === "function" ? this.db.updFilingBefore(Number(key.slice(2)), at) : null;
+      s = Number.isFinite(prev) && prev < at ? at - prev : null;
+    } catch (e) { this.stats.errors++; this.stats.lastError = e?.code ?? e?.name ?? "error"; s = null; }
+    m.quiet = { at, s };
+    return s;
   }
 
   /** A header rewritten for update `id` (lib/story-headers.mjs): its checked name and claim become the update's text. */

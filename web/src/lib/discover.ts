@@ -3,7 +3,7 @@
 // (GET /api/discover, `Discover` in lib/api.ts; SSE `wake`), as words, a sparkline and an order. Pure: no DOM, no
 // network, no storage (test/discover.test.mts). Every line says what is measured ("buying 14x its normal", "170 buyers
 // in 5 min"), never why, never what a coin will do, and a linked post is only what coincided.
-import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryAlsoAbout, StoryCard, StoryCopy, StoryDeployer, StoryKind, StoryOrigin, StoryPostLine, StoryRow, StoryUpdate, StoryUpdates, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
+import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryAlsoAbout, StoryCard, StoryCopy, StoryCue, StoryDeployer, StoryKind, StoryOrigin, StoryPostLine, StoryRow, StoryUpdate, StoryUpdates, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
 import { compact, count, plural, short, usd } from "./format";
 import { postHandle, postText, safePostUrl } from "./narrative";
 
@@ -1844,7 +1844,8 @@ export function alertText(e: WakeEvent): { title: string; body: string } {
 }
 // ---- story updates (a server with NARRATIVE_UPDATES=on): what a long story's latest development was, when, how many
 // coins it brought, and what came before. Facts recorded by the server (times, counts, who posted); the words are a
-// post line's. Never "back", "reviving" or "hot".
+// post line's. The update line and its list never say "back", "reviving" or "hot"; the Back pill (cueView, a server
+// with STORY_CUES=on) states a counted quiet spell in days, nothing more (owner decision, Fable plan step 6).
 
 /// One update as the page draws it: `when` "2 h ago" (relTime), `text` what happened (else its subject, else ""),
 /// `who` "@handle" and `href` its post on x.com (rebuilt from the id; null without a post or a handle), `coins` "3 coins".
@@ -1865,7 +1866,8 @@ function updateItem(u: unknown, nowS: number, i: number): UpdateItem | null {
 }
 /// The card's updates as drawn; null without them (an older server, the setting off, a story of one update) or when
 /// the latest is not readable.
-export function updatesView(u: StoryUpdates | null | undefined, nowS: number): UpdatesView | null {
+/// `compact` (the card's Update or Back pill already says when): "12 updates · story since Nov 21", the age said once.
+export function updatesView(u: StoryUpdates | null | undefined, nowS: number, opts: { compact?: boolean } = {}): UpdatesView | null {
   if (!u || typeof u !== "object" || !(whole(u.n) >= 2)) return null;
   const latest = updateItem(u.latest, nowS, 0);
   if (!latest) return null;
@@ -1875,7 +1877,80 @@ export function updatesView(u: StoryUpdates | null | undefined, nowS: number): U
   if (coins > 0) parts.push(plural(coins, "new coin"));
   if (finite(u.since)) parts.push(`story since ${postDate(u.since, nowS)}`);
   const title = `${plural(whole(u.n), "update")} recorded for this story${finite(u.since) ? `, the first on ${postDate(u.since, nowS)}` : ""}. Each update is a group of coins filed after a quiet spell of 6 h or more.`;
-  return { line: parts.join(" · "), title, items: [...earlier.reverse(), latest] };
+  const line = opts.compact ? [plural(whole(u.n), "update"), ...(finite(u.since) ? [`story since ${postDate(u.since, nowS)}`] : [])].join(" · ") : parts.join(" · ");
+  return { line, title, items: [...earlier.reverse(), latest] };
+}
+// ---- the "why now" pill (a server with STORY_CUES=on; Fable plan step 6): at most one per story card, after its kind.
+// A dot and a word, never colour alone; no red, no "Breaking", no motion. A death is never named: it only makes the
+// dot muted (its header already reads in the quiet personal tone).
+/// The note a News pill carries (its title, and the opened line's foot for touch screens).
+export const NEWS_NOTE = "Linked posts say this. Spore does not check it.";
+export const CUE_LABEL_MAX = 24;
+const CUE_PILLS = ["news", "back", "update", "new"] as const;
+/// A cue as drawn: `text` "News · Watcher.Guru 02:33", `short` the phone form ("News · Watcher.Guru"), `title` the hover
+/// note, `speak` what a screen reader hears (short, ending in a full stop: "Update 10 h ago.", "Back after 11 days quiet."; News keeps its note),
+/// `quiet` a death (muted dot). Null for no cue, an unknown pill, a cue past its `until`, or a missing part.
+export type CueView = { pill: StoryCue["pill"]; quiet: boolean; text: string; short: string; title: string; speak: string };
+/// A curated source's name for the pill: plain text without the word "Breaking" (owner rule: "BBC Breaking News" reads
+/// "BBC News"), cut at a word boundary to CUE_LABEL_MAX characters (whole characters, never half an emoji) with "…".
+function cueLabel(raw: string): string {
+  const t = plainText(raw).replace(/(?<![\p{L}\p{N}])breaking(?![\p{L}\p{N}])/giu, " ").replace(/\s+/g, " ").replace(/^[\s:·,.|-]+|[\s:·,|-]+$/gu, "");
+  const ch = Array.from(t);
+  if (ch.length <= CUE_LABEL_MAX) return t;
+  const cut = ch.slice(0, CUE_LABEL_MAX - 1).join("");
+  const sp = ch[CUE_LABEL_MAX - 1] === " " ? cut.length : cut.lastIndexOf(" "); // a word ending at the cut stays whole
+  return `${(sp >= 6 ? cut.slice(0, sp) : cut).replace(/[\s.,;:·-]+$/u, "")}…`;
+}
+const hhmm = (t: number) => new Date(t * 1000).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+/// "02:33" on the visitor's own day, else "Dec 2 23:40" (local time).
+function cueClock(at: number, nowS: number): string {
+  const d = new Date(at * 1000), n = new Date(nowS * 1000);
+  const same = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+  return same ? hhmm(at) : `${MONTHS[d.getMonth()]} ${d.getDate()} ${hhmm(at)}`;
+}
+/// "10 h", "6 min", "1 min" at the least (never "now"): relTime without "ago" (the pill's window is a day, so never days).
+const ageShort = (at: number, nowS: number): string => { const r = relTime(at, nowS); return r === "just now" ? "1 min" : r.replace(/ ago$/, ""); };
+export function cueView(cue: unknown, nowS: number): CueView | null {
+  if (!cue || typeof cue !== "object") return null;
+  const c = cue as Partial<StoryCue>;
+  if (typeof c.pill !== "string" || !(CUE_PILLS as readonly string[]).includes(c.pill) || !finite(c.until) || !finite(nowS) || nowS >= c.until) return null;
+  if (c.pill === "news") {
+    const e = c.event;
+    if (!e || typeof e !== "object") return null;
+    const s = e.source && typeof e.source === "object" ? e.source : null;
+    const label = s && typeof s.label === "string" ? cueLabel(s.label) : "";
+    // a handle with "Breaking" in it is left out (cutting the word would name another account): the clock alone
+    const name = label || (s && typeof s.handle === "string" && HANDLE_OK.test(s.handle) && !/breaking/i.test(s.handle) ? `@${s.handle}` : "");
+    const at = s && finite(s.at) ? s.at : finite(e.setAt) ? e.setAt : null;
+    const short = name ? `News · ${name}` : "News";
+    const when = at !== null ? cueClock(at, nowS) : "";
+    const text = name ? `${short}${when ? ` ${when}` : ""}` : when ? `News · ${when}` : "News";
+    return { pill: "news", quiet: e.type === "death", text, short, title: NEWS_NOTE, speak: `${text}. ${NEWS_NOTE}` };
+  }
+  const f = c.fresh;
+  if (!f || typeof f !== "object" || !finite(f.at)) return null;
+  const ago = relTime(f.at, nowS) === "just now" ? "1 min ago" : relTime(f.at, nowS);
+  if (c.pill === "update") {
+    const coins = whole(f.coins);
+    const text = `Update · ${ageShort(f.at, nowS)}`;
+    return { pill: "update", quiet: false, text, short: text, speak: `Update ${ago}.`, title: `Latest update ${ago}${coins > 0 ? `, ${plural(coins, "new coin")}` : ""}. An update is a group of coins filed after a quiet spell of 6 h or more.` };
+  }
+  if (c.pill === "back") {
+    const d = whole(f.quietDays);
+    if (d < 1) return null;
+    const text = `Back after ${d} d`;
+    return { pill: "back", quiet: false, text, short: text, speak: `Back after ${plural(d, "day")} quiet.`, title: `No coins were filed in this story for ${plural(d, "day")} before its latest update, ${ago}.` };
+  }
+  return { pill: "new", quiet: false, text: "New", short: "New", speak: "New.", title: `The first coin of this story launched ${ago}.` };
+}
+/// Whether a subject line opens (it has a post, words or a quoted post): only then can a touch screen read a News pill's
+/// note (the opened body's foot), so a News pill is drawn only on a line that opens (cueShown).
+export const lineOpens = (L: SubjectLine | null | undefined): boolean => !!L && !!(L.href || L.words || L.quoted);
+/// The pill a card draws: none on a story that left the read; a News pill only on a subject line that opens.
+export function cueShown(cue: unknown, nowS: number, { left = false, line = null }: { left?: boolean; line?: SubjectLine | null } = {}): CueView | null {
+  if (left) return null;
+  const v = cueView(cue, nowS);
+  return v && v.pill === "news" && !lineOpens(line) ? null : v;
 }
 /// "Also about Trump: <title>": the other stories on the page about the same subject, with the card key to go to.
 /// `about`: the card's own "about" words (its kind's), "" when it has none.

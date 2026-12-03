@@ -11,7 +11,7 @@ import { useId, useState, type ReactNode } from "react";
 import {
   COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NO_POST_TEXT,
   aboutBeside, cardPostHref, copiesMark, dustChip, keySpans, rowDeployer,
-  type AlsoAboutItem, type KindView, type OriginPart, type StoryShown, type SubjectLine, type UpdatesView,
+  type AlsoAboutItem, type CueView, type KindView, type OriginPart, type StoryShown, type SubjectLine, type UpdatesView,
 } from "../lib/discover";
 import type { StoryCard } from "../lib/api";
 import { NARRATIVE_FOOT } from "../lib/narrative";
@@ -66,13 +66,33 @@ export function RowTags({ r, sub, line }: { r: StoryShown; sub?: { text: string;
 
 /// What a story is about, beside its header line: a small chip ("News", "Meme", "Person", ...; lib/discover.ts
 /// kindView) and "about Elon Musk" in plain words when the subject does not already say it. Nothing without a kind.
-export function KindTag({ k, subject }: { k: KindView | null; subject?: string | null }) {
+/// `hideWord`: the chip's word is left out (a News pill on the same card already says "News"); "about ..." stays.
+export function KindTag({ k, subject, hideWord }: { k: KindView | null; subject?: string | null; hideWord?: boolean }) {
   if (!k) return null;
   const about = aboutBeside(k, subject);
+  if (hideWord && !about) return null;
   return (
     <span className="dsc-kindt">
-      <span className="dsc-kind" title={k.title}>{k.text}</span>
+      {!hideWord && <span className="dsc-kind" title={k.title}>{k.text}</span>}
       {about && <span className="dsc-about">about {about}</span>}
+    </span>
+  );
+}
+
+/// The one "why now" pill after a story's kind (lib/discover.ts cueView): a dot and a word ("News · Watcher.Guru 02:33",
+/// "Update · 10 h", "Back after 11 d", "New"), the note in its title. A plain span: never a button, a link or a tab stop
+/// (with a post it sits inside the line's <summary>, which is the focus stop and reads it out). A phone shows the short
+/// form (the News time dropped). Both drawn copies are hidden from screen readers (one of them is display:none at each
+/// width); a screen reader hears the hidden `speak` text instead ("Update 10 h ago"; News with its note), at every
+/// width and once. Nothing without a cue.
+export function CuePill({ c }: { c: CueView | null }) {
+  if (!c) return null;
+  return (
+    <span className={`dsc-pill sm dsc-cue dsc-cue-${c.pill}${c.quiet ? " dsc-cue-quiet" : ""}`} title={c.title}>
+      <i aria-hidden="true" />
+      <span className="dsc-cue-full" aria-hidden="true">{c.text}</span>
+      <span className="dsc-cue-short" aria-hidden="true">{c.short}</span>
+      <span className="dsc-vh">{c.speak}</span>
     </span>
   );
 }
@@ -106,8 +126,9 @@ export function SoloLine({ L, k }: { L: SubjectLine | null; k: KindView | null }
 /// model-written line also carries the note that a model wrote the summary. Without a post there is nothing to open
 /// and it is plain text. Every text is a stranger's or a model's: React text nodes only.
 /// `pill`: a state pill drawn before the subject (a story that left the read). `bare`: an origin line under it already
-/// says who posted and when (OriginLine), so the summary does not say it again (the opened body still does).
-export function SubjectLineBlock({ L, pill, bare }: { L: SubjectLine; pill?: ReactNode; bare?: boolean }) {
+/// says who posted and when (OriginLine), so the summary does not say it again (the opened body still does). `foot`: one
+/// more quiet note at the end of the opened body (a News pill's note, for screens that cannot hover).
+export function SubjectLineBlock({ L, pill, bare, foot }: { L: SubjectLine; pill?: ReactNode; bare?: boolean; foot?: string }) {
   const cls = `dsc-ln${L.tone === "personal" ? " dsc-ln-personal" : L.tone === "light" ? " dsc-ln-light" : ""}${L.quote ? " dsc-ln-quote" : ""}`;
   const inner = (
     <>
@@ -149,6 +170,7 @@ export function SubjectLineBlock({ L, pill, bare }: { L: SubjectLine; pill?: Rea
               {Q.href && <p className="dsc-ln-foot">{open(Q.href)}</p>}
             </div>
             {L.auto && <p className="dsc-ln-foot"><span>{LINE_NOTE}</span></p>}
+            {foot && <p className="dsc-ln-foot dsc-cue-note"><span>{foot}</span></p>}
           </>
         ) : (
           <>
@@ -157,6 +179,7 @@ export function SubjectLineBlock({ L, pill, bare }: { L: SubjectLine; pill?: Rea
               {L.auto && <span>{LINE_NOTE}</span>}
               {open(L.href)}
             </p>
+            {foot && <p className="dsc-ln-foot dsc-cue-note"><span>{foot}</span></p>}
           </>
         )}
       </div>

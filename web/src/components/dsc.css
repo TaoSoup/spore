@@ -54,6 +54,27 @@
 .dsc-pill.sm { gap: 5px; padding: 0 7px; font-size: var(--fs-2xs); line-height: 16px; }
 .dsc-pill.sm i { width: 5px; height: 5px; }
 .dsc-pill.st-left i { display: none; }
+/* the "why now" pill (STORY_CUES; components/DiscoverLine.tsx CuePill): one quiet pill after a story's kind, a dot and a
+   word, so colour is never alone. News: a filled teal dot; a death: a muted dot (the word never says it); Update and
+   New: a muted dot; Back: a hollow ring, a little larger so it reads as a ring. Tokens only; no lime (the lime
+   budget), no violet (Sell), no red, no motion. Never wider than its line: a long name ends in an ellipsis */
+.dsc-cue { color: var(--muted); max-width: 100%; min-width: 0; }
+.dsc-cue-full, .dsc-cue-short { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.dsc-cue-news i { background: var(--teal); }
+.dsc-cue-news.dsc-cue-quiet i { background: var(--muted); }
+.dsc-cue-back i { background: none; box-shadow: inset 0 0 0 1.5px currentColor; }
+.dsc-pill.sm.dsc-cue-back i { width: 7px; height: 7px; }
+.dsc-cue-short { display: none; }
+.dsc-hx-kind .dsc-cue { vertical-align: 1px; }
+@media (max-width: 940px) { .dsc-cue { color: var(--ink-2); } }
+/* a phone: the short form (the News time dropped; the origin line under it gives the time) */
+@media (max-width: 680px) { .dsc-cue-full { display: none; } .dsc-cue-short { display: inline; } }
+@media (prefers-contrast: more) { .dsc-cue { box-shadow: inset 0 0 0 1px var(--line-2); } }
+@media (forced-colors: active) {
+  .dsc-cue { border: 1px solid CanvasText; }
+  .dsc-cue i { forced-color-adjust: none; background: CanvasText; }
+  .dsc-cue-back i { background: Canvas; box-shadow: inset 0 0 0 1.5px CanvasText; }
+}
 
 /* the coin rows: a header line and one row a coin. Coin, Last hour, Buyers, Mcap, Liquidity, Volume, Txns, Buy.
    Volume is drawn at every width (a phone keeps Buyers, Mcap and Volume).

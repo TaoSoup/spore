@@ -461,6 +461,18 @@ export type StoryCard = {
   updates?: StoryUpdates | null;
   /// Other stories on the page about the same `about` (a server with NARRATIVE_UPDATES=on; at most 2): their card keys and titles.
   alsoAbout?: StoryAlsoAbout[] | null;
+  /// The one "why now" pill (a server with STORY_CUES=on; absent when there is nothing to say): times only, the page
+  /// formats them (lib/discover.ts cueView). Nothing is drawn once `until` has passed.
+  cue?: StoryCue | null;
+};
+/// A story's "why now" cue (server lib/story-cues.mjs): `news` (a curated news source's header heads the card; `event`),
+/// `back` (a long quiet spell before its latest update), `update` (a recent update), `new` (a young story; never sent
+/// yet). `event.type` "death" only makes the pill quieter: no word says it.
+export type StoryCue = {
+  pill: "news" | "back" | "update" | "new";
+  until: number;
+  event?: { type: "news" | "death"; source: { handle: string | null; label: string | null; postId: string | null; at: number | null }; setAt: number | null };
+  fresh?: { state: "back" | "update" | "new"; at: number; quietDays: number | null; coins: number | null; startedAt: number | null; startedFrom: "updates" | "coin" };
 };
 /// One update of a story: when it was recorded (unix s), what happened (a post line's words, either may be null), the
 /// post it came from (the card's post shape) and how many coins it brought.

@@ -1019,6 +1019,8 @@ export class MemoryTagStore {
     return rows.length;
   }
   updateFilingsSince(narrId, sinceS) { return [...this.tags.values()].filter((t) => t.narrativeId === narrId && (t.filedAt ?? t.at) >= sinceS).map((t) => ({ mint: t.mint, at: t.filedAt ?? t.at, fold: foldOf({ mint: t.mint }), postId: null })); }
+  updFilingBefore(narrId, atS) { let t = null; for (const x of this.tags.values()) { const a = x.filedAt ?? x.at; if (x.narrativeId === narrId && a < atS && (t == null || a > t)) t = a; } return t; }
+  narrCreatedAt(id) { const n = this.narr.get(id); return n && Number.isFinite(n.created) ? n.created : null; }
   updatesBackfillIds(sinceS, limit = 5_000) { const has = new Set((this.upd ?? []).filter((u) => !u.gone).map((u) => u.story_key)); return [...this.narr.values()].filter((n) => Math.max(n.seen, n.liveAt ?? 0) >= sinceS && !has.has(updateKey(n.id))).map((n) => n.id).slice(0, limit); }
   narrRetitled(id) { return !!this.narr.get(id)?.retitled; }
   narrRetitle(id, title, key) { const n = this.narr.get(id); if (!n || n.retitled) return false; this.keys.delete(n.key); n.title = title; n.key = key; n.retitled = true; this.keys.set(key, id); return true; }

@@ -110,6 +110,7 @@ test("StoryEvents headers: a curated line sources and heads at once; headers() l
   const hs = ev.headers();
   assert.equal(hs.length, 1);
   assert.deepEqual([hs[0].key, hs[0].show, hs[0].postId, hs[0].sourcedAt], ["nsa", true, "p1", r.sourced_at]);
+  assert.equal(hs[0].wordsKind, null, "the row's event words (STORY_CUES death style): none here");
   ev.noteCards("nsa", [{ key: "p1", tie: "post" }, { key: "n:3", tie: "coins" }], at());
   ev.noteCards("nsa", [{ key: "p1", tie: "post" }], at() + 60);
   const h = row("nsa").evidence.header;
@@ -217,10 +218,16 @@ test("cardEvent: curated beats unlisted; the 6 h hold; a newer story update keep
   assert.equal(ce.would?.h.key, "bufet", "after 6 h it still fills a card without a model's line");
 });
 
-test("applyEventHeader: the narrative's about as subject, the AI story chips, the source on card.event", () => {
+test("applyEventHeader: the narrative's about as subject, the AI story chips, the source on card.event; a death keeps the quiet (personal) kind", () => {
   const c = { key: "n:5", narrative: { about: "Warren Buffett" }, coins: [] };
   applyEventHeader(c, H({ originId: "q1" }));
-  assert.deepEqual(c.line, { subject: "Warren Buffett", happened: "CNN Breaking News reports Warren Buffett died at 96", kind: "event", by: "model", quote: false, chips: ["ai", "story"] });
+  assert.deepEqual(c.line, { subject: "Warren Buffett", happened: "CNN Breaking News reports Warren Buffett died at 96", kind: "personal", by: "model", quote: false, chips: ["ai", "story"] }, "a death: the quiet style (STORY_CUES step 6)");
+  const n = { key: "n:6", coins: [] };
+  applyEventHeader(n, H({ subject: "Apple", text: "Watcher.Guru reports Apple shares rose 3%" }));
+  assert.equal(n.line.kind, "event", "other news keeps the event kind");
+  const w = { key: "n:7", coins: [] };
+  applyEventHeader(w, H({ subject: "Caine", text: "Post by abc says Caine tribute", wordsKind: "rip" }));
+  assert.equal(w.line.kind, "personal", "the row's RIP words count as a death");
   assert.deepEqual(c.event, { source: "CNN Breaking News", handle: "cnnbrk", postId: "q1", at: T0, postedAt: T0 - 60, newsType: "curated" });
   const p = { key: "777", coins: [] };
   applyEventHeader(p, H());

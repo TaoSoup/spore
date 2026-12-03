@@ -1033,7 +1033,8 @@ export class StoryEvents {
   }
   /**
    * The event headers in force (headerMode shadow / on): rows in memory, sourced, not withdrawn, with a built header:
-   * `[{ key, subject, text, source, handle, postId, originId, label, newsType, show, sourcedAt, headerAt, postedAt }]`.
+   * `[{ key, subject, text, source, handle, postId, originId, label, newsType, show, sourcedAt, headerAt, postedAt, wordsKind }]`
+   * (`wordsKind`: the row's event words, "rip" / "memory" / "years", or null; lib/story-cues.mjs eventIsDeath).
    * Memory only (at most rowsMax rows looked at).
    */
   headers() {
@@ -1043,7 +1044,7 @@ export class StoryEvents {
       const h = r.evidence?.header;
       if (r.sourced_at == null || r.withdrawn_at != null || !h || h.refused || h.withdrawnAt != null || typeof h.text !== "string") continue;
       out.push({ key: r.key, subject: r.subject, text: h.text, source: h.source, handle: h.handle, postId: h.postId, originId: h.originId ?? h.postId, label: r.source_label ?? null,
-        newsType: h.newsType, show: h.show === true, sourcedAt: r.sourced_at, headerAt: h.at, postedAt: r.evidence.sourcePostedAt ?? postTime(h.originId ?? h.postId) });
+        newsType: h.newsType, show: h.show === true, sourcedAt: r.sourced_at, headerAt: h.at, postedAt: r.evidence.sourcePostedAt ?? postTime(h.originId ?? h.postId), wordsKind: r.words_kind ?? null });
     }
     return out;
   }

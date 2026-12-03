@@ -60,6 +60,7 @@ import { headerInput, fallbackTitle } from "./story-headers.mjs";
 import { LATEST_SLACK_S } from "./story-updates.mjs";
 import { buyerTimes } from "./tag-timing.mjs";
 import { subjectKeyOf } from "./subject-join.mjs";
+import { cardCue, eventIsDeath } from "./story-cues.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -255,7 +256,8 @@ export function cardEvent(card, active, { ids, subjectOf, nowS, upd = null, lead
  */
 export function applyEventHeader(card, h) {
   const about = typeof card.narrative?.about === "string" && card.narrative.about.trim() ? card.narrative.about.trim() : null;
-  card.line = { subject: about ?? h.subject, happened: h.text, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
+  // a death keeps the quiet style: the page draws a "personal" line's subject in the quieter ink (lib/story-cues.mjs eventIsDeath)
+  card.line = { subject: about ?? h.subject, happened: h.text, kind: eventIsDeath(h) ? "personal" : "event", by: "model", quote: false, chips: ["ai", "story"] };
   card.event = { source: h.source, handle: h.handle, postId: h.originId ?? h.postId, at: h.sourcedAt, postedAt: h.postedAt ?? null, newsType: h.newsType };
 }
 
@@ -408,7 +410,12 @@ export class CoinRows {
   /** `lines`: the post lines (lib/post-lines.mjs) or null: the listed cards that show a post then offer it and carry `line` once it is written. */
   /** `links`: story links (lib/config.mjs storyLinks) `{ mode: "off" | "shadow" | "on", ids (lib/story-ids.mjs, on), headers (lib/story-headers.mjs, on) }`, or null. */
   /** `events`: event headers (EVENT_HEADERS shadow / on) `{ mode, source }`, `source` lib/story-events.mjs StoryEvents (headers, noteCards), or null. */
-  attach({ holders, narr, lines, links, bursts, events } = {}) {
+  /** `cues`: story cues (STORY_CUES shadow / on; lib/story-cues.mjs) `{ mode, store }`, `store` with narrCreatedAt(id) (lib/db.mjs Db), or null. */
+  attach({ holders, narr, lines, links, bursts, events, cues } = {}) {
+    if (cues !== undefined) {
+      this.cues = cues && (cues.mode === "shadow" || cues.mode === "on") ? cues : null;
+      this.cueStats = this.cues ? { mode: this.cues.mode, builds: 0, cards: 0, news: 0, back: 0, update: 0, new: 0, none: 0, sent: 0, newsHeld: 0, raw: { news: 0, back: 0, update: 0, new: 0 }, errors: 0, last: [] } : null;
+    }
     if (events !== undefined) {
       this.events = events && (events.mode === "shadow" || events.mode === "on") && typeof events.source?.headers === "function" ? events : null;
       this.eventStats = this.events ? { mode: this.events.mode, builds: 0, active: 0, tied: 0, wouldShow: 0, shown: 0, errors: 0, last: [] } : null;
@@ -460,7 +467,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null) }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -1735,13 +1742,16 @@ export class CoinRows {
     // subject (the same `about`, any case) carry `alsoAbout` (each other's key and title, at most 2), as do a post card and the narrative card holding
     // most of its read coins (linkPostCards; after the n: links, within the same cap). Off: neither field.
     const UP = !background && nt?.updates ? nt.updates : null, updOf = new Map();
+    // Story cues (STORY_CUES shadow / on; lib/story-cues.mjs): never in the background build; the updates then also give
+    // the quiet spell before the latest one (Back)
+    const CU = !background ? this.cues : null, CS = CU ? this.cueStats : null;
     if (UP) {
       // the card's post shape (lib/stories.mjs bestPost): a stored readable post with words of its own or a worded quote
       const atMs = p.at;
       const postView = (id) => { const x = this.#storyPost(id, { queue: false }); return x && (wordCount(x.text) > 0 || x.quotes === true) ? { id, handle: x.handle, text: x.text, at: postTime(id, atMs), url: postUrl(id) } : null; };
       const coinLine = (mint) => nt.storyLineOf(mint)?.line ?? null;
       for (const card of g.cards) {
-        try { const cu = UP.cardUpdates(card.key, { postView, coinLine }); if (cu) { card.updates = cu.view; updOf.set(card, { ...cu, latestPostId: cu.view.latest.post?.id ?? null }); } }
+        try { const cu = UP.cardUpdates(card.key, { postView, coinLine, ...(CU ? { quiet: true } : null) }); if (cu) { card.updates = cu.view; updOf.set(card, { ...cu, latestPostId: cu.view.latest.post?.id ?? null }); } }
         catch (e) { this.log.warn?.(`coinrows: story updates ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
       }
       yield "updates";
@@ -1755,6 +1765,10 @@ export class CoinRows {
       const EV = this.events, ES = this.eventStats;
       let evActive = null, evSubj = null, evLead = null;
       const evTies = new Map(); // row key → [{ key, tie }]: the cards each header was tied to in this build
+      // story cues: a narrative's creation time, read once per build and only when New's coin test passed
+      const created = new Map();
+      const narrCreatedAt = (id) => { if (!created.has(id)) { let t = null; try { t = CU?.store?.narrCreatedAt?.(id) ?? null; } catch { t = null; } created.set(id, t); } return created.get(id); };
+      if (CS) CS.builds++;
       if (EV) {
         try {
           const list = EV.source.headers();
@@ -1788,9 +1802,10 @@ export class CoinRows {
         if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp, upd: updOf.get(card) ?? null }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         // Event headers: every tied card is noted (shadow and on); on, a curated source's header leads (cardEvent) and the
         // origin line names the same post. Shadow changes no card field.
+        let ce = null;
         if (evActive) {
           try {
-            const ce = cardEvent(card, evActive, { ids, subjectOf: evSubj, nowS: snap.nowS, upd: updOf.get(card) ?? null, lead: evLead });
+            ce = cardEvent(card, evActive, { ids, subjectOf: evSubj, nowS: snap.nowS, upd: updOf.get(card) ?? null, lead: evLead });
             if (ce.ties.length) {
               ES.tied++;
               for (const t of ce.ties) { let a = evTies.get(t.h.key); if (!a) evTies.set(t.h.key, a = []); a.push({ key: card.key, tie: t.tie }); }
@@ -1807,6 +1822,20 @@ export class CoinRows {
         try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: evPost ?? (card.post?.id ? card.post : null), ids, nowS: snap.nowS }); }
         catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
+        // Story cues: at most one "why now" pill (news > back > update > new); every rule that applied is counted. Shadow
+        // changes no card field; on, `cue` is sent (New never, lib/story-cues.mjs CUE_SEND_NEW). Attention is not read
+        // (it is filled later in the build).
+        if (CS) {
+          try {
+            const r = cardCue(card, { nowS: snap.nowS, ev: ce?.would?.h ?? null, evShown: !!card.event, upd: updOf.get(card) ?? null, narrCreatedAt });
+            CS.cards++;
+            for (const k of Object.keys(CS.raw)) if (r.raw[k]) CS.raw[k]++;
+            if (r.newsHeld) CS.newsHeld++;
+            if (r.pill) { CS[r.pill]++; CS.last.push({ card: card.key, pill: r.pill, at: snap.nowS }); if (CS.last.length > 8) CS.last.shift(); }
+            else CS.none++;
+            if (CU.mode === "on" && r.cue) { card.cue = r.cue; CS.sent++; }
+          } catch (e) { CS.errors++; this.log.warn?.(`coinrows: story cue ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+        }
       }
       // the cards each event header was tied to, recorded on its row (first card time, up to 8 card keys)
       if (evTies.size) for (const [k, list] of evTies) { try { EV.source.noteCards?.(k, list, snap.nowS); } catch (e) { ES.errors++; this.log.warn?.(`coinrows: event header note ${k}: ${e?.code ?? e?.name ?? "error"}`); } }

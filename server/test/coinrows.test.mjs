@@ -1680,7 +1680,7 @@ test("live stories (NARRATIVE_LIVE): the 5m build hands the listed rows' narrati
 });
 
 // ---------------------------------------------------------------- story updates (NARRATIVE_UPDATES, docs/STORY-UPDATES-SPEC.md 2)
-async function updatesWorld({ on }) {
+async function updatesWorld({ on, cues = null, quiet = false }) {
   const w = world();
   const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
   const T0 = K0 * B, X1 = idAt(T0 - 9 * HOUR, 1), X2 = idAt(T0 - 600, 2);
@@ -1708,9 +1708,34 @@ async function updatesWorld({ on }) {
   const narr = { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, tagAt: () => T0, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {},
     pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}), ...(on ? { updates } : null) };
   w.rows.attach({ narr });
+  // story cues (STORY_CUES): `quiet` files W1 12 days before the latest update, so the story is "back"
+  if (quiet) { w.db.narrAdd({ title: "winston the viral reddit cat", theme: "animals", key: "winston", at: T0 - 20 * DAY_S }); w.db.tagSet({ mint: W1, narrativeId: 1, at: T0 - 12 * DAY_S }); w.db.tagSet({ mint: W2, narrativeId: 1, at: T0 - 600 }); }
+  if (cues) w.rows.attach({ cues: { mode: cues, store: w.db } });
   const b = await w.rows.stories("5m");
   return { w, b, X1, X2, T0 };
 }
+const DAY_S = 86_400;
+
+test("story cues (STORY_CUES): off sends nothing and counts nothing; shadow counts and changes no card; on sends the one pill; Back beats Update", async () => {
+  const off = await updatesWorld({ on: true });
+  const sh = await updatesWorld({ on: true, cues: "shadow" });
+  const on = await updatesWorld({ on: true, cues: "on" });
+  const back = await updatesWorld({ on: true, cues: "on", quiet: true });
+  const offSnap = off.w.rows.snapshot(), shSnap = sh.w.rows.snapshot(), onSnap = on.w.rows.snapshot(), bkSnap = back.w.rows.snapshot();
+  assert.equal(offSnap.storyCues, undefined);
+  assert.equal(JSON.stringify(off.b).includes('"cue"'), false);
+  assert.deepEqual(JSON.parse(JSON.stringify(sh.b)), JSON.parse(JSON.stringify(off.b)), "shadow: the body is exactly the off body");
+  assert.deepEqual([shSnap.storyCues.mode, shSnap.storyCues.update, shSnap.storyCues.sent, shSnap.storyCues.raw.update], ["shadow", 1, 0, 1]);
+  assert.equal(shSnap.storyCues.cards, sh.b.cards.length);
+  const c1 = on.b.cards.find((c) => c.key === "n:1");
+  assert.deepEqual(c1.cue, { pill: "update", until: on.T0 - 600 + DAY_S, fresh: { state: "update", at: on.T0 - 600, quietDays: null, coins: 9, startedAt: on.T0 - 9 * HOUR, startedFrom: "updates" } });
+  assert.equal(on.b.cards.filter((c) => "cue" in c).length, 1, "only the card with something to say");
+  assert.deepEqual([onSnap.storyCues.sent, onSnap.storyCues.update, onSnap.storyCues.last[0].card], [1, 1, "n:1"]);
+  const b1 = back.b.cards.find((c) => c.key === "n:1");
+  assert.deepEqual([b1.cue.pill, b1.cue.fresh.quietDays], ["back", 11], "12 days less the 10 minutes since: 11 whole days");
+  assert.deepEqual([bkSnap.storyCues.back, bkSnap.storyCues.raw.update, bkSnap.storyCues.update], [1, 1, 0], "Back won; Update applied too");
+  for (const x of [off, sh, on, back]) x.w.close();
+});
 
 test("story updates on: a narrative card with 2+ updates carries `updates` (latest, earlier, n, since) and shows the latest update's post; one update shows nothing; two cards of one about link each other", async () => {
   const { w, b, X1, X2, T0 } = await updatesWorld({ on: true });
@@ -1816,7 +1841,7 @@ test("stories with post lines: a card past the head of the list offers its post 
 
 test("event headers (EVENT_HEADERS): on puts a curated header on the tied card (subject tie) and its origin; shadow changes no card; ties are noted on the row", async () => {
   const { StoryIds } = await import("../lib/story-ids.mjs");
-  const run = async (mode, header) => {
+  const run = async (mode, header, cues = null) => {
     const L = linkWorld(), w = L.w;
     const ids = new StoryIds({ db: w.db, now: w.clock.now, log: quiet });
     w.rows.attach({ narr: L.narr, links: { mode: "on", ids, headers: { on: true, headerOf: () => null, snapshot: () => ({ on: true }) } } });
@@ -1824,6 +1849,7 @@ test("event headers (EVENT_HEADERS): on puts a curated header on the tied card (
     const nowS = Math.floor(w.clock.now() / 1000);
     const source = { headers: () => [{ key: "worldlibertyfinancial", subject: "World Liberty Financial", text: header.text, source: header.source, handle: "WatcherGuru", postId: "2128196128474861742", originId: "2128196128474861742", label: header.source, newsType: header.newsType, show: header.newsType === "curated", sourcedAt: nowS - 60, headerAt: nowS - 60, postedAt: nowS - 120 }], noteCards: (k, list) => noted.push([k, list]) };
     if (mode !== "off") w.rows.attach({ events: { mode, source } });
+    if (cues) w.rows.attach({ cues: { mode: cues, store: w.db } });
     const b = await w.rows.stories("5m");
     const snap = w.rows.snapshot();
     w.close();
@@ -1844,4 +1870,12 @@ test("event headers (EVENT_HEADERS): on puts a curated header on the tied card (
   const un = await run("on", { text: "Post by abc says World Liberty Financial froze a wallet", source: "Post by abc", newsType: "independent" });
   assert.deepEqual(JSON.parse(JSON.stringify(un.b)), JSON.parse(JSON.stringify(off.b)));
   assert.equal(un.noted.length, 1);
+  // story cues (STORY_CUES=on): the News pill only where the header is on the card; EVENT_HEADERS=shadow holds it
+  const cOn = await run("on", curated, "on"), cSh = await run("shadow", curated, "on");
+  const e2 = cOn.b.cards.find((x) => x.key === "e:2");
+  assert.equal(e2.cue?.pill, "news");
+  assert.deepEqual(e2.cue.event, { type: "news", source: { handle: "WatcherGuru", label: "Watcher.Guru", postId: "2128196128474861742", at: e2.cue.event.source.at }, setAt: e2.cue.event.setAt });
+  assert.equal(cOn.snap.storyCues.news, 1);
+  assert.equal(cSh.b.cards.some((x) => x.cue?.pill === "news"), false, "EVENT_HEADERS=shadow: no News pill");
+  assert.deepEqual([cSh.snap.storyCues.newsHeld, cSh.snap.storyCues.raw.news], [1, 1]);
 });

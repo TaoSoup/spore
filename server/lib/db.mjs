@@ -755,6 +755,9 @@ export class Db {
         FROM coin_tags t LEFT JOIN mints m ON m.mint = t.mint LEFT JOIN meta me ON me.uri = m.uri WHERE t.narrative_id = ?`),
       updFilingsSince: p(`SELECT t.mint AS mint, COALESCE(t.filed_at, t.tagged_at) AS at, m.symbol AS symbol, m.name AS name, me.twitter AS twitter, me.website AS website
         FROM coin_tags t LEFT JOIN mints m ON m.mint = t.mint LEFT JOIN meta me ON me.uri = m.uri WHERE t.narrative_id = ? AND COALESCE(t.filed_at, t.tagged_at) >= ?`),
+      // story cues (STORY_CUES): the newest filing of a narrative before a time (coin_tags_narrative), a narrative's creation
+      updFilingBefore: p("SELECT MAX(COALESCE(filed_at, tagged_at)) AS t FROM coin_tags WHERE narrative_id = ? AND COALESCE(filed_at, tagged_at) < ?"),
+      narrCreatedAt: p("SELECT created_at FROM narratives WHERE id = ?"),
       updWipeNarr: p("DELETE FROM story_updates WHERE story_key LIKE 'n:%'"),
       updBackfillIds: p(`SELECT id FROM narratives n WHERE merged_into IS NULL AND MAX(last_seen_at, COALESCE(live_at, 0)) >= ?
         AND NOT EXISTS (SELECT 1 FROM story_updates u WHERE u.story_key = 'n:' || n.id) ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?`),
@@ -1300,6 +1303,10 @@ export class Db {
   }
   /** Narrative `narrId`'s filings at or after `sinceS` as planUpdates takes them (`[{ mint, at, fold, postId }]`, any order). */
   updateFilingsSince(narrId, sinceS) { return this.q.updFilingsSince.all(narrId, sinceS).map(filingOf); }
+  /** The newest filing time (filed_at, else tagged_at) of narrative `narrId` before `atS`, or null (STORY_CUES: Back). */
+  updFilingBefore(narrId, atS) { const r = this.q.updFilingBefore.get(narrId, atS); return r?.t == null ? null : Number(r.t); }
+  /** When narrative `id` was made (unix s), or null. Kept out of narrRow, so no row JSON changes. */
+  narrCreatedAt(id) { const r = this.q.narrCreatedAt.get(id); return r?.created_at == null ? null : Number(r.created_at); }
   /** Narratives (not merged) filed or listed on Discover at or after `sinceS` that have no update rows, most recent first. */
   updatesBackfillIds(sinceS, limit = 5_000) { return this.q.updBackfillIds.all(sinceS, limit).map((r) => Number(r.id)); }
 

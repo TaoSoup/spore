@@ -48,13 +48,13 @@ import {
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
   listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  alsoAboutView, besideOrigin, closeShrunk, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
+  alsoAboutView, besideOrigin, closeShrunk, cueShown, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
   type LiveTrade, type OneEntry, type OneOrder, type RowSort, type StoriesView, type StoryShown,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
 import StoryChart from "../components/StoryChart";
-import { AlsoAbout, KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, UpdatesLine, plainRowSub } from "../components/DiscoverLine";
+import { AlsoAbout, CuePill, KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, UpdatesLine, plainRowSub } from "../components/DiscoverLine";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
 import { useStats, useTick } from "../lib/hooks";
@@ -266,8 +266,14 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   // the chart reads the card's series; a card with none (led by a story link alone) has no chart to open
   const ck = five && e.card ? chartKeyOf(e.card) : null;
   const sp = sparkGeo(e.card?.attention?.spark, SPARK_W, SPARK_H);
+  // the one "why now" pill (a server with STORY_CUES=on; absent otherwise, so nothing changes): none on a story that
+  // left the read (its own pill says so); a News pill only on a line that opens (a touch screen reads its note there);
+  // with an Update or Back pill the update line says only "12 updates · story since Nov 21", so the age is said once; a
+  // News pill hides the kind chip's own "News"
+  const cue = cueShown(e.card?.cue, o.now, { left: !!e.left, line: SL });
+  const upd = updatesView(e.card?.updates, o.now, { compact: cue?.pill === "update" || cue?.pill === "back" });
+  const hideWord = cue?.pill === "news" && k?.text === "News";
   // story updates and the other stories about the same subject (a server with NARRATIVE_UPDATES=on; absent otherwise)
-  const upd = updatesView(e.card?.updates, o.now);
   const also = alsoAboutView(e.card?.alsoAbout, k?.about);
   const leftPill = e.left ? <span className="dsc-pill sm st-left" title={e.moved ? REGROUPED_TITLE : "The server stopped listing this story; it goes once the page is idle"}>{e.moved ? REGROUPED_PILL : LEFT_PILL}</span> : null;
   return (
@@ -279,8 +285,8 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
       <div className="dsc-hx">
         <div className="dsc-hx-main">
           {SL
-            ? <SubjectLineBlock L={SL} bare={!!origin?.length} pill={<>{leftPill}<KindTag k={k} subject={SL.subject} /></>} />
-            : (leftPill || k) && <p className="dsc-hx-kind">{leftPill}<KindTag k={k} /></p>}
+            ? <SubjectLineBlock L={SL} bare={!!origin?.length} pill={<>{leftPill}<KindTag k={k} subject={SL.subject} hideWord={hideWord} /><CuePill c={cue} /></>} foot={cue?.pill === "news" ? cue.title : undefined} />
+            : (leftPill || k || cue) && <p className="dsc-hx-kind">{leftPill}<KindTag k={k} hideWord={hideWord} /><CuePill c={cue} /></p>}
           <OriginLine parts={origin} />
           <UpdatesLine u={upd} />
           <AlsoAbout items={also} has={(key) => key !== e.card?.key && onPage(key)} go={goTo} />
