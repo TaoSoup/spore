@@ -1566,7 +1566,7 @@ export class TagEngine {
         // new title with no words): never over a model answer the guard or the name check refused
         if (id == null && this.sj && a.kind !== "existing" && !(a.kind === "new" && titleKey(a.title))) {
           const r = this.sj.forName(c, nowS);
-          if (r.to != null) { this.sj.record({ mint: c.mint, rule: "name", to: r.to, title: r.from ?? null, units: r.units, at: nowS }, note); if (this.sj.on) { id = r.to; byCode = true; } }
+          if (r.to != null) { this.sj.record({ mint: c.mint, rule: "name", to: r.to, precedent: r.from ?? null, units: r.units, at: nowS }, note); if (this.sj.on) { id = r.to; byCode = true; } }
         }
         if (this.sj) { const sid = id, bc = byCode; note(() => this.sj.note(c, sid, nowS, bc)); }
         // story updates (NARRATIVE_UPDATES): the narrative's last filing is read before narrTouch moves it
@@ -2587,7 +2587,7 @@ export class NarrTags {
         // fix 1: an agreed "none" joins the story of an identical coin a model filed under 6 h ago
         if (id == null && sj && sjc && a.kind === "none") {
           const r = sj.forName(sjc, nowS);
-          if (r.to != null) { sj.record({ mint, rule: "name", to: r.to, title: r.from ?? null, units: r.units, at: nowS }, defer); if (sj.on) { id = r.to; byCode = true; } }
+          if (r.to != null) { sj.record({ mint, rule: "name", to: r.to, precedent: r.from ?? null, units: r.units, at: nowS }, defer); if (sj.on) { id = r.to; byCode = true; } }
         }
         if (sj && sjc) { const sid = id, bc = byCode; defer(() => sj.note(sjc, sid, nowS, bc)); }
         if (id != null && k && !made && this.db.narrKindSet?.(id, k.kind, k.about, nowS)) kinded = true;

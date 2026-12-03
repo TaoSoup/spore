@@ -260,11 +260,11 @@ export class SubjectJoin {
     this.book.note({ mint: c.mint, name: c.name, symbol: c.symbol, creator: info.creator ?? null, createdAt: info.createdAt ?? null, at: nowS, storyId, byCode });
   }
   /**
-   * A join made (on) or that would be made (shadow): written to story_joins now (inside the caller's transaction), counted
+   * A join made (on) or that would be made (shadow; `precedent`: a name join's precedent coin): written to story_joins now (inside the caller's transaction), counted
    * and kept in `last` by `defer(f)` (the caller runs f once its transaction stands; omitted: now).
    */
-  record({ mint, rule, to, from = null, title = null, about = null, units = null, at }, defer = null) {
-    const row = { mint, rule, at, to_id: to, from_id: from, title: title ?? null, about: about ?? null, units: units ?? null, applied: this.on ? 1 : 0 };
+  record({ mint, rule, to, from = null, title = null, about = null, units = null, precedent = null, at }, defer = null) {
+    const row = { mint, rule, at, to_id: to, from_id: from, title: title ?? null, about: about ?? null, units: units ?? null, applied: this.on ? 1 : 0, precedent: precedent ?? null };
     if (typeof this.store?.storyJoinPut === "function") { try { this.store.storyJoinPut(row); } catch { this.stats.storeFailed++; } }
     const mem = () => {
       if (rule === "name") this.stats.name.joined++; else if (rule === "subject_new") this.stats.subject.new++; else this.stats.subject.existing++;

@@ -389,11 +389,12 @@ CREATE INDEX IF NOT EXISTS story_updates_key ON story_updates(story_key, at);
 -- coin into a subject's one story (rule subject_new: a new answer whose about is an existing subject; subject_existing:
 -- an answer for a narrative whose subject's story is another; name: same full name and ticker as a coin a model filed
 -- under 6 h ago). to_id: the story joined; from_id: the narrative answered (subject_existing) or the precedent's
--- narrative; units: the precedent's launch units (name); applied: 1 when filed so (on), 0 when only recorded (shadow).
--- Kept 14 days. No rows while the setting is off.
+-- narrative; title / about: the new answer's (subject_new); precedent: the mint of the coin whose filing a name join
+-- copies (name; held in title before Dec 3); units: the precedent's launch units (name); applied: 1 when filed so (on),
+-- 0 when only recorded (shadow). Kept 14 days. No rows while the setting is off.
 CREATE TABLE IF NOT EXISTS story_joins (
   mint TEXT NOT NULL, rule TEXT NOT NULL, at INTEGER NOT NULL, to_id INTEGER, from_id INTEGER, title TEXT, about TEXT,
-  units INTEGER, applied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (mint, rule)
+  units INTEGER, applied INTEGER NOT NULL DEFAULT 0, precedent TEXT, PRIMARY KEY (mint, rule)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS story_joins_at ON story_joins(at);
 `;
@@ -444,6 +445,11 @@ export class Db {
     // `meta.dead_streak`: consecutive "dead" failures (a non-IPFS host's 404/410, a name that does not resolve); the
     // weekly retry needs META_DEAD_AFTER of them in a row (lib/meta.mjs metaRetryS). Guarded by the column's absence
     // alone, like pool_vquote; rows from before start at 0, so none is asked weekly before it failed that way 5 times.
+    // `story_joins.precedent`: a name join's precedent coin, held in `title` before; moved once, when the column is added
+    if (!this.db.prepare("PRAGMA table_info(story_joins)").all().some((c) => c.name === "precedent")) {
+      this.db.exec("ALTER TABLE story_joins ADD COLUMN precedent TEXT");
+      this.db.exec("UPDATE story_joins SET precedent = title, title = NULL WHERE rule = 'name' AND title IS NOT NULL");
+    }
     if (!this.db.prepare("PRAGMA table_info(meta)").all().some((c) => c.name === "dead_streak")) this.db.exec("ALTER TABLE meta ADD COLUMN dead_streak INTEGER NOT NULL DEFAULT 0");
     // `api_keys` (partner API keys, DESIGN §12) and `agents` / `agent_proposals` (root agents,
     // DESIGN §13; statements in lib/agents/registry.mjs) are new tables only, so CREATE IF NOT
@@ -711,8 +717,8 @@ export class Db {
       narrRecentLive: p("SELECT id, title, theme, kind, about FROM narratives WHERE merged_into IS NULL ORDER BY MAX(last_seen_at, COALESCE(live_at, 0)) DESC, id DESC LIMIT ?"),
       narrLive: p("UPDATE narratives SET live_at = ?1 WHERE id = ?2 AND (live_at IS NULL OR live_at < ?1)"),
       narrAll: p("SELECT id, title, kind, about, created_at, last_seen_at, live_at, kind_at FROM narratives WHERE merged_into IS NULL ORDER BY id"),
-      storyJoinPut: p("INSERT INTO story_joins (mint, rule, at, to_id, from_id, title, about, units, applied) VALUES (:mint, :rule, :at, :to_id, :from_id, :title, :about, :units, :applied) ON CONFLICT(mint, rule) DO UPDATE SET at = excluded.at, to_id = excluded.to_id, from_id = excluded.from_id, title = excluded.title, about = excluded.about, units = excluded.units, applied = excluded.applied"),
-      storyJoinsRecent: p("SELECT mint, rule, at, to_id, from_id, title, about, units, applied FROM story_joins WHERE at >= ? ORDER BY at DESC LIMIT ?"),
+      storyJoinPut: p("INSERT INTO story_joins (mint, rule, at, to_id, from_id, title, about, units, applied, precedent) VALUES (:mint, :rule, :at, :to_id, :from_id, :title, :about, :units, :applied, :precedent) ON CONFLICT(mint, rule) DO UPDATE SET at = excluded.at, to_id = excluded.to_id, from_id = excluded.from_id, title = excluded.title, about = excluded.about, units = excluded.units, applied = excluded.applied, precedent = excluded.precedent"),
+      storyJoinsRecent: p("SELECT mint, rule, at, to_id, from_id, title, about, units, applied, precedent FROM story_joins WHERE at >= ? ORDER BY at DESC LIMIT ?"),
       storyJoinsTrim: p("DELETE FROM story_joins WHERE at < ?"),
       // the NameBook's start (lib/subject-join.mjs): coins launched since ? (coins_created) with a stored narrative
       nameBookRows: p(`SELECT c.mint AS mint, c.creator AS creator, c.created_at AS created_at, m.name AS name, m.symbol AS symbol, t.narrative_id AS narrative_id, COALESCE(t.filed_at, t.tagged_at) AS at
@@ -1291,10 +1297,10 @@ export class Db {
    */
   narrAll() { return this.q.narrAll.all().map((r) => ({ id: Number(r.id), title: r.title, about: r.about ?? null, kind: r.kind ?? null, created: Number(r.created_at), seen: Number(r.last_seen_at), liveAt: r.live_at == null ? null : Number(r.live_at), kindAt: r.kind_at == null ? null : Number(r.kind_at) })); }
   // ---------------------------------------------------------------- subject joins (lib/subject-join.mjs, SUBJECT_JOIN)
-  /** One join made or recorded (`{ mint, rule, at, to_id, from_id, title, about, units, applied }`), replacing the coin's row of that rule. */
-  storyJoinPut(r) { this.q.storyJoinPut.run({ mint: r.mint, rule: r.rule, at: r.at, to_id: r.to_id ?? null, from_id: r.from_id ?? null, title: r.title ?? null, about: r.about ?? null, units: r.units ?? null, applied: r.applied ? 1 : 0 }); }
+  /** One join made or recorded (`{ mint, rule, at, to_id, from_id, title, about, units, applied, precedent }`), replacing the coin's row of that rule. */
+  storyJoinPut(r) { this.q.storyJoinPut.run({ mint: r.mint, rule: r.rule, at: r.at, to_id: r.to_id ?? null, from_id: r.from_id ?? null, title: r.title ?? null, about: r.about ?? null, units: r.units ?? null, applied: r.applied ? 1 : 0, precedent: r.precedent ?? null }); }
   /** Joins at or after `sinceS`, newest first. */
-  storyJoinsRecent(sinceS, limit = 1_000) { return this.q.storyJoinsRecent.all(sinceS, limit).map((r) => ({ mint: r.mint, rule: r.rule, at: Number(r.at), to_id: r.to_id == null ? null : Number(r.to_id), from_id: r.from_id == null ? null : Number(r.from_id), title: r.title ?? null, about: r.about ?? null, units: r.units == null ? null : Number(r.units), applied: Number(r.applied) })); }
+  storyJoinsRecent(sinceS, limit = 1_000) { return this.q.storyJoinsRecent.all(sinceS, limit).map((r) => ({ mint: r.mint, rule: r.rule, at: Number(r.at), to_id: r.to_id == null ? null : Number(r.to_id), from_id: r.from_id == null ? null : Number(r.from_id), title: r.title ?? null, about: r.about ?? null, units: r.units == null ? null : Number(r.units), applied: Number(r.applied), precedent: r.precedent ?? null })); }
   /** Rows older than `cutS`; returns rows deleted. */
   storyJoinsTrim(cutS) { return Number(this.q.storyJoinsTrim.run(cutS).changes); }
   /**

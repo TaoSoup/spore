@@ -133,6 +133,9 @@ test("fix 1: same full name and ticker as a coin a model filed 10 min ago joins 
   assert.equal(r.done.get("copy-p"), null, "one word: no code join");
   assert.equal(r.done.get("copy-dump"), null, "an umbrella story: no code join");
   assert.deepEqual(store.storyJoinsRecent(0).filter((x) => x.rule === "name").map((x) => [x.mint, x.to_id, x.applied]), [["copy", 1, 1]]);
+  // the precedent coin is kept as such, never as a title
+  const nj = store.storyJoinsRecent(0).find((x) => x.rule === "name");
+  assert.ok(["first", "first-b"].includes(nj.precedent), nj.precedent); assert.equal(nj.title, null);
   // a conflict: another identical coin a model filed elsewhere
   ids = new Map([["Warren Currency", club]]);
   clock.t += 1_000;
@@ -228,4 +231,29 @@ test("fix 1 never overrides a model answer: a coin whose answer the continuation
   assert.equal(store.storyJoinsRecent(0).filter((x) => x.rule === "name").length, 0);
   phase = 3; clock.t += 60_000;
   assert.equal((await e.tag([coin("copy2", "Warren Currency", "a Warren Buffett tribute", "WC")])).done.get("copy2"), 1, "a none answer joins");
+});
+
+test("story_joins.precedent: a name join's precedent coin; rows from before, which held it in title, move once at open", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { DatabaseSync } = await import("node:sqlite");
+  const dir = mkdtempSync(join(tmpdir(), "sj-")), file = join(dir, "old.sqlite");
+  const old = new DatabaseSync(file);
+  old.exec("CREATE TABLE story_joins (mint TEXT NOT NULL, rule TEXT NOT NULL, at INTEGER NOT NULL, to_id INTEGER, from_id INTEGER, title TEXT, about TEXT, units INTEGER, applied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (mint, rule)) WITHOUT ROWID");
+  old.exec("INSERT INTO story_joins VALUES ('c1', 'name', 100, 7, NULL, 'PrecedentMint111', NULL, 1, 0), ('c2', 'subject_new', 100, 8, NULL, 'warren buffett tribute', 'Warren Buffett', NULL, 0)");
+  old.close();
+  let db = new Db(file);
+  const by = (d) => new Map(d.storyJoinsRecent(0).map((r) => [r.mint, r]));
+  let m = by(db);
+  assert.equal(m.get("c1").precedent, "PrecedentMint111"); assert.equal(m.get("c1").title, null);
+  assert.equal(m.get("c2").title, "warren buffett tribute"); assert.equal(m.get("c2").precedent, null);
+  db.storyJoinPut({ mint: "c3", rule: "name", at: 200, to_id: 7, units: 2, applied: 1, precedent: "PrecedentMint222" });
+  db.close();
+  // a second open moves nothing again
+  db = new Db(file);
+  m = by(db);
+  assert.equal(m.get("c3").precedent, "PrecedentMint222"); assert.equal(m.get("c3").title, null); assert.equal(m.get("c1").precedent, "PrecedentMint111");
+  db.close();
+  rmSync(dir, { recursive: true, force: true });
 });
