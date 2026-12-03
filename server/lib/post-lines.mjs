@@ -59,6 +59,7 @@
 import { accessSync, constants as FS } from "node:fs";
 import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
 import { flagText } from "./narrative.mjs";
+import { knownReader } from "./posters.mjs";
 export { sayText };
 
 /** What a line can be. Fixed here; the model picks from this list and anything else fails the checks. "thin": nothing is stated, no sentence is kept. */
@@ -96,6 +97,30 @@ export const QUOTE_MIN_WORDS = 3, QUOTE_MAX = 80;
  * used. Posts remembered as waiting, at most.
  */
 export const LINK_WAIT_MS = 1_200_000, LINK_WAIT_MAX = 2_000;
+/**
+ * Posts read EARLY, ahead of the line (Dec 2, the Warren Buffett case: @cnnbrk's obituary was linked by coins of 11
+ * launching wallets in 4 hours and never got a line). A post is early when its account is on the curated list as
+ * "news" (data/known-posters.json, lib/posters.mjs knownReader), or when coins of NEWS_POST_MIN_CREATORS or more
+ * launching wallets link it (table poster_coins, filled by lib/posters.mjs from the coins the stories build lists;
+ * countCreators: coins launched in the same second by different wallets count as one, a spray). 3 is one more than
+ * lib/posters.mjs SELF_MAX_DEPLOYERS (the most wallets one dev is taken to launch its own coins from), so it is the
+ * first count that says other people picked the post up; the Buffett post passed it 15 minutes after it was posted.
+ * An early post goes to the head of the line (behind early ones already waiting), its batch goes without waiting to
+ * fill, a waiting post that becomes early is moved up, and a full line makes room for it by letting its newest
+ * ordinary post go (the next build offers that one again). The minute's limit, the day's cap and the local route hold
+ * as for any post.
+ */
+export const NEWS_POST_MIN_CREATORS = 3;
+/** A post's launching wallets are counted again after CREATORS_TTL_MS (ms) at the earliest; posts remembered, at most. */
+export const CREATORS_TTL_MS = 60_000, CREATORS_MAX = 2_000;
+/**
+ * Only coins launched in the last CREATORS_WINDOW_S (s) count. poster_coins has no post_id index, so the read walks
+ * the handle's rows on poster_coins_handle(handle, at); the window bounds it to the recent ones (measured Dec 2 on the
+ * live DB: elonmusk 12 ms a read over all its rows, 0.07 ms over 48 h). A post picked up now is what early reading is for.
+ */
+export const CREATORS_WINDOW_S = 48 * 3600;
+/** Why a post can be early (PostLines earlyOf). */
+export const EARLY = Object.freeze(["news", "creators"]);
 /** The states a settled post may be asked once more from, when it was settled without its quoted post and that post can be read now (offer). */
 const REASK_STATES = new Set(["ok", "thin", "rejected"]);
 /** The version of the rules and checks the stored lines were made under (applyLineRules), and where it is kept (kv). */
@@ -104,6 +129,50 @@ export const LINE_RULES_VERSION = 3, LINE_RULES_KEY = "post_lines_rules_version"
 export const CHIPS = Object.freeze(["ai", "via_quoted", "names_quoted", "names_chain", "mismatch", "no_post", "ai_group", "coin_line"]);
 
 const dayOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+/**
+ * How many launching wallets `rows` (`[{ creator, at }]`: the coins that link one post, `at` their launch second) count
+ * as: distinct wallets, where wallets that launched coins in the same second are joined into one (a spray of copies
+ * from fresh wallets is one launch). Rows without a wallet are not counted (anyone's). Coin names are not compared (they
+ * are not stored with the rows), so two strangers in the same second count as one: the count errs low.
+ */
+export function countCreators(rows) {
+  const up = new Map(), bySec = new Map();
+  const find = (x) => { let r = x; while (up.get(r) !== r) r = up.get(r); while (up.get(x) !== r) { const n = up.get(x); up.set(x, r); x = n; } return r; };
+  for (const r of rows ?? []) {
+    const w = typeof r?.creator === "string" && r.creator ? r.creator : null;
+    if (!w) continue;
+    if (!up.has(w)) up.set(w, w);
+    const t = Number(r.at);
+    if (r.at == null || !Number.isFinite(t)) continue;
+    const o = bySec.get(t);
+    if (o === undefined) bySec.set(t, w);
+    else { const a = find(o), b = find(w); if (a !== b) up.set(a, b); }
+  }
+  let n = 0;
+  for (const [k, v] of up) if (k === v) n++;
+  return n;
+}
+/**
+ * The default wallet count of a post: poster_coins rows of its (lower-case) handle and id launched at `sinceS` (s) or
+ * later, read on lib/db.mjs's connection (the handle index, bounded by `at`: CREATORS_WINDOW_S).
+ */
+function dbCreators(db) {
+  let st = null;
+  return (id, handle, sinceS) => {
+    if (typeof handle !== "string" || !handle || typeof db?.db?.prepare !== "function") return 0;
+    st ??= db.db.prepare("SELECT creator, at FROM poster_coins WHERE handle = ? AND at >= ? AND post_id = ? LIMIT 500");
+    return countCreators(st.all(handle.toLowerCase(), Number.isFinite(sinceS) ? Math.floor(sinceS) : 0, id));
+  };
+}
+/** `m` with `p` after its leading early posts (a Map in page order, rebuilt: at most MAX_WAITING entries, early posts only). */
+function toFront(m, p) {
+  const out = new Map();
+  for (const [k, v] of m) { if (!v.early || k === p.id) break; out.set(k, v); }
+  out.set(p.id, p);
+  for (const [k, v] of m) if (!out.has(k)) out.set(k, v);
+  return out;
+}
 
 // ---------------------------------------------------------------- texts
 /** The post's text as the model reads it (and as the checks read it): without links, one clean line, capped. */
@@ -623,10 +692,10 @@ subject, happened, kind (one of ${KINDS.join(", ")}; see THE KINDS) and keys (ru
 11. KEYS. 1 to ${KEYS_MAX} short phrases of 1 to ${KEY_WORDS_MAX} words, copied word for word from happened, that a reader should catch first: the names and the concrete thing or change that is new ("Elon Musk changes his profile picture to a dog": ["profile picture", "dog"]; "Poster says Cupsey changed his name to Top Floor Boss on a stream": ["Cupsey", "Top Floor Boss"]). Never filler words, never the whole sentence, never anything not in happened. [] for kind thin.
 
 THE KINDS
-- event: the poster announces its own thing ("Poster announces ...") or the post plainly states a checkable fact.
+- event: the poster announces its own thing ("Poster announces ...") or the post plainly states a checkable fact. News told by others about a public figure, a famous animal or an organisation is an event, also when it is a death, an illness, an arrest or a resignation ("Warren Buffett has died"): one neutral clause, no adjectives. Only when the post plainly states it as news: a rumour, an unconfirmed report or a question ("RIP X?", "reports say X died") is a claim ("Poster says") or a pitch ("Poster asks"), never a bare fact.
 - claim: an opinion or something that cannot be checked from the text. Must carry "Poster says / argues" or "Quoted post says / argues" ("said", "argued" for a source with age_days over 7).
 - pitch: a question or a proposal. Must carry "Poster asks / proposes" or the quoted forms ("asked", "proposed" for an old source). A question stays a question.
-- personal: illness, death, family. One neutral clause, no adjectives, no detail beyond the bare fact, and nothing about the coin.
+- personal: the poster's own life only: their own illness, a death in their own family, their own pet. One neutral clause, no adjectives, no detail beyond the bare fact, and nothing about the coin. The death of someone the world knows, told by others, is never personal: it is an event.
 - mismatch: the texts are about something other than what the coin is named after. Say what the texts are about; do not mention the coin. The page marks it.
 - thin: rule 7.
 
@@ -668,7 +737,10 @@ export const REPLY_SCHEMA = Object.freeze({
  * the local text probe judges (scripts/local-text-probe.mjs). Chosen to keep numbers and names, one per kind of the
  * common four and more of event / claim / pitch; the post texts are cut to what the line needs (links out; the Brian
  * post lost a clause about a price move the line leaves out). Each passes checkLine and the keep check (keepMissing)
- * against its own text (test/post-lines.test.mjs). Never sent to Claude (the standard instructions have no examples).
+ * against its own text (test/post-lines-keep.test.mjs). Never sent to Claude (the standard instructions have no examples).
+ * Dec 2: the Dahuang line (a famous dog's death told by others) was stored as "personal" and taught the local model that
+ * a public figure's death is personal (every Warren Buffett line that day was); it is an "event" now, and the one
+ * "personal" example (Biscuit) is written here, not stored: the poster's own pet. No stored line was a clean case.
  */
 export const LOCAL_LINE_EXAMPLES = Object.freeze([
   { post: { text: "NEW - NVIDIA is launching a massive AI infrastructure buildout in Israel, deploying more than 200,000 of its most advanced Blackwell and Rubin GPUs across new AI factories coming online through 2030.", age_days: 0 }, subject: "NVIDIA", happened: "Poster says NVIDIA will deploy over 200,000 advanced GPUs in Israel by 2030", kind: "event", keys: ["NVIDIA", "200,000 advanced GPUs", "Israel"] },
@@ -683,7 +755,8 @@ export const LOCAL_LINE_EXAMPLES = Object.freeze([
   { post: { text: "Trump Media clears debt bill with Bitcoin backed loan?", age_days: 0 }, subject: "Trump Media", happened: "Poster asks if Trump Media cleared its debt bill with a Bitcoin-backed loan", kind: "pitch", keys: ["Trump Media", "Bitcoin-backed loan"] },
   { post: { text: "New AI series going viral on Threads? Name is \"The Everhalls\"", age_days: 0 }, subject: "The Everhalls", happened: "Poster asks if an AI series named The Everhalls is spreading on Threads", kind: "pitch", keys: ["The Everhalls", "Threads"] },
   { post: { text: "A new viral \"awkward dog\" meme template just dropped. Over 2.2 mil views in a single day. Virall all over different socials like X, Reddit, IG and more", age_days: 0 }, subject: "Awkward dog meme", happened: "Poster says an awkward dog meme got 2.2 million views on X, Reddit and IG", kind: "claim", keys: ["awkward dog meme", "2.2 million views", "IG"] },
-  { post: { text: "this dog is going crazy viral in china. Hao Shuai announced on social media that Dahuang (大黄), the dog who played \"Batu\" (八筒) in the film Hachikō: A Dog's Story (the Chinese adaptation of the Hachiko story), has passed away.", age_days: 0 }, subject: "Dahuang", happened: "Hao Shuai announces Dahuang, the dog who played Batu in a Hachiko film, died", kind: "personal", keys: ["Hao Shuai", "Dahuang", "Hachiko film"] },
+  { post: { text: "this dog is going crazy viral in china. Hao Shuai announced on social media that Dahuang (大黄), the dog who played \"Batu\" (八筒) in the film Hachikō: A Dog's Story (the Chinese adaptation of the Hachiko story), has passed away.", age_days: 0 }, subject: "Dahuang", happened: "Hao Shuai announces Dahuang, the dog who played Batu in a Hachiko film, died", kind: "event", keys: ["Hao Shuai", "Dahuang", "Hachiko film"] },
+  { post: { text: "My dog Biscuit passed away this morning after 14 years with our family. Thank you all for the kind messages", age_days: 0 }, subject: "Biscuit", happened: "Poster says their dog Biscuit died after 14 years with the family", kind: "personal", keys: ["Biscuit", "14 years"] },
 ]);
 
 /**
@@ -711,10 +784,10 @@ FOR EACH CARD
 - subject: who or what the story is about: 1 to 3 words, at most ${SUBJECT_MAX} characters, the fullest name the texts write (a person, animal, product, project, event or meme). Never what the poster does ("Sending 10%"), never a number, never a ticker. If the texts name nothing, the coin's name.
 - happened: one sentence of ${LOCAL_WORDS_MIN}-${LOCAL_WORDS_MAX} words, at most ${HAPPENED_MAX} characters, no final stop (a longer line is refused). Keep every name, number and who-did-what from the post. Drop adjectives first, then lesser details. Actor first, active voice.
 - kind: one of ${KINDS.join(", ")}:
-  event: the poster announces its own thing (a launch, a product, a giveaway), or the post reports news of a named organisation or person. A meme, a trend, view counts or what a character is like are a claim.
+  event: the poster announces its own thing (a launch, a product, a giveaway), or the post reports news of a named organisation or person. The death, illness, arrest or resignation of a public figure or a famous animal, told by others, is an event. Only when the post plainly states it as news: a rumour, an unconfirmed report or a question ("RIP X?", "reports say X died") is a claim ("Poster says") or a pitch ("Poster asks"). A meme, a trend, view counts or what a character is like are a claim.
   claim: an opinion or something the text cannot prove. happened starts "Poster says" or "Poster argues".
   pitch: a question or a proposal. happened has "Poster asks" or "Poster proposes"; a question stays a question.
-  personal: illness, death or family. One plain clause, nothing about a coin.
+  personal: the poster's own life only: their own illness, a death in their own family, their own pet. One plain clause, nothing about a coin. A famous person's or animal's death is an event, never personal.
   mismatch: the texts are about something other than what the coin is named after. Say what they are about.
   thin: neither post nor quoted states or asks anything about the world. happened "", keys [], the coin's name as subject. A quoted post that asks or says something is never thin: write "Quoted post asks ...".
 - keys: 1 to ${KEYS_MAX} short phrases copied word for word from happened: the names and the new thing. [] for thin.
@@ -906,7 +979,7 @@ export class PostLines {
    * the client is a model on this machine, `batch` the cards per request (both scripts/local-text-probe.mjs). Off,
    * 'standard' and BATCH: every request, stored row and health field is the one without them.
    */
-  constructor({ db, cfg = {}, on = false, clientFactory = null, now = Date.now, perMin = PER_MIN, fillMs = FILL_WAIT_MS, log = console, onResult = null, keep = false, variant = "standard", batch = BATCH, route = null } = {}) {
+  constructor({ db, cfg = {}, on = false, clientFactory = null, now = Date.now, perMin = PER_MIN, fillMs = FILL_WAIT_MS, log = console, onResult = null, keep = false, variant = "standard", batch = BATCH, route = null, known = null, creatorsOf = null } = {}) {
     this.db = db; this.now = now; this.log = log; this.fillMs = fillMs; this.perMin = Math.max(1, perMin); this.onResult = typeof onResult === "function" ? onResult : null;
     this.keep = keep === true; this.variant = VARIANTS.includes(variant) ? variant : "standard"; this.batch = Number.isInteger(batch) && batch >= 1 ? batch : BATCH;
     // POST_LINES_LOCAL=on: the tagger's local route (lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL fallback or on). Its
@@ -914,6 +987,11 @@ export class PostLines {
     // (LOCAL_SYSTEM_TEXT), is paid nothing (no reserve, never capped) and its stored line names the local model
     this.route = route && typeof route.routesLocal === "function" && typeof route.factory === "function" ? route : null;
     this.modelId = cfg.model || DEFAULT_MODEL; this.dailyUsd = cfg.dailyUsd ?? 1;
+    // early posts (NEWS_POST_MIN_CREATORS): `known` (tests) is anything with isNews(handle), else the curated file is
+    // read (once the engine is asked); `creatorsOf(id, handle)` (tests) a post's wallet count, else poster_coins (dbCreators)
+    this.known = known && typeof known.isNews === "function" ? known : null;
+    this.creatorsOf = typeof creatorsOf === "function" ? creatorsOf : dbCreators(db);
+    this.creatorMemo = new Map(); // post id → { n, at (ms) }, oldest first
     this.queue = new Map();  // post id → { id, mint, handle, text, at, quoted, chain, linkKind, coins, hint, since (ms), asks, rejects, reasons, fix, soloFails }: waiting, page order
     this.solo = new Map();   // post id → the same: asked alone next (its line failed the checks, its batch gave no usable answer, or a text of it reads like an instruction)
     this.soloLast = false;   // the last request was a card alone: a waiting batch goes next (they take turns)
@@ -924,7 +1002,7 @@ export class PostLines {
     this.client = null; this.sent = []; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null; this.badRun = 0;
     this.ac = new AbortController();
     this.running = false; this.stopped = false; this.started = false; this.idleWaiters = []; this.timer = null;
-    this.stats = { offered: 0, reasked: 0, dropped: 0, served: 0, waitedLink: 0, requests: 0, ok: 0, failed: 0, malformed: 0, refusedCap: 0, checkFailed: 0, missed: 0, sourceWeak: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastReject: null, lastMs: null };
+    this.stats = { offered: 0, reasked: 0, dropped: 0, served: 0, waitedLink: 0, requests: 0, ok: 0, failed: 0, malformed: 0, refusedCap: 0, checkFailed: 0, missed: 0, sourceWeak: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastReject: null, lastMs: null, early: { news: 0, creators: 0, promoted: 0, madeRoom: 0 } };
     // POST_LINES_KEEP=on: keep re-asks (`asked`), the second line used (`used`), the first line kept (`kept`); only while on
     if (this.keep) this.stats.keep = { asked: 0, used: 0, kept: 0 };
     // POST_LINES_LOCAL=on: requests the local model answered, their lines stored, the local model's failures
@@ -1051,14 +1129,16 @@ export class PostLines {
    * quoted post; the server writes that card's line, serverLine), "dropped" (the line is full; the next build offers
    * it again), or null (off, no post id). A post settled without a quoted post ("ok", "thin" or "rejected") that is
    * offered WITH a readable one is queued once more ("queued"; what it had stays until the new answer is stored).
-   * A card with a text that reads like an instruction (instructionLike) waits alone, never in a batch. O(1) and memory
-   * only (whether sqlite has an answer is read by lineOf, or when its turn comes).
+   * A card with a text that reads like an instruction (instructionLike) waits alone, never in a batch. An early post
+   * (earlyOf: a news account, or NEWS_POST_MIN_CREATORS launching wallets) goes to the head of its line. Memory only,
+   * but for the wallet count of a post not yet queued (earlyOf: one indexed read a post per CREATORS_TTL_MS); whether
+   * sqlite has an answer is read by lineOf, or when its turn comes.
    */
   offer(id, info = {}) {
     if (!this.on || this.stopped || typeof id !== "string" || !id) return null;
     const had = this.cache.get(id), again = !!had && this.#lacksQuote(had, info);
     if (had && !again) return "known";
-    if (this.queue.has(id) || this.solo.has(id) || this.flight.has(id)) return "queued";
+    if (this.queue.has(id) || this.solo.has(id) || this.flight.has(id)) { this.#promote(id, info); return "queued"; }
     if (typeof info?.text !== "string") return null;
     let plan = planOf(info);
     if (again && (plan.wait || !plan.ask)) return "known";
@@ -1073,7 +1153,8 @@ export class PostLines {
     }
     this.linkWait.delete(id);
     if (!plan.ask) { this.stats.served++; return "server"; }
-    if (this.queue.size + this.solo.size >= MAX_WAITING) { this.stats.dropped++; return "dropped"; }
+    const early = this.earlyOf(id, info.handle);
+    if (this.queue.size + this.solo.size >= MAX_WAITING && !(early && this.#makeRoom())) { this.stats.dropped++; return "dropped"; }
     const side = (x) => (x && typeof x.text === "string" ? { id: typeof x.id === "string" ? x.id : null, handle: x.handle ?? "", text: x.text, at: Number.isFinite(x.at) ? x.at : null } : null);
     const quoted = plan.quoted ? side(info.quoted) : null;
     const p = {
@@ -1083,11 +1164,55 @@ export class PostLines {
       hint: info.hint ?? info.narrativeTitle ?? null,
       since: this.now(), asks: again ? had.asks ?? 0 : 0, rejects: 0, reasons: [], fix: null, failedAt: null, soloFails: 0,
       // asked once more, now with its quoted post: `prev` is the row it was settled with (see #store)
-      again, prev: again ? had : null,
+      again, prev: again ? had : null, early,
     };
-    (instructionLike(p) ? this.solo : this.queue).set(id, p);
+    const alone = instructionLike(p);
+    if (!early) (alone ? this.solo : this.queue).set(id, p);
+    else if (alone) this.solo = toFront(this.solo, p);
+    else this.queue = toFront(this.queue, p);
+    if (early) this.stats.early[early]++;
     this.stats.offered++; if (again) this.stats.reasked++;
     return "queued";
+  }
+  /**
+   * Why post `id` (by `handle`) is read early (NEWS_POST_MIN_CREATORS): "news" (its account is a curated news account),
+   * "creators" (coins of NEWS_POST_MIN_CREATORS or more launching wallets link it) or null. Memory, and at most one
+   * indexed read a post per CREATORS_TTL_MS. The stories build may ask it for a card it would not offer otherwise.
+   */
+  earlyOf(id, handle) {
+    if (!this.on || typeof id !== "string" || !id) return null;
+    try { this.known ??= knownReader({ now: this.now }); if (this.known.isNews(handle)) return "news"; } catch { /* not listed */ }
+    return this.#creators(id, handle) >= NEWS_POST_MIN_CREATORS ? "creators" : null;
+  }
+  #creators(id, handle) {
+    const t = this.now(), had = this.creatorMemo.get(id);
+    if (had && t - had.at < CREATORS_TTL_MS) return had.n;
+    let n;
+    try { n = Math.max(0, Math.floor(Number(this.creatorsOf(id, handle, Math.floor(t / 1000) - CREATORS_WINDOW_S)) || 0)); } catch { n = had?.n ?? 0; }
+    this.creatorMemo.delete(id); this.creatorMemo.set(id, { n, at: t });
+    if (this.creatorMemo.size > CREATORS_MAX) this.creatorMemo.delete(this.creatorMemo.keys().next().value);
+    return n;
+  }
+  /** A waiting post offered again that is early now: to the head of its line (behind the early ones). Not read when it is at the head already. */
+  #promote(id, info) {
+    const inQ = this.queue.get(id), p = inQ ?? this.solo.get(id);
+    if (!p || p.early) return;
+    if ((inQ ? this.queue : this.solo).keys().next().value === id) return;
+    const early = this.earlyOf(id, info?.handle ?? p.handle);
+    if (!early) return;
+    p.early = early; this.stats.early.promoted++;
+    if (inQ) this.queue = toFront(this.queue, p); else this.solo = toFront(this.solo, p);
+  }
+  /** A full line lets its newest ordinary (not early) waiting post go, for an early one (the queue first, then the solo line); false when every post waiting is early. */
+  #makeRoom() {
+    for (const m of [this.queue, this.solo]) {
+      let last = null;
+      for (const [k, v] of m) if (!v.early) last = k;
+      if (last == null) continue;
+      m.delete(last); this.stats.dropped++; this.stats.early.madeRoom++;
+      return true;
+    }
+    return false;
   }
   /**
    * Whether a settled row is asked once more: it was written without a quoted post (its link could not be read in
@@ -1261,7 +1386,9 @@ export class PostLines {
     try {
       while (!this.stopped) {
         if (this.capped() || this.pausedMs() > 0 || this.rateWaitMs() > 0) break;
-        const ready = this.queue.size >= this.batch || (this.queue.size > 0 && this.now() - this.queue.values().next().value.since >= this.fillMs);
+        // an early post at the head (NEWS_POST_MIN_CREATORS) goes without waiting for its batch to fill
+        const head = this.queue.size > 0 ? this.queue.values().next().value : null;
+        const ready = this.queue.size >= this.batch || (!!head && (head.early || this.now() - head.since >= this.fillMs));
         const solo = this.solo.size > 0 && !(ready && this.soloLast);
         if (!solo && !ready) break;
         const batch = this.#take(solo);

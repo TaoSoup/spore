@@ -2,13 +2,26 @@
 // `sid`) across builds and restarts, kept in sqlite (tables stories, story_members, story_ents; lib/db.mjs).
 //
 // assign(cards) matches the build's cards to stories as a whole (#plan), never card by card in isolation:
+// 0. own key: a card whose key starts with one of KEY_PINNED ("n:<narrative id>") owns ONE story per key: it takes the
+//    live story it was built under last (the most recent live row with that key, any age the 7-day keep holds), whatever
+//    its coins did since; other live rows with that key (duplicates from before) are folded into it (merged_into, their
+//    members moved, their header carried when the kept row has none, the earliest first_at kept so the story's start
+//    does not move later). The coins decide only for a key with no row.
 // 1. moved whole: a live story with MORE than half of its live members (story_members, seen in the last MEMBER_S) in
 //    one card resolves to that card. When two or more resolve to one card, the oldest (first_at, then id) survives and
-//    the others get `merged_into` it (a merge). One stray coin of a story never merges it: it is not half of it.
+//    the others get `merged_into` it (a merge); a card placed by its key in step 0 keeps its own story and takes these
+//    in as merges, carried like step 0's folds (header, earliest first_at, members). One stray coin of a story never
+//    merges it: it is not half of it.
 // 2. else by plurality: the remaining (card, story) pairs by the number of the card's coins that are members of the
 //    story, most first (ties: the larger card, the older story), each card and each story taken once. A story whose
 //    coins went to two cards stays with the card holding most of them (the larger part keeps the id); the other card is
 //    a split part (counted once: from then on those coins are members of its own story).
+// 2b. else (any card) the most recent live story built under the card's own key in the last KEY_WINDOW_S that no card
+//    took: a post / burst / group card that comes back with new coins keeps its row, even when another card now holds
+//    some of its old coins (step 3's guard would give it a new row each time, the duplicates this step stops). After
+//    plurality, so a card whose coins were refiled elsewhere does not pull them back (coins are never sticky; they
+//    follow the grouping). Only new same-key duplicates of these keys are prevented: older duplicate rows
+//    of a post key are not folded (they age out after STORY_KEEP_S).
 // 3. else a story that carries one of the card's specific named things (story_ents), was seen in the last ENT_WINDOW_S
 //    (co-active within 36 h), and is no candidate of any card in this build (a continuing story on the page keeps its
 //    id even when a larger card shares its thing: the guard may have kept the two apart).
@@ -27,6 +40,10 @@
 export const MEMBER_S = 48 * 3600;
 /** A story carrying a named thing takes a new card with that thing when it was seen this recently (s). */
 export const ENT_WINDOW_S = 36 * 3600;
+/** Card keys with these prefixes own one story per key (step 0: kept whatever the coins do; duplicates folded in). */
+export const KEY_PINNED = ["n:"];
+/** Any other card takes back an unclaimed story built under its own key when it was seen this recently (s; step 2b). */
+export const KEY_WINDOW_S = 36 * 3600;
 /** Stories, and diffs, are kept this long after they were last seen (s). */
 export const STORY_KEEP_S = 7 * 86_400, DIFF_KEEP_S = 14 * 86_400;
 /** Writes at most this often (ms); trims at most this often (ms). */
@@ -44,7 +61,7 @@ export class StoryIds {
     this.ents = new Map(); // entity id → Map<story id, seen>
     this.dirty = { stories: new Set(), members: new Set(), ents: new Set() };
     this.nextId = 1; this.flushedAt = 0; this.trimmedAt = 0;
-    this.stats = { assigned: 0, created: 0, merges: 0, splits: 0, flushed: 0, lastFlushMs: null, errors: 0, loaded: 0 };
+    this.stats = { assigned: 0, created: 0, merges: 0, folds: 0, keyed: 0, splits: 0, flushed: 0, lastFlushMs: null, errors: 0, loaded: 0 };
     this.#load();
   }
 
@@ -98,9 +115,24 @@ export class StoryIds {
     return n;
   }
 
+  /** Whether a card key owns one story per key (KEY_PINNED). */
+  static pinned(key) { return typeof key === "string" && KEY_PINNED.some((p) => key.startsWith(p)); }
+  /** Live stories per key, most recently built first (lastAt, then the higher id): one pass over the rows. */
+  #byKey() {
+    const m = new Map();
+    for (const s of this.stories.values()) {
+      if (s.mergedInto != null || s.key == null) continue;
+      let a = m.get(s.key); if (!a) m.set(s.key, a = []); a.push(s);
+    }
+    for (const a of m.values()) if (a.length > 1) a.sort((x, y) => y.lastAt - x.lastAt || y.id - x.id);
+    return m;
+  }
+
   /**
    * The matching of the head of the file, read only: `{ sidOf: story id or null (a new story) per card, merges: [[story
-   * id, into id]], splits: [ids of stories taken by one card while another card holds coins of them] }`.
+   * id, into id]] (folds included), folds: [[story id, into id]] (same-key duplicates, step 0), carry: [[story id, into
+   * id]] (the folds plus step 1's merges into a row placed by its key: header and first_at carried), keyed: cards placed by
+   * their key (0 and 2b), splits: [ids of stories taken by one card while another card holds coins of them] }`.
    */
   #plan(list, nowS, entsOf) {
     const cand = list.map((c) => this.#candidates(c, nowS));
@@ -108,19 +140,38 @@ export class StoryIds {
     for (const c of cand) for (const id of c.keys()) all.add(id);
     const size = this.#sizes(all, nowS);
     const older = (x, y) => this.stories.get(x).firstAt - this.stories.get(y).firstAt || x - y;
-    const claimed = new Map(), sidOf = new Array(list.length).fill(null), merged = new Map();
-    // 1. moved whole: more than half of the story's live members are in this card (so at most one card per story)
+    const claimed = new Map(), sidOf = new Array(list.length).fill(null), merged = new Map(), folds = [], carry = [];
+    const byKey = this.#byKey(), seenKey = new Set();
+    let keyed = 0;
+    // 0. own key: a pinned key takes the story it was built under last; its other live rows fold into that one
+    list.forEach((card, ci) => {
+      if (!StoryIds.pinned(card?.key) || seenKey.has(card.key)) return;
+      seenKey.add(card.key);
+      const rows = byKey.get(card.key);
+      if (!rows?.length) return;
+      sidOf[ci] = rows[0].id; claimed.set(rows[0].id, ci); keyed++;
+      for (const s of rows.slice(1)) { merged.set(s.id, rows[0].id); claimed.set(s.id, ci); folds.push([s.id, rows[0].id]); }
+    });
+    // 1. moved whole: more than half of the story's live members are in this card (so at most one card per story); a
+    // card placed by its key keeps its story and takes the whole-moved ones in as merges
     list.forEach((_, ci) => {
-      const whole = [...cand[ci]].filter(([id, n]) => n * 2 > (size.get(id) ?? n)).map(([id]) => id).sort(older);
+      const whole = [...cand[ci]].filter(([id, n]) => !claimed.has(id) && n * 2 > (size.get(id) ?? n)).map(([id]) => id).sort(older);
       if (!whole.length) return;
-      sidOf[ci] = whole[0]; claimed.set(whole[0], ci);
-      for (const id of whole.slice(1)) { merged.set(id, whole[0]); claimed.set(id, ci); }
+      const pin = sidOf[ci] != null, into = sidOf[ci] ?? whole[0];
+      if (!pin) { sidOf[ci] = into; claimed.set(into, ci); }
+      for (const id of whole) if (id !== into) { merged.set(id, into); claimed.set(id, ci); if (pin) carry.push([id, into]); }
     });
     // 2. by plurality, over what is left
     const pairs = [];
     list.forEach((_, ci) => { if (sidOf[ci] == null) for (const [id, n] of cand[ci]) if (!claimed.has(id)) pairs.push([ci, id, n]); });
     pairs.sort((a, b) => b[2] - a[2] || (list[b[0]].coinsN ?? 0) - (list[a[0]].coinsN ?? 0) || older(a[1], b[1]) || a[0] - b[0]);
     for (const [ci, id] of pairs) if (sidOf[ci] == null && !claimed.has(id)) { sidOf[ci] = id; claimed.set(id, ci); }
+    // 2b. the card's own key: the most recent unclaimed live row built under it within KEY_WINDOW_S
+    list.forEach((card, ci) => {
+      if (sidOf[ci] != null || card?.key == null) return;
+      const s = (byKey.get(card.key) ?? []).find((r) => !claimed.has(r.id) && nowS - r.lastAt <= KEY_WINDOW_S);
+      if (s) { sidOf[ci] = s.id; claimed.set(s.id, ci); keyed++; }
+    });
     // 3. a specific named thing, from stories no card of this build holds coins of (larger cards first)
     const order = list.map((_, i) => i).sort((a, b) => (list[b].coinsN ?? 0) - (list[a].coinsN ?? 0) || a - b);
     for (const ci of order) {
@@ -135,7 +186,7 @@ export class StoryIds {
     // moved into a card with a story of its own is no split)
     const splits = new Set();
     list.forEach((_, ci) => { if (sidOf[ci] == null) for (const id of cand[ci].keys()) if (!merged.has(id) && claimed.has(id) && claimed.get(id) !== ci) splits.add(id); });
-    return { sidOf, merges: [...merged], splits: [...splits] };
+    return { sidOf, merges: [...merged], folds, carry: [...folds, ...carry], keyed, splits: [...splits] };
   }
 
   /** The id a card would get, read only: `peekAll([card])[0]`. */
@@ -157,14 +208,16 @@ export class StoryIds {
    */
   assign(cards, nowS = Math.floor(this.now() / 1000), { entsOf = () => [], cardMemo = () => null, coinMemo = () => null, flush = true } = {}) {
     const list = cards ?? [];
-    const { sidOf, merges, splits } = this.#plan(list, nowS, entsOf);
+    const { sidOf, merges, folds, carry, keyed, splits } = this.#plan(list, nowS, entsOf);
     list.forEach((card, ci) => {
       if (sidOf[ci] != null) return;
       const s = { id: this.nextId++, key: card.key, firstAt: nowS, lastAt: nowS, labelAt: nowS, head: null, postId: null, lead: null, mergedInto: null, title: null, claim: null, headerHash: null, headerAt: null, headerBy: null, headerBasis: null };
       this.stories.set(s.id, s); this.stats.created++; sidOf[ci] = s.id;
     });
     for (const [id, into] of merges) { const o = this.stories.get(id); if (o && o.mergedInto == null) { o.mergedInto = into; this.dirty.stories.add(o.id); this.stats.merges++; } }
-    this.stats.splits += splits.length;
+    if (carry.length) this.#fold(carry);
+    this.stats.folds += folds.length;
+    this.stats.splits += splits.length; this.stats.keyed += keyed;
     list.forEach((card, ci) => {
       const s = this.stories.get(sidOf[ci]);
       let memo = null;
@@ -188,6 +241,30 @@ export class StoryIds {
     });
     if (flush) this.flush(nowS);
     return list.map((c) => c.sid);
+  }
+
+  /**
+   * Step 0's folds and step 1's merges into a row placed by its key, once merged_into is set: the absorbed rows' members
+   * move to the kept row (members of a merged row count for its survivor anyway; this keeps the stored rows plain), the
+   * kept row starts at the earliest first_at of them all (the kept row is the newest built, so its own start can be
+   * later: startedOf would move and drop child labels, lib/story-links.mjs), and when the kept row has no header (no
+   * title) it takes the most recent one of the rows absorbed into it.
+   */
+  #fold(folds) {
+    const into = new Map(folds), best = new Map();
+    for (const [id, keep] of folds) {
+      const s = this.stories.get(id), k = this.stories.get(keep);
+      if (!s || !k) continue;
+      if (s.firstAt != null && (k.firstAt == null || s.firstAt < k.firstAt)) { k.firstAt = s.firstAt; this.dirty.stories.add(k.id); }
+      if (s.title && (!best.has(keep) || (best.get(keep).headerAt ?? 0) < (s.headerAt ?? 0))) best.set(keep, s);
+    }
+    for (const [keep, s] of best) {
+      const k = this.stories.get(keep);
+      if (!k || k.title) continue;
+      k.title = s.title; k.claim = s.claim; k.headerHash = s.headerHash; k.headerAt = s.headerAt; k.headerBy = s.headerBy; k.headerBasis = s.headerBasis;
+      this.dirty.stories.add(k.id);
+    }
+    for (const [mint, m] of this.members) { const k = into.get(m.storyId); if (k != null) { m.storyId = k; this.dirty.members.add(mint); } }
   }
 
   /** When the story holding `mint` began (unix s), or null (a child label's start: lib/story-links.mjs). */

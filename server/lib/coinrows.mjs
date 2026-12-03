@@ -164,6 +164,83 @@ export function alsoAboutTitle(c) {
   const nt = fold(c?.narrative?.title) ? c.narrative.title : null;
   return nt || st || null;
 }
+/**
+ * Post links (NARRATIVE_UPDATES, display only): a post-keyed card links the listed card that holds the narrative ("n:<id>",
+ * as its key or one of its `keys`) holding most of its read (tagged) coins, when at least POST_LINK_MIN_COINS of them and
+ * at least POST_LINK_SHARE of its read coins sit in that one narrative (a tie for the most: no link); with `aboutOf`, coins
+ * are counted by their narrative's subject (about), so one person's several narratives count as one, and the link goes
+ * to that subject's listed narrative card holding most of them, else its biggest listed card; that card links the
+ * post card back. A post card that holds the narrative itself (in its own `keys`) links nothing. Nothing is merged.
+ * Note: lib/stories.mjs step 4 joins every coin carrying a narrative's label into one card, so a post card next to a card
+ * of that narrative keeps only a coin the chaining guard cut from it (one per group, copies folded): on the grouping's own
+ * output (the same tags) it does not fire with POST_LINK_MIN_COINS = 2 (test/coinrows-postlinks.test.mjs, the grouping case).
+ */
+export const POST_LINK_MIN_COINS = 2, POST_LINK_SHARE = 0.6;
+/**
+ * The title a post card gives an `alsoAbout` entry: its story header's title when a model wrote it or it is more than the
+ * poster's handle (a server fallback can be a bare handle, e.g. "cnnbrk"), else its model line, else whose post it is.
+ */
+export function postLinkTitle(c) {
+  const t = typeof c?.story?.title === "string" ? c.story.title.trim() : "";
+  const hk = (x) => String(x ?? "").trim().replace(/^@+/, "").toLowerCase();
+  if (t && (c.story.by === "model" || hk(t) !== hk(c?.post?.handle))) return t;
+  const L = c?.line;
+  if (L?.by === "model" && typeof L.subject === "string" && L.subject.trim() && typeof L.happened === "string" && L.happened.trim()) return `${L.subject.trim()}: ${L.happened.trim()}`;
+  const h = typeof c?.post?.handle === "string" ? c.post.handle.trim() : "";
+  return h ? `Post by @${h}` : null;
+}
+/**
+ * Adds the post links to `cards` in place (after any n:-to-n: links, which stay first; at most `max` entries a card).
+ * `narrOf(mint)`: a coin's own stored narrative id, else null. A post card is `kind: "post"` with its post id as key.
+ * Returns how many post cards were linked. Pure apart from the cards' `alsoAbout`.
+ */
+export function linkPostCards(cards, narrOf, { minCoins = POST_LINK_MIN_COINS, share = POST_LINK_SHARE, max = ALSO_ABOUT_MAX, aboutOf = null } = {}) {
+  // every listed card under its key, then under each of its member keys (a merged card's `keys`); a key's first card wins
+  const byKey = new Map();
+  for (const c of cards) if (typeof c?.key === "string" && !byKey.has(c.key)) byKey.set(c.key, c);
+  for (const c of cards) for (const k of Array.isArray(c?.keys) ? c.keys : []) if (typeof k === "string" && !byKey.has(k)) byKey.set(k, c);
+  const back = new Map();
+  let linked = 0;
+  for (const c of cards) {
+    if (c?.kind !== "post" || !/^\d+$/.test(c.key ?? "")) continue;
+    // read coins counted by subject (`aboutOf(mint)`: its narrative's about, folded), else by narrative: one person's
+    // tribute and trumpet narratives are one subject; per subject, its narratives by how many of this card's coins they hold
+    const n = new Map();
+    let read = 0;
+    for (const r of c.coins ?? []) {
+      const id = narrOf(r?.mint); if (!Number.isInteger(id)) continue;
+      const a = aboutOf ? aboutOf(r?.mint) : null, sk = typeof a === "string" && a.trim() ? `a:${a.trim().toLowerCase()}` : `n:${id}`;
+      read++;
+      let e = n.get(sk); if (!e) n.set(sk, e = { k: 0, ids: new Map() });
+      e.k++; e.ids.set(id, (e.ids.get(id) ?? 0) + 1);
+    }
+    // the subject (or narrative) with the most read coins; a tie for the most links nothing (whatever `share`)
+    let best = null, bn = 0, second = 0;
+    for (const [sk, e] of n) { if (e.k > bn) { second = bn; best = sk; bn = e.k; } else if (e.k > second) second = e.k; }
+    if (best == null || bn === second || bn < minCoins || bn < share * read) continue;
+    // the listed card of that subject's narrative holding most of these coins, else of any of its narratives, else (by
+    // subject) the biggest listed narrative card of the same about; none when it is this card (the post already sits there)
+    let nc = null;
+    for (const [id] of [...n.get(best).ids].sort((x, y) => y[1] - x[1])) { const k = byKey.get(`n:${id}`); if (k && k !== c) { nc = k; break; } }
+    if (!nc && best.startsWith("a:")) {
+      const ab = best.slice(2);
+      for (const k of cards) if (k !== c && /^n:\d+$/.test(k?.key ?? "") && typeof k.narrative?.about === "string" && k.narrative.about.trim().toLowerCase() === ab && (!nc || (k.coins?.length ?? 0) > (nc.coins?.length ?? 0))) nc = k;
+    }
+    const title = nc ? alsoAboutTitle(nc) : null;
+    if (!title) continue;
+    const own = Array.isArray(c.alsoAbout) ? c.alsoAbout : [];
+    if (own.length < max && !own.some((x) => x.key === nc.key)) { c.alsoAbout = [...own, { key: nc.key, title }]; linked++; }
+    // the link back only while this card links that one (never one-way from the narrative's side)
+    const pt = c.alsoAbout?.some((x) => x.key === nc.key) ? postLinkTitle(c) : null;
+    if (pt) { if (!back.has(nc)) back.set(nc, []); back.get(nc).push({ key: c.key, title: pt, k: bn }); }
+  }
+  for (const [nc, list] of back) {
+    const own = Array.isArray(nc.alsoAbout) ? nc.alsoAbout : [];
+    const add = list.sort((a, b) => b.k - a.k).filter((x) => !own.some((y) => y.key === x.key)).map(({ key, title }) => ({ key, title }));
+    if (own.length < max && add.length) nc.alsoAbout = [...own, ...add].slice(0, max);
+  }
+  return linked;
+}
 
 /**
  * Live stories (NARRATIVE_LIVE, docs/STORY-CONTINUE-SPEC.md stage 1): the narrative ids of the rows a stories body
@@ -1349,7 +1426,8 @@ export class CoinRows {
     // Settled without a line this card may carry (the model found nothing stated, the line failed the checks, no
     // usable answer, a "mismatch" line written for another coin, or a line whose quoted post is gone): the server's own line.
     let mine = gone || visual || pl.stateOf(post.id) != null;
-    if (!mine && spend) {
+    // a news account's post, or one several launchers picked up (PostLines earlyOf), is offered past the head too
+    if (!mine && (spend || pl.earlyOf?.(post.id, post.handle))) {
       const r = offer();
       // No model call, or a post of a few words still waiting (for its link, or for the model with its quoted post):
       // the server's line now, so "Sending 10%" is never shown as a story meanwhile. A longer post waits for its line,
@@ -1564,7 +1642,8 @@ export class CoinRows {
     // Story updates (NARRATIVE_UPDATES=on, the tagger's `updates`; never in the background build): a narrative card whose
     // story has two or more updates carries `updates` (lib/story-updates.mjs cardUpdates: the latest update's time,
     // text, post and coins, the earlier ones, how many, since when), and two listed narrative cards about the same
-    // subject (the same `about`, any case) carry `alsoAbout` (each other's key and title, at most 2). Off: neither field.
+    // subject (the same `about`, any case) carry `alsoAbout` (each other's key and title, at most 2), as do a post card and the narrative card holding
+    // most of its read coins (linkPostCards; after the n: links, within the same cap). Off: neither field.
     const UP = !background && nt?.updates ? nt.updates : null, updOf = new Map();
     if (UP) {
       // the card's post shape (lib/stories.mjs bestPost): a stored readable post with words of its own or a worded quote
@@ -1617,6 +1696,10 @@ export class CoinRows {
           if (list.length < 2) continue;
           for (const card of list) card.alsoAbout = list.filter((c) => c !== card).slice(0, ALSO_ABOUT_MAX).map((c) => ({ key: c.key, title: alsoAboutTitle(c) }));
         }
+        // a post card and the narrative card holding most of its read coins link each other (linkPostCards)
+        // health (coinRows.postLinks): builds it ran in, post cards linked in all and in the last build, errors
+        const ps = (this.stats.postLinks ??= { builds: 0, linked: 0, last: 0, errors: 0 });
+        try { ps.last = linkPostCards(g.cards, (m) => tags.get(m)?.id ?? null, { aboutOf: (m) => tags.get(m)?.about ?? null }); ps.linked += ps.last; ps.builds++; } catch (e) { ps.errors++; this.log.warn?.(`coinrows: post links: ${e?.code ?? e?.name ?? "error"}`); }
       }
       // Batched first reads: the listed cards go to the tagger (5m build only, so timeframes do not take turns): each coin's
       // card (its first read goes with its card's coins), the cards' titles (<page_stories>), and each card's lead coin

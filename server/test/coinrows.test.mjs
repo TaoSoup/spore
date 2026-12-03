@@ -1793,3 +1793,23 @@ test("early builds (the tagger on the local model): a coin's 5th $1+ buyer sched
   assert.equal(w.rows.snapshot().early.builds, 1);
   L.close();
 });
+
+test("stories with post lines: a card past the head of the list offers its post only when PostLines earlyOf says it is early (a news account, or several launchers)", async () => {
+  const L = await lineWorld();
+  const ids = Array.from({ length: SPEND_CARDS + 4 }, (_, i) => L.card(`p${i}`, LONG(`p${i}`)));
+  const offered = [], orig = L.lines.offer.bind(L.lines);
+  L.lines.offer = (id, info) => { offered.push(id); return orig(id, info); };
+  let early = new Set();
+  L.lines.earlyOf = (id) => (early.has(id) ? "news" : null);
+  const order = () => { L.w.wk.forget(); L.w.rows.story.clear(); return L.w.rows.stories("1h").then((b) => b.cards.filter((c) => c.kind === "post").map((c) => c.key)); };
+  const keys = await order();
+  assert.ok(keys.length > SPEND_CARDS, "more post cards than the head of the list");
+  const head = new Set(keys.slice(0, SPEND_CARDS)), past = keys.filter((k) => !head.has(k));
+  assert.ok(past.length >= 1 && past.every((k) => !offered.includes(k)), "past the head: not offered");
+  offered.length = 0; early = new Set([past[0]]);
+  await order();
+  assert.ok(offered.includes(past[0]), "an early post past the head is offered");
+  assert.ok(past.slice(1).every((k) => !offered.includes(k)), "the others past the head still are not");
+  assert.ok(ids.length === SPEND_CARDS + 4);
+  L.close();
+});

@@ -85,6 +85,32 @@ export function parseKnown(text, { flag = flagText } = {}) {
   return { map, error: null };
 }
 
+/**
+ * The curated list read on its own, for a module that has no Posters (lib/post-lines.mjs reads news posts first):
+ * `{ of(handle) → { handle, label, type } | null, isNews(handle) → boolean }`. The file is looked at again at most every
+ * `checkMs` and re-read only when its mtime changed, as Posters does; a missing or refused file is an empty list.
+ */
+export function knownReader({ file = KNOWN_FILE, now = Date.now, checkMs = KNOWN_CHECK_MS, flag = flagText } = {}) {
+  let map = new Map(), mtime, at = -Infinity;
+  const load = () => {
+    at = now();
+    if (!file) return;
+    let m = null;
+    try { m = statSync(file).mtimeMs; } catch { m = null; }
+    if (m === mtime) return;
+    mtime = m;
+    let text = "";
+    try { text = m == null ? "" : readFileSync(file, "utf8"); } catch { text = ""; }
+    map = text ? parseKnown(text, { flag }).map : new Map();
+  };
+  const of = (handle) => {
+    if (typeof handle !== "string" || !handle) return null;
+    if (now() - at >= checkMs) load();
+    return map.get(handle.toLowerCase()) ?? null;
+  };
+  return { of, isNews: (handle) => of(handle)?.type === "news" };
+}
+
 export class Posters {
   /**
    * `db`: lib/db.mjs; `model`: the index (coins, metaFor, creatorKey); `knownFile`: the curated list (null: none);
