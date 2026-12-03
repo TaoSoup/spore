@@ -365,6 +365,15 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const storyEventsMode = eventsRaw === "on" ? "off" : oneOf("STORY_EVENTS", "off", ["off", "shadow"]);
   if (storyEventsMode !== "off" && waves.mode === "off") errors.push(`STORY_EVENTS=${storyEventsMode} needs WAVES=shadow (the name baseline says which names are rare)`);
   const storyEvents = { mode: waves.mode === "off" ? "off" : storyEventsMode };
+  // EVENT_HEADERS=off|shadow|on (lib/story-events.mjs eventHeader, lib/coinrows.mjs cardEvent; Fable plan step 5; default
+  // off): a sourced world-news event heads the Discover cards tied to it ("Watcher.Guru reports ..."), built by code from
+  // the source post's checked line (no model). shadow: computed and recorded on the story_events row (evidence.header,
+  // the cards it would head), no card changes; on: a curated news account's header is shown (an unlisted account's is
+  // recorded only). It needs STORY_EVENTS=shadow (the sourced rows) and POST_LINES=on (the lines).
+  const eventHeadersRaw = oneOf("EVENT_HEADERS", "off", ["off", "shadow", "on"]);
+  if (eventHeadersRaw !== "off" && storyEvents.mode !== "shadow") errors.push(`EVENT_HEADERS=${eventHeadersRaw} needs STORY_EVENTS=shadow (the event rows the headers come from)`);
+  else if (eventHeadersRaw !== "off" && !postLines.on) errors.push(`EVENT_HEADERS=${eventHeadersRaw} needs POST_LINES=on (a header is built from the source post's line)`);
+  const eventHeaders = { mode: storyEvents.mode === "shadow" && postLines.on ? eventHeadersRaw : "off" };
   // POSTER_STATS=on|off (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md 1; default on): who posted the posts coins link,
   // counted from stored rows only (the coins that link each handle's posts, their deployers): a measured role per handle
   // and the curated labels of data/known-posters.json beside Discover's origin line. No network, no model, no spend.
@@ -469,5 +478,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

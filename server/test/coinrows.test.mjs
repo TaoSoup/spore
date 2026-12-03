@@ -1813,3 +1813,35 @@ test("stories with post lines: a card past the head of the list offers its post 
   assert.ok(ids.length === SPEND_CARDS + 4);
   L.close();
 });
+
+test("event headers (EVENT_HEADERS): on puts a curated header on the tied card (subject tie) and its origin; shadow changes no card; ties are noted on the row", async () => {
+  const { StoryIds } = await import("../lib/story-ids.mjs");
+  const run = async (mode, header) => {
+    const L = linkWorld(), w = L.w;
+    const ids = new StoryIds({ db: w.db, now: w.clock.now, log: quiet });
+    w.rows.attach({ narr: L.narr, links: { mode: "on", ids, headers: { on: true, headerOf: () => null, snapshot: () => ({ on: true }) } } });
+    const noted = [];
+    const nowS = Math.floor(w.clock.now() / 1000);
+    const source = { headers: () => [{ key: "worldlibertyfinancial", subject: "World Liberty Financial", text: header.text, source: header.source, handle: "WatcherGuru", postId: "2128196128474861742", originId: "2128196128474861742", label: header.source, newsType: header.newsType, show: header.newsType === "curated", sourcedAt: nowS - 60, headerAt: nowS - 60, postedAt: nowS - 120 }], noteCards: (k, list) => noted.push([k, list]) };
+    if (mode !== "off") w.rows.attach({ events: { mode, source } });
+    const b = await w.rows.stories("5m");
+    const snap = w.rows.snapshot();
+    w.close();
+    return { b, noted, snap };
+  };
+  const curated = { text: "Watcher.Guru reports World Liberty Financial froze a wallet", source: "Watcher.Guru", newsType: "curated" };
+  const off = await run("off", curated), sh = await run("shadow", curated), on = await run("on", curated);
+  assert.deepEqual(JSON.parse(JSON.stringify(sh.b)), JSON.parse(JSON.stringify(off.b)), "shadow: the body is exactly the off body");
+  assert.deepEqual(sh.noted, [["worldlibertyfinancial", [{ key: "e:2", tie: "subject" }]]]);
+  assert.deepEqual([sh.snap.eventHeaders.mode, sh.snap.eventHeaders.tied, sh.snap.eventHeaders.wouldShow, sh.snap.eventHeaders.shown], ["shadow", 1, 1, 0]);
+  assert.equal(off.snap.eventHeaders, undefined);
+  const c = on.b.cards.find((x) => x.key === "e:2");
+  assert.deepEqual(c.line, { subject: "World Liberty Financial", happened: "Watcher.Guru reports World Liberty Financial froze a wallet", kind: "event", by: "model", quote: false, chips: ["ai", "story"] });
+  assert.equal(c.event.source, "Watcher.Guru");
+  assert.deepEqual([c.origin.source?.kind, c.origin.source?.handle, c.origin.source?.url], ["post", "WatcherGuru", "https://x.com/i/status/2128196128474861742"], "the origin names the same post");
+  assert.equal(on.snap.eventHeaders.shown, 1);
+  // an unlisted source's header is recorded, never shown
+  const un = await run("on", { text: "Post by abc says World Liberty Financial froze a wallet", source: "Post by abc", newsType: "independent" });
+  assert.deepEqual(JSON.parse(JSON.stringify(un.b)), JSON.parse(JSON.stringify(off.b)));
+  assert.equal(un.noted.length, 1);
+});

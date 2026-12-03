@@ -59,6 +59,7 @@ import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle } from "./story-headers.mjs";
 import { LATEST_SLACK_S } from "./story-updates.mjs";
 import { buyerTimes } from "./tag-timing.mjs";
+import { subjectKeyOf } from "./subject-join.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -176,6 +177,88 @@ export function alsoAboutTitle(c) {
  * output (the same tags) it does not fire with POST_LINK_MIN_COINS = 2 (test/coinrows-postlinks.test.mjs, the grouping case).
  */
 export const POST_LINK_MIN_COINS = 2, POST_LINK_SHARE = 0.6;
+
+/**
+ * Event headers (EVENT_HEADERS, Fable plan step 5; lib/story-events.mjs eventHeader): for EVENT_HEADER_HOLD_S after a
+ * row was sourced its header leads (over a model's, a group's, a burst's or the server's header) on the cards tied to
+ * it by the source post or its coins, and on one card tied by subject (eventLeads: the named-thing card, else the
+ * narrative card with the most buyers), except a narrative card whose latest story update is newer than the source.
+ * Other cards tied by subject, and every tied card after the hold, get it only when their line is not a model's. None
+ * after EVENT_HEADER_MAX_AGE_S from the post's own time (or the sourcing): "reports" is no longer news by then.
+ */
+export const EVENT_HEADER_HOLD_S = 21_600, EVENT_HEADER_MAX_AGE_S = 86_400;
+/**
+ * How `card` is tied to event header `h` (StoryEvents.headers(); `h.subjectKey` its subject's key, lib/subject-join.mjs
+ * subjectKeyOf), or null: "post" (the card shows the source post, or is keyed by it), "coins" (2+ of its coins link the
+ * source post: `ids` mint → post id; one coin is never enough), "subject" (a narrative card whose about, or a named-thing
+ * card whose name, has the same subject key: 2+ words with a strong word, never a standing figure; `subjectOf(text)` →
+ * key or ""). Never a burst stem, an alias alone, a shared handle or one loose word. Pure.
+ */
+export function eventTie(card, h, ids, subjectOf) {
+  if (!card || !h?.postId) return null;
+  if (card.key === h.postId || card.post?.id === h.postId) return "post";
+  let n = 0;
+  for (const r of card.coins ?? []) if (ids?.get?.(r?.mint) === h.postId && ++n >= 2) return "coins";
+  const sk = h.subjectKey;
+  if (!sk || typeof subjectOf !== "function") return null;
+  const key = String(card.key ?? "");
+  if (/^n:\d+$/.test(key) && typeof card.narrative?.about === "string" && card.narrative.about.trim() && subjectOf(card.narrative.about) === sk) return "subject";
+  if (/^e:\d+$/.test(key) && typeof card.entity?.name === "string" && card.entity.name.trim() && subjectOf(card.entity.name) === sk) return "subject";
+  return null;
+}
+/** Whether event header `h` is still news at `nowS`: EVENT_HEADER_MAX_AGE_S from the post's own time, else the sourcing. */
+export function eventFresh(h, nowS) {
+  const t0 = Number.isFinite(h?.postedAt) ? Math.min(h.postedAt, h.sourcedAt ?? h.postedAt) : h?.sourcedAt;
+  return Number.isFinite(t0) ? nowS - t0 < EVENT_HEADER_MAX_AGE_S : false;
+}
+/**
+ * The one card per event header that a subject tie may lead (`cards` in page order, `active` the headers): a named-thing
+ * (e:) card first, else the narrative card with the most buyers (the first on ties). `Map` header key → card key. Pure.
+ */
+export function eventLeads(cards, active, { ids, subjectOf }) {
+  const best = new Map(); // header key → { key, rank }
+  for (const card of cards ?? []) {
+    for (const h of active ?? []) {
+      if (eventTie(card, h, ids, subjectOf) !== "subject") continue;
+      const rank = String(card.key).startsWith("e:") ? Infinity : Number.isFinite(card.buyers) ? card.buyers : 0;
+      const b = best.get(h.key);
+      if (!b || rank > b.rank) best.set(h.key, { key: card.key, rank });
+    }
+  }
+  return new Map([...best].map(([k, v]) => [k, v.key]));
+}
+/**
+ * The event headers tied to `card` (`active`: StoryEvents.headers() with `subjectKey`; past EVENT_HEADER_MAX_AGE_S left
+ * out), best first (a curated source before an unlisted one, then the later source), and the one EVENT_HEADERS=on would
+ * show: the best, when it may be shown (`show`: curated) and leads here (EVENT_HEADER_HOLD_S for a post or coins tie,
+ * or a subject tie on `lead`'s card, eventLeads; `upd` the card's story updates, lib/story-updates.mjs cardUpdates, with
+ * `latestAt`), else fills a card without a model's line. `{ ties: [{ h, tie }], would: { h, tie } | null }`. Pure.
+ */
+export function cardEvent(card, active, { ids, subjectOf, nowS, upd = null, lead = null }) {
+  const ties = [];
+  for (const h of active ?? []) { if (!eventFresh(h, nowS)) continue; const tie = eventTie(card, h, ids, subjectOf); if (tie) ties.push({ h, tie }); }
+  if (!ties.length) return { ties, would: null };
+  ties.sort((a, b) => Number(b.h.show === true) - Number(a.h.show === true) || (b.h.sourcedAt ?? 0) - (a.h.sourcedAt ?? 0));
+  const best = ties[0];
+  if (best.h.show !== true) return { ties, would: null };
+  const age = nowS - (best.h.sourcedAt ?? nowS);
+  const strong = best.tie !== "subject" || lead?.get?.(best.h.key) === card.key;
+  let leads;
+  if (age < EVENT_HEADER_HOLD_S && strong) leads = !(/^n:\d+$/.test(String(card.key ?? "")) && Number.isFinite(upd?.latestAt) && upd.latestAt > best.h.sourcedAt);
+  else leads = card.line?.by !== "model";
+  return { ties, would: leads ? best : null };
+}
+/**
+ * Puts event header `h` on `card` (EVENT_HEADERS=on): its line (the narrative's about as the subject when it has one) and
+ * `event` (the source). `by: "model"` on purpose: the sentence after the source is a model's checked post line (and the
+ * web reads any other value but "server" as a model's); `card.event` marks that code put the source there.
+ */
+export function applyEventHeader(card, h) {
+  const about = typeof card.narrative?.about === "string" && card.narrative.about.trim() ? card.narrative.about.trim() : null;
+  card.line = { subject: about ?? h.subject, happened: h.text, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
+  card.event = { source: h.source, handle: h.handle, postId: h.originId ?? h.postId, at: h.sourcedAt, postedAt: h.postedAt ?? null, newsType: h.newsType };
+}
+
 /**
  * The title a post card gives an `alsoAbout` entry: its story header's title when a model wrote it or it is more than the
  * poster's handle (a server fallback can be a bare handle, e.g. "cnnbrk"), else its model line, else whose post it is.
@@ -303,6 +386,8 @@ export class CoinRows {
     // Story links (STORY_LINKS, docs/STORY-LINKS-SPEC.md; attach({ links })): `{ mode, ids, headers }` or null (off).
     // shadow: a second grouping with links once a minute on the 5m build, its own memory, diffs stored; on: the page's.
     this.links = null;
+    // Event headers (EVENT_HEADERS, attach({ events })): `{ mode, source }` or null (off); health coinRows.eventHeaders
+    this.events = null; this.eventStats = null;
     this.linkStats = { builds: 0, labels: { entity: 0, child: 0, cut: 0, umbrella: 0 }, members: { byName: 0, released: 0, noWhy: 0, headsDropped: 0 }, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 }, headers: { model: 0, fallback: 0 }, errors: 0 };
     this.shadow = { mem: null, at: 0, hash: null };
     // Burst links (BURST_LINKS, lib/burst-links.mjs; attach({ bursts })): `{ mode, book, vocab }` or null (off). shadow: a
@@ -322,7 +407,12 @@ export class CoinRows {
   /** `narr`: the narrative tagger (lib/narrtags.mjs) or null: the stories body then has narrative cards and the snapshot offers it the coins with buyers. */
   /** `lines`: the post lines (lib/post-lines.mjs) or null: the listed cards that show a post then offer it and carry `line` once it is written. */
   /** `links`: story links (lib/config.mjs storyLinks) `{ mode: "off" | "shadow" | "on", ids (lib/story-ids.mjs, on), headers (lib/story-headers.mjs, on) }`, or null. */
-  attach({ holders, narr, lines, links, bursts } = {}) {
+  /** `events`: event headers (EVENT_HEADERS shadow / on) `{ mode, source }`, `source` lib/story-events.mjs StoryEvents (headers, noteCards), or null. */
+  attach({ holders, narr, lines, links, bursts, events } = {}) {
+    if (events !== undefined) {
+      this.events = events && (events.mode === "shadow" || events.mode === "on") && typeof events.source?.headers === "function" ? events : null;
+      this.eventStats = this.events ? { mode: this.events.mode, builds: 0, active: 0, tied: 0, wouldShow: 0, shown: 0, errors: 0, last: [] } : null;
+    }
     if (holders !== undefined) this.holders = holders;
     if (narr !== undefined) this.narr = narr;
     if (lines !== undefined) this.lines = lines;
@@ -370,7 +460,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -1660,6 +1750,23 @@ export class CoinRows {
     if (background && tagsOnly && nt?.quick && tf === TF_DEFAULT) this.#tagCards(nt, g.cards.slice(0, SPEND_CARDS));
     if (!background) {
       const xp = pl ? model.wakeups?.narrative?.posts ?? null : null;
+      // Event headers (EVENT_HEADERS shadow / on; lib/story-events.mjs): the headers in force, each with its subject's key
+      // (subjectKeyOf with the entity aliases when the subject joins run), read once per build; per card below
+      const EV = this.events, ES = this.eventStats;
+      let evActive = null, evSubj = null, evLead = null;
+      const evTies = new Map(); // row key → [{ key, tie }]: the cards each header was tied to in this build
+      if (EV) {
+        try {
+          const list = EV.source.headers();
+          ES.builds++; ES.active = list.length;
+          if (list.length) {
+            const aliasOf = typeof nt?.sj?.aliasOf === "function" ? nt.sj.aliasOf : null, memo = new Map();
+            evSubj = (t) => { if (!memo.has(t)) { let k = ""; try { k = subjectKeyOf(t, { aliasOf }).key; } catch { k = ""; } memo.set(t, k); } return memo.get(t); };
+            evActive = list.filter((h) => eventFresh(h, snap.nowS)).map((h) => ({ ...h, subjectKey: evSubj(h.subject) }));
+            evLead = evActive.length ? eventLeads(g.cards, evActive, { ids, subjectOf: evSubj }) : null;
+          }
+        } catch (e) { ES.errors++; this.log.warn?.(`coinrows: event headers: ${e?.code ?? e?.name ?? "error"}`); }
+      }
       for (const card of g.cards) {
         yield;
         const sp = spends(card);
@@ -1679,10 +1786,30 @@ export class CoinRows {
         // post's text beats a count; a model's line replaces it once stored.
         if (card.burst && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp, upd: updOf.get(card) ?? null }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
-        try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: card.post?.id ? card.post : null, ids, nowS: snap.nowS }); }
+        // Event headers: every tied card is noted (shadow and on); on, a curated source's header leads (cardEvent) and the
+        // origin line names the same post. Shadow changes no card field.
+        if (evActive) {
+          try {
+            const ce = cardEvent(card, evActive, { ids, subjectOf: evSubj, nowS: snap.nowS, upd: updOf.get(card) ?? null, lead: evLead });
+            if (ce.ties.length) {
+              ES.tied++;
+              for (const t of ce.ties) { let a = evTies.get(t.h.key); if (!a) evTies.set(t.h.key, a = []); a.push({ key: card.key, tie: t.tie }); }
+              if (ce.would) {
+                ES.wouldShow++;
+                ES.last.push({ card: card.key, row: ce.would.h.key, tie: ce.would.tie, at: snap.nowS });
+                if (ES.last.length > 8) ES.last.shift();
+                if (EV.mode === "on") { applyEventHeader(card, ce.would.h); ES.shown++; }
+              }
+            }
+          } catch (e) { ES.errors++; this.log.warn?.(`coinrows: event header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+        }
+        const evPost = card.event?.postId ? { id: card.event.postId, handle: card.event.handle, at: card.event.postedAt ?? null, url: postUrl(card.event.postId) } : null;
+        try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: evPost ?? (card.post?.id ? card.post : null), ids, nowS: snap.nowS }); }
         catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
       }
+      // the cards each event header was tied to, recorded on its row (first card time, up to 8 card keys)
+      if (evTies.size) for (const [k, list] of evTies) { try { EV.source.noteCards?.(k, list, snap.nowS); } catch (e) { ES.errors++; this.log.warn?.(`coinrows: event header note ${k}: ${e?.code ?? e?.name ?? "error"}`); } }
       if (UP) {
         const byAbout = new Map();
         for (const card of g.cards) {

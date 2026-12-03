@@ -1,7 +1,9 @@
 // Story events, shadow step (STORY_EVENTS=shadow; step 3 of the event design, workflow wf_fa9ba6bc: Fable's event model
 // with the adversarial checks' fixes). Code, never a model, decides that something happened to a subject. Nothing here
 // reaches a card, the page, an API (health only) or a model: it records, in its own table (story_events), what an event
-// chapter would have said and when, so a replay can judge it. Zero model calls, zero network.
+// chapter would have said and when, so a replay can judge it. Zero model calls, zero network. The one exception is the
+// event header (EVENT_HEADERS, step 5, below: eventHeader, headers()), which lib/coinrows.mjs may show with
+// EVENT_HEADERS=on.
 //
 // Three signals, all from what Spore already sees, none needing the tagger:
 //  1. BURST: many independent launchers naming one subject within WINDOW_S, far above the subject's own share of the
@@ -88,7 +90,7 @@ export const EVENTS_DEFAULTS = Object.freeze({
 /** Post line kinds that can source an event: world news only (never "announce", the poster's own; cfg.legacyPersonal adds "personal" for old replays). */
 export const EVENT_KINDS = Object.freeze(["event"]);
 /** A later line naming the subject with one of these words calls its news a rumour (rumour, hoax ...). */
-export const RUMOUR_RE = /(?<![\p{L}\p{N}])(?:rumou?rs?|rumou?red|hoax(?:es)?|debunk(?:ed|s)?|(?:is|still) alive|not dead|fake death)(?![\p{L}\p{N}])/iu;
+export const RUMOUR_RE = /(?<![\p{L}\p{N}])(?:rumou?rs?|rumou?red|hoax(?:es)?|debunk(?:ed|s)?|(?:is|still) alive|not dead|fake death|fake news|unconfirmed|unverified|not true|(?:did not|didn't|has not|hasn't|never) (?:die|died|pass(?:ed)? away)|(?:are|is|was|were) (?:false|fake))(?![\p{L}\p{N}])/iu;
 /** A denial only within 4 words of a death word ("denied reports he died"; never "SEC denied the ETF"). */
 const DENY_DEATH = /(?<![\p{L}])(?:deni(?:es|ed)|deny(?:ing)?)(?:[^\p{L}\p{N}]+[\p{L}\p{N}']+){0,4}?[^\p{L}\p{N}]+(?:died|dead|death|passed|passing)(?![\p{L}])|(?<![\p{L}])(?:died|dead|death|passed|passing)(?:[^\p{L}\p{N}]+[\p{L}\p{N}']+){0,4}?[^\p{L}\p{N}]+(?:deni(?:es|ed)|deny(?:ing)?)(?![\p{L}])/iu;
 /** Whether a line's sentence calls something a rumour or hoax. */
@@ -225,6 +227,7 @@ export function dbPosterReader(db, { windowS = 7 * 86_400, now = Date.now } = {}
   const prep = () => {
     st ??= {
       handle: db.db.prepare("SELECT handle FROM x_posts WHERE id = ?"),
+      text: db.db.prepare("SELECT text FROM x_posts WHERE id = ?"),
       rows: db.db.prepare("SELECT own, creator FROM poster_coins WHERE handle = ? AND at >= ? AND post_id = ? LIMIT 200"),
       role: db.db.prepare("SELECT role FROM poster_stats WHERE handle = ?"),
     };
@@ -233,6 +236,8 @@ export function dbPosterReader(db, { windowS = 7 * 86_400, now = Date.now } = {}
   const roleOfHandle = (handle) => { try { return typeof handle === "string" && handle ? prep().role.get(handle.toLowerCase())?.role ?? null : null; } catch { return null; } };
   return {
     handleOf(postId) { try { return postId == null ? null : prep().handle.get(String(postId))?.handle ?? null; } catch { return null; } },
+    /** A stored post's text (event headers' grounding, EVENT_HEADERS), or null. */
+    textOf(postId) { try { return postId == null ? null : prep().text.get(String(postId))?.text ?? null; } catch { return null; } },
     posterOf(postId, handle) {
       if (typeof handle !== "string" || !handle) return { rows: [], role: null };
       try {
@@ -288,16 +293,128 @@ const top = (m) => { let best = null, n = -1; for (const [k, v] of m) if (v > n 
 /** A name's variety key: digits off, doubled letters folded ("scamfarmcallrapedrill520" = "...519"). */
 const varietyKey = (nk) => foldWord(String(nk).replace(/\p{N}+/gu, "")).replace(/\s+/g, " ").trim();
 
+// ---------------------------------------------------------------- event headers (EVENT_HEADERS, Fable plan step 5)
+// The header a sourced row would give the cards tied to it, built by code from the source post's stored line (which
+// already passed lib/post-lines.mjs checkLine): only the line's opening "Poster says" / "Quoted post says" is replaced
+// by who said it; the rest of the sentence is kept byte for byte, so no fact the line did not hold can appear, and since
+// every header opens with a source and a reporting verb a death or an arrest is never stated in Spore's own voice.
+// No model, no queue, no spend: the text exists the moment the row is sourced.
+
+/** EVENT_HEADERS modes. */
+export const HEADER_MODES = Object.freeze(["off", "shadow", "on"]);
+/** A built header longer than this is refused, never cut (a cut can change the meaning). */
+export const EVENT_HEADER_MAX_CHARS = 100, EVENT_HEADER_MAX_WORDS = 20;
+/**
+ * Grave news: a death, arrest, charge, lawsuit, conviction, shooting or hospital stay. Only a curated news account's
+ * line about such a thing heads tied cards (an attribution rule, not a text filter: the post's own card keeps its own
+ * line as before, and nothing is hidden).
+ */
+export const GRAVE_RE = /(?<![\p{L}\p{N}])(?:died|dies|dead|death|passe[sd] away|has passed|rip|mourn(?:s|ed|ing)?|funeral|killed|murdered|assassinated|stabbed|shot|overdosed?|critical condition|life support|missing|kidnapped|arrested|detained|custody|charged|indicted|convicted|pleads? guilty|pleaded guilty|sentenced|jailed|prison|raided|sued|lawsuit|hospitali[sz]ed)(?![\p{L}\p{N}])/iu;
+/** The attribution a stored line opens with (lib/post-lines.mjs ATTRIBUTION, at the very start): who and the verb. */
+const LEAD_RE = /^(poster|quoted post) (says|said|argues|argued|asks|asked|proposes|proposed|announces|announced|names|named) (?=\S)/iu;
+/** The only opening verbs a header keeps: a report of what happened (never asks, argues, proposes, announces, names). */
+const REPORT_VERBS = Object.freeze(["says", "said"]);
+/** A second voice in the rest of the sentence ("...; poster names ...", "FT reports ...", "reports claim ..."). */
+const VOICE_RE = /(?<![\p{L}\p{N}])(?:poster|quoted post|reports?|reported|reporting|according to)(?![\p{L}\p{N}])/iu;
+/** The words of a header's rest that must be in the source post's own text (or its quoted post's): numbers and capitalised words. */
+const NAME_TOKEN_RE = /[\p{L}\p{N}](?:[\p{L}\p{N}'.\-]|,(?=\d{3}))*/gu;
+/**
+ * Whether every number and capitalised word of `rest` is written in `text` (the source post and its quoted post;
+ * never a coin's name: "Wrapped Inu" from a coin over a post saying "WRAP INU" fails). Case is ignored; a plural "s" may
+ * drop; "1,000" and "1000" are one number. Pure.
+ */
+export function groundedInPost(rest, text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  const hay = ` ${text.toLowerCase().replace(/(\d),(?=\d{3})/g, "$1")} `, glued = hay.replace(/[^\p{L}\p{N}]+/gu, "");
+  const has = (w) => {
+    const l = w.toLowerCase().replace(/(\d),(?=\d{3})/g, "$1").replace(/[.'\-]+$/u, "");
+    if (!l) return true;
+    if (/^\d/.test(l)) return new RegExp(`(?<![\\d.])${l.replace(/[.]/g, "\\.")}(?![\\d])`).test(hay);
+    if (hay.includes(l) || (l.length >= 5 && glued.includes(l))) return true; // "LickCat" for a post's "Lick Cat"
+    const stem = l.replace(/(?:'s|es|s)$/u, "");
+    return stem.length >= 3 && stem !== l && hay.includes(stem);
+  };
+  for (const m of String(rest).matchAll(NAME_TOKEN_RE)) {
+    const w = m[0];
+    if (/\p{N}/u.test(w) || /^\p{Lu}/u.test(w)) { if (!has(w)) return false; }
+  }
+  return true;
+}
+/** Refusals after which an earlier built header never stays (lib/story-events.mjs #header). */
+const KEEP_NEVER = new Set(["unsourced", "withdrawn", "rumour_unlisted", "grave_unlisted"]);
+/** A curated news account "reports" what a line says it "says". */
+const CURATED_VERB = Object.freeze({ says: "reports", said: "reported" });
+
+/** The stored line of a row's source post (evidence.lines, postId = source_post_id; an event-kind line first), or null. */
+export function sourceLineOf(row) {
+  const id = row?.source_post_id;
+  if (id == null) return null;
+  // kept on its own when the row was sourced (evidence.lines holds at most linesMax lines and may be full)
+  const own = row.evidence?.sourceLine;
+  if (own?.postId === id) return own;
+  const ls = (row.evidence?.lines ?? []).filter((x) => x?.postId === id);
+  return ls.find((x) => EVENT_KINDS.includes(x.kind)) ?? ls[0] ?? null;
+}
+
+/**
+ * The event header of story_events row `row` (pure): `{ ok: true, text, verb, source, handle, postId, originId, newsType,
+ * show, rest }` or `{ ok: false, why }`. Refused, in this order: "unsourced", "withdrawn", "no_line" (no stored line of
+ * the source post), "kind" (the source line is not world news: announce, claim, pitch, personal never head a card),
+ * "shape" (the line does not open with "Poster / Quoted post <verb>"), "verb" (the verb is not says / said: a line that
+ * asks, argues, proposes, announces or names never heads), "two_voices" (the rest names the poster or the quoted post
+ * again, or a second reporter: "FT reports", "reports claim", "according to"), "quoted_voice" (the line's voice is not the row's source: "Quoted post says" on a line the
+ * poster said, or the reverse), "grave_unlisted" (GRAVE_RE from an account not on the news list), "rumour_unlisted"
+ * (rumour evidence on the row and the source not curated), "no_text" / "ungrounded" (only with `textOf`: the source post's
+ * stored text, and its quoted post's, is missing, or a number or capitalised word of the rest is not written in it;
+ * groundedInPost: coin names never count), "long" (over EVENT_HEADER_MAX_CHARS or _WORDS).
+ * Wording: a curated source `<label> reports|reported <rest>` ("Watcher.Guru reports NSA calls for ..."); any other
+ * `Post by <handle> says|said <rest>`. `show`: only a curated source's header may be shown (EVENT_HEADERS=on).
+ */
+export function eventHeader(row, { textOf = null } = {}) {
+  if (!row || row.sourced_at == null) return { ok: false, why: "unsourced" };
+  if (row.withdrawn_at != null) return { ok: false, why: "withdrawn" };
+  const line = sourceLineOf(row);
+  if (!line || typeof line.happened !== "string") return { ok: false, why: "no_line" };
+  if (!EVENT_KINDS.includes(line.kind)) return { ok: false, why: "kind" };
+  const m = LEAD_RE.exec(line.happened);
+  if (!m) return { ok: false, why: "shape" };
+  const rest = line.happened.slice(m[0].length);
+  if (!REPORT_VERBS.includes(m[2].toLowerCase())) return { ok: false, why: "verb" };
+  if (VOICE_RE.test(rest)) return { ok: false, why: "two_voices" };
+  const quotedVoice = m[1].toLowerCase() === "quoted post", fromQuoted = !!line.via;
+  if (quotedVoice !== fromQuoted) return { ok: false, why: "quoted_voice" };
+  const curated = row.news_type === "curated";
+  if (!curated && GRAVE_RE.test(rest)) return { ok: false, why: "grave_unlisted" };
+  if (!curated && (row.evidence?.rumourAt != null || (row.evidence?.rumourVotes ?? []).length)) return { ok: false, why: "rumour_unlisted" };
+  if (typeof textOf === "function") {
+    const read = (id) => { try { return id == null ? "" : String(textOf(id) ?? ""); } catch { return ""; } };
+    const text = `${read(row.source_post_id)} ${read(line.quotedId)}`;
+    if (!text.trim()) return { ok: false, why: "no_text" };
+    if (!groundedInPost(rest, text)) return { ok: false, why: "ungrounded" };
+  }
+  const handle = String(row.source_handle ?? line.handle ?? "").replace(/^@+/, "").trim();
+  if (!handle) return { ok: false, why: "no_line" };
+  const verb0 = m[2].toLowerCase();
+  const label = typeof row.source_label === "string" && row.source_label.trim() ? row.source_label.trim() : null;
+  const source = curated ? label ?? handle : `Post by ${handle}`;
+  const verb = curated ? CURATED_VERB[verb0] ?? verb0 : verb0;
+  const text = `${source} ${verb} ${rest}`;
+  if ([...text].length > EVENT_HEADER_MAX_CHARS || text.split(/\s+/).filter(Boolean).length > EVENT_HEADER_MAX_WORDS) return { ok: false, why: "long" };
+  return { ok: true, text, verb, source, handle, postId: row.source_post_id, originId: line.quotedId ?? row.source_post_id, newsType: row.news_type, show: curated, rest, ...(line.hypothetical ? { hypothetical: true } : null) };
+}
+
 export class StoryEvents {
   /**
    * `mode` off | shadow ("on" is read as shadow: nothing may be shown in this step); `db` (lib/db.mjs: storyEventsPut,
    * storyEventsRecent, storyEventsTrim; null keeps rows in memory: replays); `base()` the name baseline (lib/name-counts.mjs
    * Baseline: get(f).C, launches, ready(ms), vocab()) or null; `known` the curated list (lib/posters.mjs knownReader:
    * of, isNews); `posters` ({ handleOf(postId), posterOf(postId, handle) → { rows: [{ own, creator }], role },
-   * roleOf(handle) }); `now()` ms.
+   * roleOf(handle) }); `now()` ms. `headers` (EVENT_HEADERS: off | shadow | on): with shadow or on each sourced row
+   * keeps the header it would give its cards (evidence.header, eventHeader) and headers() lists them; off: nothing.
    */
-  constructor({ mode = "off", db = null, base = () => null, known = null, posters = null, now = Date.now, log = console, cfg = {} } = {}) {
+  constructor({ mode = "off", db = null, base = () => null, known = null, posters = null, now = Date.now, log = console, cfg = {}, headers = "off" } = {}) {
     this.mode = mode === "shadow" || mode === "on" ? "shadow" : "off";
+    this.headerMode = this.mode !== "off" && HEADER_MODES.includes(headers) ? headers : "off";
     Object.assign(this, { db, base: typeof base === "function" ? base : () => null, known, posters, now, log });
     this.pendingLines = new Map();                    // joined subject fold → { at, handles: Set, lines: [] }: independent lines about a subject with no coin evidence yet
     this.retry = [];                                  // { l, until }: lines whose author had no poster rows yet, re-checked on the tick
@@ -321,6 +438,8 @@ export class StoryEvents {
       rowsWritten: 0, writeErrors: 0, flushMs: 0, flushMaxMs: 0, trimmed: 0, restored: 0,
       add: { maxMs: 0, over1ms: 0, slow: [] }, caps: { ring: 0, subjects: 0, rows: 0, retry: 0 },
     };
+    // event headers (headerMode shadow / on): built, of them showable (curated), refused by reason, withdrawn, rebuilt
+    if (this.headerMode !== "off") this.stats.headers = { built: 0, shown: 0, refused: {}, withdrawn: 0, rebuilt: 0, cardsNoted: 0 };
   }
 
   get on() { return this.mode !== "off"; }
@@ -829,7 +948,12 @@ export class StoryEvents {
     if ((counts && ev.newsType === "curated") || handles.size >= this.cfg.independentHandles) {
       r.withdrawn_at = at; r.evidence.withdrawnBy = { postId: ev.postId, handle: ev.handle, kind: ev.kind, newsType: ev.newsType, handles: [...handles] };
       S.withdrawn++;
+      // its header stops at once (headers() skips it); kept on the row with the time it was withdrawn
+      const h = r.evidence.header;
+      if (h && !h.refused && h.withdrawnAt == null) { h.withdrawnAt = at; if (this.stats.headers) this.stats.headers.withdrawn++; }
     }
+    // rumour evidence on a row sourced by an unlisted account: its header is refused from now on (eventHeader rumour_unlisted)
+    else if (this.headerMode !== "off" && r.evidence.header && !r.evidence.header.refused && r.news_type !== "curated") this.#header(r, at);
     this.#touch(r, null, at);
   }
   /** One line's evidence on row `r` (matched by "subject" or "sentence"), and its source when it may be one (applied at `at`). */
@@ -853,14 +977,24 @@ export class StoryEvents {
         else nt = null;
       }
     }
+    let changed = false;
     if (nt) {
-      // a curated line replaces an independent source only through its own subject field; a curated source stays
-      const upgrade = r.sourced_at != null && nt === "curated" && match === "subject" && r.news_type !== "curated";
+      // a curated line replaces an independent source only through its own subject field; a curated source stays,
+      // unless it was matched only through its sentence (Watcher.Guru's "Apple ... tribute to Warren Buffett") and this
+      // curated line names the subject in its own subject field and states grave news the source's line does not (a
+      // news account's "Warren Buffett: died at 96"; never an old quote such as "Buffett warned ... a casino")
+      const graveUp = r.news_type === "curated" && r.evidence.sourceMatch === "sentence" && GRAVE_RE.test(String(ev.happened ?? ""))
+        && !GRAVE_RE.test(String((r.evidence.sourceLine ?? sourceLineOf(r))?.happened ?? ""));
+      const upgrade = r.sourced_at != null && nt === "curated" && match === "subject" && ev.postId !== r.source_post_id
+        && (r.news_type !== "curated" || graveUp);
+      changed = r.sourced_at == null || upgrade;
       if (r.sourced_at == null || upgrade) {
-        if (upgrade) r.evidence.firstSource = { at: r.sourced_at, handle: r.source_handle, postId: r.source_post_id, newsType: r.news_type, match: r.evidence.sourceMatch ?? null };
+        if (upgrade) r.evidence.firstSource ??= { at: r.sourced_at, handle: r.source_handle, postId: r.source_post_id, newsType: r.news_type, match: r.evidence.sourceMatch ?? null };
         r.sourced_at = at; r.source_handle = ev.handle; r.source_post_id = ev.postId; r.source_label = ev.label ?? null; r.news_type = nt;
         r.evidence.sourceMatch = match;
         r.evidence.sourcePostedAt = ev.postedAt ?? null;
+        // the source's own line, kept apart from evidence.lines (which stops at linesMax): the event header is built from it
+        if (this.headerMode !== "off") r.evidence.sourceLine = { ...kept, match }; else delete r.evidence.sourceLine;
         if (ev.via) r.evidence.sourceVia = ev.via; else delete r.evidence.sourceVia;
         if (ev.newsType === "weak") r.evidence.sourceQuorum = [...r.evidence.handles]; else delete r.evidence.sourceQuorum;
         if (ev.hypothetical) r.evidence.sourceHypothetical = true; else delete r.evidence.sourceHypothetical;
@@ -871,10 +1005,68 @@ export class StoryEvents {
         r.evidence.reinstated = { at, handle: ev.handle, postId: ev.postId, withdrawnAt: r.withdrawn_at, withdrawnBy: r.evidence.withdrawnBy ?? null };
         r.withdrawn_at = null; r.evidence.rumourVotes = [];
         S.reinstated++;
+        changed = true;
       }
     }
+    if (changed && this.headerMode !== "off") this.#header(r, at);
     this.#touch(r, null, at);
   }
+  /**
+   * The row's event header (eventHeader) kept on evidence.header: `{ at, text, source, handle, postId, originId,
+   * newsType, show }` or `{ at, refused, postId }`. The same text for the same source post keeps its first time (a
+   * reinstatement brings it back as it was); a new source or text starts a new one (`rebuilt` counted).
+   */
+  #header(r, at) {
+    const H = this.stats.headers, h = eventHeader(r, { textOf: this.#textOf }), prev = r.evidence.header ?? null;
+    if (!h.ok) {
+      H.refused[h.why] = (H.refused[h.why] ?? 0) + 1;
+      // a new source whose line cannot head (too long, not says ...) leaves the header of the source before it, which
+      // names its own source and is still true; a withdrawal or rumour evidence never does
+      if (prev && !prev.refused && prev.withdrawnAt == null && prev.postId !== r.source_post_id && !KEEP_NEVER.has(h.why)) { prev.lastRefused = { at, why: h.why, postId: r.source_post_id ?? null }; return; }
+      r.evidence.header = { at, refused: h.why, postId: r.source_post_id ?? null };
+      return;
+    }
+    if (prev && !prev.refused && prev.postId === h.postId && prev.text === h.text) { delete prev.withdrawnAt; return; }
+    if (prev && !prev.refused) H.rebuilt++;
+    H.built++; if (h.show) H.shown++;
+    r.evidence.header = { at, text: h.text, source: h.source, handle: h.handle, postId: h.postId, originId: h.originId, newsType: h.newsType, show: h.show, ...(h.hypothetical ? { hypothetical: true } : null) };
+  }
+  /**
+   * The event headers in force (headerMode shadow / on): rows in memory, sourced, not withdrawn, with a built header:
+   * `[{ key, subject, text, source, handle, postId, originId, label, newsType, show, sourcedAt, headerAt, postedAt }]`.
+   * Memory only (at most rowsMax rows looked at).
+   */
+  headers() {
+    if (this.headerMode === "off") return [];
+    const out = [];
+    for (const r of this.rows.values()) {
+      const h = r.evidence?.header;
+      if (r.sourced_at == null || r.withdrawn_at != null || !h || h.refused || h.withdrawnAt != null || typeof h.text !== "string") continue;
+      out.push({ key: r.key, subject: r.subject, text: h.text, source: h.source, handle: h.handle, postId: h.postId, originId: h.originId ?? h.postId, label: r.source_label ?? null,
+        newsType: h.newsType, show: h.show === true, sourcedAt: r.sourced_at, headerAt: h.at, postedAt: r.evidence.sourcePostedAt ?? postTime(h.originId ?? h.postId) });
+    }
+    return out;
+  }
+  /**
+   * The cards a header was tied to in a stories build (lib/coinrows.mjs): `cards` `[{ key, tie }]`. Keeps the first
+   * card time and up to 8 card keys with their tie on evidence.header; the row is written only when that changed.
+   */
+  noteCards(key, cards, nowS = this.#nowS()) {
+    if (this.headerMode === "off" || !Array.isArray(cards) || !cards.length) return;
+    const r = this.rows.get(key), h = r?.evidence?.header;
+    if (!h || h.refused) return;
+    let changed = false;
+    if (h.firstCardAt == null) { h.firstCardAt = nowS; changed = true; }
+    const list = h.cards ??= [];
+    for (const c of cards) {
+      if (list.length >= 8) break;
+      if (typeof c?.key !== "string" || list.some((x) => x.key === c.key)) continue;
+      list.push({ key: c.key, tie: c.tie ?? null, at: nowS }); changed = true;
+    }
+    if (changed) { this.stats.headers.cardsNoted++; this.dirty.add(r.key); }
+  }
+  /** posters.textOf when the reader has it (lib/story-events.mjs dbPosterReader; a replay's), else null: no text check. */
+  get #textOf() { return typeof this.posters?.textOf === "function" ? (id) => this.posters.textOf(id) : null; }
   #known(handle) { try { return this.known?.of?.(handle) ?? null; } catch { return null; } }
 
   // ---------------------------------------------------------------- storage
@@ -918,6 +1110,6 @@ export class StoryEvents {
     if (!this.on) return { mode: "off" };
     const latest = [...this.rows.values()].sort((a, b) => b.updated_at - a.updated_at).slice(0, 5)
       .map((r) => ({ key: r.key, subject: r.subject, burstAt: r.first_burst_at, wordsAt: r.words_at, sourcedAt: r.sourced_at, newsType: r.news_type, withdrawnAt: r.withdrawn_at }));
-    return { mode: this.mode, window: { entries: this.ring.length - this.head, launches: this.nw, subjects: this.subjects.size }, rows: this.rows.size, dirty: this.dirty.size, retry: this.retry.length, pending: this.pendingLines.size, baseReady: !!this.#baseOf({ raws: new Map() }), ...structuredClone(this.stats), latest };
+    return { mode: this.mode, window: { entries: this.ring.length - this.head, launches: this.nw, subjects: this.subjects.size }, rows: this.rows.size, dirty: this.dirty.size, retry: this.retry.length, pending: this.pendingLines.size, baseReady: !!this.#baseOf({ raws: new Map() }), ...structuredClone(this.stats), ...(this.headerMode !== "off" ? { headers: { mode: this.headerMode, active: this.headers().length, ...structuredClone(this.stats.headers) } } : null), latest };
   }
 }
