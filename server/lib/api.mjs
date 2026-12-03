@@ -294,6 +294,8 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
     wordBursts: model.wordBursts?.snapshot?.() ?? null,
     // Name waves (lib/waves.mjs, WAVES=shadow): counts, baseline, waves, coins, evidence pass and caps; null when off.
     waves: model.waves?.snapshot?.() ?? null,
+    // Story events (lib/story-events.mjs, STORY_EVENTS=shadow): window, bursts, event words, sourced lines, writes; mode off when off.
+    storyEvents: model.storyEvents?.snapshot?.() ?? { mode: "off" },
     // Poster roles (lib/posters.mjs, POSTER_STATS): queue, recorded coins, handles, catch-up, curated list; null when off.
     posters: model.posters?.snapshot?.() ?? null,
     // Narrative records (lib/profiles.mjs, PROFILES): queue, outcome checks, summaries, tick times, row counts; null when off.

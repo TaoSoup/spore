@@ -129,6 +129,7 @@ export class Indexer {
     this.gateTotals = null; // all time per outcome, read once from trend_gate then counted on (health)
     this.wordBursts = opts.wordBursts ?? null; // lib/word-bursts.mjs: every launch's words, for the story gate
     this.waves = opts.waves ?? null; // lib/waves.mjs (WAVES=shadow): every launch's name features, recorded only
+    this.storyEvents = opts.storyEvents ?? null; // lib/story-events.mjs (STORY_EVENTS=shadow): every launch's subject words, recorded only
     this.gate = this.gateMode === "off" ? null : new TrendGate({ cfg: tg?.cfg ?? {}, onPass: (c, why) => this.#gatePass(c, why) }); this.stopped = false;
     this.globalRaw = null; this.quoteControlRaw = null; this.globalAt = 0;
     // `cursor` comes back from the db on the first refresh with a non-empty list (#restoreCursor).
@@ -986,6 +987,7 @@ export class Indexer {
   onCreate(e, slot) {
     this.wordBursts?.add(e);
     this.waves?.add(e, slot); // every launch, the dropped SOL ones included; never throws
+    this.storyEvents?.add(e); // the same launches; memory only, never throws
     const assetQuoted = e.depth < 1 && !!e.quoteMint && e.quoteMint !== SOL_MINT;
     if (e.depth < 1 && !assetQuoted) { this.gate?.create(e, slot); return; }
     this.#insertCreate(e, slot);

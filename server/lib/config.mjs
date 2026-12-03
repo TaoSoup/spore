@@ -328,6 +328,16 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const burstLinks = { mode: waves.mode === "off" ? "off" : burstRaw,
     cfg: { windowS: num("BURST_WINDOW_S", 600, { min: 60, max: 3600, integer: true }), minCreators: num("BURST_MIN_CREATORS", 4, { min: 2, max: 100, integer: true }), maxShare: num("BURST_MAX_SHARE", 0.001, { min: 0, max: 1 }),
       holdS: num("BURST_HOLD_S", 1800, { min: 0, max: 86_400, integer: true }), maxLifeS: num("BURST_MAX_LIFE_S", 21_600, { min: 60, max: 7 * 86_400, integer: true }) } };
+  // STORY_EVENTS=off|shadow (lib/story-events.mjs; default off): the event detector in shadow. Code records, per subject
+  // named by launches, when many independent launchers named it (against the name baseline), when event words (RIP, a
+  // year span) stood beside the name in one coin, and when a post line of an event kind from a curated news account or an
+  // independent poster sourced it (table story_events, health storyEvents). Nothing is shown anywhere. It needs
+  // WAVES=shadow (the name baseline). "on" is not available yet: nothing may be shown in this step.
+  const eventsRaw = get("STORY_EVENTS", "off");
+  if (eventsRaw === "on") errors.push('STORY_EVENTS="on" is not available yet: story events are recorded in shadow only (STORY_EVENTS=shadow)');
+  const storyEventsMode = eventsRaw === "on" ? "off" : oneOf("STORY_EVENTS", "off", ["off", "shadow"]);
+  if (storyEventsMode !== "off" && waves.mode === "off") errors.push(`STORY_EVENTS=${storyEventsMode} needs WAVES=shadow (the name baseline says which names are rare)`);
+  const storyEvents = { mode: waves.mode === "off" ? "off" : storyEventsMode };
   // POSTER_STATS=on|off (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md 1; default on): who posted the posts coins link,
   // counted from stored rows only (the coins that link each handle's posts, their deployers): a measured role per handle
   // and the curated labels of data/known-posters.json beside Discover's origin line. No network, no model, no spend.
@@ -432,5 +442,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

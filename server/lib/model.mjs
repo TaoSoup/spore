@@ -530,6 +530,8 @@ export class Model {
       for (const mint of this.mintsOfUri(uri)) this.#stamp(mint);
       if (m.image) this.#imageSeen(m.image);
     }
+    // A description that just arrived (or changed): the story events' event words (lib/story-events.mjs, STORY_EVENTS=shadow).
+    if (this.onDescription && m.description && (prev?.description ?? null) !== m.description) for (const mint of this.mintsOfUri(uri)) { try { this.onDescription(mint, m.description, this.coins.get(mint)?.creator ?? null); } catch (e) { this.log.warn?.(`model: onDescription: ${e?.message ?? e}`); } }
     this.#bump();
   }
   /**
@@ -538,6 +540,8 @@ export class Model {
    * next warm pass reaches it (or never, when its host dies first). Never throws into the caller.
    */
   onImage = null;
+  /** `(mint, description, creator)` for every coin whose metadata description just arrived or changed (index.mjs: story events, shadow); null: nothing. */
+  onDescription = null;
   #imageSeen(url) { try { this.onImage?.(url); } catch (e) { this.log.warn?.(`model: onImage: ${e?.message ?? e}`); } }
   /** Has the API handed out this image URL (so the proxy may fetch it)? */
   knownImage(url) { return this.imageUrls.has(url); }

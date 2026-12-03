@@ -145,6 +145,20 @@ CREATE TABLE IF NOT EXISTS post_links (
   post_id TEXT PRIMARY KEY, to_kind TEXT, to_post_id TEXT, host TEXT,
   tries INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+-- Story events, shadow only (lib/story-events.mjs, STORY_EVENTS=shadow; read by nothing on a page): per subject (its
+-- folded name word) and row start (started_at, unix s; a subject quiet for 72 h starts a new row) what code saw: the
+-- first coin naming it (first_seen), when many independent launchers named it (first_burst_at, burst_creators: launch
+-- units, farms folded), when event words stood beside it (words_at, words_kind: rip | memory | years), when a post line
+-- sourced it (sourced_at, source_handle, source_post_id, source_label: the curated label, news_type: curated |
+-- independent) and when a later line called it a rumour (withdrawn_at); evidence: JSON (aliases, burst test, lines).
+-- Written in small batched transactions; kept 14 days by updated_at.
+CREATE TABLE IF NOT EXISTS story_events (
+  subject_key TEXT NOT NULL, started_at INTEGER NOT NULL, subject TEXT, first_seen INTEGER, first_burst_at INTEGER, burst_creators INTEGER,
+  words_at INTEGER, words_kind TEXT, sourced_at INTEGER, source_handle TEXT, source_post_id TEXT, source_label TEXT, news_type TEXT,
+  withdrawn_at INTEGER, mode TEXT NOT NULL, updated_at INTEGER NOT NULL, evidence TEXT NOT NULL,
+  PRIMARY KEY (subject_key, started_at)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS story_events_updated ON story_events(updated_at);
 -- The trending gate (lib/trend-gate.mjs): every launch it passed, in shadow mode too, with what it measured (why: JSON)
 -- and what was done: "shadow" (only recorded), "promoted" (inserted into the tree), "capped" (over the hourly cap) or
 -- "tree" (already in the tree another way, e.g. a child launched in it pulled it in: nothing promoted, no slot used).
@@ -572,6 +586,14 @@ export class Db {
       launchFlowGet: p("SELECT bought, sold, created_at, sniped FROM launch_flow WHERE mint = ?"),
       sniperFlow: p("SELECT COALESCE(SUM(CAST(base_amount AS REAL)), 0) AS amt FROM trades WHERE mint = ?1 AND time >= ?2 AND time <= ?3 AND is_buy = 1 AND user != ?4 AND (time <= ?5 OR slot = ?6)"),
       storyGatePut: p("INSERT OR IGNORE INTO story_gate (story_key, hour, at, mode, title, buyers, lift, inflow_sol, coins5, word, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+      // Story events (lib/story-events.mjs): one upsert per dirty row, batched; restore by updated_at; trim in chunks.
+      storyEventPut: p(`INSERT INTO story_events (subject_key, started_at, subject, first_seen, first_burst_at, burst_creators, words_at, words_kind, sourced_at, source_handle, source_post_id, source_label, news_type, withdrawn_at, mode, updated_at, evidence)
+        VALUES (:key, :startedAt, :subject, :firstSeen, :burstAt, :burstCreators, :wordsAt, :wordsKind, :sourcedAt, :sourceHandle, :sourcePostId, :sourceLabel, :newsType, :withdrawnAt, :mode, :updatedAt, :evidence)
+        ON CONFLICT (subject_key, started_at) DO UPDATE SET subject = excluded.subject, first_seen = excluded.first_seen, first_burst_at = excluded.first_burst_at, burst_creators = excluded.burst_creators,
+        words_at = excluded.words_at, words_kind = excluded.words_kind, sourced_at = excluded.sourced_at, source_handle = excluded.source_handle, source_post_id = excluded.source_post_id,
+        source_label = excluded.source_label, news_type = excluded.news_type, withdrawn_at = excluded.withdrawn_at, mode = excluded.mode, updated_at = excluded.updated_at, evidence = excluded.evidence`),
+      storyEventsRecent: p("SELECT * FROM story_events WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?"),
+      storyEventsTrim: p("DELETE FROM story_events WHERE (subject_key, started_at) IN (SELECT subject_key, started_at FROM story_events WHERE updated_at < ? ORDER BY updated_at LIMIT ?)"),
       storyGateRecent: p("SELECT story_key, hour, at, mode, title, buyers, lift, inflow_sol, coins5, word, why FROM story_gate WHERE at >= ? ORDER BY at DESC LIMIT ?"),
       storyGateIn: p("SELECT story_key, at, title, buyers, lift, inflow_sol, coins5, word FROM story_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
       trendGateIn: p("SELECT mint, at, created_at, outcome, symbol, mcap_usd FROM trend_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
@@ -1003,6 +1025,27 @@ export class Db {
   lastPriceUsd(mint) { return this.q.lastPriceUsd.get(mint)?.price_usd ?? null; }
   /** A coin's launch-window creator flow `{ bought, sold, createdAt, sniped }` (lib/wakeups.mjs; `sniped` null when not recorded), or null. */
   launchFlowGet(mint) { const r = this.q.launchFlowGet.get(mint); return r ? { bought: r.bought, sold: r.sold, createdAt: r.created_at, sniped: r.sniped ?? null } : null; }
+  /** Story event rows (lib/story-events.mjs: `{ key, started_at, subject, ..., evidence }`), upserted in one transaction. */
+  storyEventsPut(rows) {
+    if (!rows?.length) return 0;
+    let n = 0;
+    this.transaction(() => {
+      for (const r of rows) {
+        n += Number(this.q.storyEventPut.run({ key: r.key, startedAt: r.started_at, subject: r.subject ?? null, firstSeen: r.first_seen ?? null, burstAt: r.first_burst_at ?? null, burstCreators: r.burst_creators ?? null,
+          wordsAt: r.words_at ?? null, wordsKind: r.words_kind ?? null, sourcedAt: r.sourced_at ?? null, sourceHandle: r.source_handle ?? null, sourcePostId: r.source_post_id ?? null, sourceLabel: r.source_label ?? null,
+          newsType: r.news_type ?? null, withdrawnAt: r.withdrawn_at ?? null, mode: r.mode ?? "shadow", updatedAt: r.updated_at, evidence: JSON.stringify(r.evidence ?? {}) }).changes);
+      }
+    });
+    return n;
+  }
+  /** Story event rows updated since `since` (unix s), newest first (a cut at `limit` keeps the newest), in the shape storyEventsPut takes. */
+  storyEventsRecent(since, limit = 5000) {
+    return this.q.storyEventsRecent.all(since, limit).map((x) => ({ key: x.subject_key, started_at: x.started_at, subject: x.subject, first_seen: x.first_seen, first_burst_at: x.first_burst_at, burst_creators: x.burst_creators,
+      words_at: x.words_at, words_kind: x.words_kind, sourced_at: x.sourced_at, source_handle: x.source_handle, source_post_id: x.source_post_id, source_label: x.source_label, news_type: x.news_type,
+      withdrawn_at: x.withdrawn_at, updated_at: x.updated_at, evidence: (() => { try { return JSON.parse(x.evidence); } catch { return {}; } })() }));
+  }
+  /** Deletes up to `limit` story event rows not updated since `cut` (unix s); the count deleted. */
+  storyEventsTrim(cut, limit) { return Number(this.q.storyEventsTrim.run(cut, limit).changes); }
   /** A story gate pass (lib/story-gate.mjs `v`), once per story per hour; false when that hour already has one. */
   storyGatePut({ key, hour, at, mode, title = null, v }) { return Number(this.q.storyGatePut.run(key, hour, at, mode, title, v.buyers, v.lift, v.inflowSol, v.coins5, v.word?.word ?? null, JSON.stringify(v)).changes) > 0; }
   /** The story gate's passes since `since` (unix s), newest first. */

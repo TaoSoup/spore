@@ -972,8 +972,8 @@ export class PostLines {
    * `db`: sqlite (lib/db.mjs: lineGet, lineSet, lineCounts, lineRulesReset, spendGet, spendAdd); `cfg`: the tagger's
    * settings (lib/config.mjs `narrTags`: `{ on, keyFile, model, dailyUsd, inUsdPerM, outUsdPerM }`); `on`: the
    * POST_LINES switch (lib/config.mjs `postLines.on`). `clientFactory` (tests pass a fake), `now` and `perMin` are
-   * injectable; `onResult(result)` is told of every post that is settled (the replay tool's log; nothing in the server
-   * passes it). It is `on` only with both switches, a readable key file (or a given clientFactory) and a known price;
+   * injectable; `onResult(result)` is told of every post that is settled (the replay tool's log; the server passes it only
+   * with STORY_EVENTS=shadow, lib/story-events.mjs). It is `on` only with both switches, a readable key file (or a given clientFactory) and a known price;
    * otherwise every method is a no-op, no client is ever made and no timer runs. `keep` (POST_LINES_KEEP=on): a line
    * that keeps none of its post's numbers or names is asked once more alone (keepMissing). `variant` 'local' only when
    * the client is a model on this machine, `batch` the cards per request (both scripts/local-text-probe.mjs). Off,
