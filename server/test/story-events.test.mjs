@@ -10,13 +10,14 @@ import { join } from "node:path";
 import { StoryEvents, eventWords, subjectWord, foldWord, independentOf, selfNamed, selfNamedAny, glued, joinedFold, isRumour, lineOfResult, EVENTS_DEFAULTS } from "../lib/story-events.mjs";
 import { Baseline } from "../lib/name-counts.mjs";
 import { Db } from "../lib/db.mjs";
+import { milestonesOf } from "../lib/event-times.mjs";
 import { loadConfig } from "../lib/config.mjs";
 
 const T0 = 1_796_172_000; // Dec 2 2026, 00:40 UTC
 /** Poster rows: a post linked by coins of `n` different wallets, none naming the handle as its own. */
 const linked = (n, role = null) => ({ rows: Array.from({ length: n }, (_, i) => ({ own: 0, creator: `lw${i}` })), role });
 /** A detector on a fake clock with a ready baseline of 50,000 launches (`features`: { word: C }). */
-function make({ features = {}, known = {}, posters = {}, handles = {}, db = null, mode = "shadow", cfg = {} } = {}) {
+function make({ features = {}, known = {}, posters = {}, handles = {}, db = null, mode = "shadow", cfg = {}, headers } = {}) {
   const clock = { ms: T0 * 1000 };
   const f = {};
   for (const [w, C] of Object.entries(features)) f[w] = { C, W: C, known: false };
@@ -29,7 +30,7 @@ function make({ features = {}, known = {}, posters = {}, handles = {}, db = null
       posterOf: (id, h) => (typeof posters === "function" ? posters(id, h) : posters[String(h).toLowerCase()]) ?? { rows: [], role: null },
       roleOf: (h) => (typeof posters === "function" ? null : posters[String(h).toLowerCase()]?.role ?? null),
     },
-    cfg,
+    cfg, ...(headers ? { headers } : null),
   });
   return { ev, clock };
 }
@@ -456,4 +457,309 @@ test("config: STORY_EVENTS off by default; shadow needs WAVES=shadow; on is refu
     assert.throws(() => loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "on" }, { here: dir }), /STORY_EVENTS="on" is not available yet/);
     assert.throws(() => loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "yes" }, { here: dir }), /STORY_EVENTS="yes" must be one of off, shadow/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** A post id whose snowflake time is `tSec` (unix s). */
+const sf = (tSec) => String((BigInt(tSec) * 1000n - 1288834974657n) << 22n);
+
+test("old posts: a line whose post is 24 h+ old is evidence only (no source, no line-only row, no counted rumour vote); a fresh one still sources", () => {
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { fan: linked(3), fan2: linked(3) };
+  const { ev, key } = buffettRow({ known, posters, handles: { [sf(T0 - 20 * 86_400)]: "Cointelegraph" } });
+  const day = EVENTS_DEFAULTS.sourceMaxAgeS;
+  assert.equal(day, 86_400);
+  // a 20-day-old curated post, a 24 h-old one (the boundary) and an old quoted post behind a fresh quoting post: none sources
+  ev.line({ postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett warned about stocks", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 + 401 - day), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett bought shares", kind: "event", at: T0 + 401 });
+  ev.line({ postId: sf(T0 + 300), handle: "fan", subject: "Warren Buffett", happened: "Quoted post says Warren Buffett warned about stocks", kind: "event", at: T0 + 402, source: "quoted", quotedId: sf(T0 - 20 * 86_400) });
+  let r = row(ev, key);
+  assert.equal(r.sourced_at, null);
+  assert.equal(r.evidence.lines.length, 3);
+  assert.ok(r.evidence.lines.every((l) => l.oldPost === true && l.newsType == null));
+  assert.equal(r.evidence.lines[0].why, "old post");
+  assert.equal(ev.snapshot().lines.oldPost, 3);
+  assert.equal(ev.snapshot().lines.curated, 0);
+  // one second younger than the limit still sources
+  ev.line({ postId: sf(T0 + 403 - day + 1), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died at 96", kind: "event", at: T0 + 403 });
+  r = row(ev, key);
+  assert.equal(r.sourced_at, T0 + 403); assert.equal(r.news_type, "curated"); assert.equal(r.evidence.sourcePostedAt, T0 + 404 - day);
+  // an old curated rumour line casts no counted vote: the news stands
+  ev.line({ postId: sf(T0 - 5 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says the Warren Buffett death is a hoax", kind: "event", at: T0 + 500 });
+  r = row(ev, key);
+  assert.equal(r.withdrawn_at, null);
+  assert.equal(r.evidence.rumourVotes.at(-1).newsType, null);
+  // an old curated post about a subject no coin named starts no row
+  ev.line({ postId: sf(T0 - 10 * 86_400), handle: "Cointelegraph", subject: "Zorblax Labs", happened: "Poster says Zorblax Labs raised funds", kind: "event", at: T0 + 600 });
+  assert.equal(row(ev, "zorblaxlabs"), null);
+  ev.line({ postId: sf(T0 + 590), handle: "Cointelegraph", subject: "Zorblax Labs", happened: "Poster says Zorblax Labs raised funds", kind: "event", at: T0 + 601 });
+  assert.equal(row(ev, "zorblaxlabs")?.news_type, "curated");
+  // two independent handles quoting old posts make no quorum for a new subject
+  const b = make({ posters });
+  b.ev.line({ postId: sf(T0 - 3 * 86_400), handle: "fan", subject: "Quuxcorp", happened: "Poster says Quuxcorp was hacked", kind: "event", at: T0 + 10 });
+  b.ev.line({ postId: sf(T0 - 3 * 86_400 + 5), handle: "fan2", subject: "Quuxcorp", happened: "Poster says Quuxcorp was hacked", kind: "event", at: T0 + 20 });
+  assert.equal(b.ev.list().length, 0);
+  // a post id without a snowflake time (tests, other sources) keeps the old behaviour
+  const c = buffettRow({ known });
+  c.ev.line({ postId: "7", handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  assert.equal(row(c.ev, c.key).news_type, "curated");
+});
+
+test("old posts: a restored row sourced by a 24 h+ old post (before the rule) is unsourced at start and written; oldSource keeps it", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const { ev, clock } = make({ db, known, cfg: { sourceMaxAgeS: Infinity } });
+  const old = sf(T0 - 20 * 86_400), fresh = sf(T0 - 60);
+  ev.line({ postId: old, handle: "Cointelegraph", subject: "Peter Schiffy", happened: "Poster says Peter Schiffy warns of a decline", kind: "event", at: T0 + 10 });
+  ev.line({ postId: fresh, handle: "Cointelegraph", subject: "Stablecoin Demand", happened: "Poster says Stablecoin Demand rose", kind: "event", at: T0 + 20 });
+  ev.flush();
+  assert.equal(db.storyEventsRecent(0).filter((r) => r.sourced_at != null).length, 2);
+  const b = new StoryEvents({ mode: "shadow", db, now: () => clock.ms, flag: () => false });
+  b.start(); b.stop();
+  assert.equal(b.snapshot().unsourcedOld, 1);
+  const back = new Map(db.storyEventsRecent(0).map((r) => [r.key, r]));
+  const s = back.get("peterschify"), k = back.get("stablecoindemand");
+  assert.equal(s.sourced_at, null); assert.equal(s.source_post_id, null); assert.equal(s.news_type, null);
+  assert.equal(s.evidence.oldSource.postId, old); assert.equal(s.evidence.oldSource.sourcedAt, T0 + 10);
+  assert.equal(s.evidence.oldSource.postedAt, T0 - 20 * 86_400); assert.equal(s.evidence.oldSource.handle, "Cointelegraph");
+  assert.equal(s.evidence.sourceLine, undefined);
+  assert.equal(k.sourced_at, T0 + 20); assert.equal(k.news_type, "curated");
+  // a second start finds nothing to clear
+  const c = new StoryEvents({ mode: "shadow", db, now: () => clock.ms, flag: () => false });
+  c.start(); c.stop();
+  assert.equal(c.snapshot().unsourcedOld, 0);
+  db.close();
+});
+
+/** A detector restarted on `db` (restore runs in start()). */
+const reopen = (db, clock, { known = {}, posters = {}, cfg = {}, headers } = {}) => {
+  const b = new StoryEvents({ mode: "shadow", db, now: () => clock.ms, flag: () => false, cfg, ...(headers ? { headers } : null),
+    known: { of: (h) => known[String(h).toLowerCase()] ?? null },
+    posters: { handleOf: () => null, posterOf: (id, h) => posters[String(h).toLowerCase()] ?? { rows: [], role: null }, roleOf: (h) => posters[String(h).toLowerCase()]?.role ?? null } });
+  b.start(); b.stop();
+  return b;
+};
+const stored = (db, key) => db.storyEventsRecent(0).find((r) => r.key === key) ?? null;
+
+test("old posts at start: age counts from the line's own time (a pending line applied 2 h later stays sourced)", () => {
+  const db = new Db(":memory:");
+  const posters = { fan: linked(3), fan2: linked(3) };
+  const { ev, clock } = make({ db, posters });
+  ev.line({ postId: sf(T0 - 23 * 3600), handle: "fan", subject: "Quuxcorp", happened: "Poster says Quuxcorp was hacked", kind: "event", at: T0 });
+  ev.line({ postId: sf(T0 + 7000), handle: "fan2", subject: "Quuxcorp", happened: "Poster says Quuxcorp was hacked", kind: "event", at: T0 + 7200 });
+  ev.flush();
+  const r0 = stored(db, joinedFold("Quuxcorp"));
+  assert.equal(r0.sourced_at, T0 + 7200); assert.ok(r0.sourced_at - r0.evidence.sourcePostedAt >= 86_400, "applied 25 h after its post");
+  clock.ms += 60_000;
+  const b = reopen(db, clock, { posters });
+  assert.equal(b.snapshot().unsourcedOld, 0);
+  assert.equal(stored(db, joinedFold("Quuxcorp")).sourced_at, T0 + 7200);
+  db.close();
+});
+
+test("old posts at start: an old post's upgrade gives way to the fresh source it replaced (with its header)", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { fan: linked(3) };
+  const { ev, clock, key } = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity } });
+  const fresh = sf(T0 + 300), old = sf(T0 - 20 * 86_400);
+  ev.line({ postId: fresh, handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett died at 96", kind: "event", at: T0 + 400 });
+  ev.line({ postId: old, handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett warned about stocks", kind: "event", at: T0 + 500 });
+  assert.equal(row(ev, key).news_type, "curated"); assert.equal(row(ev, key).evidence.firstSource.postId, fresh);
+  ev.flush();
+  const b = reopen(db, clock, { known, posters, headers: "shadow" });
+  assert.equal(b.snapshot().unsourcedOld, 1); assert.equal(b.snapshot().restoredFirst, 1);
+  const r = stored(db, key);
+  assert.equal(r.sourced_at, T0 + 400); assert.equal(r.source_post_id, fresh); assert.equal(r.source_handle, "fan"); assert.equal(r.news_type, "independent");
+  assert.equal(r.evidence.sourcePostedAt, T0 + 300); assert.equal(r.evidence.sourceLine.postId, fresh);
+  assert.equal(r.evidence.firstSource, undefined);
+  assert.equal(r.evidence.oldSource.postId, old); assert.equal(r.evidence.oldSource.restored, fresh);
+  assert.ok(r.evidence.header, "a header is rebuilt for the restored source");
+  assert.equal(r.evidence.header.postId, fresh); assert.notEqual(r.evidence.header.refused, "unsourced");
+  db.close();
+});
+
+test("old posts at start: old-post handles leave the weak quorum; a fresh weak line alone then sources nothing", () => {
+  const db = new Db(":memory:");
+  const posters = { one: linked(1), two: linked(1), three: linked(1) };
+  const { ev, clock, key } = buffettRow({ db, posters, cfg: { sourceMaxAgeS: Infinity } });
+  ev.line({ postId: sf(T0 - 5 * 86_400), handle: "one", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 - 5 * 86_400 + 9), handle: "two", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 410 });
+  assert.equal(row(ev, key).news_type, "independent");
+  ev.flush();
+  const b = reopen(db, clock, { posters });
+  let r = row(b, key);
+  assert.equal(r.sourced_at, null); assert.deepEqual(r.evidence.handles, []); assert.deepEqual(r.evidence.oldHandles, ["one", "two"]);
+  b.line({ postId: sf(T0 + 500), handle: "three", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 600 });
+  r = row(b, key);
+  assert.equal(r.sourced_at, null, "one fresh weak handle is no quorum"); assert.deepEqual(r.evidence.handles, ["three"]);
+  db.close();
+});
+
+test("old posts at start: with no source left, a withdrawal cast against the old source moves to oldSource (rumourAt kept)", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const { ev, clock, key } = buffettRow({ db, known, cfg: { sourceMaxAgeS: Infinity } });
+  ev.line({ postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 + 450), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says the Warren Buffett death is a hoax", kind: "event", at: T0 + 500 });
+  assert.equal(row(ev, key).withdrawn_at, T0 + 500);
+  ev.flush();
+  reopen(db, clock, { known });
+  const r = stored(db, key);
+  assert.equal(r.sourced_at, null); assert.equal(r.withdrawn_at, null);
+  assert.equal(r.evidence.oldSource.withdrawnAt, T0 + 500); assert.equal(r.evidence.oldSource.rumourVotes.length, 1);
+  assert.equal(r.evidence.rumourVotes, undefined); assert.equal(r.evidence.withdrawnBy, undefined);
+  assert.equal(r.evidence.rumourAt, T0 + 500);
+  db.close();
+});
+
+test("old posts at start: a weak quorum that needed an old-post handle is undone (the fresh weak line alone sources nothing)", () => {
+  const db = new Db(":memory:");
+  const posters = { one: linked(1), two: linked(1) };
+  const { ev, clock, key } = buffettRow({ db, posters, cfg: { sourceMaxAgeS: Infinity } });
+  ev.line({ postId: sf(T0 - 5 * 86_400), handle: "one", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 + 405), handle: "two", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 410 });
+  assert.equal(row(ev, key).source_handle, "two");
+  ev.flush();
+  const b = reopen(db, clock, { posters });
+  const r = stored(db, key);
+  assert.equal(r.sourced_at, null); assert.deepEqual(r.evidence.handles, ["two"]); assert.deepEqual(r.evidence.oldHandles, ["one"]);
+  assert.equal(r.evidence.sourceQuorum, undefined); assert.equal(r.evidence.oldSource.handle, "two"); assert.deepEqual(r.evidence.oldSource.sourceQuorum, ["one", "two"]);
+  assert.equal(b.snapshot().unsourcedOld, 1);
+  db.close();
+});
+
+test("old posts at start: an old source with a later fresh line: the fresh line becomes the source, as live", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { fan: linked(3) };
+  const { ev, clock, key } = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity } });
+  ev.line({ postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 + 450), handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett died at 96", kind: "event", at: T0 + 500 });
+  ev.flush();
+  const b = reopen(db, clock, { known, posters, headers: "shadow" });
+  const r = stored(db, key);
+  assert.equal(r.source_handle, "fan"); assert.equal(r.sourced_at, T0 + 500); assert.equal(r.news_type, "independent");
+  assert.equal(r.evidence.oldSource.restored, sf(T0 + 450)); assert.equal(r.evidence.oldSource.handle, "Cointelegraph");
+  assert.equal(r.evidence.lines.length, 2); assert.equal(r.evidence.lines[0].oldPost, true);
+  assert.equal(b.snapshot().restoredFirst, 1);
+  // the same result as running the two lines live under the rule
+  const live = buffettRow({ known, posters });
+  live.ev.line({ postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  live.ev.line({ postId: sf(T0 + 450), handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett died at 96", kind: "event", at: T0 + 500 });
+  const lr = row(live.ev, live.key);
+  assert.equal(lr.source_handle, r.source_handle); assert.equal(lr.sourced_at, r.sourced_at);
+  db.close();
+});
+
+test("old posts at start: a withdrawal by an old post's rumour vote is undone; the fresh source stays (unwithdrawn record)", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { fan: linked(3) };
+  const { ev, clock, key } = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity } });
+  ev.line({ postId: sf(T0 + 350), handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 - 5 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says the Warren Buffett death is a hoax", kind: "event", at: T0 + 500 });
+  assert.equal(row(ev, key).withdrawn_at, T0 + 500);
+  ev.flush();
+  const b = reopen(db, clock, { known, posters });
+  const r = stored(db, key);
+  assert.equal(r.withdrawn_at, null); assert.equal(r.source_handle, "fan"); assert.equal(r.sourced_at, T0 + 400);
+  assert.equal(r.evidence.rumourVotes.length, 1); assert.equal(r.evidence.rumourVotes[0].newsType, null);
+  assert.equal(r.evidence.oldSource.cleared, false); assert.equal(r.evidence.oldSource.withdrawnAt, T0 + 500);
+  assert.equal(b.snapshot().unwithdrawnOld, 1); assert.equal(b.snapshot().unsourcedOld, 0);
+  const recs = milestonesOf(r);
+  assert.equal(recs.filter((x) => x.what === "unsourced").length, 0);
+  assert.equal(recs.filter((x) => x.what === "unwithdrawn").length, 1);
+  db.close();
+});
+
+test("old posts at start: a second start changes nothing (no new oldSource, nothing written)", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { fan: linked(3) };
+  const { ev, clock, key } = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity } });
+  ev.line({ postId: sf(T0 + 300), handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett died at 96", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett warned about stocks", kind: "event", at: T0 + 500 });
+  ev.flush();
+  reopen(db, clock, { known, posters, headers: "shadow" });
+  const a = stored(db, key);
+  clock.ms += 60_000;
+  let puts = 0;
+  const put = db.storyEventsPut.bind(db); db.storyEventsPut = (rows) => { puts += rows.length; return put(rows); };
+  const b = reopen(db, clock, { known, posters, headers: "shadow" });
+  const r = stored(db, key);
+  assert.equal(b.snapshot().unsourcedOld, 0); assert.equal(puts, 0);
+  assert.deepEqual(r.evidence.oldSource, a.evidence.oldSource); assert.equal(r.evidence.oldSource.earlier, undefined);
+  db.close();
+});
+
+test("old posts at start: sources kept apart from evidence.lines (past linesMax) are replayed: a fresh one stays, an old one goes", () => {
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { a1: linked(1) };
+  // a fresh curated source after the lines are full, with an old line among them: it stays
+  let db = new Db(":memory:");
+  let m = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity, linesMax: 2 } });
+  m.ev.line({ postId: sf(T0 - 5 * 86_400), handle: "a1", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  m.ev.line({ postId: sf(T0 + 401), handle: "a1", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 410 });
+  m.ev.line({ postId: sf(T0 + 495), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 500 });
+  assert.equal(row(m.ev, m.key).evidence.lines.length, 2); assert.equal(row(m.ev, m.key).source_handle, "Cointelegraph");
+  m.ev.flush();
+  let b = reopen(db, m.clock, { known, posters, cfg: { linesMax: 2 }, headers: "shadow" });
+  let r = stored(db, m.key);
+  assert.equal(r.source_handle, "Cointelegraph"); assert.equal(r.sourced_at, T0 + 500); assert.equal(b.snapshot().unsourcedOld, 0);
+  db.close();
+  // an old curated source after the lines are full: it goes
+  db = new Db(":memory:");
+  m = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity, linesMax: 2 } });
+  m.ev.line({ postId: sf(T0 + 300), handle: "a1", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  m.ev.line({ postId: sf(T0 + 301), handle: "a1", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 410 });
+  m.ev.line({ postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 500 });
+  m.ev.flush();
+  b = reopen(db, m.clock, { known, posters, cfg: { linesMax: 2 } });
+  r = stored(db, m.key);
+  assert.equal(r.sourced_at, null); assert.equal(r.evidence.oldSource.handle, "Cointelegraph"); assert.equal(b.snapshot().unsourcedOld, 1);
+  db.close();
+});
+
+test("old posts at start: a reinstatement by an old curated post is undone; the withdrawal it cleared stands again", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" }, cnn: { handle: "CNN", label: "CNN", type: "news" }, reuters: { handle: "Reuters", label: "Reuters", type: "news" } };
+  const lines = [
+    { postId: sf(T0 + 350), handle: "CNN", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 },
+    { postId: sf(T0 + 450), handle: "Reuters", subject: "Warren Buffett", happened: "Poster says the Warren Buffett death is a hoax", kind: "event", at: T0 + 500 },
+    { postId: sf(T0 - 20 * 86_400), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 600 },
+  ];
+  const { ev, clock, key } = buffettRow({ db, known, cfg: { sourceMaxAgeS: Infinity } });
+  for (const l of lines) ev.line(l);
+  assert.equal(row(ev, key).withdrawn_at, null); assert.ok(row(ev, key).evidence.reinstated);
+  ev.flush();
+  const live = buffettRow({ known });
+  for (const l of lines) live.ev.line(l);
+  const b = reopen(db, clock, { known, headers: "shadow" });
+  const r = stored(db, key);
+  assert.equal(r.withdrawn_at, row(live.ev, live.key).withdrawn_at); assert.equal(r.withdrawn_at, T0 + 500);
+  assert.equal(r.evidence.reinstated, undefined); assert.equal(r.evidence.oldSource.reinstatementUndone, true);
+  assert.equal(b.snapshot().unreinstatedOld, 1);
+  assert.equal(b.headers().length, 0, "a withdrawn row shows no header");
+  db.close();
+});
+
+test("old posts at start: an unchanged header keeps its card notes; rows made under the rule are never replayed", () => {
+  const db = new Db(":memory:");
+  const known = { cointelegraph: { handle: "Cointelegraph", label: "Cointelegraph", type: "news" } };
+  const posters = { fan: linked(3) };
+  const { ev, clock, key } = buffettRow({ db, known, posters, cfg: { sourceMaxAgeS: Infinity }, headers: "shadow" });
+  ev.line({ postId: sf(T0 + 350), handle: "Cointelegraph", subject: "Warren Buffett", happened: "Poster says Warren Buffett died", kind: "event", at: T0 + 400 });
+  ev.line({ postId: sf(T0 - 9 * 86_400), handle: "fan", subject: "Warren Buffett", happened: "Poster says Warren Buffett loved stocks", kind: "event", at: T0 + 450 });
+  assert.ok(row(ev, key).evidence.header && !row(ev, key).evidence.header.refused);
+  ev.noteCards(key, [{ key: "n:1", tie: "post" }], T0 + 460);
+  ev.flush();
+  const before = stored(db, key).evidence.header;
+  assert.equal(before.firstCardAt, T0 + 460);
+  reopen(db, clock, { known, posters, headers: "shadow" });
+  const r = stored(db, key);
+  assert.deepEqual(r.evidence.header, before); assert.equal(r.evidence.oldPostRule, 1);
+  // a row made under the rule carries the stamp from the start
+  const n = buffettRow({ known });
+  assert.equal(row(n.ev, n.key).evidence.oldPostRule, 1);
+  db.close();
 });

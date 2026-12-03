@@ -78,6 +78,8 @@ export function lineOf(x) {
     case "first_link": d = `post ${short(x.ref)}: ${x.value} coin(s) linking it by Spore's first read (first ${String(i.mint ?? "").slice(0, 8)}…)`; break;
     case "header": d = `${JSON.stringify(i.text)}${x.value ? " (showable)" : " (recorded only)"}`; break;
     case "header_refused": d = `refused: ${i.why}`; break;
+    case "unsourced": d = `source cleared (${i.why}; @${i.handle ?? "?"} post from ${i.postedAt ? new Date(i.postedAt * 1000).toISOString().slice(0, 16) : "?"})${i.restored ? `, earlier source ${short(i.restored)} back` : ""}`; break;
+    case "unwithdrawn": d = `withdrawal undone (${i.why}; by @${i.handle ?? "?"})`; break;
     case "header_card": d = `card ${short(x.ref)} (${i.tie})`; break;
     case "model_header": d = `${short(x.ref)} by ${i.by ?? "?"}`; break;
     case "tie": d = `${short(x.ref)} (${i.tie}${x.value != null ? `, ${x.value} own coins` : ""}${i.total != null ? ` of ${i.total}` : ""}${i.units != null ? `, ${i.units} units` : ""})`; break;

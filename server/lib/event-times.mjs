@@ -89,13 +89,15 @@ export const CLOCKS = Object.freeze({
   header_card: ["server", "a stories build tied the header to the card"], model_header: ["server", "MIN(stories.header_at) when first tied"],
   tie: ["server", "the timing pass tied the key"], first_buyers: ["bucket", "story_buckets"], peak: ["bucket", "story_buckets (one key)"],
   peak_key: ["bucket", "story_buckets (that key)"], peak_sum: ["bucket", "story_buckets (tied keys summed)"],
+  unsourced: ["server", "evidence.oldSource.at (a source post 24 h+ old when its line settled, cleared at start)"],
+  unwithdrawn: ["server", "evidence.oldSource.at (a withdrawal by an old post's rumour vote, undone at start)"],
   withdrawn: ["server", "story_events.withdrawn_at"], reinstated: ["server", "evidence.reinstated.at"], window: ["bucket", "window end"],
 });
 const ORDER = Object.keys(CLOCKS);
 
 /**
  * The records a story_events row's own fields give (pure): burst, words, sourced (and the earlier source after an
- * upgrade), curated_mention, rumour, header / header_refused, header_card, withdrawn, reinstated.
+ * upgrade), unsourced / unwithdrawn (an old post's source or withdrawal undone at start), curated_mention, rumour, header / header_refused, header_card, withdrawn, reinstated.
  * `[{ what, ref, mode: "once", t, value, info }]`.
  */
 export function milestonesOf(row) {
@@ -117,6 +119,10 @@ export function milestonesOf(row) {
   }
   const fs = ev.firstSource;
   if (fs?.postId != null) add("sourced", fs.postId, fs.at, null, { handle: fs.handle ?? null, newsType: fs.newsType ?? null, match: fs.match ?? null, postedAt: postTime(fs.postId), linkPostedAt: postTime(fs.postId), replacedBy: row.source_post_id ?? null });
+  for (let os = ev.oldSource, n = 0; os && n < 8; os = os.earlier, n++) {
+    if (os.postId != null && os.cleared !== false) add("unsourced", os.postId, os.at, null, { why: "old_post", sourcedAt: os.sourcedAt ?? null, postedAt: os.postedAt ?? null, handle: os.handle ?? null, newsType: os.newsType ?? null, label: os.label ?? null, ...(os.restored != null ? { restored: os.restored } : null) });
+    if (os.unwithdrawn === true && os.withdrawnAt != null) add("unwithdrawn", os.withdrawnBy?.postId ?? "", os.at, null, { why: "old_post", withdrawnAt: os.withdrawnAt, handle: os.withdrawnBy?.handle ?? null });
+  }
   if (ev.curatedMentionAt != null) add("curated_mention", "", ev.curatedMentionAt);
   if (ev.rumourAt != null) add("rumour", "", ev.rumourAt);
   const h = ev.header;

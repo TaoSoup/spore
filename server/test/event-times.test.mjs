@@ -386,3 +386,14 @@ test("earliest coin: a tied key's earlier filed coin wins over the run's (mode m
   T.pass(T0 + 300 + TIMES_DEFAULTS.keyFirstS, { rows: Infinity, budgetMs: Infinity });
   assert.equal(refs.calls.keyFirst, n + 2); // n:9 and the post P
 });
+
+test("milestonesOf: a source cleared at start as an old post gives an unsourced record (the old sourced record stays in the table)", () => {
+  const row = { key: "peterschiff", started_at: 1_796_290_000, sourced_at: null, source_post_id: null, evidence: { lines: [],
+    oldSource: { at: 1_796_320_000, sourcedAt: 1_796_294_000, handle: "Cointelegraph", postId: "2121372710215233810", label: "Cointelegraph", newsType: "curated", postedAt: 1_794_609_641 } } };
+  const m = milestonesOf(row);
+  assert.equal(m.filter((x) => x.what === "sourced").length, 0);
+  const u = m.filter((x) => x.what === "unsourced");
+  assert.equal(u.length, 1);
+  assert.equal(u[0].ref, "2121372710215233810"); assert.equal(u[0].t, 1_796_320_000);
+  assert.deepEqual(u[0].info, { why: "old_post", sourcedAt: 1_796_294_000, postedAt: 1_794_609_641, handle: "Cointelegraph", newsType: "curated", label: "Cointelegraph" });
+});

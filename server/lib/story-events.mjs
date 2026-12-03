@@ -54,7 +54,12 @@
 //     subject news; coins alone never can ("RIP Nancy Pelosi", "RIP Bill Gates" sprays were about living people). A
 //     rumour line (hoax, rumour, "is alive", a denial beside a death word) withdraws a sourced row only from a curated
 //     account or from two independent handles (one sets evidence only); a later curated line through its subject field
-//     reinstates it.
+//     reinstates it. A line whose post (its snowflake time; the quoted post for a line written from it) is sourceMaxAgeS
+//     (24 h, the cards' EVENT_HEADER_MAX_AGE_S) or older when the line settles is evidence only: it never sources, starts,
+//     upgrades or reinstates a row, makes no quorum and casts no counted rumour vote (Dec 3: a Nov 13 Cointelegraph post
+//     on Peter Schiff and a Nov 23 Watcher.Guru post on Jensen Huang, linked by new coins, were "sourced" that day).
+//     A restored row whose stored lines or rumour votes include an old post is rebuilt at start (#repairOld): its lines
+//     and votes are applied again under the rule; evidence.oldSource keeps what it had.
 // Spore never states an event in its own voice: a row records who said it (source handle, post, label).
 //
 // Rows are keyed by the subject fold and the row's start (a subject quiet for HOLD_S starts a new row); a subject that
@@ -89,7 +94,7 @@ export const EVENTS_DEFAULTS = Object.freeze({
   pendingS: 6 * 3600, retryS: 600, retryMax: 500, gluedKnownUnits: 3,
   flushMs: 5000, flushMax: 200, keepDays: 14, trimEveryMs: 3600_000, trimChunk: 2000,
   ringMax: 50_000, subjectsMax: 50_000, rowsMax: 5000, sprayMax: 20_000, mintsMax: 20_000, linesMax: 12, pastS: 3600, slowMs: 2,
-  legacyPersonal: false,
+  legacyPersonal: false, sourceMaxAgeS: 86_400,
 });
 
 /** Post line kinds that can source an event: world news only (never "announce", the poster's own; cfg.legacyPersonal adds "personal" for old replays). */
@@ -101,6 +106,10 @@ const DENY_DEATH = /(?<![\p{L}])(?:deni(?:es|ed)|deny(?:ing)?)(?:[^\p{L}\p{N}]+[
 /** Whether a line's sentence calls something a rumour or hoax. */
 export const isRumour = (s) => RUMOUR_RE.test(String(s ?? "")) || DENY_DEATH.test(String(s ?? ""));
 /** An X post id's own time (unix s), from its snowflake; null when it is not one. */
+/** JSON with object keys sorted (a rebuilt evidence object compares by content, not key order). */
+const canonJson = (v) => JSON.stringify(v, (k, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map((key) => [key, x[key]])) : x));
+/** Before this a time read from an id is no X post's (snowflake ids began Nov 2010; "1" reads as 2010): the age rule skips it. */
+const SNOWFLAKE_MIN_S = 1_300_000_000;
 export const postTime = (id) => { try { const t = Math.floor(Number((BigInt(id) >> 22n) + 1288834974657n) / 1000); return t > 1_200_000_000 ? t : null; } catch { return null; } };
 
 /** Standing figures beyond NEVER.standing, honorifics and the event words themselves: never subjects. */
@@ -440,8 +449,8 @@ export class StoryEvents {
       subjects: 0, common: 0, noBase: 0, tests: 0, fewNames: 0, warmFloor: 0,
       bursts: 0, bursts2: 0, aliases: 0, words: 0, wordsCommon: 0, wordHits: 0,
       lines: { seen: 0, eventKind: 0, announce: 0, matched: 0, curated: 0, independent: 0, weak: 0, weakQuorum: 0, notIndependent: 0, selfNamed: 0, unknownPoster: 0, retried: 0, retryLater: 0, quoted: 0, quotedUnknown: 0,
-        newRows: 0, pending: 0, standing: 0, notInSentence: 0, curatedMention: 0, withdrawn: 0, rumourVotes: 0, rumourBeforeSource: 0, reinstated: 0 },
-      rowsWritten: 0, writeErrors: 0, flushMs: 0, flushMaxMs: 0, trimmed: 0, restored: 0,
+        newRows: 0, pending: 0, standing: 0, notInSentence: 0, oldPost: 0, curatedMention: 0, withdrawn: 0, rumourVotes: 0, rumourBeforeSource: 0, reinstated: 0 },
+      rowsWritten: 0, writeErrors: 0, flushMs: 0, flushMaxMs: 0, trimmed: 0, restored: 0, unsourcedOld: 0, restoredFirst: 0, unwithdrawnOld: 0, unreinstatedOld: 0,
       add: { maxMs: 0, over1ms: 0, slow: [] }, caps: { ring: 0, subjects: 0, rows: 0, retry: 0 },
     };
     // event headers (headerMode shadow / on): built, of them showable (curated), refused by reason, withdrawn, rebuilt
@@ -776,7 +785,7 @@ export class StoryEvents {
     const row = {
       key: S.fold, started_at: nowS, subject: this.#display(S), first_seen: S.firstT, first_burst_at: null, burst_creators: null,
       words_at: null, words_kind: null, sourced_at: null, source_handle: null, source_post_id: null, source_label: null, news_type: null,
-      withdrawn_at: null, updated_at: nowS, evidence: { lines: [] },
+      withdrawn_at: null, updated_at: nowS, evidence: { lines: [], ...(Number.isFinite(this.cfg.sourceMaxAgeS) ? { oldPostRule: 1 } : null) },
     };
     this.rows.set(row.key, row);
     // timing records: the run's first coin (a line's row: the real subject's run in the window, if any; never the line's time)
@@ -875,6 +884,12 @@ export class StoryEvents {
         kind, newsType: who.newsType, label: who.label ?? null, why: who.why, subject: subjText.slice(0, 60), happened: happened.slice(0, 160),
         postedAt: postTime(quoted ? l.quotedId : l.postId), selfKeys, ...(l.hypothetical ? { hypothetical: true } : null),
       };
+      // an old post (sourceMaxAgeS or older when its line settles) is evidence only: no source, no quorum, no counted vote
+      if (Number.isFinite(ev.postedAt) && ev.postedAt >= SNOWFLAKE_MIN_S && at - ev.postedAt >= this.cfg.sourceMaxAgeS) {
+        S.oldPost++;
+        ev.oldPost = true;
+        if (ev.newsType) { ev.newsType = null; ev.label = null; ev.why = "old post"; }
+      }
       if (rumour) {
         for (const [r, match] of rows) this.#rumour(r, ev, match, at);
         if (!evKind) return null;
@@ -882,7 +897,7 @@ export class StoryEvents {
       // legacy "personal" (the kind deaths had before 655f623; cfg.legacyPersonal) only through the line's own subject field
       if (legacy) for (const [r, m] of [...rows]) if (m !== "subject") rows.delete(r);
       if (rows.size) { S.matched++; if (!rumour) for (const [r, m] of rows) this.#applyLine(r, ev, m, at); return null; }
-      if (!who.newsType || rumour) return null;
+      if (!ev.newsType || rumour) return null;
       // a line about a subject no coin evidence named yet: a curated news account starts its row; independent (or weak)
       // authors need independentHandles different handles whose lines share the whole joined subject first (one alone is
       // often the project's own account)
@@ -1119,6 +1134,109 @@ export class StoryEvents {
   }
   /** A stretch (ms) in which the launch stream delivered nothing (lib/indexer.mjs curveGaps): a first coin right after it is a lower bound. */
   gap(fromMs, toMs) { if (this.on) this.times?.gap(fromMs, toMs); }
+  /** Whether stored line `l` came from a post sourceMaxAgeS or older when it settled (its own `at`, not when it was applied). */
+  #oldLine(l) {
+    return !!l && Number.isFinite(l.postedAt) && l.postedAt >= SNOWFLAKE_MIN_S && Number.isFinite(l.at) && l.at - l.postedAt >= this.cfg.sourceMaxAgeS;
+  }
+  /**
+   * Once per row (evidence.oldPostRule; rows made under the rule carry it, a checked row is written with it): a restored
+   * row whose stored lines, source line, first source or rumour votes include an old post (sourceMaxAgeS or older when its line settled:
+   * stored before the rule) is rebuilt as if the rule had held: its line-made state (source, header, handles, quorum,
+   * rumour votes, withdrawal, reinstatement, curated mention) is cleared and its stored lines and votes are applied again
+   * in time order through #applyLine / #rumour, an old post's as evidence only. A source that stays the same post keeps
+   * its time (a pending line was applied later than it settled). What the row had moves to evidence.oldSource (kept,
+   * with any earlier one; event_times gets an "unsourced" record) when its source changed or a withdrawal went. Timing
+   * records and the line counters are not touched by the replay. A rebuilt row is written (dirty). Returns whether it changed.
+   */
+  #repairOld(r) {
+    const ev = r.evidence;
+    const lines = (ev.lines ?? []).filter((l) => l && typeof l === "object");
+    const votes = (ev.rumourVotes ?? []).filter((v) => v && Number.isFinite(v.at));
+    const oldVote = (v) => { const p = postTime(v.postId); return Number.isFinite(p) && p >= SNOWFLAKE_MIN_S && v.at - p >= this.cfg.sourceMaxAgeS; };
+    if (ev.oldPostRule || !Number.isFinite(this.cfg.sourceMaxAgeS)) return false;
+    // checked once: the stamp is written with the row (rows made under the rule carry it from the start)
+    ev.oldPostRule = 1;
+    const inLines = new Set(lines.map((l) => l.postId).filter((p) => p != null));
+    // the source line and an upgraded-away first source kept apart from evidence.lines (past linesMax)
+    const extra = [];
+    const sl = ev.sourceLine?.postId != null && ev.sourceLine.postId === r.source_post_id ? ev.sourceLine : null;
+    if (r.sourced_at != null && r.source_post_id != null && !inLines.has(r.source_post_id)) {
+      const postedAt = Number.isFinite(ev.sourcePostedAt) ? ev.sourcePostedAt : postTime(r.source_post_id);
+      extra.push(sl ? { ...sl, at: Number.isFinite(sl.at) ? sl.at : r.sourced_at, postedAt: Number.isFinite(sl.postedAt) ? sl.postedAt : postedAt, match: sl.match ?? ev.sourceMatch ?? "subject" }
+        : { postId: r.source_post_id, handle: r.source_handle, kind: "event", newsType: r.news_type, label: r.source_label, why: "source", subject: r.subject, happened: "", at: r.sourced_at, postedAt, match: ev.sourceMatch ?? "subject" });
+      inLines.add(r.source_post_id);
+    }
+    const fs0 = ev.firstSource;
+    if (fs0?.postId != null && !inLines.has(fs0.postId) && Number.isFinite(fs0.at)) {
+      extra.push({ postId: fs0.postId, handle: fs0.handle ?? null, kind: "event", newsType: fs0.newsType ?? null, why: "first source", subject: r.subject, happened: "", at: fs0.at, postedAt: postTime(fs0.postId), match: fs0.match ?? "subject" });
+    }
+    // the vote(s) behind a withdrawal a reinstatement cleared from rumourVotes
+    const wb = ev.reinstated?.withdrawnBy, wAt = ev.reinstated?.withdrawnAt;
+    const reVotes = [];
+    if (wb && Number.isFinite(wAt)) {
+      reVotes.push({ at: wAt, postId: wb.postId ?? null, handle: wb.handle ?? null, newsType: wb.newsType ?? null, match: "subject" });
+      for (const h of wb.handles ?? []) if (String(h).toLowerCase() !== String(wb.handle ?? "").toLowerCase()) reVotes.push({ at: wAt, postId: null, handle: h, newsType: "independent", match: "subject" });
+    }
+    if (!lines.some((l) => this.#oldLine(l)) && !extra.some((l) => this.#oldLine(l)) && !votes.some(oldVote) && !reVotes.some(oldVote)) { this.dirty.add(r.key); return false; }
+    const before = canonJson([r.sourced_at, r.source_handle, r.source_post_id, r.source_label, r.news_type, r.withdrawn_at, ev]);
+    const prev = { sourcedAt: r.sourced_at, handle: r.source_handle, postId: r.source_post_id, label: r.source_label, newsType: r.news_type,
+      match: ev.sourceMatch ?? null, postedAt: Number.isFinite(ev.sourcePostedAt) ? ev.sourcePostedAt : postTime(r.source_post_id),
+      header: ev.header ?? null, firstSource: ev.firstSource ?? null, handles: ev.handles ?? null, sourceQuorum: ev.sourceQuorum ?? null,
+      withdrawnAt: r.withdrawn_at ?? null, withdrawnBy: ev.withdrawnBy ?? null, rumourVotes: ev.rumourVotes ?? null, reinstated: ev.reinstated ?? null };
+    const updatedAt = r.updated_at, wasDirty = this.dirty.has(r.key);
+    r.sourced_at = null; r.source_handle = null; r.source_post_id = null; r.source_label = null; r.news_type = null; r.withdrawn_at = null;
+    for (const k of ["sourceMatch", "sourcePostedAt", "sourceLine", "sourceVia", "sourceQuorum", "sourceHypothetical", "header", "firstSource",
+      "handles", "rumourVotes", "withdrawnBy", "reinstated", "curatedMentionAt"]) delete ev[k];
+    ev.lines = [];
+    // the replay: stored lines (applied) and rumour votes (votes only), oldest first; nothing reaches the timing records or the counters
+    const items = [...[...lines, ...extra].map((l) => ({ at: Number.isFinite(l.at) ? l.at : 0, line: l })), ...[...reVotes, ...votes].map((v) => ({ at: v.at, vote: v }))].sort((x, y) => x.at - y.at);
+    const times = this.times, stats = structuredClone(this.stats.lines), hstats = this.stats.headers ? structuredClone(this.stats.headers) : null;
+    this.times = null;
+    try {
+      for (const it of items) {
+        if (it.line) {
+          const { match, ...l } = it.line;
+          const subj = String(l.subject ?? "");
+          const selfKeys = [joinedFold(subj), ...fieldTokens(subj).filter(subjectWord).map(foldWord)].filter((k) => k && k.length >= 4);
+          const x = { ...l, selfKeys };
+          if (this.#oldLine(l)) { x.oldPost = true; if (x.newsType) { x.newsType = null; x.label = null; x.why = "old post"; } }
+          this.#applyLine(r, x, match ?? "subject", it.at);
+        } else {
+          const v = it.vote;
+          const x = { at: v.at, postId: v.postId ?? null, handle: v.handle ?? null, kind: "event", newsType: oldVote(v) ? null : v.newsType ?? null, selfKeys: [] };
+          this.#rumour(r, x, v.match ?? "subject", v.at);
+        }
+      }
+    } finally {
+      this.times = times; this.stats.lines = stats; if (hstats) this.stats.headers = hstats;
+    }
+    // the same source post keeps the time it was applied at
+    if (r.sourced_at != null && r.source_post_id === prev.postId && Number.isFinite(prev.sourcedAt)) r.sourced_at = prev.sourcedAt;
+    r.updated_at = updatedAt;
+    const nh = ev.header, ph = prev.header;
+    if (nh && ph && nh.postId === ph.postId && (nh.refused ?? null) === (ph.refused ?? null) && nh.text === ph.text) {
+      const keep = { ...ph };
+      if (nh.withdrawnAt != null) keep.withdrawnAt = nh.withdrawnAt; else delete keep.withdrawnAt;
+      ev.header = keep;
+    }
+    if (prev.handles?.length) { const now = new Set(ev.handles ?? []); const gone = prev.handles.filter((h) => !now.has(h)); ev.handles ??= []; if (gone.length) ev.oldHandles = [...new Set([...(ev.oldHandles ?? []), ...gone])]; }
+    const sourceChanged = prev.postId != null && r.source_post_id !== prev.postId;
+    const withdrawalGone = prev.withdrawnAt != null && r.withdrawn_at == null;
+    const reinstatementGone = prev.reinstated != null && ev.reinstated == null;
+    if (sourceChanged || withdrawalGone || reinstatementGone) {
+      const old = { at: this.#nowS(), ...prev, cleared: sourceChanged, unwithdrawn: withdrawalGone, ...(reinstatementGone ? { reinstatementUndone: true } : null) };
+      if (r.source_post_id != null && sourceChanged) old.restored = r.source_post_id;
+      if (ev.oldSource) old.earlier = ev.oldSource;
+      ev.oldSource = old;
+      if (sourceChanged) { this.stats.unsourcedOld++; if (r.source_post_id != null) this.stats.restoredFirst++; }
+      if (withdrawalGone) this.stats.unwithdrawnOld++;
+      if (reinstatementGone) this.stats.unreinstatedOld++;
+    }
+    const changed = canonJson([r.sourced_at, r.source_handle, r.source_post_id, r.source_label, r.news_type, r.withdrawn_at, ev]) !== before;
+    // written once with its stamp (the replay's #touch marked it dirty already)
+    void wasDirty; this.dirty.add(r.key);
+    return changed;
+  }
   #restore() {
     if (!this.db?.storyEventsRecent) return;
     for (const r of this.db.storyEventsRecent(this.#nowS() - this.cfg.holdS)) {
@@ -1128,6 +1246,7 @@ export class StoryEvents {
       this.rows.set(r.key, r);
       for (const a of Object.keys(r.evidence.aliases ?? {})) this.aliasOf.set(a, r.key);
       this.stats.restored++;
+      this.#repairOld(r);
     }
     if (this.times) { try { this.times.restore([...this.rows.values()]); } catch (e) { this.#err(`times restore: ${e.message}`); } }
   }
