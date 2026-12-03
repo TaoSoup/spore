@@ -447,8 +447,11 @@ test("config: STORY_EVENTS off by default; shadow needs WAVES=shadow; on is refu
   const dir = mkdtempSync(join(tmpdir(), "spore-se-"));
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).storyEvents, { mode: "off" });
-    assert.deepEqual(loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "shadow" }, { here: dir }).storyEvents, { mode: "shadow" });
+    assert.deepEqual(loadConfig(base, { here: dir }).storyEvents, { mode: "off", times: "on" });
+    assert.deepEqual(loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "shadow" }, { here: dir }).storyEvents, { mode: "shadow", times: "on" });
+    // EVENT_TIMES (lib/event-times.mjs): on by default, rides on STORY_EVENTS=shadow; off turns the timing records off
+    assert.deepEqual(loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "shadow", EVENT_TIMES: "off" }, { here: dir }).storyEvents, { mode: "shadow", times: "off" });
+    assert.throws(() => loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "shadow", EVENT_TIMES: "shadow" }, { here: dir }), /EVENT_TIMES="shadow" must be one of on, off/);
     assert.throws(() => loadConfig({ ...base, STORY_EVENTS: "shadow" }, { here: dir }), /STORY_EVENTS=shadow needs WAVES=shadow/);
     assert.throws(() => loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "on" }, { here: dir }), /STORY_EVENTS="on" is not available yet/);
     assert.throws(() => loadConfig({ ...base, WAVES: "shadow", STORY_EVENTS: "yes" }, { here: dir }), /STORY_EVENTS="yes" must be one of off, shadow/);

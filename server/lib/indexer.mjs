@@ -194,15 +194,16 @@ export class Indexer {
   }
   stop() { this.stopped = true; this.live?.stop(); this.livePools?.stop(); for (const t of this.timers) clearInterval(t); }
   /**
-   * The curve stream's gap report: the trade fill's (when the server runs one) and the name waves' (lib/waves.mjs: an
-   * hour the stream was silent in is partial in their counts). Launches come only from this stream, so the pool stream
+   * The curve stream's gap report: the trade fill's (when the server runs one), the name waves' (lib/waves.mjs: an
+   * hour the stream was silent in is partial in their counts) and the story events' (lib/event-times.mjs: a first coin
+   * right after a gap is only a lower bound). Launches come only from this stream, so the pool stream
    * keeps the fill's report alone. Without a fill `resumeAt` is 0 and a first socket reports nothing: the waves count the
    * restart hour as partial anyway.
    */
   curveGaps() {
     const fill = this.model.tradeFill;
-    if (!fill && !this.waves) return {};
-    return { resumeAt: fill?.resumeAt ?? 0, onGap: (a, b) => { fill?.addGap(a, b); this.waves?.gap(a, b); } };
+    if (!fill && !this.waves && !this.storyEvents) return {};
+    return { resumeAt: fill?.resumeAt ?? 0, onGap: (a, b) => { fill?.addGap(a, b); this.waves?.gap(a, b); this.storyEvents?.gap?.(a, b); } };
   }
 
   snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? this.#gateSnapshot() : null }; }

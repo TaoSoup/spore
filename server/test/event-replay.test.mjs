@@ -61,3 +61,19 @@ test("replay: headers in shadow (evidence.header); --hypothetical-line lines rep
   const bad = { rows: [{ ...structuredClone(r), key: NEVER_HEADED[0] }, { ...structuredClone(r), key: "x", evidence: { ...structuredClone(r.evidence), lines: r.evidence.lines.map((l) => ({ ...l, kind: "claim" })), sourceLine: { ...r.evidence.sourceLine, kind: "claim" } } }] };
   assert.equal(headersReport(bad, d, facts).negatives.length, 2);
 });
+
+test("replay: event timing records (scripts/event-times.mjs --replay) ride on the detector; gaps reach it; onTick runs before each tick", () => {
+  const d = data([{ kind: "event" }]);
+  let ticks = 0;
+  const res = replay(d, { hypothetical: ["newsy"], times: { refs: () => ({ post: () => ({ readAt: T0 + 30, handle: "newsy" }), links: () => [] }) }, gaps: [{ from: T0 - 100, to: T0 + 10 }], onTick: () => { ticks++; }, endAt: T0 + 1800 });
+  const r = sourced(res)[0];
+  const recs = res.ev.times.recordsOf(r);
+  assert.ok(recs.some((x) => x.what === "sourced" && x.ref === "100" && x.t === T0 + 60));
+  assert.ok(recs.some((x) => x.what === "first_read" && x.ref === "100" && x.t === T0 + 30));
+  assert.ok(recs.some((x) => x.what === "tie" && x.ref === "100" && x.info.tie === "post"));
+  assert.equal(res.ev.snapshot().times.gaps, 1);
+  assert.ok(ticks >= 15, "a tick a minute until endAt");
+  // without times nothing changes: no detector on the result, no timing in its health
+  const plain = replay(d, { hypothetical: ["newsy"] });
+  assert.equal(plain.ev, undefined); assert.deepEqual(plain.stats.times, { mode: "off" });
+});

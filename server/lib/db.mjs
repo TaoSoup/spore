@@ -159,6 +159,26 @@ CREATE TABLE IF NOT EXISTS story_events (
   PRIMARY KEY (subject_key, started_at)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS story_events_updated ON story_events(updated_at);
+-- Event timing records (lib/event-times.mjs, Fable plan step 7; with STORY_EVENTS=shadow unless EVENT_TIMES=off; read
+-- by nothing on a page): per story_events row (subject_key, started_at) one row per milestone (what: first_coin, burst,
+-- words, sourced, first_read, first_link, header, tie, peak, peak_sum, window ...; ref: what it is about, a fold, post id
+-- or story key, '' = the row) with its own time t (unix s; each milestone has its clock), a number and a small JSON info;
+-- at: when Spore wrote it. Writes only add information (insert or ignore; peaks only rise; first buyers only move
+-- earlier). event_coins: the row's tracked coins (how: "name" a launch of its run, with the fold that named it and its
+-- launch unit, spray folded; "link" a coin linking its source post). Both kept 90 days from the row's started_at (a
+-- row's records go together; the "row" record keeps the subject's text).
+CREATE TABLE IF NOT EXISTS event_times (
+  subject_key TEXT NOT NULL, started_at INTEGER NOT NULL, what TEXT NOT NULL, ref TEXT NOT NULL DEFAULT '',
+  t INTEGER, value REAL, info TEXT, at INTEGER NOT NULL,
+  PRIMARY KEY (subject_key, started_at, what, ref)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS event_times_started ON event_times(started_at);
+CREATE TABLE IF NOT EXISTS event_coins (
+  subject_key TEXT NOT NULL, started_at INTEGER NOT NULL, mint TEXT NOT NULL, t INTEGER NOT NULL, how TEXT NOT NULL,
+  narrative_id INTEGER, post_id TEXT, unit TEXT, fold TEXT, at INTEGER NOT NULL,
+  PRIMARY KEY (subject_key, started_at, mint)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS event_coins_started ON event_coins(started_at);
 -- The trending gate (lib/trend-gate.mjs): every launch it passed, in shadow mode too, with what it measured (why: JSON)
 -- and what was done: "shadow" (only recorded), "promoted" (inserted into the tree), "capped" (over the hourly cap) or
 -- "tree" (already in the tree another way, e.g. a child launched in it pulled it in: nothing promoted, no slot used).
@@ -605,6 +625,19 @@ export class Db {
         source_label = excluded.source_label, news_type = excluded.news_type, withdrawn_at = excluded.withdrawn_at, mode = excluded.mode, updated_at = excluded.updated_at, evidence = excluded.evidence`),
       storyEventsRecent: p("SELECT * FROM story_events WHERE updated_at >= ? ORDER BY updated_at DESC LIMIT ?"),
       storyEventsTrim: p("DELETE FROM story_events WHERE (subject_key, started_at) IN (SELECT subject_key, started_at FROM story_events WHERE updated_at < ? ORDER BY updated_at LIMIT ?)"),
+      // Event timing records (lib/event-times.mjs): once (insert or ignore), max (peaks only rise), min (first buyers only earlier)
+      eventTimeOnce: p("INSERT OR IGNORE INTO event_times (subject_key, started_at, what, ref, t, value, info, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+      eventTimeMax: p(`INSERT INTO event_times (subject_key, started_at, what, ref, t, value, info, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (subject_key, started_at, what, ref) DO UPDATE SET t = excluded.t, value = excluded.value, info = excluded.info, at = excluded.at WHERE excluded.value > COALESCE(event_times.value, -1e308)`),
+      eventTimeMin: p(`INSERT INTO event_times (subject_key, started_at, what, ref, t, value, info, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (subject_key, started_at, what, ref) DO UPDATE SET t = excluded.t, value = excluded.value, info = excluded.info, at = excluded.at
+        WHERE excluded.t < COALESCE(event_times.t, 1e308) OR (excluded.t = event_times.t AND excluded.value > COALESCE(event_times.value, -1e308))`),
+      eventCoinPut: p("INSERT OR IGNORE INTO event_coins (subject_key, started_at, mint, t, how, narrative_id, post_id, unit, fold, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+      eventTimesOf: p("SELECT what, ref, t, value, info, at FROM event_times WHERE subject_key = ? AND started_at = ?"),
+      eventCoinsOf: p("SELECT mint, t, how, narrative_id, post_id, unit, fold, at FROM event_coins WHERE subject_key = ? AND started_at = ?"),
+      // by the row's started_at (event_times_started / event_coins_started): a row's records go together
+      eventTimesTrim: p("DELETE FROM event_times WHERE (subject_key, started_at, what, ref) IN (SELECT subject_key, started_at, what, ref FROM event_times WHERE started_at < ? ORDER BY started_at LIMIT ?)"),
+      eventCoinsTrim: p("DELETE FROM event_coins WHERE (subject_key, started_at, mint) IN (SELECT subject_key, started_at, mint FROM event_coins WHERE started_at < ? ORDER BY started_at LIMIT ?)"),
       storyGateRecent: p("SELECT story_key, hour, at, mode, title, buyers, lift, inflow_sol, coins5, word, why FROM story_gate WHERE at >= ? ORDER BY at DESC LIMIT ?"),
       storyGateIn: p("SELECT story_key, at, title, buyers, lift, inflow_sol, coins5, word FROM story_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
       trendGateIn: p("SELECT mint, at, created_at, outcome, symbol, mcap_usd FROM trend_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
@@ -1066,6 +1099,30 @@ export class Db {
   }
   /** Deletes up to `limit` story event rows not updated since `cut` (unix s); the count deleted. */
   storyEventsTrim(cut, limit) { return Number(this.q.storyEventsTrim.run(cut, limit).changes); }
+  /**
+   * Event timing records (lib/event-times.mjs) in one transaction: `records` `[{ key, startedAt, what, ref, mode: once |
+   * max | min, t, value, info, at }]`, `coins` `[{ key, startedAt, mint, t, how, narrativeId, postId, unit, fold, at }]`. Only adds
+   * information: once never overwrites, max only rises, min only moves earlier (or keeps its time with more). The rows written.
+   */
+  eventTimesPut(records = [], coins = []) {
+    let n = 0;
+    this.transaction(() => {
+      for (const r of records) {
+        const st = r.mode === "max" ? this.q.eventTimeMax : r.mode === "min" ? this.q.eventTimeMin : this.q.eventTimeOnce;
+        n += Number(st.run(r.key, r.startedAt, r.what, r.ref ?? "", r.t ?? null, r.value ?? null, r.info == null ? null : JSON.stringify(r.info), r.at).changes);
+      }
+      for (const c of coins) n += Number(this.q.eventCoinPut.run(c.key, c.startedAt, c.mint, c.t, c.how, c.narrativeId ?? null, c.postId ?? null, c.unit == null ? null : String(c.unit), c.fold ?? null, c.at).changes);
+    });
+    return n;
+  }
+  /** A story event row's timing records `[{ what, ref, t, value, info, at }]` (primary key). */
+  eventTimesOf(key, startedAt) {
+    return this.q.eventTimesOf.all(key, startedAt).map((x) => ({ what: x.what, ref: x.ref, mode: /^(?:first_buyers|earliest_coin|first_coin_key)$/.test(x.what) ? "min" : /^peak/.test(x.what) ? "max" : "once", t: x.t, value: x.value, info: (() => { try { return x.info == null ? null : JSON.parse(x.info); } catch { return null; } })(), at: x.at }));
+  }
+  /** A story event row's coins `[{ mint, t, how, narrativeId, postId, unit, fold, at }]` (primary key). */
+  eventCoinsOf(key, startedAt) { return this.q.eventCoinsOf.all(key, startedAt).map((x) => ({ mint: x.mint, t: x.t, how: x.how, narrativeId: x.narrative_id, postId: x.post_id, unit: x.unit ?? null, fold: x.fold ?? null, at: x.at })); }
+  /** Deletes up to `limit` timing records and `limit` coins of rows that started before `cut` (unix s); the count deleted. */
+  eventTimesTrim(cut, limit) { return Number(this.q.eventTimesTrim.run(cut, limit).changes) + Number(this.q.eventCoinsTrim.run(cut, limit).changes); }
   /** A story gate pass (lib/story-gate.mjs `v`), once per story per hour; false when that hour already has one. */
   storyGatePut({ key, hour, at, mode, title = null, v }) { return Number(this.q.storyGatePut.run(key, hour, at, mode, title, v.buyers, v.lift, v.inflowSol, v.coins5, v.word?.word ?? null, JSON.stringify(v)).changes) > 0; }
   /** The story gate's passes since `since` (unix s), newest first. */

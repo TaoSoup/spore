@@ -364,7 +364,10 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   if (eventsRaw === "on") errors.push('STORY_EVENTS="on" is not available yet: story events are recorded in shadow only (STORY_EVENTS=shadow)');
   const storyEventsMode = eventsRaw === "on" ? "off" : oneOf("STORY_EVENTS", "off", ["off", "shadow"]);
   if (storyEventsMode !== "off" && waves.mode === "off") errors.push(`STORY_EVENTS=${storyEventsMode} needs WAVES=shadow (the name baseline says which names are rare)`);
-  const storyEvents = { mode: waves.mode === "off" ? "off" : storyEventsMode };
+  // EVENT_TIMES=on|off (lib/event-times.mjs; Fable plan step 7; default on, read only with STORY_EVENTS=shadow): each event
+  // row's timing records (first coin of its run, source post times, ties to story keys, buyer peaks read by index from
+  // story_buckets) in event_times / event_coins. Records only, like the detector it rides on; off turns its reads off.
+  const storyEvents = { mode: waves.mode === "off" ? "off" : storyEventsMode, times: oneOf("EVENT_TIMES", "on", ["on", "off"]) };
   // EVENT_HEADERS=off|shadow|on (lib/story-events.mjs eventHeader, lib/coinrows.mjs cardEvent; Fable plan step 5; default
   // off): a sourced world-news event heads the Discover cards tied to it ("Watcher.Guru reports ..."), built by code from
   // the source post's checked line (no model). shadow: computed and recorded on the story_events row (evidence.header,

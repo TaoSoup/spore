@@ -61,6 +61,10 @@
 // bursts with 3+ of its units (and 30%+) also carrying an already recorded subject joins that row as an alias ("warren"
 // into "buffett"). Card keys are not known at launch time and are not recorded in this step.
 //
+// Event timing records (lib/event-times.mjs, Fable plan step 7; on with STORY_EVENTS=shadow unless EVENT_TIMES=off): each
+// row's timeline (first coin of its run with a "watching since" bound, source post times, ties to story keys, buyer
+// peaks from story_buckets) in event_times / event_coins. add() only hands it the launch (memory); its reads run on tick.
+//
 // Never stalls the loop: add() is memory only and O(features of one launch) (a ring of the window's launches; each
 // subject keeps its units as a count Map, so expiry is O(1) per launch); the burst test runs only when a subject gains a
 // new unit; rows are written in one small transaction every flushMs (at most flushMax rows), restored at start (rows
@@ -73,6 +77,7 @@ import { anchorOk } from "../scripts/story-groups.mjs";
 import { NEVER } from "../scripts/subject-replay.mjs";
 import { STANDING_ASSETS } from "./entities.mjs";
 import { roleOf } from "./posters.mjs";
+import { EventTimes } from "./event-times.mjs";
 
 export const MODES = Object.freeze(["off", "shadow"]);
 
@@ -412,13 +417,14 @@ export class StoryEvents {
    * roleOf(handle) }); `now()` ms. `headers` (EVENT_HEADERS: off | shadow | on): with shadow or on each sourced row
    * keeps the header it would give its cards (evidence.header, eventHeader) and headers() lists them; off: nothing.
    */
-  constructor({ mode = "off", db = null, base = () => null, known = null, posters = null, now = Date.now, log = console, cfg = {}, headers = "off" } = {}) {
+  constructor({ mode = "off", db = null, base = () => null, known = null, posters = null, now = Date.now, log = console, cfg = {}, headers = "off", times = null } = {}) {
     this.mode = mode === "shadow" || mode === "on" ? "shadow" : "off";
     this.headerMode = this.mode !== "off" && HEADER_MODES.includes(headers) ? headers : "off";
     Object.assign(this, { db, base: typeof base === "function" ? base : () => null, known, posters, now, log });
     this.pendingLines = new Map();                    // joined subject fold → { at, handles: Set, lines: [] }: independent lines about a subject with no coin evidence yet
     this.retry = [];                                  // { l, until }: lines whose author had no poster rows yet, re-checked on the tick
     this.startS = null;                               // the first launch seen (the window's warm-up)
+    this.lastLaunchT = null;                          // the latest launch time seen (timing records: a silent stream never ends a run)
     this.compacted = false;
     this.cfg = { ...EVENTS_DEFAULTS, ...cfg };
     this.ring = []; this.head = 0; this.nw = 0;      // the window's entries, arrival order; launches among them
@@ -440,6 +446,8 @@ export class StoryEvents {
     };
     // event headers (headerMode shadow / on): built, of them showable (curated), refused by reason, withdrawn, rebuilt
     if (this.headerMode !== "off") this.stats.headers = { built: 0, shown: 0, refused: {}, withdrawn: 0, rebuilt: 0, cardsNoted: 0 };
+    // event timing records (`times`: { mode: "on" | "off", refs, cfg }; lib/event-times.mjs): null when off
+    this.times = this.mode !== "off" && times && times.mode !== "off" ? new EventTimes({ db, refs: times.refs ?? {}, cfg: { windowS: this.cfg.windowS, ...times.cfg }, now, startS: () => this.startS, seenTo: () => this.lastLaunchT }) : null;
   }
 
   get on() { return this.mode !== "off"; }
@@ -460,6 +468,8 @@ export class StoryEvents {
     this.timers = [];
     let guard = 100;
     while (this.on && this.dirty.size && guard-- > 0) { if (!this.flush()) break; }
+    guard = 100;
+    while (this.times && (this.times.pending.length || this.times.pendingCoins.length) && guard-- > 0) { if (!this.times.flush()) break; }
     return this;
   }
   /** Writes what is dirty and lets go of rows quiet for holdS. */
@@ -468,6 +478,8 @@ export class StoryEvents {
     this.#advance(this.#nowS());
     this.flush();
     const nowS = this.#nowS(), cut = nowS - this.cfg.holdS;
+    // timing records: the due rows' keyed reads (at most rowsPerTick rows), then their records in one transaction
+    if (this.times) { this.times.pass(nowS); this.times.flush(); }
     for (const [k, r] of this.rows) if (r.updated_at < cut && !this.dirty.has(k)) this.#dropRow(k, r);
     const pcut = nowS - this.cfg.pendingS;
     for (const [k, p] of this.pendingLines) { if (p.at >= pcut) break; this.pendingLines.delete(k); }
@@ -496,6 +508,7 @@ export class StoryEvents {
       if (!Number.isFinite(t) || t <= 0 || t > nowS + 60) t = nowS;
       if (t < nowS - this.cfg.pastS) { this.stats.stale++; return; }
       this.startS ??= nowS;
+      if (this.lastLaunchT == null || t > this.lastLaunchT) this.lastLaunchT = t;
       this.#advance(nowS);
       this.stats.launches++;
       const unit = this.#unitOf(e, nowS);
@@ -518,7 +531,7 @@ export class StoryEvents {
       const symToks = fieldTokens(e.symbol);
       if ((symToks.length === 1 && symToks[0] === "rip") || (nameToks.length === 1 && nameToks[0] === "rip")) for (const f of words.keys()) if (!evBy.has(f)) evBy.set(f, "rip");
       const nk = nameKey(e.name) || String(e.symbol ?? "").toLowerCase();
-      this.#push({ t, nowS, unit, launch: true, words, evBy, nk, nameRaw: String(e.name ?? "").trim().slice(0, 60) });
+      this.#push({ t, nowS, unit, launch: true, words, evBy, nk, nameRaw: String(e.name ?? "").trim().slice(0, 60), meta: { mint: e.mint, creator: e.creator, name: String(e.name ?? "").slice(0, 60), symbol: String(e.symbol ?? "").slice(0, 20) } });
     } catch (x) { this.#err(x?.message ?? String(x)); }
     finally { this.#timed(t0, e); }
   }
@@ -589,9 +602,9 @@ export class StoryEvents {
     return unit;
   }
 
-  #push({ t, nowS, unit, launch, words, evBy, nk = null, nameRaw = null }) {
+  #push({ t, nowS, unit, launch, words, evBy, nk = null, nameRaw = null, meta = null }) {
     while (this.ring.length - this.head >= this.cfg.ringMax) { this.stats.caps.ring++; this.#expireOne(); }
-    const E = { at: nowS, launch, nk, vk: nk ? varietyKey(nk) : null, parts: [] }, tests = [];
+    const E = { at: nowS, launch, nk, vk: nk ? varietyKey(nk) : null, parts: [], ...(launch && meta ? { mint: meta.mint, t } : null) }, tests = [];
     this.ring.push(E);
     if (launch) this.nw++;
     for (const [f, w] of words) {
@@ -613,6 +626,13 @@ export class StoryEvents {
       if (kind) { freshWord = !S.wunits.has(u); inc(S.wunits, u); inc(S.kinds, kind); this.stats.wordHits++; }
       S.list.push(E);
       E.parts.push({ S, u, w: w.raw, prev: w.prev, kind });
+      if (launch && meta) {
+        // the chain's launch count and first launch (event timing records: the first coin of a row's run)
+        S.n++;
+        const first = { t, at: nowS, mint: meta.mint, name: meta.name, symbol: meta.symbol, creator: meta.creator, unit: u };
+        S.first ??= first;
+        if (this.times) { const row = this.#rowOf(f); if (row) this.times.launch(row, f, E, u, first); }
+      }
       if (S.units.size > S.peak) S.peak = S.units.size;
       if (fresh || freshWord) tests.push([S, fresh, freshWord]);
     }
@@ -626,7 +646,7 @@ export class StoryEvents {
   }
 
   #subject(f, t) {
-    return { fold: f, units: new Map(), wunits: new Map(), raws: new Map(), prev: new Map(), kinds: new Map(), names: new Map(), vnames: new Map(), nameRaw: new Map(), list: [], lastAt: -1, lastUnit: null, firstT: t, peak: 0 };
+    return { fold: f, units: new Map(), wunits: new Map(), raws: new Map(), prev: new Map(), kinds: new Map(), names: new Map(), vnames: new Map(), nameRaw: new Map(), list: [], lastAt: -1, lastUnit: null, firstT: t, peak: 0, n: 0, first: null };
   }
   #advance(nowS) {
     const cut = nowS - this.cfg.windowS;
@@ -743,13 +763,15 @@ export class StoryEvents {
   }
   #addAlias(row, S, nowS, why) {
     row.evidence.aliases ??= {};
+    const fresh = row.evidence.aliases[S.fold] == null;
     const a = row.evidence.aliases[S.fold] ??= { at: nowS, raw: top(S.raws) };
+    if (fresh) this.times?.alias(row, S);
     if (why && a.burstAt == null) { a.burstAt = nowS; a.burst = why; }
     this.aliasOf.set(S.fold, row.key);
   }
   #rowOf(f) { return this.rows.get(this.aliasOf.get(f) ?? f) ?? null; }
 
-  #newRow(S, nowS) {
+  #newRow(S, nowS, { line = false } = {}) {
     if (this.rows.size >= this.cfg.rowsMax) { this.stats.caps.rows++; return null; }
     const row = {
       key: S.fold, started_at: nowS, subject: this.#display(S), first_seen: S.firstT, first_burst_at: null, burst_creators: null,
@@ -757,6 +779,8 @@ export class StoryEvents {
       withdrawn_at: null, updated_at: nowS, evidence: { lines: [] },
     };
     this.rows.set(row.key, row);
+    // timing records: the run's first coin (a line's row: the real subject's run in the window, if any; never the line's time)
+    if (this.times) { const real = line ? this.subjects.get(row.key) ?? null : S; this.times.newRow(row, real?.first ? real : null, { line }); }
     // lines that named this subject before it had any coin evidence (one independent poster is enough now)
     const pend = this.pendingLines.get(row.key);
     if (pend) { this.pendingLines.delete(row.key); for (const l of pend.lines) this.#applyLine(row, l, "subject", nowS); }
@@ -794,6 +818,7 @@ export class StoryEvents {
   }
   #dropRow(k, r) {
     this.rows.delete(k);
+    this.times?.drop(r);
     for (const a of Object.keys(r.evidence?.aliases ?? {})) if (this.aliasOf.get(a) === k) this.aliasOf.delete(a);
   }
 
@@ -890,7 +915,7 @@ export class StoryEvents {
       const name = subjText.trim().slice(0, 60);
       const fake = this.#subject(joined, at);
       fake.raws.set(name || joined, 1);
-      const r = this.#newRow(fake, at);
+      const r = this.#newRow(fake, at, { line: true });
       if (!r) return null;
       r.subject = name || r.subject;
       S.newRows++; S.matched++;
@@ -999,6 +1024,7 @@ export class StoryEvents {
         if (ev.newsType === "weak") r.evidence.sourceQuorum = [...r.evidence.handles]; else delete r.evidence.sourceQuorum;
         if (ev.hypothetical) r.evidence.sourceHypothetical = true; else delete r.evidence.sourceHypothetical;
         S[nt]++;
+        this.times?.sourced(r, ev);
       } else if (nt === "curated") { r.evidence.curatedMentionAt ??= at; S.curatedMention++; }
       // a curated line naming the row in its subject field, after a withdrawal: the news stands again (both kept)
       if (nt === "curated" && match === "subject" && r.withdrawn_at != null && at >= r.withdrawn_at && ev.postId !== r.evidence.withdrawnBy?.postId) {
@@ -1056,6 +1082,7 @@ export class StoryEvents {
     if (this.headerMode === "off" || !Array.isArray(cards) || !cards.length) return;
     const r = this.rows.get(key), h = r?.evidence?.header;
     if (!h || h.refused) return;
+    this.times?.cards(r, cards, nowS);
     let changed = false;
     if (h.firstCardAt == null) { h.firstCardAt = nowS; changed = true; }
     const list = h.cards ??= [];
@@ -1074,10 +1101,11 @@ export class StoryEvents {
   /** Writes up to flushMax dirty rows in one transaction; false on a write error (rows stay dirty). */
   flush() {
     if (!this.dirty.size) return true;
-    if (!this.db?.storyEventsPut) { this.dirty.clear(); return true; }
+    if (!this.db?.storyEventsPut) { if (this.times) for (const k of this.dirty) { const r = this.rows.get(k); if (r) this.times.rowChanged(r); } this.dirty.clear(); return true; }
     const t0 = performance.now(), keys = [];
     for (const k of this.dirty) { keys.push(k); if (keys.length >= this.cfg.flushMax) break; }
     const rows = keys.map((k) => this.rows.get(k)).filter(Boolean).map((r) => ({ ...r, mode: this.mode }));
+    if (this.times) for (const k of keys) { const r = this.rows.get(k); if (r) this.times.rowChanged(r); }
     try { this.db.storyEventsPut(rows); for (const k of keys) this.dirty.delete(k); this.stats.rowsWritten += rows.length; }
     catch (e) { this.stats.writeErrors++; this.#err(`write: ${e.message}`); return false; }
     finally { const ms = performance.now() - t0; this.stats.flushMs = Math.round(ms * 100) / 100; if (ms > this.stats.flushMaxMs) this.stats.flushMaxMs = Math.round(ms * 100) / 100; }
@@ -1086,9 +1114,11 @@ export class StoryEvents {
   /** Deletes rows not updated for keepDays (one chunk). */
   trim() {
     if (!this.on || !this.db?.storyEventsTrim) return 0;
-    try { const n = this.db.storyEventsTrim(this.#nowS() - this.cfg.keepDays * 86_400, this.cfg.trimChunk); this.stats.trimmed += n; return n; }
+    try { const n = this.db.storyEventsTrim(this.#nowS() - this.cfg.keepDays * 86_400, this.cfg.trimChunk); this.stats.trimmed += n; this.times?.trim(this.#nowS()); return n; }
     catch (e) { this.#err(`trim: ${e.message}`); return 0; }
   }
+  /** A stretch (ms) in which the launch stream delivered nothing (lib/indexer.mjs curveGaps): a first coin right after it is a lower bound. */
+  gap(fromMs, toMs) { if (this.on) this.times?.gap(fromMs, toMs); }
   #restore() {
     if (!this.db?.storyEventsRecent) return;
     for (const r of this.db.storyEventsRecent(this.#nowS() - this.cfg.holdS)) {
@@ -1099,6 +1129,7 @@ export class StoryEvents {
       for (const a of Object.keys(r.evidence.aliases ?? {})) this.aliasOf.set(a, r.key);
       this.stats.restored++;
     }
+    if (this.times) { try { this.times.restore([...this.rows.values()]); } catch (e) { this.#err(`times restore: ${e.message}`); } }
   }
 
   // ---------------------------------------------------------------- reading
@@ -1111,6 +1142,6 @@ export class StoryEvents {
     if (!this.on) return { mode: "off" };
     const latest = [...this.rows.values()].sort((a, b) => b.updated_at - a.updated_at).slice(0, 5)
       .map((r) => ({ key: r.key, subject: r.subject, burstAt: r.first_burst_at, wordsAt: r.words_at, sourcedAt: r.sourced_at, newsType: r.news_type, withdrawnAt: r.withdrawn_at }));
-    return { mode: this.mode, window: { entries: this.ring.length - this.head, launches: this.nw, subjects: this.subjects.size }, rows: this.rows.size, dirty: this.dirty.size, retry: this.retry.length, pending: this.pendingLines.size, baseReady: !!this.#baseOf({ raws: new Map() }), ...structuredClone(this.stats), ...(this.headerMode !== "off" ? { headers: { mode: this.headerMode, active: this.headers().length, ...structuredClone(this.stats.headers) } } : null), latest };
+    return { mode: this.mode, window: { entries: this.ring.length - this.head, launches: this.nw, subjects: this.subjects.size }, rows: this.rows.size, dirty: this.dirty.size, retry: this.retry.length, pending: this.pendingLines.size, baseReady: !!this.#baseOf({ raws: new Map() }), ...structuredClone(this.stats), ...(this.headerMode !== "off" ? { headers: { mode: this.headerMode, active: this.headers().length, ...structuredClone(this.stats.headers) } } : null), times: this.times ? this.times.snapshot() : { mode: "off" }, latest };
   }
 }

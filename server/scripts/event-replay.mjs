@@ -123,8 +123,13 @@ export function readReplay(file, { from = null, to = null, baseHours = 48, hypot
 /**
  * Runs the detector over a read replay; `hypothetical`: handles treated as curated news, with injected event lines;
  * `kinds`: { post_id: kind } replacing stored kinds (counted in `rekinded`); `legacyPersonal`: cfg.legacyPersonal.
+ * Event timing records (scripts/event-times.mjs --replay; lib/event-times.mjs): `times` `{ refs(clockMs) → refs, cfg }`
+ * turns them on (refs see only what was stored by the replay clock), `gaps` `[{ from, to }]` (unix s) are the stream
+ * gaps told to the detector when the clock passes their end, `onTick(nowS, ev)` runs before each tick and `endAt`
+ * (unix s) keeps ticking each minute after the last item until then. The result then carries `ev` (the detector).
+ * `headers`: the detector's EVENT_HEADERS mode (default shadow; off: no headers, no card ties).
  */
-export function replay(data, { hypothetical = [], cfg = {}, kinds = null, legacyPersonal = false, hypLines = [], texts = null } = {}) {
+export function replay(data, { hypothetical = [], cfg = {}, kinds = null, legacyPersonal = false, hypLines = [], texts = null, times = null, gaps = [], onTick = null, endAt = null, headers = "shadow" } = {}) {
   if (legacyPersonal) cfg = { ...cfg, legacyPersonal: true };
   let clock = data.fromT * 1000;
   const features = {};
@@ -157,7 +162,15 @@ export function replay(data, { hypothetical = [], cfg = {}, kinds = null, legacy
     // the hypothetical accounts' posts, a hypothetical line's own `text`, and `texts` (post id → text)
     textOf: (id) => textOf.get(id) ?? null,
   };
-  const ev = new StoryEvents({ mode: "shadow", db: null, base: () => base, known, posters, now: () => clock, log: { warn() {}, info() {} }, cfg, headers: "shadow" });
+  const ev = new StoryEvents({ mode: "shadow", db: null, base: () => base, known, posters, now: () => clock, log: { warn() {}, info() {} }, cfg, headers,
+    times: times ? { mode: "on", refs: times.refs(() => clock), cfg: times.cfg ?? {} } : null });
+  const gapq = [...(gaps ?? [])].sort((a, b) => a.to - b.to);
+  let gi = 0;
+  const tick = () => {
+    while (gi < gapq.length && gapq[gi].to * 1000 <= clock) { ev.gap(gapq[gi].from * 1000, gapq[gi].to * 1000); gi++; }
+    if (onTick) onTick(Math.floor(clock / 1000), ev);
+    ev.tick();
+  };
   // the stream: launches, stored lines, injected hypothetical lines; by time (launches first within a second)
   const items = [];
   for (const l of data.launches) items.push({ t: l.t, o: 0, l });
@@ -181,13 +194,14 @@ export function replay(data, { hypothetical = [], cfg = {}, kinds = null, legacy
   let lastTick = data.fromT;
   for (const it of items) {
     clock = Math.max(clock, it.t * 1000);
-    if (it.t - lastTick >= 60) { ev.tick(); lastTick = it.t; }
+    if (it.t - lastTick >= 60) { tick(); lastTick = it.t; }
     if (it.o === 0) ev.add({ mint: it.l.mint, creator: it.l.creator, name: it.l.name, symbol: it.l.symbol, timestamp: it.l.t, feats: parseFeats(it.l.feats) });
     else ev.line(it.x);
   }
-  clock += (ev.cfg.retryS + 1) * 1000; ev.tick(); // settles the lines still waiting for their author's poster rows
+  clock += (ev.cfg.retryS + 1) * 1000; tick(); // settles the lines still waiting for their author's poster rows
+  if (Number.isFinite(endAt)) while (clock < endAt * 1000) { clock += 60_000; tick(); }
   // rows dropped from memory after holdS (72 h) would not be in list(): replays are shorter than that
-  return { rows: ev.list(), stats: ev.snapshot(), injected, rekinded };
+  return { rows: ev.list(), stats: ev.snapshot(), injected, rekinded, ...(times ? { ev } : null) };
 }
 
 const CASES = [

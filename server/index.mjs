@@ -8,6 +8,7 @@ import { BurstBook } from "./lib/burst-links.mjs";
 import { NameCounts } from "./lib/name-counts.mjs";
 import { NameWaves } from "./lib/waves.mjs";
 import { StoryEvents, dbPosterReader, lineOfResult } from "./lib/story-events.mjs";
+import { dbTimesRefs } from "./lib/event-times.mjs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./lib/config.mjs";
@@ -113,10 +114,11 @@ if (burstLinks) log.info(`burst links: ${burstLinks.mode} (${cfg.burstLinks.cfg.
 // name baseline (bursts), event words beside a name, and settled post lines of an event kind (sources), recorded in
 // story_events only; nothing is shown. off: nothing is constructed and no timer runs.
 const storyEvents = cfg.storyEvents.mode !== "off" && nameCounts
-  ? new StoryEvents({ mode: cfg.storyEvents.mode, db, base: () => nameCounts.base ?? null, known: knownReader(), posters: dbPosterReader(db), log, headers: cfg.eventHeaders.mode }).start()
+  ? new StoryEvents({ mode: cfg.storyEvents.mode, db, base: () => nameCounts.base ?? null, known: knownReader(), posters: dbPosterReader(db), log, headers: cfg.eventHeaders.mode,
+    times: cfg.storyEvents.times !== "off" ? { mode: "on", refs: dbTimesRefs({ db, model }) } : null }).start()
   : null;
 model.storyEvents = storyEvents; // health
-if (storyEvents) { model.onDescription = (mint, text, creator) => storyEvents.description(mint, text, creator); log.info("story events: shadow (bursts, event words and sourced post lines recorded in story_events; nothing shown)"); }
+if (storyEvents) { model.onDescription = (mint, text, creator) => storyEvents.description(mint, text, creator); log.info(`story events: shadow (bursts, event words and sourced post lines recorded in story_events; nothing shown)${storyEvents.times ? "; event times on (event_times / event_coins: first coin, source times, story ties, buyer peaks)" : "; event times off"}`); }
 // Event headers (EVENT_HEADERS=shadow|on, needs STORY_EVENTS=shadow and POST_LINES=on): a sourced row's header, built by
 // code from its source line, on the Discover cards tied to it (on: curated news accounts only; shadow: recorded only).
 if (storyEvents && cfg.eventHeaders.mode !== "off") { model.coinRows?.attach({ events: { mode: cfg.eventHeaders.mode, source: storyEvents } }); log.info(`event headers: ${cfg.eventHeaders.mode}${cfg.eventHeaders.mode === "on" ? " (curated news accounts' headers shown; others recorded only)" : " (recorded on story_events rows; no card changes)"}`); }
