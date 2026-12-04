@@ -183,3 +183,38 @@ test("profiles 3b. an entry's kind: the card's storyKind from the server, else i
   assert.ok(html.includes(`<span class="dsc-kind" title="About Elon Musk. ${D.KIND_NOTE}">Person</span><span class="dsc-about">about Elon Musk</span>`), html);
   assert.equal(renderToStaticMarkup(createElement(KindTag, { k: null })), "");
 });
+
+test("KIND_NEWS (docs/KIND-TAG-SPEC.md Part A): with the server's switch on, \"News\" comes from the headline's `news` alone, with the subject kind's about; news_event alone draws nothing; off, as before", () => {
+  const n = { id: 8, title: "t", theme: "x", kind: "news_event" as const, about: "Fed" };
+  const line = (o: Record<string, unknown> = {}) => ({ subject: "Nvidia", happened: "Fell 7% after a delayed filing", kind: "event" as const, by: "model" as const, chips: ["ai" as const], ...o });
+  // a News headline: the chip "News", "about X" from the subject kind when there is one (any kind), none without
+  assert.deepEqual(D.entryKind({ storyKind: { value: "person", about: "Jensen Huang" }, narrative: null, line: line({ news: true }) }, null, true), { text: "News", about: "Jensen Huang", title: `About Jensen Huang. ${D.NEWS_KIND_NOTE}` });
+  assert.deepEqual(D.entryKind({ storyKind: null, narrative: n, line: line({ news: true }) }, null, true), { text: "News", about: "Fed", title: `About Fed. ${D.NEWS_KIND_NOTE}` });
+  assert.deepEqual(D.entryKind({ storyKind: null, narrative: null, line: line({ news: true }) }, null, true), { text: "News", about: null, title: D.NEWS_KIND_NOTE }, "no subject kind: the chip still");
+  // the narrative kind news_event without a News line: nothing; the other kinds unchanged
+  assert.equal(D.entryKind({ storyKind: { value: "news_event", about: "Fed" }, narrative: n, line: line() }, null, true), null);
+  assert.equal(D.entryKind({ storyKind: null, narrative: n }, null, true), null);
+  assert.equal(D.entryKind(null, { head: null, narrative: n }, true), null, "a coin alone's own news_event narrative too");
+  for (const [value, word] of [["person", "Person"], ["meme_character", "Meme"], ["animal", "Meme"], ["product_company", "Product"], ["crypto_internal", "Crypto"]] as const) {
+    assert.equal(D.entryKind({ storyKind: { value, about: null }, narrative: null, line: line() }, null, true)!.text, word);
+  }
+  // a coin alone: its card's line when its header shows it, else its loose row's head line; another coin's line on its card is not its own
+  const head = (news?: boolean) => ({ line: line(news ? { news } : {}), origin: null, storyKind: { value: "news_event", about: "Fed" } });
+  assert.equal(D.entryKind(null, { mint: "M1", head: head(true), narrative: null }, true)!.text, "News");
+  assert.equal(D.entryKind(null, { mint: "M1", head: head(), narrative: null }, true), null);
+  assert.equal(D.entryKind({ storyKind: null, narrative: null, line: line({ news: true }) }, { mint: "M1", head: null, narrative: null }, true)!.text, "News");
+  assert.equal(D.entryKind({ storyKind: null, narrative: null, line: line({ news: true, of: { mint: "M2", symbol: "B" } }) }, { mint: "M1", head: null, narrative: null }, true), null, "another coin's line");
+  // off (the server sent no kindNews): exactly as before, `news` or not
+  for (const c of [{ storyKind: null, narrative: n, line: line({ news: true }) }, { storyKind: { value: "person", about: "X" }, narrative: null, line: line({ news: true }) }, { storyKind: null, narrative: null, line: line({ news: true }) }]) {
+    assert.deepEqual(D.entryKind(c), D.entryKind({ storyKind: c.storyKind, narrative: c.narrative }));
+    assert.deepEqual(D.entryKind(c, null, false), D.entryKind({ storyKind: c.storyKind, narrative: c.narrative }));
+  }
+  assert.equal(D.entryKind({ storyKind: null, narrative: n, line: line({ news: true }) })!.text, "News", "off: the narrative's word, as today");
+  assert.equal(D.entryKind({ storyKind: null, narrative: null, line: line({ news: true }) }), null, "off: no chip without a kind, as today");
+  // the view carries the switch only when the server sends it
+  assert.equal("kindNews" in D.storiesView({ cards: [], loose: [], dust: [], hidden: { dust: 0 } }, null), false);
+  assert.equal(D.storiesView({ cards: [], loose: [], dust: [], hidden: { dust: 0 }, kindNews: true }, null).kindNews, true);
+  // drawn: the chip "News" with the about beside it
+  const html = renderToStaticMarkup(createElement(KindTag, { k: D.entryKind({ storyKind: { value: "person", about: "Jensen Huang" }, narrative: null, line: line({ news: true }) }, null, true), subject: "Nvidia" }));
+  assert.ok(html.includes(">News</span><span class=\"dsc-about\">about Jensen Huang</span>"), html);
+});

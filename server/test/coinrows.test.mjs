@@ -2086,3 +2086,70 @@ test("COIN_LINE_FALLBACK on: a read coin with no line of its own and a boilerpla
     assert.equal(w.rows.snapshot().lineFallback.post, 1);
   } finally { L.close(); }
 });
+
+test("KIND_NEWS: a headline that is a fresh post line stored as \"event\" under line rules 4+ is News; announce, claim, pitch, personal, a 30 h old post and rules 3 are not; off, the lines as before with health counting what on would mark", async () => {
+  const L = await lineWorld();
+  const { w, T0, card, coin, records, mints, idAt, lines } = L;
+  const ROW = { asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai"], state: "ok" };
+  const put = (id, tag, kind, rulesV = 4) => w.model.db.lineSet({ postId: id, subject: `Subject ${tag}`, happened: `Something new happened to ${tag} today`, kind, coin: mints.get(tag)[0], ...ROW, rulesV });
+  const ids = {};
+  for (const [tag, kind, v] of [["ev", "event", 4], ["ann", "announce", 4], ["clm", "claim", 4], ["pit", "pitch", 4], ["per", "personal", 4], ["rthree", "event", 3]]) { ids[tag] = card(tag, LONG(tag)); put(ids[tag], tag, kind, v); }
+  // a post made 30 h ago, its line stored as "event" under the current rules
+  ids.old = idAt(T0 - 30 * 3600, 900);
+  records.set(ids.old, { id: ids.old, state: "ok", handle: "poster", text: LONG("old"), flagged: false });
+  mints.set("old", [coin("OLDA", ids.old, 5), coin("OLDB", ids.old, 3)]);
+  put(ids.old, "old", "event");
+  // the narrative kind "news_event" on the "ev" and "clm" coins: "clm" is what the switch hides
+  const tags = new Map([...mints.get("ev"), ...mints.get("clm")].map((m) => [m, { id: mints.get("ev").includes(m) ? 71 : 72, title: mints.get("ev").includes(m) ? "ev story" : "clm story", theme: "other", kind: "news_event", about: "Someone" }]));
+  w.rows.attach({ narr: { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}) } });
+  const build = async () => { w.clock.t += 6_000; w.wk.forget(); w.rows.story.clear(); return w.rows.stories("5m"); };
+  const cardOf = (b, tag) => b.cards.find((c) => (c.coins ?? []).some((r) => mints.get(tag).includes(r.mint)));
+  const view = (b) => JSON.stringify({ cards: b.cards.map((c) => [c.key, c.line, c.storyKind]), loose: b.loose.map((r) => [r.mint, r.head ?? null]) });
+  try {
+    assert.deepEqual([lines.storedOf(ids.ann), lines.storedOf(ids.rthree), lines.storedOf("nope")], [{ kind: "announce", rulesV: 4 }, { kind: "event", rulesV: 3 }, null], "the kind as stored");
+    // off (the default): no `news` anywhere, no `kindNews` on the body; health counts the one News headline and the
+    // news_event card that is not News
+    const off = await build();
+    for (const tag of Object.keys(ids)) assert.ok(cardOf(off, tag)?.line, `${tag} has a card with a line`);
+    assert.equal(cardOf(off, "ann").line.kind, "event", "an announce line is shown as event");
+    assert.equal(JSON.stringify(off).includes("\"news\""), false);
+    assert.equal(off.kindNews, undefined);
+    assert.deepEqual(w.rows.snapshot().kindNews, { mode: "off", news: 1, newsEventHidden: 1 });
+    // on: only the fresh "event" line of rules 4 carries `news`
+    w.rows.attach({ kindNews: "on" });
+    const on = await build();
+    assert.equal(on.kindNews, true);
+    assert.deepEqual(Object.keys(ids).filter((tag) => cardOf(on, tag).line.news === true), ["ev"]);
+    assert.deepEqual(cardOf(on, "ev").line, { ...cardOf(off, "ev").line, news: true });
+    assert.deepEqual(cardOf(on, "ev").storyKind, { value: "news_event", about: "Someone" }, "the subject kind stays for its about");
+    assert.deepEqual(w.rows.snapshot().kindNews, { mode: "on", news: 1, newsEventHidden: 1 });
+    // off again: the lines exactly as before
+    w.rows.attach({ kindNews: "off" });
+    const again = await build();
+    assert.equal(view(again), view(off));
+    assert.equal(again.kindNews, undefined);
+    assert.deepEqual(w.rows.snapshot().kindNews, { mode: "off", news: 1, newsEventHidden: 1 });
+  } finally { L.close(); }
+});
+
+test("KIND_NEWS on: a coin alone on its post (a card of one row) is News by the same rule; its post's line restored as a claim is not", async () => {
+  const L = await lineWorld();
+  const { w, T0, card, mints } = L;
+  const id = card("solo", LONG("solo"), { one: true });
+  const m = mints.get("solo")[0];
+  const store = (kind) => w.model.db.lineSet({ postId: id, subject: "Solo", happened: "Something new happened to solo today", kind, coin: m, asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai"], state: "ok", rulesV: 4 });
+  store("event");
+  w.rows.attach({ kindNews: "on" });
+  const headOf = async () => { w.clock.t += 6_000; w.wk.forget(); w.rows.story.clear(); const b = await w.rows.stories("5m"); const c = b.cards.find((c) => c.coins?.some((r) => r.mint === m)); return c ? c.line : b.loose.find((r) => r.mint === m)?.head?.line; };
+  try {
+    const h = await headOf();
+    assert.deepEqual([h.subject, h.kind, h.news], ["Solo", "event", true]);
+    assert.deepEqual(w.rows.snapshot().kindNews, { mode: "on", news: 1, newsEventHidden: 0 });
+    // a new process reads the row again: stored as a claim, the line is no News
+    store("claim");
+    L.lines.cache.clear();
+    const c = await headOf();
+    assert.deepEqual([c.subject, c.kind, c.news], ["Solo", "claim", undefined]);
+    assert.deepEqual(w.rows.snapshot().kindNews, { mode: "on", news: 0, newsEventHidden: 0 });
+  } finally { L.close(); }
+});

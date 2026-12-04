@@ -421,7 +421,9 @@ export type StoryAngle = { id: number; title: string; buyers5m: number; coinsN: 
 export type PostLineKind = "event" | "claim" | "pitch" | "personal" | "mismatch" | "thin";
 /// "story" (STORY_LINKS=on): the line is the story's header, written by a model from its coins' texts and checked.
 export type LineChip = "ai" | "via_quoted" | "names_quoted" | "names_chain" | "mismatch" | "no_post" | "ai_group" | "coin_line" | "story" | "burst";
-export type StoryPostLine = { subject: string; happened: string; kind: PostLineKind; by?: "model" | "server"; quote?: boolean; chips?: LineChip[]; n?: number | null; keys?: string[]; of?: { mint: string; symbol: string | null } | null };
+/// `news` (a server with KIND_NEWS=on; absent otherwise): the line is a post's own line, stored as world news ("event",
+/// never the poster's own announcement) under the current line rules, of a post under a day old: the page says "News".
+export type StoryPostLine = { subject: string; happened: string; kind: PostLineKind; by?: "model" | "server"; quote?: boolean; chips?: LineChip[]; n?: number | null; keys?: string[]; of?: { mint: string; symbol: string | null } | null; news?: boolean };
 /// The post a card's post quotes, when the server could read it, and (`chain`) the post that one quotes when a name in the line comes from it.
 export type StoryQuoted = { id: string; handle: string | null; text: string | null; at: number | null; url?: string };
 export type StoryCard = {
@@ -545,7 +547,9 @@ export type StorySeries = {
 /// ("billing", "auth", ...), `since` when the pause began (unix s).
 export type StoryTagging = { on: boolean; tagged?: number; pending?: number; capped?: boolean; paused?: { reason: string | null; since: number | null } | null };
 export type StoryTheme = { theme: string; cards: number };
-export type Stories = { asOf: number; tf: Tf; cards: StoryCard[]; loose: StoryRow[]; dust: DustRow[]; hidden: { dust: number; cards?: number; loose?: number; rows?: number }; floor?: number; floor5m?: number; candidates?: number; tagging?: StoryTagging; themes?: StoryTheme[]; siteBuyers?: number | null };
+export type Stories = { asOf: number; tf: Tf; cards: StoryCard[]; loose: StoryRow[]; dust: DustRow[]; hidden: { dust: number; cards?: number; loose?: number; rows?: number }; floor?: number; floor5m?: number; candidates?: number; tagging?: StoryTagging; themes?: StoryTheme[]; siteBuyers?: number | null;
+  /// a server with KIND_NEWS=on (absent otherwise): "News" is drawn from a headline's `line.news` alone, never from a narrative kind
+  kindNews?: boolean };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last
 /// 15 min (`sinceStart` null) and the other figures null or 0. 404 for a mint the server does not know.
 export type DiscoverQuiet = {

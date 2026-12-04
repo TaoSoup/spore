@@ -72,6 +72,18 @@ export const TF_KEYS = Object.freeze(Object.keys(TF_S));
 export const TF_DEFAULT = "5m";
 /** The same-name cards' counted lines (lib/coin-lines.mjs twinHeader) set in a build: a story's server header keeps off them (#storyHeader). */
 const TWIN_LINES = new WeakSet();
+/** Lines taken as they are from a post's stored line in a build (#cardLineOf, #viaPostLine) → that post's id (KIND_NEWS). */
+const POST_LINES = new WeakMap();
+/**
+ * KIND_NEWS (docs/KIND-TAG-SPEC.md Part A): a headline that is a post line is News when the post's line was stored as kind
+ * "event" (never "announce", "claim", "pitch", "personal"), under line rules NEWS_RULES_MIN or later (rows from before the
+ * "announce" kind are not trusted), and the post is under NEWS_AGE_S old.
+ */
+export const NEWS_RULES_MIN = 4, NEWS_AGE_S = 86_400;
+/** Whether a stored post line `stored` (`{ kind, rulesV }`, PostLines storedOf) of a post made at `at` (unix s) is News at `nowS`. */
+export function newsLine(stored, at, nowS) {
+  return stored?.kind === "event" && Number.isInteger(stored.rulesV) && stored.rulesV >= NEWS_RULES_MIN && Number.isFinite(at) && nowS - at < NEWS_AGE_S;
+}
 /** The price line: 30 steps of 2 minutes, the last one the step now is in. */
 export const SPARK_STEP = 120, SPARK_N = 30;
 /** Trades held (s back from now; the hour plus a minute of block-time slack), and at most this many. */
@@ -424,6 +436,10 @@ export class CoinRows {
     // coinRows.lineFallback: the last served 5m build's read coins with no model line, by what the fallback gives them
     // (filled with the switch off too: what "on" would show)
     this.lineFallback = "off"; this.fallbackStats = { mode: "off", description: 0, post: 0, filed: 0, none: 0 };
+    // KIND_NEWS (attach({ kindNews }), docs/KIND-TAG-SPEC.md Part A): "on" or "off". Health coinRows.kindNews: the last
+    // served 5m build's listed cards and single coins whose headline is News (`news`), and those whose narrative kind
+    // "news_event" says "News" today but whose headline is not (`newsEventHidden`); filled with the switch off too
+    this.kindNews = "off"; this.kindNewsStats = { mode: "off", news: 0, newsEventHidden: 0 };
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -441,9 +457,11 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews } = {}) {
     // COIN_LINE_FALLBACK (lib/coin-lines.mjs coinServerLine `fallback`): "on", else off
     if (lineFallback !== undefined) { this.lineFallback = lineFallback === "on" ? "on" : "off"; this.fallbackStats = { ...this.fallbackStats, mode: this.lineFallback }; }
+    // KIND_NEWS (newsLine): "on", else off
+    if (kindNews !== undefined) { this.kindNews = kindNews === "on" ? "on" : "off"; this.kindNewsStats = { ...this.kindNewsStats, mode: this.kindNews }; }
     // SAME_NAME (lib/stories.mjs sameName): "shadow" or "on", else off; health coinRows.sameName (the last counted build)
     if (sameName !== undefined) {
       this.sameName = sameName === "shadow" || sameName === "on" ? sameName : "off";
@@ -511,7 +529,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats } }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, kindNews: { ...this.kindNewsStats } }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -734,7 +752,12 @@ export class CoinRows {
     const hk = (s) => String(s ?? "").trim().replace(/^@+/, "").toLowerCase();
     const handles = new Set(input.handles);
     const title = fallbackTitle(card, { handles: [...handles], things: input.data.things });
-    if (card.line && handles.has(hk(card.line.subject)) && title) card.line = { ...card.line, subject: title };
+    if (card.line && handles.has(hk(card.line.subject)) && title) {
+      // still the post's line under another subject (KIND_NEWS reads which post it is)
+      const was = card.line, pid = POST_LINES.get(was);
+      card.line = { ...was, subject: title };
+      if (pid) POST_LINES.set(card.line, pid);
+    }
     card.story = { id: card.sid, title: title ?? null, claim: "", by: "server" };
     this.linkStats.headers.fallback++;
   }
@@ -1482,6 +1505,29 @@ export class CoinRows {
     return out;
   }
 
+  /**
+   * KIND_NEWS: the post a headline `line` is the stored line of, else null. That is the card's post's line as stored
+   * (#cardLineOf; also when a model's story header left it the card's line, or the story's title replaced a handle as
+   * its subject), or a coin's line that is its linked post's line (#viaPostLine) heading the card or the coin alone
+   * through that coin (`of`, among `rows`). A model's story header, an event header, a group line, a coin's own line and
+   * every server line are not a post line: a story header is written from several posts, so it is never News here.
+   */
+  static #postOfLine(line, rows) {
+    if (!line || typeof line !== "object") return null;
+    const id = POST_LINES.get(line);
+    if (id) return id;
+    if (line.by !== "model" || !line.chips?.includes("coin_line") || typeof line.of?.mint !== "string") return null;
+    const r = (rows ?? []).find((x) => x?.mint === line.of.mint);
+    return (r?.storyLine && typeof r.storyLine === "object" ? POST_LINES.get(r.storyLine) : null) ?? null;
+  }
+  /** KIND_NEWS: whether headline `line` (of `rows`) is News (newsLine): one memory read of its post's stored line. */
+  #isNews(line, rows, pl, nowS) {
+    const id = CoinRows.#postOfLine(line, rows);
+    if (!id || typeof pl?.storedOf !== "function") return false;
+    let s = null;
+    try { s = pl.storedOf(id); } catch { return false; }
+    return newsLine(s, postTime(id, nowS * 1000), nowS);
+  }
   /** `{ value, about }` of a row's own narrative kind (lib/narrtags.mjs NARRATIVE_KIND), null when it has none (a guest by name has none). */
   static kindOfRow(r) {
     return r?.byName ? null : CoinRows.#kindOf(r?.narrative);
@@ -1605,7 +1651,11 @@ export class CoinRows {
     if (own?.by !== "model" && own?.quote !== true && own?.source !== "description" && !parody && id && post != null && pl) {
       try {
         const l = pl.lineOf(id, r.mint);
-        if (l && l.kind !== "mismatch" && l.subject && l.happened && !lineVisual(l, POST_VISUAL) && !this.#quoteGone(pl, posts, id, l)) return { subject: l.subject, happened: l.happened, keys: l.keys ?? [], by: "model", source: "post" };
+        if (l && l.kind !== "mismatch" && l.subject && l.happened && !lineVisual(l, POST_VISUAL) && !this.#quoteGone(pl, posts, id, l)) {
+          const v = { subject: l.subject, happened: l.happened, keys: l.keys ?? [], by: "model", source: "post" };
+          POST_LINES.set(v, id); // KIND_NEWS: a header made from this line is the post's line
+          return v;
+        }
       } catch { /* the coin's own */ }
     }
     return own;
@@ -1701,6 +1751,7 @@ export class CoinRows {
     const visual = !!line && lineVisual(line, POST_VISUAL);
     if (line && !gone && !visual) {
       card.line = line;
+      POST_LINES.set(line, post.id); // KIND_NEWS: the card's headline is this post's stored line
       // the post two hops away, when the line took a name from it and it is the one the line was written with
       if (line.chips.includes("names_chain") && q?.chain && pl.refsOf(post.id).chainId === q.chain.id) card.chain = { id: q.chain.id, handle: q.chain.handle, at: q.chain.at ?? null, url: postUrl(q.chain.id) };
       return;
@@ -1998,6 +2049,8 @@ export class CoinRows {
       const created = new Map();
       const narrCreatedAt = (id) => { if (!created.has(id)) { let t = null; try { t = CU?.store?.narrCreatedAt?.(id) ?? null; } catch { t = null; } created.set(id, t); } return created.get(id); };
       if (CS) CS.builds++;
+      // KIND_NEWS: this build's counts (the 5m build only), set on health once the single coins are counted too
+      const KN = tf === TF_DEFAULT ? { news: 0, newsEventHidden: 0 } : null;
       if (EV) {
         try {
           const list = EV.source.headers();
@@ -2056,6 +2109,12 @@ export class CoinRows {
         try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: evPost ?? (card.post?.id ? card.post : null), ids, nowS: snap.nowS }); }
         catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
+        // KIND_NEWS: a headline that is a fresh "event" post line is News (on: `line.news`); counted in both modes
+        try {
+          const news = this.#isNews(card.line, card.coins, pl, snap.nowS);
+          if (news && this.kindNews === "on") card.line = { ...card.line, news: true };
+          if (KN) { if (news) KN.news++; else if (card.storyKind?.value === "news_event") KN.newsEventHidden++; }
+        } catch (e) { this.log.warn?.(`coinrows: kind news ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         // Story cues: at most one "why now" pill (news > back > update > new); every rule that applied is counted. Shadow
         // changes no card field; on, `cue` is sent (New never, lib/story-cues.mjs CUE_SEND_NEW). Attention is not read
         // (it is filled later in the build).
@@ -2103,8 +2162,16 @@ export class CoinRows {
         let line = null, origin = { source: null, deployer: null, deployers: 0, lead: r.mint };
         try { line = headerLine([r]).line; } catch (e) { this.log.warn?.(`coinrows: loose head ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
         try { origin = this.#originOf([r], { lead: r.mint, post: null, ids, nowS: snap.nowS }); } catch (e) { this.log.warn?.(`coinrows: origin ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
-        r.head = { line, origin, storyKind: CoinRows.kindOfRow(r) };
+        const storyKind = CoinRows.kindOfRow(r);
+        // KIND_NEWS: a coin alone whose header is its linked post's line, as a card's (above)
+        try {
+          const news = this.#isNews(line, [r], pl, snap.nowS);
+          if (news && this.kindNews === "on") line = { ...line, news: true };
+          if (KN) { if (news) KN.news++; else if (storyKind?.value === "news_event") KN.newsEventHidden++; }
+        } catch (e) { this.log.warn?.(`coinrows: kind news ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
+        r.head = { line, origin, storyKind };
       }
+      if (KN) this.kindNewsStats = { mode: this.kindNews, ...KN };
     }
     let tagging = { on: false, tagged: 0, pending: 0, capped: false };
     try { if (nt) tagging = nt.pageStats(); } catch { /* reads as off */ }
@@ -2121,6 +2188,7 @@ export class CoinRows {
     yield;
     for (const r of g.dust) fill(r, false);
     // `hidden.rows`: candidates past STORY_ROWS / STORY_SCAN, never looked at (some would be dust or creator-fact coins)
-    return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, cards: g.cards, loose: g.loose, dust: g.dust, hidden: { ...g.hidden, rows: p.past }, tagging, themes: g.themes, siteBuyers } };
+    // `kindNews` (KIND_NEWS=on only): the page draws "News" from `line.news` alone; absent while off (the body as before)
+    return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, cards: g.cards, loose: g.loose, dust: g.dust, hidden: { ...g.hidden, rows: p.past }, tagging, themes: g.themes, siteBuyers, ...(this.kindNews === "on" ? { kindNews: true } : null) } };
   }
 }

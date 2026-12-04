@@ -194,7 +194,8 @@ function Cols({ tf }: { tf: Tf }) {
   );
 }
 
-type RowOpts = { t: TradeCtl; tf: Tf; now: number; dups: ReadonlySet<string>; sort: RowSort };
+/// `kindNews`: the server's KIND_NEWS=on (StoriesView.kindNews): "News" from a headline's `line.news` alone (entryKind)
+type RowOpts = { t: TradeCtl; tf: Tf; now: number; dups: ReadonlySet<string>; sort: RowSort; kindNews?: boolean };
 /// One coin row and, under it, the coins folded into it (same ticker and image, or a dust coin of the story's name),
 /// one line each. A plain row: the story is said once, in its card's header. `runner`: the story's top row; `noDep`:
 /// the header's source line already names its deployer (a coin alone).
@@ -281,7 +282,8 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
     const SL0 = subjectLine(e.card, o.now, nar, { coinsN: e.coinsN });
     SL = SL0 ? besideOrigin(SL0, origin) : null;
   }
-  const k = one ? entryKind(e.card, r0) : entryKind(e.card);
+  // with the server's KIND_NEWS=on "News" comes from the headline itself, never from a narrative kind alone
+  const k = one ? entryKind(e.card, r0, o.kindNews) : entryKind(e.card, null, o.kindNews);
   // a coin alone that left the read (its card, or the row itself): the card says so once, in its header, and is dimmed
   // as a whole (the row is not dimmed a second time)
   const left = e.left || (one && r0.left === true);
@@ -617,7 +619,7 @@ export default function Discover() {
   const pause = pausedLine(view?.paused, now);
   // a ticker repeated anywhere on the page shows the start of its mint
   const dups = useMemo(() => repeatedSyms(page.shown.flatMap((e) => e.rows)), [page.shown]);
-  const o: RowOpts = { t, tf: shownTf, now, dups, sort: rowSort };
+  const o: RowOpts = { t, tf: shownTf, now, dups, sort: rowSort, kindNews: view?.kindNews === true };
   // the cards drawn on this page (a story's, a coin alone's), by each of their card keys, for "Also about ..." (which
   // scrolls to one)
   const storyAt = useMemo(() => {

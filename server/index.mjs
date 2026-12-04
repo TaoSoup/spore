@@ -135,6 +135,9 @@ if (cfg.sameName.mode !== "off") { model.coinRows?.attach({ sameName: cfg.sameNa
 // COIN_LINE_FALLBACK=on (docs/HEADER-FALLBACK-SPEC.md): a read coin with no line of its own is quoted, else named by
 // the narrative it is filed under, before "No story yet" (health coinRows.lineFallback counts it in both modes)
 if (cfg.lineFallback.mode === "on") { model.coinRows?.attach({ lineFallback: "on" }); log.info("coin line fallback: on (read coins with no line: quote, else Filed under)"); }
+// KIND_NEWS=on (docs/KIND-TAG-SPEC.md Part A): a headline that is a fresh post line of kind "event" carries `news`, and
+// the page draws "News" from it alone (health coinRows.kindNews counts it in both modes)
+if (cfg.kindNews.mode === "on") { model.coinRows?.attach({ kindNews: "on" }); log.info("kind news: on (News from the post line, not the narrative kind)"); }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.

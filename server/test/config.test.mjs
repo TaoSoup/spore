@@ -414,3 +414,13 @@ test("COIN_LINE_FALLBACK: off by default, on, anything else refused", () => {
     assert.throws(() => loadConfig({ ...base, COIN_LINE_FALLBACK: "shadow" }, { here: dir }), /COIN_LINE_FALLBACK="shadow" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("KIND_NEWS: off by default, on, anything else refused", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).kindNews, { mode: "off" });
+    for (const mode of ["on", "off"]) assert.deepEqual(loadConfig({ ...base, KIND_NEWS: mode }, { here: dir }).kindNews, { mode });
+    assert.throws(() => loadConfig({ ...base, KIND_NEWS: "shadow" }, { here: dir }), /KIND_NEWS="shadow" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

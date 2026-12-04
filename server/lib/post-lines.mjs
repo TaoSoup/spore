@@ -1229,6 +1229,16 @@ export class PostLines {
     if (r.kind === "mismatch" && mint !== undefined && r.coin !== mint) return null;
     return { subject: r.subject, happened: r.happened, kind: shownKind(r.kind), by: "model", quote: false, chips: (r.chips?.length ? r.chips : ["ai"]).filter((c) => CHIPS.includes(c)), ...(r.keys?.length ? { keys: [...r.keys] } : null) };
   }
+  /**
+   * The kind post `id`'s line was stored with and the line rules it was written under, `{ kind, rulesV }`, or null (off,
+   * not settled, or settled without a line). The kind as stored: "announce" stays "announce" here (lineOf shows it as
+   * "event"); a row from before the rules were stamped reads as LINE_RULES_UNSTAMPED (KIND_NEWS, lib/coinrows.mjs newsLine).
+   */
+  storedOf(id) {
+    if (!this.on || typeof id !== "string") return null;
+    const r = this.#rec(id);
+    return r?.state === "ok" ? { kind: r.kind, rulesV: Number.isInteger(r.rulesV) ? r.rulesV : LINE_RULES_UNSTAMPED } : null;
+  }
   /** How post `id` was settled: "ok", "thin", "rejected", "gave-up", or null (off, or not settled yet). */
   stateOf(id) {
     if (!this.on || typeof id !== "string") return null;

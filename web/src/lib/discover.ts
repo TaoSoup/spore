@@ -795,7 +795,8 @@ export type StoryCardShown = Omit<StoryCard, "coins"> & { coins: StoryShown[]; l
 /// What the page holds between reads. `hiddenDust`: every dust coin the server counted (`dust` lists at most 30).
 /// `hiddenRows`: coins bought over the timeframe that the server never grouped (past its cap; a newer server).
 /// `tagging`: the server tags narratives (`tagging.on`); `paused`: the tagger is paused (TagPause), else null.
-export type StoriesView = { cards: StoryCardShown[]; loose: StoryShown[]; dust: StoryShown[]; hiddenDust: number; hiddenRows: number; tagging: boolean; paused: TagPause | null };
+/// `kindNews` (a server with KIND_NEWS=on; absent otherwise): "News" comes from a headline's `line.news` alone (entryKind).
+export type StoriesView = { cards: StoryCardShown[]; loose: StoryShown[]; dust: StoryShown[]; hiddenDust: number; hiddenRows: number; tagging: boolean; paused: TagPause | null; kindNews?: boolean };
 export type TagPause = { reason: string | null; since: number | null };
 
 /// The copies folded under a row (same ticker and image; the row shown has the most liquidity). A broken entry is dropped.
@@ -884,10 +885,31 @@ export function kindView(kind: unknown, about?: unknown): KindView | null {
   return { text, about: a || null, title: a ? `About ${a}. ${KIND_NOTE}` : KIND_NOTE };
 }
 const kindOfValue = (k: StoryKind | null | undefined): KindView | null => (k && typeof k === "object" ? kindView(k.value, k.about) : null);
+/// "News" from the post (a server with KIND_NEWS=on, StoriesView.kindNews): the hover note of that chip.
+export const NEWS_KIND_NOTE = "The post this line was written from reports news, as a model read it; it can be wrong";
+/// Whether an entry's headline is News (KIND_NEWS=on: the server sets `line.news` on a post line of kind "event" under a
+/// day old). A story: its card's line. A coin alone: its card's line when that is the line its header shows (not another
+/// coin's own line, soloLine), else its loose row's `head.line`.
+export function headlineNews(card: Pick<StoryCard, "line"> | null | undefined, row?: (Pick<StoryRow, "head"> & { mint?: string }) | null): boolean {
+  const l = card?.line;
+  if (!row) return l?.news === true;
+  const of = l?.of && typeof l.of === "object" ? l.of.mint : null;
+  if (l && (!of || !row.mint || of === row.mint)) return l.news === true;
+  return row.head?.line?.news === true;
+}
 /// The kind of an entry: a card's `storyKind` (the server picks it: the card's narrative, else its runner's, else its
 /// most-bought coin's that has one), else the card's own narrative's; a coin alone: its `head.storyKind`, else its own
 /// narrative's (a coin placed by name has none of its own).
-export function entryKind(card: Pick<StoryCard, "storyKind" | "narrative"> | null | undefined, row?: Pick<StoryRow, "head" | "narrative" | "byName"> | null): KindView | null {
+/// `kindNews` (the server's KIND_NEWS=on, StoriesView.kindNews): "News" comes from the headline alone (headlineNews),
+/// with the subject kind's "about X" when there is one; a narrative kind "news_event" without it draws nothing. Off:
+/// as before.
+export function entryKind(card: Pick<StoryCard, "storyKind" | "narrative" | "line"> | null | undefined, row?: (Pick<StoryRow, "head" | "narrative" | "byName"> & { mint?: string }) | null, kindNews = false): KindView | null {
+  const k = subjectKind(card, row);
+  if (!kindNews) return k;
+  if (headlineNews(card, row)) return { text: KIND_WORDS.news_event, about: k?.about ?? null, title: k?.about ? `About ${k.about}. ${NEWS_KIND_NOTE}` : NEWS_KIND_NOTE };
+  return k && k.text === KIND_WORDS.news_event ? null : k;
+}
+function subjectKind(card: Pick<StoryCard, "storyKind" | "narrative"> | null | undefined, row?: Pick<StoryRow, "head" | "narrative" | "byName"> | null): KindView | null {
   const n = card ? narrativeOf(card) : null;
   const k = kindOfValue(card?.storyKind) ?? (n ? kindView(n.kind, n.about) : null);
   if (k || !row) return k;
@@ -1037,7 +1059,7 @@ export function storiesView(fresh: Partial<Stories> | null | undefined, shown: S
     cards.push({ ...c, post: c.post ?? null, family: c.family ?? null, coins });
   }
   const loose = cleanRows(fresh?.loose, seen), dust = cleanRows(fresh?.dust, seen);
-  const next: StoriesView = { cards, loose, dust, hiddenDust: whole(fresh?.hidden?.dust), hiddenRows: whole(fresh?.hidden?.rows), tagging: fresh?.tagging?.on === true, paused: tagPause(fresh?.tagging) };
+  const next: StoriesView = { cards, loose, dust, hiddenDust: whole(fresh?.hidden?.dust), hiddenRows: whole(fresh?.hidden?.rows), tagging: fresh?.tagging?.on === true, paused: tagPause(fresh?.tagging), ...(fresh?.kindNews === true ? { kindNews: true } : null) };
   if (!hold || !shown) return next;
   const by = new Map(cards.map((c) => [cardKey(c), c] as const)), kept = new Set<string>(), held: StoryCardShown[] = [];
   for (const c of shown.cards) {
@@ -1414,7 +1436,7 @@ export function quoteCut(text: string | null | undefined, max = LINE_QUOTE_MAX):
 /// whether it is the poster's own words (`quote`: a server line's), the chip codes we know and, on a server's counted
 /// sentence, how many coins it counted (`n`, else null); null otherwise (an older server, a damaged body, `line: null`).
 /// Its key phrases are read apart (lineKeysOf), checked against the sentence.
-export function lineOf(card: { line?: unknown } | null | undefined): (Required<Omit<StoryPostLine, "n" | "keys" | "of">> & { n: number | null; of: string | null }) | null {
+export function lineOf(card: { line?: unknown } | null | undefined): (Required<Omit<StoryPostLine, "n" | "keys" | "of" | "news">> & { n: number | null; of: string | null }) | null {
   const l = card && typeof card === "object" ? (card.line as Partial<StoryPostLine> | null | undefined) : null;
   if (!l || typeof l !== "object" || typeof l.subject !== "string" || typeof l.happened !== "string" || !LINE_KINDS.includes(l.kind as PostLineKind)) return null;
   const subject = plainText(l.subject), happened = plainText(l.happened);
