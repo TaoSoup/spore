@@ -547,7 +547,11 @@ export class Db {
     { const lineCols = this.db.prepare("PRAGMA table_info(post_lines)").all(); for (const c of ["source", "quoted_id", "chain_id", "chips", "keys"]) if (!lineCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE post_lines ADD COLUMN ${c} TEXT`); if (!lineCols.some((x) => x.name === "rules_v")) this.db.exec("ALTER TABLE post_lines ADD COLUMN rules_v INTEGER"); }
     // `post_lines.rules_v` (Dec 4, lib/post-lines.mjs LINE_RULES_VERSION 4): added NULL in older rows (version 3), which
     // keep their lines; no rows are rewritten (a metadata-only ALTER, instant on the live table).
-    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick", "quorum"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); for (const c of ["line", "pend"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} TEXT`); if (!tagCols.some((x) => x.name === "filed_at")) this.db.exec("ALTER TABLE coin_tags ADD COLUMN filed_at INTEGER"); }
+    // `coin_tags.topics` and `topics_v` (TOPIC_TAGS, Dec 4, lib/topics.mjs; docs/THEME-CARDS-SPEC.md Stage 1): the coin's
+    // topic tags as a JSON array (`["hanukkah","jewish"]`, `[]` when its read said nothing) and the topic rules they were
+    // asked under (TOPICS_VERSION; 0 = never asked); added NULL and 0 in older rows (metadata-only ALTERs, no row
+    // rewritten), and written only with the switch on. No rules-version change: narratives and tags stay.
+    { const tagCols = this.db.prepare("PRAGMA table_info(coin_tags)").all(); for (const c of ["bare", "had_img", "line_v", "refs_v", "quick", "quorum", "topics_v"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} INTEGER NOT NULL DEFAULT 0`); for (const c of ["line", "pend", "topics"]) if (!tagCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE coin_tags ADD COLUMN ${c} TEXT`); if (!tagCols.some((x) => x.name === "filed_at")) this.db.exec("ALTER TABLE coin_tags ADD COLUMN filed_at INTEGER"); }
     // `coin_tags.filed_at` (NARRATIVE_UPDATES=on only, docs/STORY-UPDATES-SPEC.md 1): when a quorum agreement filed the coin
     // (tagFiledSet), which is later than its first read's tagged_at; the story updates' rebuild times a filing by it (else
     // by tagged_at, the filing time of every other path). NULL in every row while the setting is off; a later tagSet
@@ -739,9 +743,11 @@ export class Db {
       narrTagged: p("SELECT COUNT(*) AS n FROM coin_tags WHERE narrative_id = ?"),
       narrWipe: p("DELETE FROM narratives"),
       tagWipe: p("DELETE FROM coin_tags"),
-      tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend FROM coin_tags WHERE mint = ?"),
-      tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend)
-        VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick, :quorum, :pend)`),
+      tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend, topics, topics_v FROM coin_tags WHERE mint = ?"),
+      tagSet: p(`INSERT OR REPLACE INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend, topics, topics_v)
+        VALUES (:mint, :narrativeId, :at, :model, :asks, :hadPost, :bare, :hadImg, :line, :lineV, :refsV, :quick, :quorum, :pend, :topics, :topicsV)`),
+      // TOPIC_TAGS (lib/topics.mjs): only the topic tags of a stored answer (a re-read, the topics-only re-ask)
+      tagTopicsSet: p("UPDATE coin_tags SET topics = :topics, topics_v = :topicsV WHERE mint = :mint"),
       tagQuorumSet: p("UPDATE coin_tags SET narrative_id = :narrativeId, quorum = :quorum, pend = :pend WHERE mint = :mint"),
       tagFiledSet: p("UPDATE coin_tags SET filed_at = :at WHERE mint = :mint"),
       // NARRATIVE_TIMING (lib/tag-timing.mjs): every field written once, the first value wins
@@ -1498,9 +1504,15 @@ export class Db {
     if (r.quick) o.quick = true;
     // the quorum (NARRATIVE_QUORUM): its state, and the first read's answer while it waits (a damaged value reads as null)
     if (r.quorum) { o.qs = Number(r.quorum); let pend = null; try { pend = r.pend ? JSON.parse(r.pend) : null; } catch { pend = null; } o.pend = pend && typeof pend === "object" ? pend : null; }
+    // topic tags (TOPIC_TAGS): only for a row asked for them (topics_v > 0); a damaged value reads as []
+    if (r.topics_v > 0) { let tp = null; try { tp = r.topics ? JSON.parse(r.topics) : null; } catch { tp = null; } o.topics = Array.isArray(tp) ? tp.filter((x) => typeof x === "string") : []; o.topicsV = Number(r.topics_v); }
     return o;
   }
-  tagSet(t) { this.q.tagSet.run({ mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: t.hadPost ? 1 : 0, bare: t.bare ? 1 : 0, hadImg: t.hadImg ? 1 : 0, line: t.lineV && t.line ? JSON.stringify(t.line) : null, lineV: Number.isInteger(t.lineV) ? t.lineV : 0, refsV: Number.isInteger(t.refsV) ? t.refsV : 0, quick: t.quick ? 1 : 0, quorum: Number.isInteger(t.qs) ? t.qs : 0, pend: t.qs && t.pend ? JSON.stringify(t.pend) : null }); }
+  /** `topics` / `topicsV` (TOPIC_TAGS) only with topicsV set: otherwise NULL and 0, the columns' defaults (the row as without them). */
+  tagSet(t) { this.q.tagSet.run({ mint: t.mint, narrativeId: t.narrativeId ?? null, at: t.at, model: t.model ?? null, asks: t.asks ?? 1, hadPost: t.hadPost ? 1 : 0, bare: t.bare ? 1 : 0, hadImg: t.hadImg ? 1 : 0, line: t.lineV && t.line ? JSON.stringify(t.line) : null, lineV: Number.isInteger(t.lineV) ? t.lineV : 0, refsV: Number.isInteger(t.refsV) ? t.refsV : 0, quick: t.quick ? 1 : 0, quorum: Number.isInteger(t.qs) ? t.qs : 0, pend: t.qs && t.pend ? JSON.stringify(t.pend) : null,
+    topics: Number.isInteger(t.topicsV) && t.topicsV > 0 && Array.isArray(t.topics) ? JSON.stringify(t.topics) : null, topicsV: Number.isInteger(t.topicsV) && t.topicsV > 0 && Array.isArray(t.topics) ? t.topicsV : 0 }); }
+  /** Only the topic tags of a stored answer (TOPIC_TAGS: a re-read, the topics-only re-ask); false when the coin has no row. */
+  tagTopicsSet({ mint, topics, topicsV = 1 }) { if (!Array.isArray(topics)) return false; return Number(this.q.tagTopicsSet.run({ mint, topics: JSON.stringify(topics), topicsV: Number.isInteger(topicsV) && topicsV > 0 ? topicsV : 1 }).changes) > 0; }
   /** Only the quorum of a stored answer (NARRATIVE_QUORUM): its narrative (null: none), state and pending first answer; false when the coin has no row. */
   /** `{ pending, unsure, gaveUp }`: coins waiting for their second read, coins whose two reads disagreed, and of those the ones the careful read gave up on (quick 0) (NARRATIVE_QUORUM health; one pass, read once at start). */
   tagQuorumCounts() { const r = this.q.tagQuorumCounts.get(); return { pending: Number(r.pending) || 0, unsure: Number(r.unsure) || 0, gaveUp: Number(r.gave_up) || 0 }; }

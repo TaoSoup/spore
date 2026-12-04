@@ -147,13 +147,13 @@ test("narrative tags config: off by default with its own names; the key only fro
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off" });
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off", topics: false });
     // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
     writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
     const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off" });
+    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off", topics: false });
     assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
@@ -210,6 +210,19 @@ test("narrative kind config: off by default; on needs NARRATIVES=on; any other v
     assert.equal(loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KIND: "on" }, { here: dir }).narrTags.kind, true);
     assert.throws(() => loadConfig({ ...base, NARRATIVE_KIND: "on" }, { here: dir }), /NARRATIVE_KIND=on needs NARRATIVES=on/);
     assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KIND: "yes" }, { here: dir }), /NARRATIVE_KIND="yes" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("topic tags config (TOPIC_TAGS): off by default; on needs NARRATIVES=on; any other value fails the boot", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.equal(loadConfig(base, { here: dir }).narrTags.topics, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on" }, { here: dir }).narrTags.topics, false);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on", TOPIC_TAGS: "on" }, { here: dir }).narrTags.topics, true);
+    assert.equal(loadConfig({ ...base, NARRATIVES: "on", TOPIC_TAGS: "off" }, { here: dir }).narrTags.topics, false);
+    assert.throws(() => loadConfig({ ...base, TOPIC_TAGS: "on" }, { here: dir }), /TOPIC_TAGS=on needs NARRATIVES=on/);
+    assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", TOPIC_TAGS: "shadow" }, { here: dir }), /TOPIC_TAGS="shadow" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -127,6 +127,8 @@ export class LocalRoute {
     // fallback: Claude has answered a request since start-up or since its last billing/auth refusal (claudeAnswers)
     this.claudeOk = false;
     this.stats = { requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null };
+    // requests to the local model under way now (any caller; TOPIC_TAGS' tags-only ask waits for 0). Not in health.
+    this.inFlight = 0;
     this.times = [];
     this.client = { messages: { create: (req, opts) => this.#create(req, opts) }, routesLocal: () => this.routesLocal() };
     this.factory = () => this.#make();
@@ -145,13 +147,22 @@ export class LocalRoute {
     if (this.mode === "on") return true;
     return this.routing === "local" && (this.probing || this.now() < this.until);
   }
+  /**
+   * A request for the local model only (TOPIC_TAGS: the topics-only re-ask, lib/narrtags.mjs NarrTags topicsPump): sent
+   * there while routesLocal(), never to Claude whatever the routing; otherwise nothing is sent and it throws marked
+   * `notLocal`. Failures as #toLocal (marked `local`, `tooLarge` before sending). It never changes the routing.
+   */
+  async askLocal(req, opts) {
+    if (!this.routesLocal()) throw Object.assign(new Error("the local model is not answering now"), { local: true, notLocal: true });
+    return this.#toLocal(req, opts);
+  }
   async #toLocal(req, opts) {
     if (estimateInputTokens(req) + (Number(req.max_tokens) || 0) > this.numCtx) {
       this.stats.requests++; this.stats.failed++; this.stats.lastError = "too_large";
       throw Object.assign(new Error("too large for the local model's context"), { local: true, tooLarge: true });
     }
     const t0 = this.now();
-    this.stats.requests++;
+    this.stats.requests++; this.inFlight++;
     try {
       if (!this.local) this.local = await this.localFactory();
       const res = await this.local.messages.create(req, opts);
@@ -160,7 +171,7 @@ export class LocalRoute {
     } catch (e) {
       this.stats.failed++; this.stats.lastError = classifyError(e).cls; this.#took(this.now() - t0);
       throw Object.assign(e instanceof Error ? e : new Error("local model failed"), { local: true });
-    }
+    } finally { this.inFlight--; }
   }
   #took(ms) { this.stats.lastMs = ms; this.times.push(ms); if (this.times.length > LOCAL_TIMES) this.times.shift(); }
   /** Claude refused the account (`cls`): the next `recheckMs` go to the local model. */

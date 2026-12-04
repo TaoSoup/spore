@@ -322,6 +322,14 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const answerChecksRaw = oneOf("NARRATIVE_ANSWER_CHECKS", "off", ["off", "shadow", "on"]);
   if (answerChecksRaw !== "off" && !narrTags.continue) errors.push(`NARRATIVE_ANSWER_CHECKS=${answerChecksRaw} needs NARRATIVE_CONTINUE=on (it reads the narratives' recall index)`);
   narrTags.answerChecks = narrTags.continue ? answerChecksRaw : "off";
+  // TOPIC_TAGS=off|on (docs/THEME-CARDS-SPEC.md Stage 1, lib/topics.mjs; default off): every read of the tagger also
+  // asks per coin what it is ABOUT as 1 to 3 topic tags ("hanukkah", "jewish"), also for an answer "none", stored per
+  // coin (coin_tags.topics, topics_v); page coins read before it are asked for their topics alone, only on the local
+  // model (NARRATIVE_LOCAL fallback or on, while it answers), 12 coins a request, at most 20 requests an hour. Nothing on
+  // the page changes. It needs NARRATIVES=on. Off: every request, schema and stored row is the one without it.
+  const topicTagsRaw = oneOf("TOPIC_TAGS", "off", ["off", "on"]);
+  if (topicTagsRaw === "on" && !narrTags.on) errors.push("TOPIC_TAGS=on needs NARRATIVES=on (topic tags are read by the narrative tagger)");
+  narrTags.topics = narrTags.on && topicTagsRaw === "on";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of

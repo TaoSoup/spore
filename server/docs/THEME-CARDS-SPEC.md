@@ -1,0 +1,134 @@
+# Wave cards: every coin of one wave on one card (TOPIC_TAGS, WAVE_CARDS)
+
+Design by Fable, Dec 4 2026. Not built. Coding is Opus's job; this is the brief.
+
+## Why
+
+Owner, Dec 4: "goy, jewdog, hanukkoin, rabbi should of all been under the same story card. Today is Hanukkah." And:
+"if we already understand the narrative/logo/info of a coin we can make a better judgment call about if they relate."
+
+On the page at 19:50 UTC, 17 Hanukkah or Jewish-themed coins sat in 11 places under 15 narratives made in 48 h. Nothing
+ties "rabbi" to "hanukkoin" by name, word, post or parent. Every grouping rule works on what two coins literally share.
+
+## The idea
+
+Ask the model the easy question, per coin: **what is this coin about?** Store the answer as topic tags. Let code do the
+comparing: coins that share a tag which is running hot right now go on one card.
+
+Tested Dec 4 (Test F below): on the saved 19:50 page the tag "jewish" gathered 15 coins from 10 places, including all
+four the owner named, on the free local model, text only, 59 s for 296 coins.
+
+## Stage 1: topic tags per coin (TOPIC_TAGS=off|on, default off; no page change)
+
+1. **Asked with every read.** The tagger's reply gains `topics` for EVERY coin, also when the answer is "none":
+   1 to 3 tags, the most specific first, then the broader culture, community, occasion or person it draws on; plain
+   everyday words, one or two words each; a coin named for a word, figure, food or slang of a culture or religion gets
+   that culture's tag even when it names no occasion; `[]` only when the name and text say nothing. Use the wording of
+   the test prompt (scratchpad `kind/topics.mjs`, copied into the appendix) as the instruction section, inserted once
+   like `KIND_SECTION`. It rides on whatever the read already carries (text, post, picture): no extra request.
+2. **Cleaned in code** (`lib/topics.mjs`, pure): NFKC, lower case, letters digits spaces and hyphens only, at most 2
+   words and 24 characters, at most 3 tags, no duplicates. Folded to one spelling: a trailing plural "s" dropped when
+   the singular is 3+ letters ("memes" -> "meme", "cats" -> "cat"), hyphens and spaces equal for the key
+   ("post-quantum" = "post quantum"). No block list: the owner's rule is that nothing is blocked for crude text.
+3. **Stored** on `coin_tags`: `topics` (JSON array as shown) and `topics_v` (1). Columns added only; no RULES_VERSION
+   bump; narratives and their ids are untouched. A re-read replaces them.
+4. **Coins already on the page with no topics** are asked for topics only: text only, 12 coins a request (as tested),
+   at most 20 requests an hour, only while the local route answers, never on the paid route.
+5. Health `narrTags.topics { stored, empty, reasked, lastMs }`.
+
+## Stage 2: wave cards (WAVE_CARDS=off|shadow|on, default off)
+
+A pure pass AFTER grouping (`lib/wave-cards.mjs`, called from `lib/coinrows.mjs` once the cards and loose rows are
+built; `lib/stories.mjs` is not touched), on the 5m build.
+
+1. **Hot tags.** Count, per tag key, the page coins (dust left out, copies folded) that carry it, and their deployers.
+   A tag is hot when ALL hold:
+   - 4+ coins from 3+ deployers, and 2+ of them launched in the last 6 h;
+   - it is not a standing tag: the seed list (meme, crypto, solana, bitcoin, ai, cat, dog, inu, gaming, finance,
+     trading, tech, anime, internet culture, holiday, animal, pump fun, token, coin, community) and any tag carried by
+     more than 12% of the page's coins;
+   - once 3 days of history exist: its share of page coins is 3x or more its own median share over the prior 7 days
+     at this hour (a new table `topic_hours`: hour, tag, coins, deployers, page coins; written once an hour from the
+     5m build; trimmed at 30 days). Before that, the first two tests alone decide.
+2. **Nesting.** When 80% or more of tag A's coins also carry hot tag B and B has more coins, A is a sub-tag of B: one
+   wave under B, A listed inside it ("hanukkah" inside "jewish"). A coin with two unrelated hot tags goes with its
+   first-listed one.
+3. **Which cards join.** A wave takes whole entries, never single coins out of a card: a card joins when half or more
+   of its coins (copies folded) carry the wave's tag or a sub-tag; a single coin joins when it carries it. A tagged
+   coin inside a card that does not join stays where it is and is counted (`strays`).
+4. **The wave card.** `{ kind: "narrative", key: "v:<tag key>", wave: { tag, subs: [{ tag, coinsN }], coinsN,
+   deployers, entries }, keys, parts, coins, ... }`: the member cards' coins as rows (each keeps its own `why`), `keys`
+   and `parts` the union of the members' (so the 5-minute attention series still sums them, as for any card of several
+   stories). Rank and buyers as any card (sums).
+5. **Header.** Subject: the tag, first letter upper case. Line, written by the server: `<N> coins from <D> deployers:
+   <sub or own tags by size, up to 3, e.g. "hanukkah 7, rabbi 3, goy 3">`, with the `ai_group` chip. Under it, as the
+   card's post, the post of its most-bought member that has one (so Pump.fun's Hanukkah post shows when it leads).
+   A model-written wave header is a later step.
+6. **Stability.** A wave is shown once it was hot in two builds a minute or more apart, and kept until it was not hot
+   for 10 minutes; a member entry leaves with the same delay. In memory only.
+7. **Shadow.** The page is unchanged. Each 5m build fills health `coinRows.waveCards { mode, hot: [{ tag, coins,
+   deployers, lift }], waves, entriesWouldJoin, coinsWouldJoin, strays, last: [{ tag, subs, entries: [keys] }] }`.
+   `scripts/wave-replay.mjs --snaps <dir> --db <sqlite>` prints the waves for saved page snapshots
+   (`scripts/story-snapshot.mjs` files), for reading before the switch goes on.
+
+## Web
+
+- Accept `v:` keys wherever `b:` / `w:` are; `whyText` unchanged (rows keep their own reason).
+- The wave card's facts line shows the sub-tags; a row's hover says its own tags (`topics` on the row when the wave
+  switch is on).
+
+## Tests
+
+Stage 1: cleaning (case, plural, hyphen, length, max 3, duplicates); a "none" answer still stores topics; a re-read
+replaces them; the re-ask runs only on the local route and within its cap; TOPIC_TAGS off = not a byte of the prompt
+or reply schema changes.
+Stage 2: hot rule (coins, deployers, fresh launches, standing list, 12% cap, lift with and without history); nesting
+(hanukkah inside jewish; two unrelated hot tags); a card joins at half its coins and not below; a stray stays and is
+counted; keys / parts union; stability (two builds, 10-minute hold); shadow = output deep-equal to off with counters
+filled; off = output exactly as today.
+Fixture: the Dec 4 19:50 page with the tags from Test F (scratchpad `kind/h.json`, `kind/topics-out.json`): expected
+one "jewish" wave holding Rabbi x3, goy, GOY, Goyim, Hanukkoin, the hanukkah-celebration card, Happy Hannukah,
+Hanukkah Inu, Juicy Enormous Waifu; jewdog a stray (it sits on a 3-coin card of another story).
+
+## Build order for Opus
+
+1. Code check first (reply schema and instruction sections in `lib/narrtags.mjs`, the local route's batching, where
+   coinrows can run a pass after grouping, how `keys` / `parts` feed attention). Report a mismatch, do not improvise.
+2. Stage 1 alone, with tests. Then stop: Fable reviews, the owner decides when it goes on (it needs a restart).
+3. Stage 2 in shadow after Stage 1 has run for some hours, checked with the replay script.
+4. Only the touched test files; no restart, no dist build, no commit, no server.env edit.
+
+## Open for the owner
+
+- **O1.** Christmas in December will be hot for weeks, then become "normal" under the lift rule and stop forming a
+  card. Keep seasonal waves as cards anyway (a short list of occasions), or let them fade? Recommended: let the lift
+  rule decide and look at it after a week.
+- **O2.** The wave header is counts and tags in this version; a model-written sentence ("Hanukkah began today;
+  Pump.fun posted about it") is the next step, on the local model.
+- **O3.** The Stage 1 re-ask cap (20 requests of 12 coins an hour).
+
+## Appendix: what was tested on Dec 4 (free, gemma4:12b, the saved 19:50 page)
+
+| Test | Result |
+|---|---|
+| A. One request: group the 244 entries into waves | "Christmas and Hanukkah" as one wave of 16; missed Rabbi, goy, Goyim |
+| A + "include by association" | 236 of 244 entries in one wave |
+| B. Find waves, then ask which others join | Same merged holiday wave; Rabbi, goy not added |
+| C. "Hanukkah" given by hand, membership over all entries | 6 entries, all right; missed Rabbi, goy, jewdog |
+| D. Model names waves, then C per wave | Merged the holidays again; found a real cereal wave |
+| E. Model lists a wave's words, code matches names | No "rabbi", "goy", "jew"; "oil" matched an oil fund |
+| **F. Tags per coin, grouped in code** | **"jewish": 15 coins, 10 places, all four named coins; "hanukkah": 7 of them** |
+
+A to E asked one call to judge a long list against a wave and told it a broad category is not enough, so it kept only
+coins that spell the wave out. F asks one easy question per coin and compares in code. In F, always-present tags were
+large too (meme 35, gaming 22, cat 21, ai 20), which is why Stage 2 has the standing list and the lift rule; spellings
+varied (meme / memes, quantum / post-quantum), which is why Stage 1 folds them. One snapshot: a feasibility read.
+
+Test F instruction (the Stage 1 section starts from this):
+
+    For each meme coin, say what it is ABOUT as topic tags.
+    tags: 1 to 3 lower-case tags, the most specific first, then the broader culture, community, occasion or person it
+    draws on. Use the plain everyday word a trader would use, one or two words each ("hanukkah", "jewish",
+    "christmas", "elon musk", "zcash", "post-quantum", "pokemon", "cats"). A coin named for a word, figure, food or
+    slang of a culture or religion gets that culture's tag even when it names no occasion.
+    [] only when the name and text say nothing at all.

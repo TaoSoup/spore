@@ -208,6 +208,9 @@ const holders = cfg.holders ? new Holders({ model, rpc: rpc.lane("holders"), log
 applyTagRules(db, log);
 // ALIAS_STRICT: a one-word alias that launch names use commonly (the waves' name baseline, share >= 2e-4) is no join key
 const narrTags = cfg.narrTags.on ? new NarrTags({ model, db, cfg: cfg.narrTags.aliasStrict !== "off" ? { ...cfg.narrTags, aliasCommon: commonFromBaseline(() => nameCounts?.base ?? null) } : cfg.narrTags, posts: narrative?.posts ?? null, images, log }) : null;
+// TOPIC_TAGS=on (docs/THEME-CARDS-SPEC.md Stage 1, lib/topics.mjs): every read also stores the coin's topic tags; page
+// coins read before it are asked for them alone on the local model only (health narrTags.topics); no page change
+if (narrTags?.on && cfg.narrTags.topics) log.info(`topic tags: on (asked with every read, stored per coin; older page coins re-asked ${narrTags.localRoute ? `on the local model ${narrTags.localRoute.model} only, while it answers` : "never: no local model (NARRATIVE_LOCAL off)"}; no page change)`);
 // Post lines (lib/post-lines.mjs): only with POST_LINES=on beside a running tagger. One model-written "subject: what
 // happened" line per starting post on Discover, on the tagger's model, key file and day's spend (one cap for both).
 const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, keep: cfg.postLines.keep === true, route: cfg.postLines.local === true ? narrTags.localRoute : null, log,

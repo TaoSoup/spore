@@ -1978,16 +1978,19 @@ export class CoinRows {
       const posts = model.wakeups?.narrative?.posts ?? null, dep = new Map();
       // COIN_LINE_FALLBACK: the listed rows' counts (cards and single coins, not dust), of the 5m build only
       const fb = tf === TF_DEFAULT ? { description: 0, post: 0, filed: 0, none: 0 } : null;
-      const put = (r, reline, count = fb) => {
+      // `listed`: a card's coin or a single coin (not dust): with TOPIC_TAGS=on one whose stored answer has no topic tags
+      // waits to be asked for them alone (lib/narrtags.mjs topicsAsk: local model only; a no-op while off)
+      const put = (r, reline, count = fb, listed = true) => {
         // the title of the narrative the tagger filed it under: this build's tag (`tags`, as the row's own narrative)
         try { r.storyLine = this.#rowStoryLine(r, ids, nt, posts, { filedTitle: tags.get(r.mint)?.title ?? null, count }); } catch (e) { r.storyLine = coinStoryLine(null, { name: r.name, symbol: r.symbol }); this.log.warn?.(`coinrows: story line ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
         try { r.deployer = this.#deployerOf(r.mint, snap.nowS, dep); } catch { r.deployer = null; }
         if (reline && nt) { try { nt.reline(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
+        if (listed && nt?.tp) { try { nt.topicsAsk(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
       };
       n = 0;
       for (const card of g.cards) { const sp = spends(card); for (const r of card.coins ?? []) { if ((++n & 31) === 0) yield; put(r, sp); } }
       for (const r of g.loose) { if ((++n & 31) === 0) yield; put(r, spends(r)); }
-      for (const r of g.dust) { if ((++n & 31) === 0) yield; put(r, false, null); }
+      for (const r of g.dust) { if ((++n & 31) === 0) yield; put(r, false, null, false); }
       if (fb) this.fallbackStats = { mode: this.lineFallback, ...fb };
       yield "lines";
     }
