@@ -129,6 +129,9 @@ if (cfg.storyCues.mode !== "off") { model.coinRows?.attach({ cues: { mode: cfg.s
 // coins linking the same unread post are one story (shadow: counted in health coinRows.storyHeads)
 // BURST_DATED, STANDING_AFFAIRS (shadow|on): undated coins don't make a burst; a standing figure's subject card is one affair
 if (cfg.storyHeads.fresh || cfg.storyHeads.unread !== "off" || cfg.storyHeads.dated !== "off" || cfg.storyHeads.affairs !== "off") { model.coinRows?.attach({ heads: cfg.storyHeads }); log.info(`story heads: fresh ${cfg.storyHeads.fresh ? "on" : "off"}, unread posts ${cfg.storyHeads.unread}, undated bursts ${cfg.storyHeads.dated}, standing affairs ${cfg.storyHeads.affairs}`); }
+// SAME_NAME (shadow|on; docs/SAME-NAME-SPEC.md): coins with the same name and ticker are one Discover card (shadow:
+// counted in health coinRows.sameName, the page unchanged)
+if (cfg.sameName.mode !== "off") { model.coinRows?.attach({ sameName: cfg.sameName.mode }); log.info(`same name: ${cfg.sameName.mode}${cfg.sameName.mode === "shadow" ? " (5m builds group twice; counted in health, no card changes)" : ""}`); }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.

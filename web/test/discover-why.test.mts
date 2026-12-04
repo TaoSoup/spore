@@ -16,6 +16,7 @@ test("whyText: one plain sentence per reason, facts only", () => {
   assert.equal(D.whyText({ how: "child", ref: "$WLFI" }), "Priced in $WLFI, launched during this story", "one dollar sign");
   assert.equal(D.whyText({ how: "family", ref: "FAM" }), "Launched under $FAM, a family waking up now");
   assert.equal(D.whyText({ how: "name", ref: "ni hao cat" }), "Placed by name, not read yet");
+  assert.equal(D.whyText({ how: "twin", ref: "Falcon" }), "Same name and ticker as another coin on this card", "SAME_NAME: the name is on the row already");
   assert.equal(D.whyText({ how: "held", ref: "gta 6" }), "Placed earlier: gta 6");
   assert.equal(D.whyText({ how: "held", ref: null }), "Placed earlier");
   assert.equal(D.whyText(null), "");
@@ -39,6 +40,9 @@ test("chartKeyOf: keys with no series (e:, c:, t:) are left out", () => {
   assert.equal(A.chartKeyOf({ key: "n:7" }), "n:7");
   assert.equal(A.chartKeyOf({ key: "t:frogs", keys: ["t:frogs"] }), null);
   assert.equal(A.chartKeyOf({ key: "n:7", keys: ["n:7", "c:So11111111111111111111111111111111111111112"] }), "n:7");
+  // a same-name card (SAME_NAME, "w:") has no series, as a burst card ("b:")
+  assert.equal(A.chartKeyOf({ key: "w:falcon|falcon", keys: ["w:falcon|falcon"] }), null);
+  assert.equal(A.chartKeyOf({ key: "n:7", keys: ["n:7", "w:falcon|falcon", "b:stock"] }), "n:7");
 });
 
 test("storiesView: a story id a card already took never drops the next card; it goes by its kind and key", () => {

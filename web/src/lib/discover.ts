@@ -1008,6 +1008,7 @@ export function whyText(why: StoryWhy | null | undefined): string {
     case "entity": return ref ? `Names ${ref}` : "Names the same thing as this story";
     case "parody": return ref ? `Ticker re-expanded from ${ref}` : "Ticker re-expanded as a joke name";
     case "burst": return ref ? `Named for ${ref}, launched in the same burst` : "Launched in the same burst of one word";
+    case "twin": return "Same name and ticker as another coin on this card";
     case "child": return tick ? `Priced in ${tick}, launched during this story` : "Launched during this story";
     case "name": return "Placed by name, not read yet";
     case "held": return ref ? `Placed earlier: ${ref}` : "Placed earlier";

@@ -566,6 +566,15 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     await again({ fresh: false, unread: "off", dated: "shadow", affairs: "on" });
     const hs = (await app.get("/api/health")).body.coinRows.storyHeads;
     assert.deepEqual([hs.dated, hs.undatedWould, hs.undatedHeld, hs.affairs, hs.affairNarratives], ["shadow", 0, 0, "on", 0]);
+    // SAME_NAME: shadow counts on the 5m build (health coinRows.sameName), the page unchanged; off: no counters
+    const before = await again({ fresh: false, unread: "off", dated: "shadow", affairs: "on" });
+    w.rows.attach({ sameName: "shadow" });
+    const snPage = await again({ fresh: false, unread: "off", dated: "shadow", affairs: "on" });
+    assert.deepEqual(snPage.cards.map((c) => [c.key, c.coins.map((r) => r.mint)]), before.cards.map((c) => [c.key, c.coins.map((r) => r.mint)]));
+    const sn = (await app.get("/api/health")).body.coinRows.sameName;
+    assert.deepEqual([sn.mode, sn.builds, sn.groups, sn.coinsWouldMove, sn.cardsWouldMerge, sn.guardCut, sn.nameOnly, sn.last, sn.errors], ["shadow", 1, 0, 0, 0, 0, 0, [], 0]);
+    w.rows.attach({ sameName: "off" });
+    assert.equal((await app.get("/api/health")).body.coinRows.sameName, undefined);
     await again({ fresh: false, unread: "off", dated: "bogus", affairs: "off" });
     assert.equal((await app.get("/api/health")).body.coinRows.storyHeads, undefined, "nothing on: no heads");
     w.rows.attach({ heads: null });

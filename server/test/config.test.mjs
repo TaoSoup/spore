@@ -394,3 +394,13 @@ test("BURST_DATED and STANDING_AFFAIRS: off by default, shadow or on, anything e
     assert.throws(() => loadConfig({ ...base, STANDING_AFFAIRS: "yes" }, { here: dir }), /STANDING_AFFAIRS="yes" must be one of off, shadow, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("SAME_NAME: off by default, shadow or on, anything else refused", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).sameName, { mode: "off" });
+    for (const mode of ["shadow", "on", "off"]) assert.deepEqual(loadConfig({ ...base, SAME_NAME: mode }, { here: dir }).sameName, { mode });
+    assert.throws(() => loadConfig({ ...base, SAME_NAME: "1" }, { here: dir }), /SAME_NAME="1" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

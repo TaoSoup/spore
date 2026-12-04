@@ -344,6 +344,20 @@ export function burstHeader(burst, { flag = flagText } = {}) {
 }
 
 /**
+ * The header of a card led by the same name and ticker (lib/stories.mjs `card.twin`, SAME_NAME=on) while no coin of it
+ * has a line that says more than its name: `{ subject: the name as written, happened: "3 coins with this name and
+ * ticker, from 2 deployers", kind: "thin", by: "server", quote: false, chips: [] }` ("from 1 deployer" for one, left out
+ * when none is known). null without a name or with fewer than two coins. A model's line or a quote keeps its place.
+ */
+export function twinHeader(twin) {
+  const name = typeof twin?.name === "string" ? cleanField(cleanText(twin.name, SUBJECT_MAX)) : "";
+  const n = Number(twin?.coinsN) || 0, deps = Number(twin?.deployers) || 0;
+  if (!name || n < 2) return null;
+  const from = deps >= 2 ? `, from ${deps} deployers` : deps === 1 ? ", from 1 deployer" : "";
+  return { subject: name, happened: `${n} coins with this name and ticker${from}`, kind: "thin", by: "server", quote: false, chips: [] };
+}
+
+/**
  * The group line of a batched first read (lib/narrtags.mjs, NARRATIVE_BATCH): `group` as the reply gave it (`{ same_story:
  * [n], line: { subject, happened, keys } }`) for `coins` (the request's descriptions, coin n = coins[n - 1]), checked
  * like a coin's line but against the joined texts of the coins it names only: `same_story` must name 2+ coins of this

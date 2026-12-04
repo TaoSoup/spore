@@ -53,7 +53,7 @@ import { StoryMemory } from "./story-memory.mjs";
 import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
-import { coinStoryLine, headerLine, lineVisual, burstHeader } from "./coin-lines.mjs";
+import { coinStoryLine, headerLine, lineVisual, burstHeader, twinHeader } from "./coin-lines.mjs";
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle, sharesWord } from "./story-headers.mjs";
@@ -70,6 +70,8 @@ const POST_VISUAL = Object.freeze({ figure: false });
 export const TF_S = Object.freeze({ "1m": 60, "5m": 300, "30m": 1800, "1h": 3600 });
 export const TF_KEYS = Object.freeze(Object.keys(TF_S));
 export const TF_DEFAULT = "5m";
+/** The same-name cards' counted lines (lib/coin-lines.mjs twinHeader) set in a build: a story's server header keeps off them (#storyHeader). */
+const TWIN_LINES = new WeakSet();
 /** The price line: 30 steps of 2 minutes, the last one the step now is in. */
 export const SPARK_STEP = 120, SPARK_N = 30;
 /** Trades held (s back from now; the hour plus a minute of block-time slack), and at most this many. */
@@ -417,6 +419,7 @@ export class CoinRows {
     this.burstStats = { builds: 0, labels: 0, textJoined: 0, cut: 0, headers: 0, errors: 0, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 } };
     this.burstShadow = { mem: null, at: 0, hash: null };
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
+    this.sameName = "off"; this.sameStats = null; // SAME_NAME (attach({ sameName }))
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -434,7 +437,12 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName } = {}) {
+    // SAME_NAME (lib/stories.mjs sameName): "shadow" or "on", else off; health coinRows.sameName (the last counted build)
+    if (sameName !== undefined) {
+      this.sameName = sameName === "shadow" || sameName === "on" ? sameName : "off";
+      this.sameStats = this.sameName !== "off" ? { mode: this.sameName, builds: 0, at: null, groups: 0, coinsWouldMove: null, cardsWouldMerge: null, guardCut: 0, nameOnly: 0, last: [], errors: 0 } : null;
+    }
     if (heads !== undefined) {
       const m3 = (v) => (v === "shadow" || v === "on" ? v : "off");
       this.heads = heads && (heads.fresh === true || [heads.unread, heads.dated, heads.affairs].some((v) => m3(v) !== "off")) ? { fresh: heads.fresh === true, unread: m3(heads.unread), dated: m3(heads.dated), affairs: m3(heads.affairs) } : null;
@@ -497,7 +505,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null) }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -687,11 +695,12 @@ export class CoinRows {
     const h = H?.on ? H.headerOf(card, input, { offer: offer && !keepPost }) : null;
     // STORY_HEADERS_THIN=on: a story of only same-named coins gets the server's own header (counted facts, no model):
     // drawn as a server line (light, no "AI" badge: the page's lineOf / subjectLine) in place of the coins' name-only
-    // header; a model's line, a burst's counts or a post's own words in quote marks stay; `story` says it is the server's
+    // header; a model's line, a burst's or a same-name card's counts (TWIN_LINES) or a post's own words in quote marks stay;
+    // `story` says it is the server's
     // `n`: the coins its claim counts (copies in, guests out), so the page says its own count when it counts otherwise
     if (h?.by === "server") {
       const l = card.line;
-      if (!l || (l.by === "server" && l.quote !== true && !l.chips?.includes("burst"))) card.line = { subject: h.title, happened: h.claim, kind: "thin", by: "server", quote: false, chips: [], ...(Number.isInteger(h.n) && h.n > 0 ? { n: h.n } : null) };
+      if (!l || (l.by === "server" && l.quote !== true && !l.chips?.includes("burst") && !TWIN_LINES.has(l))) card.line = { subject: h.title, happened: h.claim, kind: "thin", by: "server", quote: false, chips: [], ...(Number.isInteger(h.n) && h.n > 0 ? { n: h.n } : null) };
       card.story = { id: card.sid, title: h.title, claim: h.claim, by: "server" };
       this.linkStats.headers.server = (this.linkStats.headers.server ?? 0) + 1;
       return;
@@ -771,7 +780,7 @@ export class CoinRows {
   #tagCards(nt, cards) {
     try {
       nt.cards(cards.map((card) => ({ key: card.key, mints: (card.coins ?? []).map((r) => r.mint), lead: card.line?.of?.mint ?? card.coins?.[0]?.mint ?? null, burst: card.burst ?? null, buyers: card.buyers ?? null,
-        title: card.story?.title ?? card.subject?.title ?? (card.burst ? null : card.narrative?.title) ?? null })));
+        title: card.story?.title ?? card.subject?.title ?? (card.burst || card.twin ? null : card.narrative?.title) ?? null })));
     } catch (e) { this.log.warn?.(`coinrows: tagger cards: ${e?.code ?? e?.name ?? "error"}`); }
   }
   /**
@@ -1458,7 +1467,7 @@ export class CoinRows {
     for (const r of rows) if (!runner || cap(r) > cap(runner) || (cap(r) === cap(runner) && ((r.tf?.buyers ?? 0) > (runner.tf?.buyers ?? 0) || ((r.tf?.buyers ?? 0) === (runner.tf?.buyers ?? 0) && r.mint < runner.mint)))) runner = r;
     const pid = ids?.get?.(runner.mint) ?? null;
     const nid = (r) => (r.byName ? null : r.narrative?.id ?? null);
-    const rn = nid(runner), cn = card.kind === "narrative" && !card.entity && !card.burst ? card.narrative?.id ?? null : null;
+    const rn = nid(runner), cn = card.kind === "narrative" && !card.entity && !card.burst && !card.twin ? card.narrative?.id ?? null : null;
     const out = new Set([runner.mint]);
     for (const r of rows) {
       const n = nid(r);
@@ -1775,9 +1784,24 @@ export class CoinRows {
     let bf = null;
     if (BM !== "off") { try { bf = this.#burstFns(snap.nowS); } catch (e) { bf = null; this.burstStats.errors++; this.log.warn?.(`coinrows: bursts: ${e?.code ?? e?.name ?? "error"}`); } }
     yield "inputs";
+    // SAME_NAME (lib/stories.mjs sameName): "on" in every build (and in the links / bursts shadow groupings, which compare
+    // against this page); "shadow" only in the 5m build (not an early tags-only one), which then groups twice
+    const SN = this.sameName === "on" ? "on" : this.sameName === "shadow" && tf === TF_DEFAULT && !tagsOnly ? "shadow" : "off";
+    if (SN !== "off") {
+      const dm = new Map();
+      args.creatorOf = (r) => { if (!dm.has(r.mint)) { let v = null; try { const c = model.coins.get(r.mint); v = c ? model.creatorKey?.(c) ?? c.creator ?? null : null; } catch { v = null; } dm.set(r.mint, typeof v === "string" && v ? v : null); } return dm.get(r.mint); };
+      if (SN === "on") args.sameName = "on";
+    }
     // in steps itself (lib/stories.mjs groupStoriesGen: a yield every few ms, each labelled "group:<phase>")
-    const g = yield* groupStoriesGen({ ...args, sticky: mem.view(snap.nowS), ...(linkMode === "on" ? { links: lf } : null), ...(BM === "on" && bf ? { bursts: bf } : null) });
+    const g = yield* groupStoriesGen({ ...args, sticky: mem.view(snap.nowS), ...(linkMode === "on" ? { links: lf } : null), ...(BM === "on" && bf ? { bursts: bf } : null), ...(SN === "shadow" ? { sameName: "shadow" } : null) });
     yield "group";
+    // SAME_NAME: the counters of this build (shadow: what "on" would change; on: the labels made and cut)
+    const sn = g.stats?.sameName;
+    if (this.sameStats && sn) {
+      const s = this.sameStats;
+      s.builds++; s.at = snap.nowS; s.groups = sn.groups; s.guardCut = sn.guardCut; s.nameOnly = sn.nameOnly;
+      if (sn.mode === "shadow") { s.coinsWouldMove = sn.coinsWouldMove; s.cardsWouldMerge = sn.cardsWouldMerge; s.last = sn.last; if (sn.error) s.errors++; }
+    }
     // Sticky groups (lib/stories.mjs head 6): what this build placed where is kept for the next one (the gate's
     // background build of 5m too: it groups the same rows, and keeps the memory going while nobody looks).
     mem.record(g, snap.nowS);
@@ -1965,6 +1989,10 @@ export class CoinRows {
         // text (only a shared name, or none): the burst's counts (lib/coin-lines.mjs burstHeader). A model's line or the
         // post's text beats a count; a model's line replaces it once stored.
         if (card.burst && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        // A card led by the same name and ticker (SAME_NAME=on) the same way: the best line of its coins (a model's, a
+        // quote) stays, else its counts (lib/coin-lines.mjs twinHeader), which a story's server header (STORY_LINKS=on,
+        // #storyHeader) does not replace either; a model's story header does, as it does a burst's counts
+        if (card.twin && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = twinHeader(card.twin); if (h) { card.line = h; TWIN_LINES.add(h); } } catch (e) { this.log.warn?.(`coinrows: same-name header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp, upd: updOf.get(card) ?? null }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         // Event headers: every tied card is noted (shadow and on); on, a curated source's header leads (cardEvent) and the
         // origin line names the same post. Shadow changes no card field.

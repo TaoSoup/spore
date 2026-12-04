@@ -381,8 +381,9 @@ export type StoryKind = { value: string; about: string | null };
 /// story's post; `ref` the handle), "family" (its waking family; `ref` the ticker), "narrative" / "subject" (the same
 /// narrative; `ref` its title), "entity" (it names the same thing; `ref` its name), "parody" (its ticker re-expanded
 /// from that thing; `ref` its name), "child" (priced in `ref`, launched during the story), "name" (placed by name, not
-/// read yet; `ref` the story's title), "held" (placed earlier; `ref` the reason then).
-export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "child" | "name" | "held";
+/// read yet; `ref` the story's title), "held" (placed earlier; `ref` the reason then), "twin" (a server with SAME_NAME=on:
+/// the same name and ticker as another coin of the card; `ref` the name as written).
+export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "twin" | "child" | "name" | "held";
 export type StoryWhy = { how: StoryWhyHow; ref: string | null };
 /// `deployer` (a newer server, every row): the coin's launching wallet (StoryDeployer), null when unknown. `rank` (a
 /// newer server, a loose row): its place on the one list of cards and single coins (0 first).
@@ -452,6 +453,9 @@ export type StoryCard = {
   /// carry it (copies included), those named for it, their distinct deployers, from the first to the last of their launch
   /// times (s, null when unknown), when the burst opened (unix s) and the window creators were counted over (s). Counts only.
   burst?: { stem: string; coinsN: number; named: number; deployers: number; spanS: number | null; since: number | null; windowS: number } | null;
+  /// Same-name coins (a server with SAME_NAME=on): a card held only by coins of one name and ticker (key "w:<name>|<ticker>"),
+  /// the name and ticker as its most-bought coin wrote them, its coins and their distinct deployers. Counts only.
+  twin?: { name: string; symbol: string | null; coinsN: number; deployers: number } | null;
   /// A newer server: the card's place on the one list of cards and single coins (0 first), and what its story is about
   /// (its narrative's kind, else its runner's, else its most-bought coin's that has one; StoryKind).
   rank?: number;
@@ -487,7 +491,7 @@ export type StoryUpdates = { n: number; since: number; latest: StoryUpdate; earl
 export type StoryAlsoAbout = { key: string; title: string | null };
 /// A card's old post (StoryCard.earlier): when it was posted, by whom, its id, and its stored line when there is one.
 export type StoryEarlier = { at: number; handle: string | null; postId: string; subject?: string | null; happened?: string | null };
-export type StoryPart = { kind: "subject" | "narrative" | "entity" | "burst" | "post" | "family" | "child"; key: string; title: string | null; coinsN: number; buyers5m: number };
+export type StoryPart = { kind: "subject" | "narrative" | "entity" | "burst" | "post" | "twin" | "family" | "child"; key: string; title: string | null; coinsN: number; buyers5m: number };
 export type StoryGate = { pass: boolean; buyers30m: number; lift: number; inflowSol: number; coins5: number; word: { word: string; creators: number } | null; score: number };
 /// Story attention (a newer server; absent on an older one): how many wallets the story draws now, as context, never a
 /// forecast. `phase` describes the last hour against the hour before and the story's own peak ("new": no normal yet,
