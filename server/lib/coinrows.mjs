@@ -711,7 +711,8 @@ export class CoinRows {
         try { at = this.links.ids?.story?.(card.sid)?.headerAt ?? null; } catch { at = null; }
         if (!(Number.isFinite(at) && at >= card.freshSince)) { this.oldHeadStats.headerHeld++; return; }
       }
-      card.line = { subject: name, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"] };
+      // the claim's key phrases (lib/story-headers.mjs, Dec 4), checked against the claim when read; none on older headers
+      card.line = { subject: name, happened: h.claim, kind: "event", by: "model", quote: false, chips: ["ai", "story"], ...(Array.isArray(h.keys) && h.keys.length ? { keys: [...h.keys] } : null) };
       this.linkStats.headers.model++;
       return;
     }
@@ -1642,6 +1643,10 @@ export class CoinRows {
     // Settled without its quoted post (the link could not be read in time) and that post can be read now: asked once
     // more with it. What the card had (a line, or the server's own) stays until the new answer is stored.
     if (spend && q?.quoted && pl.lacksQuote(post.id, q.quoted)) offer();
+    // A line made under older line rules (lib/post-lines.mjs LINE_RULES_VERSION, Dec 4: no "Poster says", ~10 words) is
+    // asked once more under the new ones, capped (PostLines restyles: a few at a time, an hour's allowance), in page
+    // order; the old line stays on the card until the new one is stored.
+    else if (spend && pl.restyles?.(post.id)) offer();
     const line = pl.lineOf(post.id, lead?.mint ?? null);
     // A line written from the quoted post ("Quoted post says ...") is carried only while that post can be shown: once
     // the read is settled without it (deleted, withheld, flagged), or it is another post than the one the line was

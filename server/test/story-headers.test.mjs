@@ -7,7 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Db } from "../lib/db.mjs";
 import { StoryIds } from "../lib/story-ids.mjs";
-import { StoryHeaders, headerInput, ageText, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, headerHash, materialChange, checkHeader, fallbackTitle, buildRequest, MIN_GAP_S, postRank, sharesWord, COUNT_OPEN_RE, HEADER_FIX_HINTS, POSTS_MAX, thinInput } from "../lib/story-headers.mjs";
+import { StoryHeaders, headerInput, ageText, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, headerHash, materialChange, checkHeader, fallbackTitle, buildRequest, MIN_GAP_S, postRank, sharesWord, COUNT_OPEN_RE, HEADER_FIX_HINTS, POSTS_MAX, thinInput, HEADER_RULES_VERSION, thinHeader } from "../lib/story-headers.mjs";
 
 const T0 = 1_770_000_000;
 const quiet = { info() {}, warn() {} };
@@ -109,7 +109,9 @@ test("post evidence: a post's stored line and quoted text are sent, ranked first
   assert.equal(input.facts.postLines, 1, "the off-topic own post's line counts for nothing");
   assert.equal(input.basis.ev, 1);
   assert.match(input.evidence, /Neo-Tokyo/, "the line and the quoted text ground the claim");
-  assert.equal(checkHeader({ name: "GROKAMI", claim: "GROKAMI is an original anime set in Neo-Tokyo in 2089" }, input), null);
+  assert.equal(checkHeader({ name: "GROKAMI", claim: "An original anime set in Neo-Tokyo in 2089" }, input), null);
+  // Dec 4: the claim never opens with the name again (the page prints "GROKAMI:" before it)
+  assert.equal(checkHeader({ name: "GROKAMI", claim: "GROKAMI is an original anime set in Neo-Tokyo in 2089" }, input), "repeat");
   // with only two posts, the off-topic one is kept, last
   const two = headerInput(card, { postsOf: () => posts.slice(0, 2) });
   assert.deepEqual(two.data.posts.map((p) => p.handle ?? p.text), ["神 GROKAMI 👇", "Sending fees to his dev wallet?"]);
@@ -133,7 +135,7 @@ test("count_open: a claim opening by counting or naming the coins is refused ove
   const withText = headerInput(card, { postsOf: () => [{ handle: "b", text: "https://t.co/x", line: "Lumen: Lumen is a new game where players build cities on Mars" }] });
   const bare = headerInput(card, { postsOf: () => [] });
   assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, withText, { checks: true }), "count_open");
-  assert.equal(checkHeader({ name: "Lumen", claim: "Lumen is a new game where players build cities on Mars" }, withText, { checks: true }), null);
+  assert.equal(checkHeader({ name: "Lumen", claim: "A new game where players build cities on Mars" }, withText, { checks: true }), null);
   assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, bare, { checks: true }), null, "no text: the count is the honest header");
   const linkOnly = headerInput(card, { postsOf: () => [{ handle: "b", text: "https://t.co/x" }] });
   assert.equal(checkHeader({ name: "Lumen", claim: "Two coins are named Lumen" }, linkOnly, { checks: true }), null, "a post that is only a link is no text");
@@ -167,7 +169,8 @@ test("evidence growth: a header stored before ev is not re-asked at restart; mor
   s.h.headerOf(s.card, input); await s.h.pump();
   assert.equal(s.f.sent.length, 1);
   // as stored before this change: the basis has no ev, the hash was made without it
-  const legacy = { ...input.basis }; delete legacy.ev;
+  // (under the current header rules: a header made under older rules is rewritten anyway, see the rules-version test)
+  const legacy = { ...input.basis, v: HEADER_RULES_VERSION }; delete legacy.ev;
   const st = s.ids.story(s.card.sid);
   s.ids.setHeader(s.card.sid, { title: st.title, claim: st.claim, hash: headerHash(legacy), by: "model", basis: legacy, at: st.headerAt });
   s.c.t += MIN_GAP_S * 1000;
@@ -278,4 +281,39 @@ test("post ages: each post goes to the header writer with how long ago it was ma
   assert.match(SYSTEM_TEXT, /7\. A post whose age is in days is background/);
   assert.match(LOCAL_SYSTEM_TEXT, /9\. A post whose age is in days \("19 d"\) is old news/);
   for (const s of [SYSTEM_TEXT, LOCAL_SYSTEM_TEXT]) assert.match(s, /\{text, line, quoted, age\}/);
+});
+
+test("Dec 4 header rules: a header written under older rules (no basis.v) is shown until it is rewritten once, after the gap; the new one carries its keys", async () => {
+  const s = setup({ answers: [
+    { name: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts", keys: ["Insiders sold"] },
+    { name: "World Liberty Financial", claim: "Insiders reportedly sold their tokens", keys: ["Insiders", "sold their tokens", "not in it"] },
+  ] });
+  assert.equal(HEADER_RULES_VERSION, 2);
+  const input = inputOf(s.card);
+  s.h.headerOf(s.card, input); await s.h.pump();
+  assert.deepEqual(s.h.headerOf(s.card, input), { title: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts", keys: ["Insiders sold"] }, "keys are stored and served");
+  assert.equal(s.ids.story(s.card.sid).headerBasis.v, HEADER_RULES_VERSION);
+  // as stored before Dec 4: the same basis without v and without keys
+  const st = s.ids.story(s.card.sid);
+  s.ids.setHeader(s.card.sid, { title: st.title, claim: st.claim, hash: st.headerHash, by: "model", basis: { ...input.basis }, at: st.headerAt });
+  s.h.headerOf(s.card, input); await s.h.pump();
+  assert.equal(s.f.sent.length, 1, "inside the gap: not asked yet");
+  assert.deepEqual(s.h.headerOf(s.card, input), { title: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }, "the old header is shown meanwhile");
+  s.c.t += MIN_GAP_S * 1000;
+  s.h.headerOf(s.card, input); await s.h.pump();
+  assert.equal(s.f.sent.length, 2, "older rules: asked once more");
+  assert.deepEqual(s.h.headerOf(s.card, input), { title: "World Liberty Financial", claim: "Insiders reportedly sold their tokens", keys: ["Insiders", "sold their tokens"] }, "a key not in the claim is dropped");
+  s.c.t += MIN_GAP_S * 1000;
+  s.h.headerOf(s.card, input); await s.h.pump();
+  assert.equal(s.f.sent.length, 2, "rewritten under the new rules: not asked again");
+  s.db.close();
+});
+
+test("Dec 4 thin header: short and plain, the count only for a group", () => {
+  const one = { key: "m:x", kind: "coin", coinsN: 1, subject: { title: "Dolly" }, coins: [rowOf("x", { name: "Dolly" })] };
+  const many = { key: "n:5", kind: "narrative", coinsN: 3, subject: { title: "Dolly" }, coins: ["a", "b", "c"].map((m) => rowOf(m, { name: "Dolly" })) };
+  for (const [card, claim] of [[one, "No story yet"], [many, "3 coins, no story yet"]]) {
+    const h = thinHeader(card, headerInput(card, { postsOf: () => [] }));
+    assert.deepEqual([h.title, h.claim], ["Dolly", claim]);
+  }
 });

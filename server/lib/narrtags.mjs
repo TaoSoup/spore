@@ -43,7 +43,9 @@
 //
 // - The story line (lib/coin-lines.mjs): with every coin's tag the model writes `line`, one "Subject: what happened"
 //   headline of the coin's NARRATIVE: what it refers to and why it exists, never a description of its picture and never
-//   "Description says ..." (COIN_LINE_VERSION 3), from what this request shows of that coin only (SYSTEM_TEXT, THE LINE). It is
+//   "Description says ..." (COIN_LINE_VERSION 3; 4 since Dec 4: who or what + why now in about 10 words, never the
+//   subject again at the start, no "A coin about" filler; v3 lines keep showing until re-read, COIN_LINE_SHOWN), from
+//   what this request shows of that coin only (SYSTEM_TEXT, THE LINE). It is
 //   checked like the post lines (checkCoinLine) and stored beside the tag (coin_tags.line, with line_v =
 //   COIN_LINE_VERSION; a line that fails is dropped, the tag is stored all the same). A coin answered under an older
 //   line version (0: before lines) is read once more for its line alone when the stories page lists it (NarrTags
@@ -121,7 +123,7 @@ import { readFileSync, accessSync, constants as FS } from "node:fs";
 import { flagText, postOf, parsePost } from "./narrative.mjs";
 import { SOL_MINT } from "./jupiter.mjs";
 import { isPng, readThumb, makeLogo } from "./thumbs.mjs";
-import { COIN_LINE_VERSION, readCoinLine, checkCoinLine, checkGroupLine, storedLine } from "./coin-lines.mjs";
+import { COIN_LINE_VERSION, COIN_LINE_SHOWN, readCoinLine, checkCoinLine, checkGroupLine, storedLine } from "./coin-lines.mjs";
 import { EntityStore, checkRef, checkParody, checkAbout, ENT_ACTIVE } from "./entities.mjs";
 import { sameOutcome, normOutcome, pickB, rng, Q, qUnsure } from "./quorum.mjs";
 import { NarrRecall, continueGuard, coinStems, copiesTitle, RECALL_MAX, RECALL_PER_COIN } from "./narr-recall.mjs";
@@ -129,6 +131,18 @@ import { StoryUpdates, foldOf, planUpdates, updateKey } from "./story-updates.mj
 import { SubjectJoin, NAME_JOIN_WINDOW_S } from "./subject-join.mjs";
 import { TagTiming } from "./tag-timing.mjs";
 import { LocalRoute, ollamaClientFactory } from "./local-model.mjs";
+
+/**
+ * A stored story line still shown (lineV at least COIN_LINE_SHOWN, not dropped, readable by storedLine): the line a
+ * re-read keeps when it brings none that passes (a careful read's `prevLine`, a reline's). Null for anything else.
+ */
+export function keepableLine(line, lineV) {
+  if ((lineV ?? 0) < COIN_LINE_SHOWN || !line) return null;
+  let o = line;
+  if (typeof o === "string") { try { o = JSON.parse(o); } catch { return null; } }
+  if (!o || typeof o !== "object" || o.dropped) return null;
+  return storedLine(o, { visual: false }) ? o : null;
+}
 
 /** The themes a narrative can have. Fixed here; the model picks from this list and anything else becomes "other". */
 export const THEMES = Object.freeze(["ai", "animals", "politics", "celebrity", "market crash", "tech & products", "gaming", "sports", "culture & memes", "finance & stocks", "crypto native", "world events", "other"]);
@@ -553,7 +567,7 @@ export function coinBlock(d, n) {
  * HAPPENED_MAX, WORDS_MAX, HAPPENED_TARGET and WORDS_TARGET (checked by a test; that module imports this one, so they
  * are written out here), and the version of the line rules (lib/coin-lines.mjs COIN_LINE_VERSION).
  */
-export const LINE_SUBJECT_MAX = 24, LINE_HAPPENED_MAX = 90, LINE_WORDS_MAX = 18, LINE_HAPPENED_TARGET = 70, LINE_WORDS_TARGET = 13;
+export const LINE_SUBJECT_MAX = 24, LINE_HAPPENED_MAX = 80, LINE_WORDS_MAX = 14, LINE_HAPPENED_TARGET = 60, LINE_WORDS_TARGET = 10;
 export { COIN_LINE_VERSION };
 
 export const SYSTEM_TEXT = `You label crypto coins (mostly memecoins) with the story their public text points at, so that a reader can see which coins are about the same thing. This is a labelling task only. You never judge whether a coin is good, safe, or what its price will do, and none of your output says so.
@@ -593,12 +607,14 @@ RETITLE (rarely needed)
 With kind "existing" only. First decide whether each coin joins, by the rules above, reading the listed title as it stands: retitle is never a reason for a coin to fit. Only then: when the listed title names one detail of that same story (one feature of the same game, one moment of the same event) and the coins that joined are about that game or event but not that detail, put the story's own name in retitle, using only words of the listed title: "gta 6" for "gta 6 birdwatching feature". Never widen a title to a kind of thing (cats, slang, a politician); a coin that shares only the kind is "new" or "none". It is a suggestion the server may ignore. Otherwise retitle is "".
 
 THE LINE (every coin, whatever its kind)
-line is the coin's NARRATIVE: what it refers to and why it exists (an event, a person, a meme and its origin, a product, a post). Write it ONLY from what this request shows of THAT coin: its name, symbol, description, site, x and post. Never from another coin, a narrative's title, paired_with or outside knowledge, except that you may NAME a well-known meme, character or brand you recognise in its name or picture (Wojak, Pepe, Moo Deng), nothing more.
+line is the coin's headline: WHO OR WHAT it is about and WHY NOW (an event, a person, a meme and its origin, a product, a post), the key points only. The page prints it as "subject: happened" in large type, with where it was read on a line of its own. Write it ONLY from what this request shows of THAT coin: its name, symbol, description, site, x and post. Never from another coin, a narrative's title, paired_with or outside knowledge, except that you may NAME a well-known meme, character or brand you recognise in its name or picture (Wojak, Pepe, Moo Deng), nothing more.
 - subject: who or what the story is about (a person, animal, character, product, event or meme), 1 to 3 words, at most ${LINE_SUBJECT_MAX} characters, sentence case, its fullest name as the coin's material writes it ("Moo Deng"). The coin's name only when nothing else is named.
-- happened: the story, stated plainly. Aim for 6 to 12 words; never more than ${LINE_WORDS_MAX} words or ${LINE_HAPPENED_MAX} characters; no final stop. "Launchpad linking Hyperliquid perps to coins"; "Viral smirking baboon meme"; "People article on viral pygmy hippo Moo Deng"; "Forgotten 4chan meme from 2018 meant to replace Pepe".
+- happened: the key point, like a headline. About ${LINE_WORDS_TARGET} words; never more than ${LINE_WORDS_MAX} words or ${LINE_HAPPENED_MAX} characters; no final stop. "Meme of Iron Man's AI after a new Iron Man game reveal"; "Elon Musk is starting a company called Y"; "Coins named after Moo Deng's relatives"; "Launchpad linking Hyperliquid perps to coins"; "Forgotten 4chan meme from 2018 meant to replace Pepe".
+- happened never opens with the subject's name again ("Moo Deng: Moo Deng's sister ..." is wrong: "Moo Deng: Her new sister gets a coin").
+- No filler: never "A coin about", "A token for", "A memecoin named", "This is". Lead with the thing.
 - Never describe the picture: no colours, drawing style, clothing, poses or backgrounds ("A cat wearing sunglasses drawn in neon pink" is wrong).
-- Never open with the source ("Description says", "Picture shows", "Site points to", "Linked post says", "This coin is"): the page shows it. Lead with the thing.
-- A claim about the world keeps a light attribution at the end, rarely: "..., per its post".
+- Never open with the source ("Description says", "Picture shows", "Site points to", "Linked post says", "This coin is"): the page shows it.
+- A claim about the world is never stated as plain fact: its verb says whose word it is ("Project claiming to break Bitcoin keys in public"; "Calls itself the first AI influencer on Mars").
 - keys: 1 to 3 phrases of 1 to 4 words copied word for word from happened: the names and the concrete thing, never the whole sentence.
 - Every name and number must be written in the coin's name, symbol, description, site, x or post, or be a known name you recognise in its picture.
 - Never: a price, market cap or money figure; praise or a prediction (moon, gem, bullish, runner, 10x, next big, safe); a call to trade; a link, @handle, #hashtag or $ticker; "yesterday", "today" or "tomorrow"; an insult or accusation against a named person. Never describe the request ("unclear").
@@ -1156,7 +1172,7 @@ export class TagEngine {
     this.pauseSince = null; // when the current run of pauses began (ms; null: no run, see RUN_GAP_MS), see pauseInfo
     this.badRun = 0; // unusable replies in a row
     this.ac = new AbortController();
-    this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastMs: null,
+    this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, relineKept: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastMs: null,
       careful: 0, changedOnCareful: 0, carefulLineKept: 0, shareStopped: 0, voted: 0, pended: 0, quorumTagged: 0, groupLinesKept: 0, groupLinesDropped: 0, groupLinesNone: 0, lastGroupDrop: null,
       aboutKept: 0, aboutDropped: 0, lastAboutDrop: null, kindsSet: 0 };
   }
@@ -1412,7 +1428,7 @@ export class TagEngine {
       return { ok: false, why: "malformed", cls, systemic: setting || this.badRun >= this.badRunPause };
     }
     this.backoffMs = 0; this.badRun = 0; this.pauseSince = null; this.stats.ok++;
-    const done = new Map(), lines = new Map(), relined = new Set(), refsRead = new Set(), missed = [], retitled = [], nowS = Math.floor(this.now() / 1000);
+    const done = new Map(), lines = new Map(), relined = new Set(), relineKept = new Set(), refsRead = new Set(), missed = [], retitled = [], nowS = Math.floor(this.now() / 1000);
     const votes = new Map(), pended = new Map(); // the quorum: a second read's outcomes; a first read's pending outcomes
     const lineCount = { kept: 0, empty: 0, dropped: 0, last: null };
     // The narrative kind (NARRATIVE_KIND): asked for a "new" answer and for a listed narrative shown without a kind
@@ -1521,6 +1537,9 @@ export class TagEngine {
         if (c.reline) {
           // a re-read: its line is stored only when the stored one is under an older version (`relineLine`, set by
           // NarrTags; absent: a line re-read), its refs whenever they were asked for
+          // A shown line of an older version (`prevLine`, set by NarrTags) stays when the re-read states none or its line
+          // fails the newer checks: it is stamped with the current version all the same, so it is not asked again.
+          if (c.relineLine !== false && !ck.line && c.prevLine && typeof c.prevLine === "object" && !c.prevLine.dropped) { line = c.prevLine; lines.set(c.mint, line); relineKept.add(c.mint); this.stats.relineKept++; }
           if (c.relineLine !== false) this.store.tagLineSet({ mint: c.mint, line, lineV: COIN_LINE_VERSION, hadImg: pic });
           if (refs) this.store.tagRefsSet({ mint: c.mint, refsV: REFS_VERSION });
           relined.add(c.mint); done.set(c.mint, null);
@@ -1630,7 +1649,7 @@ export class TagEngine {
     if (lineCount.last) this.stats.lastLineDrop = lineCount.last;
     this.stats.coinsMissed += missed.length; this.stats.merged += count.merged; this.stats.newNarratives += count.added;
     this.stats.forcedNone += count.forced; this.stats.retitled += count.retitled; this.stats.retitleRefused += count.refused;
-    const out = batch ? { ok: true, done, lines, refsRead, missed, retitled, group } : { ok: true, done, lines, refsRead, missed, retitled };
+    const out = batch ? { ok: true, done, lines, refsRead, missed, retitled, relineKept, group } : { ok: true, done, lines, refsRead, missed, retitled, relineKept };
     // narratives whose kind this reply set (NarrTags reads them again); absent with the kind off
     // (the cached snapshot of the list is not renewed for it: a stale " [kind ?]" only asks again, and the set stays once)
     if (this.kind) out.kinded = [...kinded];
@@ -1740,7 +1759,7 @@ export class NarrTags {
     this.recent = new Map(); // narrative id → Map<mint, createdAt> of its coins created within NEW_S
     this.counts = { tagged: 0, none: 0 };
     this.running = false; this.stopped = false; this.started = false; this.idleWaiters = []; this.timer = null; this.sweptAt = 0;
-    this.stats = { offered: 0, gaveUp: 0, rechecked: 0, dropped: 0, relineOffered: 0, relineGaveUp: 0 };
+    this.stats = { offered: 0, gaveUp: 0, rechecked: 0, dropped: 0, relineOffered: 0, relineGaveUp: 0, relineKept: 0 };
     this.on = false; this.engine = null; this.entities = null; this.trimmedAt = 0; this.live = null; this.localRoute = null;
     // Batched first reads (cfg.batch.on, NARRATIVE_BATCH): `quick` the first-read engine (null: off, `engine` reads
     // everything as before); the careful reads waiting (mint → { at, lead, buyers, group }), the coins read carefully
@@ -1923,7 +1942,7 @@ export class NarrTags {
   }
   /**
    * The stored story line of `mint` for lib/coin-lines.mjs coinStoryLine: `{ line, read, hadImg, dropped }` (`read`: the
-   * model answered it under COIN_LINE_VERSION; `line` the line it kept, read back (storedLine; its picture check is
+   * model answered it under COIN_LINE_VERSION, or under an older version still shown, COIN_LINE_SHOWN, until its re-read; `line` the line it kept, read back (storedLine; its picture check is
    * left to coinStoryLine, which knows the coin's name), or null; `dropped`: its line failed the checks), or null (off, never answered, given up). Memory first; one indexed read
    * the first time.
    */
@@ -1931,7 +1950,9 @@ export class NarrTags {
     if (!this.on) return null;
     const r = this.#rec(mint);
     if (!r || r.model === GAVE_UP) return null;
-    const read = (r.lineV ?? 0) >= COIN_LINE_VERSION;
+    // a line of an older version that differs in style only (COIN_LINE_SHOWN, Dec 4: v3) keeps showing while it waits for
+    // its re-read (reline): a version bump never blanks the page's coin lines
+    const read = (r.lineV ?? 0) >= COIN_LINE_SHOWN;
     return { read, line: read ? storedLine(r.line, { visual: false }) : null, hadImg: !!r.hadImg, dropped: read && !!r.line?.dropped };
   }
   /**
@@ -2103,7 +2124,7 @@ export class NarrTags {
       images: { on: this.pics.on, px: this.pics.px, sent: e.imagesSent, missing: this.imgStats.missing, waitedMs: this.imgStats.waitedMs, reasked: this.imgStats.reasked, refused: this.imgStats.refused },
       // story lines: kept / nothing stated / failed the checks (since start; `lastDrop` a check's reason), coins with a
       // line stored (sqlite, at start then counted), page coins waiting to be read for their line, and those read so
-      lines: { version: COIN_LINE_VERSION, stored: this.counts.lined ?? 0, kept: e.linesKept, empty: e.linesEmpty, dropped: e.linesDropped, lastDrop: e.lastLineDrop, rereadWaiting: [...this.relines.values()].filter((x) => x.line !== false).length, reread: e.relined, rereadOffered: this.stats.relineOffered, rereadGaveUp: this.stats.relineGaveUp },
+      lines: { version: COIN_LINE_VERSION, stored: this.counts.lined ?? 0, kept: e.linesKept, empty: e.linesEmpty, dropped: e.linesDropped, lastDrop: e.lastLineDrop, rereadWaiting: [...this.relines.values()].filter((x) => x.line !== false).length, reread: e.relined, rereadOffered: this.stats.relineOffered, rereadGaveUp: this.stats.relineGaveUp, rereadKept: this.stats.relineKept },
       // named things (STORY_LINKS shadow or on): coins with refs read under REFS_VERSION (sqlite at start, then counted),
       // page coins waiting to be read for them, refs kept / dropped and parodies since start, the entity table
       // the narrative kind (NARRATIVE_KIND=on): abouts kept / dropped (checkAbout) and kinds stored, by the first-read engine; set at a quorum agreement
@@ -2436,7 +2457,8 @@ export class NarrTags {
       if (!d) continue;
       this.flight.add(mint);
       // `prevLine`: the quick read's line under the current rules, kept when the careful reply has none that passes
-      const prevLine = r.lineV === COIN_LINE_VERSION && r.line && typeof r.line === "object" && !r.line.dropped ? r.line : null;
+      // (or a line of an older version still shown, COIN_LINE_SHOWN: it is stored again under the current version)
+      const prevLine = keepableLine(r.line, r.lineV);
       // a quorum coin (unsure: its first read's answer `pendA`, no tag) is decided by this read: stored like a first read
       const q = !!this.qb && r.qs === Q.UNSURE;
       batch.push({ ...d, asks: r.asks ?? 0, careful: true, prevId: r.id ?? null, prevLine, careAt: e.at, lead: e.lead, careBuyers: e.buyers, group: e.group, ...(e.solo ? { solo: true } : null), ...(q ? { quorum: true, pendA: r.pend ?? null } : null) });
@@ -2842,7 +2864,8 @@ export class NarrTags {
           if (!d) continue;
           if (level == null) { level = a; limit = sizeOf(a); }
           this.flight.add(mint);
-          batch.push({ ...d, asks: r.asks ?? 0, reline: true, relineLine: need.line, relineRefs: need.refs, at: e.at, b5: e.b5 });
+          // `prevLine`: its shown line of an older version, kept when the re-read brings none that passes (or gives up)
+          batch.push({ ...d, asks: r.asks ?? 0, reline: true, relineLine: need.line, relineRefs: need.refs, prevLine: need.line ? keepableLine(r.line, r.lineV) : null, at: e.at, b5: e.b5 });
         }
         continue;
       }
@@ -2940,7 +2963,10 @@ export class NarrTags {
       this.stats.relineGaveUp++;
       const r = this.cache.get(c.mint);
       if (c.relineLine !== false) {
-        const line = { dropped: true };
+        // a shown line of an older version stays (stamped with the current version, so it is not asked again)
+        const old = c.prevLine && typeof c.prevLine === "object" && !c.prevLine.dropped ? c.prevLine : null;
+        if (old) this.stats.relineKept++;
+        const line = old ?? { dropped: true };
         try { this.db.tagLineSet({ mint: c.mint, line, lineV: COIN_LINE_VERSION }); } catch { /* kept in memory */ }
         if (r) { r.line = line; r.lineV = COIN_LINE_VERSION; }
       }
@@ -3068,6 +3094,7 @@ export class NarrTags {
               this.attempts.delete(c.mint);
               const had = this.cache.get(c.mint);
               if (c.relineLine !== false) {
+                if (r.relineKept?.has(c.mint)) this.stats.relineKept++;
                 if (line && !line.dropped && !(had?.line && !had.line.dropped)) this.counts.lined = (this.counts.lined ?? 0) + 1;
                 if (had) { had.line = line; had.lineV = COIN_LINE_VERSION; if (this.pics.on && hasPicture(c)) had.hadImg = true; } // the picture was read with it: the page must not say it was not
               }

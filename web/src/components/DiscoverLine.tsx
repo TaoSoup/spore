@@ -1,8 +1,8 @@
 // The pieces of a Discover entry that say what it is about (pages/Discover.tsx draws them): the "Subject: what
 // happened" line with its chips and its opened body (SubjectLineBlock), the kind chip and "about ..." beside it
-// (KindTag), the small origin line under a header (OriginLine: the post or X account, the deployer), a single coin's
-// one compact line (SoloLine), and a coin row's own chips and its one muted line (RowTags: its deployer, the "Open post"
-// link of a coin with nothing to say). Kept apart from
+// (KindTag), the small source line under a header (OriginLine: the post or X account, the coin's own text, the
+// deployer), and a coin row's own chips and its one muted line (RowTags: its deployer, the "Open post" link). A coin
+// alone has the same header as a story (pages/Discover.tsx Entry: one card, only its size differs). Kept apart from
 // the page so they can be rendered on their own (test/discover-line.test.mts): no stylesheet, no wallet, no trade.
 // Every class starts with "dsc-" (components/dsc.css, loaded by the page). Every text is a stranger's or a model's:
 // React text nodes only. The pragma gives tsx (the tests, which read the root tsconfig without `jsx`) the build's JSX runtime.
@@ -30,11 +30,11 @@ export const XIcon = <svg className="dsc-x" width="12" height="12" viewBox="0 0 
 /// A row's own chips, on one small line under its name: who launched it ("by 7xQa…3fAb · 4 in 24 h", the full wallet in
 /// its title), "No longer listed" for a row kept only while the page is in use (the dimming alone says nothing to a
 /// screen reader; "Moved to another story" when the coin is still listed elsewhere), why a dust row is dust, and "×3
-/// copies" on a row others are folded under. `sub`: a single coin's post link, one muted line under its name; `line`:
-/// a single coin's compact story line (SoloLine), drawn first. No story line, AI badge or theme otherwise: the story is
-/// said once, in its header.
-export function RowTags({ r, sub, line }: { r: StoryShown; sub?: { text: string; href: string | null } | null; line?: ReactNode }) {
-  const copies = copiesMark(r), dust = dustChip(r.reason), dep = rowDeployer(r);
+/// copies" on a row others are folded under. `sub`: a post link, one muted line under its name; `line`: anything drawn
+/// first (none on Discover now). No story line, AI badge or theme: the story is said once, in its card's header.
+/// `noDep`: the header's source line already names the deployer (a coin alone), so the row does not say it again.
+export function RowTags({ r, sub, line, noDep }: { r: StoryShown; sub?: { text: string; href: string | null } | null; line?: ReactNode; noDep?: boolean }) {
+  const copies = copiesMark(r), dust = dustChip(r.reason), dep = noDep ? null : rowDeployer(r);
   const link = sub && sub.text ? (
     <span className="dsc-csub">
       {sub.href
@@ -97,26 +97,10 @@ export function CuePill({ c }: { c: CueView | null }) {
   );
 }
 
-/// A single coin's one compact line under its name: its kind and "about ...", then its story line cut to one line
-/// (the whole of it in the title), the "AI" mark of a model's line, and a link to its post on X. Nothing when it has
-/// neither a kind nor a line. Text nodes only.
-export function SoloLine({ L, k }: { L: SubjectLine | null; k: KindView | null }) {
-  if (!L && !k) return null;
-  const said = L ? (L.quote ? `“${L.happened}”` : L.happened) : "";
-  const title = [k?.title, L ? `${L.subject}: ${said}` : "", L?.badge?.title].filter(Boolean).join(" · ");
-  return (
-    <span className="dsc-csub dsc-solo-ln" title={title}>
-      <KindTag k={k} subject={L?.subject} />
-      {L && <span className="dsc-solo-t"><b>{L.subject}:</b> {said}</span>}
-      {L?.badge && <span className="dsc-ln-ai" aria-hidden="true">{L.badge.text}</span>}
-      {L?.href && <a className="dsc-solo-x" href={L.href} target="_blank" rel="noopener noreferrer" title={`Open the post on X. ${NARRATIVE_FOOT}`}>{XIcon}<span className="dsc-vh">Open the post on X</span></a>}
-    </span>
-  );
-}
-
 /// The "Subject: what happened" line (lib/discover.ts subjectLine), the same on a single coin's card and in a story's
 /// header: the subject in the accent with a colon, then the sentence in a quieter ink with its key points (`L.keys`:
-/// names, the thing that is new, lib/discover.ts keySpans) as <mark>s in the brightest ink, so a glance catches them
+/// names, the thing that is new, lib/discover.ts keySpans) as <span class="dsc-key">s in the brightest ink, underlined
+/// (spans, not <mark>s: a reader or a text tool that lifts <mark> out of the sentence would leave it with holes), so a glance catches them
 /// (two lines at most, never cut to one with an ellipsis; the poster's own words in quote marks have none); on the right, small and muted, the "AI" badge of a model-written line, the chips that say where it
 /// came from ("via quoted post @handle", "quoted post from 2024", "post does not name this coin", "AI group", "no
 /// post": facts about our own data, kept out of the sentence), who posted and how long ago (an outlined chip for a post
@@ -135,7 +119,7 @@ export function SubjectLineBlock({ L, pill, bare, foot }: { L: SubjectLine; pill
       <span className="dsc-ln-t">
         {pill}
         <b className="dsc-ln-s">{L.subject}:</b>{" "}
-        <span className="dsc-ln-h">{L.quote ? `“${L.happened}”` : keySpans(L.happened, L.keys).map((p, i) => (p.key ? <mark key={i} className="dsc-key">{p.text}</mark> : p.text))}</span>
+        <span className="dsc-ln-h">{L.quote ? `“${L.happened}”` : keySpans(L.happened, L.keys).map((p, i) => (p.key ? <span key={i} className="dsc-key">{p.text}</span> : p.text))}</span>
       </span>
       {/* the meta also carries the mark that the line opens (dsc.css), so a line with something to open keeps it */}
       {(L.badge || L.chips.length > 0 || (!bare && (L.who || L.when || L.old)) || L.href || L.words || L.quoted) && (
@@ -197,7 +181,7 @@ export function OriginLine({ parts }: { parts: readonly OriginPart[] | null }) {
   return (
     <p className="dsc-origin">
       {parts.map((p, i) => (
-        <span key={p.key} className={`dsc-or-${p.key}`}>
+        <span key={`${p.key}:${i}`} className={`dsc-or-${p.key}`}>
           {i > 0 && <span className="dsc-dot" aria-hidden="true"> · </span>}
           {p.href
             ? <a href={p.href} target="_blank" rel="noopener noreferrer" title={p.title}>{p.text}</a>

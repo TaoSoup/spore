@@ -198,7 +198,7 @@ test("a probe run: production requests to the local model, the production checks
     assert.deepEqual([h11.state, h11.local, h11.stored], ["ok", { title: "Wizard Cat", claim: "A wizard cat walks across a wide stage in a small town" }, { title: "Wizard Cat", claim: "A wizard cat walks across a stage" }]);
     // the update header: the update instructions, what was known before, the latest coin marked; its ungrounded claim refused
     assert.deepEqual([h12.source.earlier, h12.source.coins.map((c) => [c.name, !!c.latest]), h12.source.things], ["Dogs were said to be on the moon", [["Moon Dog", true], ["Dog Two", false]], ["The Moon"]]);
-    assert.deepEqual([h12.state, h12.rejectReasons, h12.refused, h12.local], ["rejected", ["ungrounded"], { name: "Moon Dog", claim: "Elon Musk sends a dog into space" }, null]);
+    assert.deepEqual([h12.state, h12.rejectReasons, h12.refused, h12.local], ["rejected", ["ungrounded"], { name: "Moon Dog", claim: "Elon Musk sends a dog into space", keys: [] }, null]);
     const headCalls = r.fetchFn.calls.filter((c) => c.body.messages.at(-1).content.includes("<story>"));
     assert.equal(headCalls.length, 2);
     for (const c of headCalls) {
@@ -283,14 +283,14 @@ test("the probe's own defaults: the local instructions, the keep re-ask, the ser
     const heads = Object.fromEntries(R.headers.map((h) => [h.id, h]));
     assert.deepEqual(Object.keys(heads).sort(), ["s:11", "s:12", "s:16"]);
     const h16 = heads["s:16"];
-    assert.deepEqual([h16.state, h16.requests, h16.local], ["server", 0, { title: "Dolly", claim: "Two coins share the name Dolly; no texts or posts say more" }]);
+    assert.deepEqual([h16.state, h16.requests, h16.local], ["server", 0, { title: "Dolly", claim: "2 coins, no story yet" }]);
     const headCalls = r.fetchFn.calls.filter((c) => c.body.messages.at(-1).content.includes("<story>"));
     assert.ok(headCalls.length >= 2 && !headCalls.some((c) => c.body.messages.at(-1).content.includes("Dolly")));
     for (const c of headCalls) assert.ok([HEAD_LOCAL, HEAD_LOCAL_UPDATES].includes(c.body.messages[0].content));
     const judge = JSON.parse(readFileSync(join(r.out, "judge-input.json"), "utf8")), key = JSON.parse(readFileSync(join(r.out, "judge-key.json"), "utf8"));
     const [pid, k] = Object.entries(key).find(([, v]) => v.id === "s:16");
     assert.deepEqual([k.by, k.reason], ["server", undefined]);
-    assert.equal(judge.find((p) => p.pairId === pid)[k.local], "Dolly: Two coins share the name Dolly; no texts or posts say more");
+    assert.equal(judge.find((p) => p.pairId === pid)[k.local], "Dolly: 2 coins, no story yet");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

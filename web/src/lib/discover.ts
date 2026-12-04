@@ -1510,6 +1510,62 @@ export function soloLine(card: StoryCard | null | undefined, r: StoryRow | null 
   return L ? { ...L, chips: L.chips.filter((c) => c.title !== COIN_LINE_TITLE) } : null;
 }
 
+// ---- one card for a coin alone: the same block as a story's (header line, source line, buyers figure), holding one row
+// (owner's design, Dec 4: "the difference between story and single would just be size")
+
+/// What a coin alone with nothing to say is headed with: "<Name>: No story yet", in the light style. The server says it
+/// this way since Dec 4; an older server's "No story stated in its name, description or post" is said the same way.
+export const NO_STORY_TEXT = "No story yet";
+const OLD_NO_STORY = /^No story stated\b/i;
+/// The subject said of a coin with no name to say (the server says it too).
+const PLACEHOLDER_SUBJECT = "This coin";
+/// The headline of a coin alone, never null: soloLine (its card's line, its head line, its own story line), else
+/// "<Name>: No story yet" (the coin's name, else its ticker), light, no badge, no keys. Text only, as every line.
+export function soloCardLine(card: StoryCard | null | undefined, r: StoryRow | null | undefined, nowS: number, nar = true, coinsN = 1): SubjectLine {
+  const L0 = soloLine(card, r, nowS, nar, coinsN);
+  const own = plainText(String(r?.name ?? "")) || (r?.symbol ? `$${plainText(String(r.symbol))}` : "");
+  // the server's placeholder subject ("This coin", said when it would not name the coin) on a coin that has a name: its name
+  const L = L0 && own && L0.subject === PLACEHOLDER_SUBJECT ? { ...L0, subject: own } : L0;
+  if (L) return !L.auto && !L.quote && OLD_NO_STORY.test(L.happened) ? { ...L, happened: NO_STORY_TEXT, tone: "light", keys: [] } : L;
+  const subject = own || PLACEHOLDER_SUBJECT;
+  return { subject, happened: NO_STORY_TEXT, auto: false, badge: null, tone: "light", quote: false, chips: [], who: null, when: "", old: null, href: null, words: null, quoted: null, keys: [] };
+}
+/// Where a coin's own line was read, said on its source line when no post is where it comes from: the server's
+/// `storyLine.source` ("From its description", "From its picture", "From its name"; a coin's own linked post read for
+/// its line is "the coin's own text": the card would carry the post if it were showable).
+export const OWN_TEXT_SOURCE: Record<CoinLineSource, string> = {
+  description: "From its description", picture: "From its picture", name: "From its name", post: "From the coin's own text",
+};
+export const OWN_TEXT_TITLE = "Where this line was read: the coin's own text, set by its creator and unchecked";
+/// The line shown is the coin's own story line (StoryRow.storyLine: a model's line or a quote of its own words, not
+/// "No story ..." or "Not read yet ..."), with no post behind it: the source it was read from, else null.
+export function ownTextSource(r: Pick<StoryRow, "storyLine"> | null | undefined, L: SubjectLine | null | undefined): CoinLineSource | null {
+  const l = r?.storyLine;
+  if (!L || L.href || L.tone === "light" || !l || typeof l !== "object" || typeof l.happened !== "string") return null;
+  if (!(l.by === "model" || l.quote === true) || plainText(l.happened) !== L.happened) return null;
+  return (["description", "picture", "post", "name"] as const).includes(l.source) ? l.source : null;
+}
+/// The source line of a coin alone (the origin line of its card, or of its loose row's `head`): originParts of that coin
+/// (`row`: another coin's facts are left out), and when its line was read from its own text and no post is where it
+/// comes from, that said first ("From its description") in place of "No post or link" (an X account named in its
+/// metadata stays after it). null for an older server with nothing to say.
+export function soloOrigin(card: StoryCard | null | undefined, r: StoryRow | null | undefined, L: SubjectLine | null | undefined, nowS: number): OriginPart[] | null {
+  const parts = originParts(card?.origin ?? r?.head?.origin, nowS, { group: false, post: card?.post ?? null, row: r?.mint ?? null });
+  const own = ownTextSource(r, L);
+  if (!own || parts?.some((p) => p.key === "source" && p.text !== NO_SOURCE_TEXT && !p.text.startsWith("X account"))) return parts;
+  return [{ key: "own", text: OWN_TEXT_SOURCE[own], title: OWN_TEXT_TITLE }, ...(parts ?? []).filter((p) => !(p.key === "source" && p.text === NO_SOURCE_TEXT))];
+}
+/// The big figure of a coin alone with no attention record (a loose row): its own buyers of the last 5 minutes, the
+/// copies folded under it counted (as its row's buyers are); null when the server sent no figure.
+export function coinFive(r: (Pick<StoryShown, "buyers5m"> & { copies?: unknown }) | null | undefined): { buyers: string; label: string; title: string } | null {
+  if (!r || !finite(r.buyers5m) || r.buyers5m < 0) return null;
+  const copies = countedCopies(r);
+  const n = whole(r.buyers5m) + copies.reduce((s, k) => s + whole(k.buyers5m), 0);
+  return { buyers: count(n), label: "buyers · 5 min", title: `Wallets that bought this coin${copies.length ? " (and the copies folded under it)" : ""} in the last 5 minutes` };
+}
+/// Whether an origin line names a deployer: the coin row under it then leaves its own "by 7xQa…3fAb" out (said once).
+export const originHasDeployer = (parts: readonly OriginPart[] | null | undefined): boolean => !!parts?.some((p) => p.key === "deployer");
+
 // ---- origin: one small line of facts under a header, where the story comes from and who launched its coin
 
 const WALLET_OK = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -1520,8 +1576,9 @@ export const ORIGIN_NONE_TITLE = "None of this story's coins links an X post, an
 export const LAUNCHES_TITLE = "Coins this wallet launched in the last 24 hours, counted from the coins Spore indexes (so at least this many)";
 export const DEPLOYERS_TITLE = "Distinct wallets that launched the coins of this story; the one shown launched the lead coin";
 export const NO_SOURCE_TEXT = "No post or link";
-/// One part of the origin line: its words, a link that opens on x.com in a new tab, a hover title.
-export type OriginPart = { key: "source" | "when" | "label" | "role" | "deployer" | "launches" | "deployers"; text: string; href?: string | null; title?: string };
+/// One part of the origin line: its words, a link that opens on x.com in a new tab, a hover title. "own" is where a coin
+/// alone's line was read from its own text (soloOrigin), kept apart from "source" (an X account may follow it).
+export type OriginPart = { key: "own" | "source" | "when" | "label" | "role" | "deployer" | "launches" | "deployers"; text: string; href?: string | null; title?: string };
 /// The origin line under a header (StoryCard.origin, a loose row's `head.origin`), as parts joined by " · ":
 /// - where it comes from: "From @handle's post" (a link to the post, rebuilt from its id) and how long ago ("2 h ago"),
 ///   "X account @handle" (a link to the account, rebuilt from the handle), or "No post or link";

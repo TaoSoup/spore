@@ -78,12 +78,12 @@ test("thin: the server writes the header itself, no model call, with the counts 
   const { h, f, ids, card } = setup({ thin: true, answers: [{ name: "Dolly", claim: "Poster says Dolly the sheep was cloned in Scotland in a lab" }] });
   const input = inputOf(card);
   assert.equal(thinInput(input), true);
-  assert.deepEqual(h.headerOf(card, input), { title: "Dolly", claim: "Two coins share the name Dolly; no texts or posts say more", by: "server", n: 2 });
+  assert.deepEqual(h.headerOf(card, input), { title: "Dolly", claim: "2 coins, no story yet", by: "server", n: 2 });
   await h.pump();
   assert.equal(f.made(), 0, "no client was ever made");
   assert.equal(f.sent.length, 0);
   const s = ids.story(card.sid);
-  assert.deepEqual([s.headerBy, s.title, s.claim], ["server", "Dolly", "Two coins share the name Dolly; no texts or posts say more"]);
+  assert.deepEqual([s.headerBy, s.title, s.claim], ["server", "Dolly", "2 coins, no story yet"]);
   assert.deepEqual(h.snapshot().thin, { served: 1, written: 1 });
   // the same header again: served, not written again
   h.headerOf(card, input);
@@ -101,12 +101,13 @@ test("thin: the server writes the header itself, no model call, with the counts 
 
 test("thinHeader: singular and plural, part of the coins, short posts, and a coin line or an update is never thin", () => {
   const three = dollyCard({ extra: [row("x1", "Sheep clone")] });
-  assert.equal(thinHeader(three, inputOf(three)).claim, "Two of three coins share the name Dolly; no texts or posts say more");
+  // Dec 4 (the one-card Discover): short and plain, the count and "no story yet"; the title says what they share
+  assert.equal(thinHeader(three, inputOf(three)).claim, "3 coins, no story yet");
   const shortPost = dollyCard({ post: "Dolly is back" });
   assert.equal(thinInput(inputOf(shortPost)), true, "a post of 8 words or fewer is no text");
-  assert.equal(thinHeader(shortPost, inputOf(shortPost)).claim, "Two coins share the name Dolly; the linked post is a few words");
+  assert.equal(thinHeader(shortPost, inputOf(shortPost)).claim, "2 coins, no story yet", "the page shows the short post itself");
   const none = { key: "n:8", narrative: { id: 8, title: "Farm animals" }, coins: [row("a", "Cow", { narrative: { id: 8, title: "Farm animals" } }), row("b", "Goat", { narrative: { id: 8, title: "Farm animals" } })] };
-  assert.deepEqual(thinHeader(none, inputOf(none)), { title: "Farm animals", claim: "Two coins; no texts or posts say more about Farm animals", n: 2 });
+  assert.deepEqual(thinHeader(none, inputOf(none)), { title: "Farm animals", claim: "2 coins, no story yet", n: 2 });
   assert.equal(thinInput(inputOf(dollyCard({ line: "Dolly the sheep was cloned" }))), false);
   const upd = headerInput(dollyCard(), { update: { id: 3, earlier: null, isLatest: () => false } });
   assert.equal(thinInput(upd), false);
@@ -117,9 +118,10 @@ test("checks: wording about the data and a 'nothing is said' claim over a story 
   const withText = inputOf(dollyCard({ line: "Dolly the sheep was cloned in Scotland", post: "Dolly the sheep was cloned in Scotland in a lab long ago" }));
   const empty = inputOf(dollyCard());
   const c = (claim, input = withText, name = "Dolly") => checkHeader({ name, claim }, input, { checks: true });
-  assert.equal(c("Dolly the sheep was cloned in Scotland, per the linked posts"), null);
+  assert.equal(c("The sheep was cloned in Scotland, per the linked posts"), null);
+  assert.equal(c("Dolly the sheep was cloned in Scotland, per the linked posts"), "repeat", "Dec 4: never the name again at the claim's start");
   for (const claim of ["The data contains no claims regarding Dolly", "The texts provided name Dolly the sheep", "Two entries name Dolly", "The information given names Dolly", "The input names Dolly the sheep"]) assert.equal(c(claim), "data_meta", claim);
-  assert.equal(c("Dolly the sheep was cloned in Scotland, unprovided"), null, "whole words only: 'unprovided' is not 'provided'");
+  assert.equal(c("The sheep was cloned in Scotland, unprovided"), null, "whole words only: 'unprovided' is not 'provided'");
   for (const claim of ["Two coins share the name Dolly; no texts say more", "Two coins named Dolly, but no claims are made", "Dolly coins say nothing further"]) assert.equal(c(claim), "nothing_said", claim);
   assert.equal(c("Two coins share the name Dolly; no texts say more", empty), null, "true over a story with no text");
   // without the setting, neither check runs
@@ -131,7 +133,7 @@ test("checks: a refused header is asked once more alone with the reason; refused
   const card = dollyCard({ line: "Dolly the sheep was cloned in Scotland" });
   // refused, then a good answer: the second is stored
   {
-    const { h, f, ids } = setup({ card, checks: true, answers: [{ name: "Dolly", claim: "The data says Dolly the sheep was cloned" }, { name: "Dolly", claim: "Dolly the sheep was cloned in Scotland" }] });
+    const { h, f, ids } = setup({ card, checks: true, answers: [{ name: "Dolly", claim: "The data says Dolly the sheep was cloned" }, { name: "Dolly", claim: "The sheep was cloned in Scotland" }] });
     const input = inputOf(card);
     h.headerOf(card, input);
     await h.pump();
@@ -140,7 +142,7 @@ test("checks: a refused header is asked once more alone with the reason; refused
     assert.ok(f.sent[1].messages[0].content.endsWith(`\nYour earlier answer for this story was refused by this service: ${HEADER_FIX_HINTS.data_meta}. Answer again without that fault.`));
     assert.equal(f.sent[1].system[0].text, SYSTEM_TEXT, "the same instructions");
     const s = ids.story(card.sid);
-    assert.deepEqual([s.headerBy, s.claim], ["model", "Dolly the sheep was cloned in Scotland"]);
+    assert.deepEqual([s.headerBy, s.claim], ["model", "The sheep was cloned in Scotland"]);
     assert.deepEqual(h.snapshot().checks, { reasked: 1, reaskOk: 1, reaskRefused: 0, lastReask: "data_meta" });
   }
   // refused twice: refused, by the second reason, never asked a third time
@@ -168,9 +170,15 @@ test("variant: the local instructions only when chosen, with the few-shot exampl
   // and the attribution ending only on the opinion
   assert.ok(LOCAL_HEADER_EXAMPLES.every((e) => !COUNT_OPEN_RE.test(e.claim)), "no count opening");
   assert.ok(LOCAL_HEADER_EXAMPLES.some((e) => /quoted text/.test(e.had)));
-  assert.equal(LOCAL_HEADER_EXAMPLES.filter((e) => /per the linked post/.test(e.claim)).length, 1);
+  // Dec 4: an opinion keeps its voice through the verb ("Posts claim ..."), no example opens with its name, each has keys
+  assert.equal(LOCAL_HEADER_EXAMPLES.filter((e) => /^Posts claim\b/.test(e.claim)).length, 1);
+  for (const e of LOCAL_HEADER_EXAMPLES) {
+    assert.ok(!e.claim.toLowerCase().startsWith(e.name.toLowerCase().split(" ")[0]), e.name);
+    assert.ok(e.keys.length >= 1 && e.keys.every((k) => e.claim.includes(k)), e.name);
+    assert.ok(e.claim.split(/\s+/).length <= 12, e.name);
+  }
   assert.match(LOCAL_SYSTEM_TEXT, /The story is all its coins/); assert.match(LOCAL_SYSTEM_TEXT, /Each detail stays with the coin or post that wrote it/);
-  for (const e of LOCAL_HEADER_EXAMPLES) assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ name: e.name, claim: e.claim })), e.name);
+  for (const e of LOCAL_HEADER_EXAMPLES) assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ name: e.name, claim: e.claim, keys: e.keys })), e.name);
   assert.ok(!SYSTEM_TEXT.includes("EXAMPLES") && !SYSTEM_TEXT_UPDATES.includes("EXAMPLES"));
   assert.match(LOCAL_SYSTEM_TEXT, /never describe the data or the input/i);
   assert.equal(buildRequest({ model: "claude-sonnet-5-5", input: { ...input, basis: { ...input.basis, upd: 4 } }, variant: "local" }).system[0].text, LOCAL_SYSTEM_TEXT_UPDATES);
@@ -179,10 +187,10 @@ test("variant: the local instructions only when chosen, with the few-shot exampl
   assert.ok(LOCAL_HEADER_EXAMPLES.some((e) => /only a link/.test(e.had) && !DATA_META.some((w) => new RegExp(`\\b${w}\\b`, "i").test(e.claim))));
   assert.ok(!LOCAL_HEADER_EXAMPLES.some((e) => /share the name/.test(e.claim)));
   // StoryHeaders sends it only with variant 'local'
-  const a = setup({ card, variant: "local", answers: [{ name: "Dolly", claim: "Dolly the sheep was cloned in Scotland" }] });
+  const a = setup({ card, variant: "local", answers: [{ name: "Dolly", claim: "The sheep was cloned in Scotland" }] });
   a.h.headerOf(card, input); await a.h.pump();
   assert.equal(a.f.sent[0].system[0].text, LOCAL_SYSTEM_TEXT);
-  const b = setup({ card, answers: [{ name: "Dolly", claim: "Dolly the sheep was cloned in Scotland" }] });
+  const b = setup({ card, answers: [{ name: "Dolly", claim: "The sheep was cloned in Scotland" }] });
   b.h.headerOf(card, input); await b.h.pump();
   assert.equal(b.f.sent[0].system[0].text, SYSTEM_TEXT);
 });
@@ -230,9 +238,9 @@ test("thin, review: a story whose coins are 'Not read yet' is not thin (its hone
   const copies = { key: "n:7", kind: "narrative", coinsN: 6, narrative: { id: 7, title: "Dolly" }, coins: ["d1", "d2", "d3"].map((m) => row(m, "Dolly", { copies: [{ mint: `${m}c` }, { mint: `${m}x`, dust: true }] })) };
   const inC = inputOf(copies);
   assert.equal(inC.facts.coins, 6);
-  assert.deepEqual(thinHeader(copies, inC), { title: "Dolly", claim: "Six coins share the name Dolly; no texts or posts say more", n: 6 });
+  assert.deepEqual(thinHeader(copies, inC), { title: "Dolly", claim: "6 coins, no story yet", n: 6 });
   const one = setup({ card: copies, thin: true });
-  assert.deepEqual(one.h.headerOf(copies, inC), { title: "Dolly", claim: "Six coins share the name Dolly; no texts or posts say more", by: "server", n: 6 });
+  assert.deepEqual(one.h.headerOf(copies, inC), { title: "Dolly", claim: "6 coins, no story yet", by: "server", n: 6 });
   // guests by name are left out of the count (the page's coinsN has them: n lets the page say its own count)
   const guest = dollyCard({ extra: [row("g1", "Dolly", { byName: true })] });
   assert.equal(thinHeader(guest, inputOf(guest)).n, 2);
@@ -243,17 +251,17 @@ test("checks, review: facts about the world that use 'data', 'provided', 'entrie
   const input = { evidence: ev, names: [], handles: [], data: { coins: [{ name: "Bloom", symbol: "BLOOM", line: "SpaceX will use Bloom Energy fuel cells in Texas", things: [], narrative: null }], posts: [{ text: ev }], things: [] } };
   const c = (name, claim) => checkHeader({ name, claim }, input, { checks: true });
   for (const [name, claim] of [
-    ["Bloom Energy SpaceX", "Bloom Energy will power the data center SpaceX builds in Texas, per the linked posts"],
-    ["Bloom Energy SpaceX", "Bloom Energy provided fuel cells to SpaceX, per the linked posts"],
+    ["SpaceX data center", "Bloom Energy will power the SpaceX data center in Texas"],
+    ["SpaceX data center", "Bloom Energy provided fuel cells to SpaceX, per the linked posts"],
     ["Fortnite cup", "Contest entries opened for the Fortnite cup, per the linked posts"],
-    ["Bloom Energy SpaceX", "SpaceX will use Bloom Energy fuel cells in Texas; Elon Musk gives no further details"],
-    ["Bloom Energy SpaceX", "Elon Musk does not say when SpaceX starts using Bloom Energy fuel cells in Texas"],
+    ["Bloom Energy SpaceX", "SpaceX will use Bloom Energy fuel cells; Elon Musk gives no further details"],
+    ["Bloom Energy SpaceX", "Elon Musk does not say when SpaceX starts using Bloom Energy"],
   ]) {
     assert.equal(checkHeader({ name, claim }, input), null, `off: ${claim}`);
     assert.equal(c(name, claim), null, claim);
   }
   for (const claim of ["The data shows Bloom Energy fuel cells in Texas", "No text in the data says more about Bloom Energy", "The posts provided name Bloom Energy and SpaceX", "Two entries name Bloom Energy"]) assert.equal(c("Bloom Energy", claim), "data_meta", claim);
-  for (const claim of ["No texts say more about Bloom Energy", "Two coins named Bloom Energy, with no text, links, or posts saying what they claim", "The coins give no claims about Bloom Energy", "Bloom Energy coins, but no claims are made"]) assert.equal(c("Bloom Energy", claim), "nothing_said", claim);
+  for (const claim of ["No texts say more about Bloom Energy", "Two coins named Bloom Energy, no posts saying what they claim", "The coins give no claims about Bloom Energy", "Bloom Energy coins, but no claims are made"]) assert.equal(c("Bloom Energy", claim), "nothing_said", claim);
 });
 
 test("checks, review: a refused answer while a newer offer for the story waits re-asks with the reason, and only a re-ask that goes out is counted", async () => {
@@ -261,7 +269,7 @@ test("checks, review: a refused answer while a newer offer for the story waits r
   const input = inputOf(card);
   let h = null;
   const sent = [];
-  const answers = [{ name: "Dolly", claim: "The data says Dolly the sheep was cloned" }, { name: "Dolly", claim: "Dolly the sheep was cloned in Scotland" }];
+  const answers = [{ name: "Dolly", claim: "The data says Dolly the sheep was cloned" }, { name: "Dolly", claim: "The sheep was cloned in Scotland" }];
   const db = new Db(":memory:"), now = () => T0 * 1000, ids = new StoryIds({ db, now });
   ids.assign([card], T0);
   // the first request: a newer offer for the same story comes in while it is out
@@ -272,7 +280,7 @@ test("checks, review: a refused answer while a newer offer for the story waits r
   assert.equal(sent.length, 2, "one re-ask, never a third request");
   assert.match(sent[1].messages[0].content, /refused by this service: the claim describes the data/);
   assert.deepEqual(h.snapshot().checks, { reasked: 1, reaskOk: 1, reaskRefused: 0, lastReask: "data_meta" });
-  assert.equal(ids.story(card.sid).claim, "Dolly the sheep was cloned in Scotland");
+  assert.equal(ids.story(card.sid).claim, "The sheep was cloned in Scotland");
   assert.equal(h.queue.size, 0);
 });
 

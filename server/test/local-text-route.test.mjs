@@ -25,7 +25,7 @@ const LINE = { subject: "NVIDIA", happened: "Poster says NVIDIA will deploy over
 const id = (n) => String(1_900_000_000_000_000_000n + BigInt(n));
 const offer = (text) => ({ handle: "someone", text, at: T0 - 3600, coinName: "Nvidia coin", coinSymbol: "NVDA", narrativeTitle: null });
 const sentPosts = (req) => JSON.parse(userText(req.messages[0]).split("<posts>\n")[1].split("\n</posts>")[0]);
-const body = (req) => (req.messages[0].content.includes("<posts>") ? { posts: sentPosts(req).map((c) => ({ n: c.n, ...LINE })) } : { name: "Dolly the sheep", claim: "Dolly the sheep was cloned in Scotland" });
+const body = (req) => (req.messages[0].content.includes("<posts>") ? { posts: sentPosts(req).map((c) => ({ n: c.n, ...LINE })) } : { name: "Dolly the sheep", claim: "Cloned in Scotland" });
 const claudeReply = (req) => ({ stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(body(req)) }], usage: { input_tokens: 1000, output_tokens: 200 } });
 const localReply = (req) => ({ model: LOCAL, local: true, stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(body(req)) }], usage: { input_tokens: 1000, output_tokens: 200 } });
 const billing = () => { throw Object.assign(new Error("Your credit balance is too low to access the Anthropic API."), { status: 400, error: { error: { message: "Your credit balance is too low" } } }); };
@@ -148,7 +148,7 @@ test("story headers, route local: local instructions, $0, stored by 'local' and 
   assert.deepEqual([s.headerBy, s.title], ["local", "Dolly the sheep"]);
   assert.equal(w.db.spendGet(DAY).usd, 0);
   assert.deepEqual(w.h.snapshot().local, { answered: 1, written: 1, failed: 0 });
-  assert.deepEqual(w.h.headerOf(w.card, w.input, { offer: false }), { title: "Dolly the sheep", claim: "Dolly the sheep was cloned in Scotland" }, "served as a model header");
+  assert.deepEqual(w.h.headerOf(w.card, w.input, { offer: false }), { title: "Dolly the sheep", claim: "Cloned in Scotland" }, "served as a model header");
   // between rechecks routesLocal() reads false for a moment: no re-ask
   route.until = 0;
   w.h.headerOf(w.card, w.input);
@@ -182,7 +182,7 @@ test("story headers off (no route): the standard request and 'model' as before; 
 test("review: after a restart (a new route, Claude still refusing) no local header is asked again; a refused Claude rewrite keeps the local header", async () => {
   const { route, claude } = routeOf({ now: () => T0 * 1000 });
   const w = headers({ route });
-  w.ids.setHeader(w.card.sid, { title: "Dolly the sheep", claim: "Dolly the sheep was cloned in Scotland", hash: "x", by: "local", basis: w.input.basis, at: T0 });
+  w.ids.setHeader(w.card.sid, { title: "Dolly the sheep", claim: "Cloned in Scotland", hash: "x", by: "local", basis: w.input.basis, at: T0 });
   assert.equal(route.routing, "claude", "a new route starts on the default");
   w.h.headerOf(w.card, w.input);
   assert.equal(w.h.queue.size, 0, "no storm of re-asks on start-up");

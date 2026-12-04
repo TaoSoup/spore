@@ -75,7 +75,20 @@ test("eventHeader: every refusal, in order", () => {
   assert.equal(eventHeader(srow("Poster says X", { withdrawn_at: T0 + 5 })).why, "withdrawn");
   assert.equal(eventHeader({ ...srow("Poster says X"), source_post_id: "other" }).why, "no_line");
   for (const k of ["announce", "claim", "pitch", "personal"]) assert.equal(eventHeader(srow("Poster says X did Y", { kind: k })).why, "kind", k);
-  assert.equal(eventHeader(srow("NSA calls for a shift")).why, "shape");
+  // Dec 4 (post-line rules 4): a line with no opener is the source's own sentence; a verb opening gets its subject back
+  assert.deepEqual([eventHeader(srow("NSA calls for a shift")).ok, eventHeader(srow("NSA calls for a shift")).text], [true, "Watcher.Guru reports NSA calls for a shift"]);
+  assert.equal(eventHeader(srow("A runaway horse stopped at a McDonald's")).text, "Watcher.Guru reports a runaway horse stopped at a McDonald's");
+  assert.equal(eventHeader({ ...srow("Will deploy 200,000 GPUs in Israel"), evidence: { lines: [{ postId: "p1", kind: "event", subject: "NVIDIA", happened: "Will deploy 200,000 GPUs in Israel", handle: "WatcherGuru" }] } }).text, "Watcher.Guru reports NVIDIA will deploy 200,000 GPUs in Israel");
+  assert.equal(eventHeader(srow("Calls for a shift")).text, "Watcher.Guru reports Subject calls for a shift", "no subject on the line: the row's");
+  // a capitalised first word that is no plain verb is a name or a noun: kept as written, never lower-cased, no subject in front
+  const r4 = (subject, happened) => eventHeader({ ...srow(happened), evidence: { lines: [{ postId: "p1", kind: "event", subject, happened, handle: "WatcherGuru" }] } });
+  for (const [subject, happened] of [["Moo Deng", "Zoo names her new sibling"], ["Greenland", "Denmark rejects a bid to buy the island"], ["Grok", "Musk unveils a new model"], ["Starship", "Elon said the launch slips to March"], ["SpaceX", "Starlink outage hits millions"], ["Texas", "Paris bans scooters"]]) {
+    const h = r4(subject, happened);
+    assert.deepEqual([h.ok, h.text, h.rest], [true, `Watcher.Guru reports ${happened}`, happened], `${subject}: ${happened}`);
+  }
+  assert.equal(r4("Grok", "Unveils a new model").text, "Watcher.Guru reports Grok unveils a new model", "verb first: subject in front");
+  assert.equal(r4("Will Smith", "Will Smith wins an award").text, "Watcher.Guru reports Will Smith wins an award");
+  assert.equal(eventHeader(srow("Denies the poster's report")).why, "shape", "no opener, but the poster named later");
   assert.equal(eventHeader(srow("Says the poster X")).why, "shape");
   for (const v of ["asks whether X died", "argues X will die soon", "proposes a coin for X", "announces a new coin", "names X the winner", "asked if X died"]) assert.equal(eventHeader(srow(`Poster ${v}`)).why, "verb", v);
   for (const r of ["FT reports Nvidia CEO Jensen Huang will step down", "reports claim X died", "X died according to TMZ", "Reuters reported a deal"]) assert.equal(eventHeader(srow(`Poster says ${r}`)).why, "two_voices", r);

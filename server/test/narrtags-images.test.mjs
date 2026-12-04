@@ -4,6 +4,7 @@
 // for a coin sent with its picture, `had_img` stored and migrated, the one re-ask of a page coin answered "none"
 // without its picture, and a credit-balance 400 named "billing". Fakes only: no network, no model provider.
 import { test } from "node:test";
+import { COIN_LINE_VERSION as LINE_V } from "../lib/coin-lines.mjs";
 import assert from "node:assert/strict";
 import {
   NarrTags, TagEngine, MemoryTagStore, DEFAULT_MODEL, RECHECK_MS, SYSTEM_TEXT, SYSTEM_TEXT_PICTURES, IMAGE_PX, IMG_WAIT_MS,
@@ -384,10 +385,10 @@ test("a line-only re-read sent with the picture stores had_img with the line, so
   await t.pump();
   assert.equal(client.calls.length, 1);
   assert.deepEqual(sentCoins(client.calls[0].req).map((c) => [c.symbol, c.picture ?? false]), [["A", true]]);
-  assert.deepEqual([db.tagGet("a").narrativeId, db.tagGet("a").lineV, db.tagGet("a").line, db.tagGet("a").hadImg], [id, 3, null, true], "the tag stands; had_img is now set");
+  assert.deepEqual([db.tagGet("a").narrativeId, db.tagGet("a").lineV, db.tagGet("a").line, db.tagGet("a").hadImg], [id, LINE_V, null, true], "the tag stands; had_img is now set");
   const m = t.storyLineOf("a");
   assert.equal(m.hadImg, true, "the cached answer knows the picture was read");
   const l = coinStoryLine(m, { name: "a coin", symbol: "A", description: null, post: null, image: true });
-  assert.equal(l.happened, "No story stated in its name, description or post", "read with its picture, nothing stated: the picture is never described");
+  assert.equal(l.happened, "No story yet", "read with its picture, nothing stated: the picture is never described");
   t.stop(); db.close();
 });

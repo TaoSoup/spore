@@ -6,7 +6,7 @@
 // is the poster's own life. A fake client and a fake clock: no network, no model provider.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PostLines, NEWS_POST_MIN_CREATORS, CREATORS_TTL_MS, CREATORS_WINDOW_S, EARLY, MAX_WAITING, FILL_WAIT_MS, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, LOCAL_LINE_EXAMPLES, countCreators, checkLine } from "../lib/post-lines.mjs";
+import { PostLines, LINE_RULES_KEY, NEWS_POST_MIN_CREATORS, CREATORS_TTL_MS, CREATORS_WINDOW_S, EARLY, MAX_WAITING, FILL_WAIT_MS, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, LOCAL_LINE_EXAMPLES, countCreators, checkLine } from "../lib/post-lines.mjs";
 import { SELF_MAX_DEPLOYERS, knownReader } from "../lib/posters.mjs";
 import { DEFAULT_MODEL, userText } from "../lib/narrtags.mjs";
 import { Db } from "../lib/db.mjs";
@@ -144,7 +144,7 @@ test("kind teaching: a public figure's or famous animal's death told by others i
   assert.match(LOCAL_SYSTEM_TEXT, /A famous person's or animal's death is an event, never personal/);
   const dahuang = LOCAL_LINE_EXAMPLES.find((e) => e.subject === "Dahuang");
   assert.equal(dahuang.kind, "event", "a famous dog's death announced by others");
-  assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ subject: dahuang.subject, happened: dahuang.happened, kind: "event", keys: dahuang.keys })));
+  assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ subject: dahuang.subject, happened: dahuang.happened, kind: "event", keys: dahuang.keys, from: "post" })));
   const personal = LOCAL_LINE_EXAMPLES.filter((e) => e.kind === "personal");
   assert.equal(personal.length, 1);
   assert.match(personal[0].post.text, /^My /, "the one personal example is the poster's own life");
@@ -189,7 +189,36 @@ test("a waiting post at the head of its line is not counted again when offered; 
 
 test("a rumour, an unconfirmed report or a question about a death is a claim or a pitch, never a bare fact, in both instructions; the example has no number", () => {
   for (const [name, text] of [["SYSTEM_TEXT", SYSTEM_TEXT], ["LOCAL_SYSTEM_TEXT", LOCAL_SYSTEM_TEXT]]) {
-    assert.match(text, /Only when the post plainly states it as news: a rumour, an unconfirmed report or a question \("RIP X\?", "reports say X died"\) is a claim \("Poster says"\) or a pitch \("Poster asks"\)/, name);
+    assert.match(text, /Only when the post plainly states it as news: a rumour, an unconfirmed report or a question \("RIP X\?", "reports say X died"\) is a claim or a pitch/, name);
+    assert.doesNotMatch(text, /\("Poster says"\)|\("Poster asks"\)/, `${name}: no opener taught (rules 4)`);
     assert.doesNotMatch(text, /died at 96/, name);
   }
+});
+
+test("a restyle re-ask (rules 4) is never early: not counted, makes no room when the line is full, and waits behind new posts (review Dec 4)", async () => {
+  const oldLine = (db, n) => db.lineSet({ postId: id(n), subject: "Wizard Cat", happened: "Poster says a cat in a wizard hat walks across a stage", kind: "claim", state: "ok", asks: 1, model: DEFAULT_MODEL, at: T0, chips: ["ai"] });
+  const news = { isNews: (h) => h === "Reuters" };
+  // a restyle from a news account: queued at the back, not counted as early; a new ordinary post goes ahead of it
+  const db = new Db(":memory:");
+  db.kvSet(LINE_RULES_KEY, 3);
+  oldLine(db, 1);
+  const { l, client } = lines({ db, known: news, creatorsOf: () => 0, fillMs: 0 });
+  assert.equal(l.restyles(id(1)), true);
+  l.lineOf(id(1));
+  assert.equal(l.offer(id(1), post("restyle", "Reuters")), "queued");
+  assert.deepEqual(l.snapshot().early, { news: 0, creators: 0, promoted: 0, madeRoom: 0 }, "a restyle is not early");
+  assert.equal(l.offer(id(1), post("restyle", "Reuters")), "queued", "offered again while it waits ...");
+  assert.equal(l.snapshot().early.promoted, 0, "... it is not promoted");
+  assert.equal(l.offer(id(2), post("fresh")), "queued");
+  await l.pump();
+  assert.deepEqual(tagsOf(client.calls[0]), ["fresh", "restyle"], "the new post is asked first");
+  // a full line: a restyle from a news account is dropped, no ordinary post is let go for it
+  const db2 = new Db(":memory:");
+  db2.kvSet(LINE_RULES_KEY, 3);
+  oldLine(db2, 50_000);
+  const { l: full } = lines({ db: db2, known: news, creatorsOf: () => 0 });
+  for (let i = 1; i <= MAX_WAITING; i++) full.offer(id(i), post(`p${i}`));
+  full.lineOf(id(50_000));
+  assert.equal(full.offer(id(50_000), post("restyle", "Reuters")), "dropped");
+  assert.deepEqual([full.pending(), full.snapshot().early.madeRoom, full.snapshot().early.news], [MAX_WAITING, 0, 0]);
 });

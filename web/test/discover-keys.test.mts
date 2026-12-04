@@ -2,7 +2,7 @@
 // subjectLine's `keys`): the few words of the sentence a reader should catch first, drawn brighter. A model's own pick
 // (`line.keys`) checked again on the page (whole words, in the sentence, not the whole of it, no overlap, at most 3,
 // in the order they stand), the page's own pick when a line carries none (names, figures with a sign or a unit, words
-// in quote marks), none on the poster's own words, and the markup (components/DiscoverLine.tsx: <mark> text nodes).
+// in quote marks), none on the poster's own words, and the markup (components/DiscoverLine.tsx: <span class="dsc-key"> text nodes).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { StoryCard, StoryRow } from "../src/lib/api.ts";
@@ -103,15 +103,15 @@ const { renderToStaticMarkup } = await import("react-dom/server");
 const { SubjectLineBlock } = await import("../src/components/DiscoverLine.tsx");
 const draw = (L: NonNullable<ReturnType<typeof D.subjectLine>>) => renderToStaticMarkup(createElement(SubjectLineBlock, { L }));
 
-test("6. the sentence as drawn: key points in <mark class=\"dsc-key\">, text nodes only, the same sentence read aloud", () => {
+test("6. the sentence as drawn: key points in <span class=\"dsc-key\">, text nodes only, the same sentence read aloud", () => {
   const L = D.subjectLine(card({ subject: "Elon Musk", happened: ELON, kind: "event", by: "model", chips: ["ai"], keys: ["profile picture", "dog"] }), NOW)!;
   const html = draw(L);
-  assert.ok(html.includes("<span class=\"dsc-ln-h\">Elon Musk changes his <mark class=\"dsc-key\">profile picture</mark> to a <mark class=\"dsc-key\">dog</mark></span>"), html);
+  assert.ok(html.includes("<span class=\"dsc-ln-h\">Elon Musk changes his <span class=\"dsc-key\">profile picture</span> to a <span class=\"dsc-key\">dog</span></span>"), html);
   // a stranger's markup in a key or the sentence is text
   const evil = D.subjectLine(card({ subject: "X", happened: "Poster says <b>Bob</b> & <i>Al</i> won", kind: "event", by: "model", chips: [], keys: ["<b>Bob</b>"] }), NOW)!;
   const e = draw(evil);
-  assert.ok(e.includes("<mark class=\"dsc-key\">&lt;b&gt;Bob&lt;/b&gt;</mark>") && !e.includes("<b>Bob") && !e.includes("<i>"), e);
+  assert.ok(e.includes("<span class=\"dsc-key\">&lt;b&gt;Bob&lt;/b&gt;</span>") && !e.includes("<b>Bob") && !e.includes("<i>"), e);
   // the poster's words: in quote marks, no mark
   const q = draw(D.subjectLine(card({ subject: "Dog", happened: "Elon Musk is a Dog Person now", kind: "thin", by: "server", quote: true, chips: [] }), NOW)!);
-  assert.ok(q.includes("<span class=\"dsc-ln-h\">“Elon Musk is a Dog Person now”</span>") && !q.includes("<mark"));
+  assert.ok(q.includes("<span class=\"dsc-ln-h\">“Elon Musk is a Dog Person now”</span>") && !q.includes("dsc-key"));
 });

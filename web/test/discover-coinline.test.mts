@@ -32,7 +32,7 @@ test("1. a row's story line: a model's line is AI with what it read and its key 
   // drawn as the subject line: the subject, the sentence with its key marked, the AI badge; plain text, no link
   const html = draw(L);
   assert.ok(html.startsWith("<div class=\"dsc-ln\">"), "nothing to open");
-  assert.ok(html.includes("<b class=\"dsc-ln-s\">Moo Deng:</b>") && html.includes("<mark class=\"dsc-key\">pygmy hippo</mark>") && html.includes("class=\"dsc-ln-ai\""));
+  assert.ok(html.includes("<b class=\"dsc-ln-s\">Moo Deng:</b>") && html.includes("<span class=\"dsc-key\">pygmy hippo</span>") && html.includes("class=\"dsc-ln-ai\""));
   assert.ok(draw(Q).includes("“the hippo that bites”"));
   assert.ok(draw(N).includes("dsc-ln-light") && !draw(N).includes("dsc-ln-ai"));
   const evil = draw(D.rowLine(row({ storyLine: sl({ subject: "<img src=x>", happened: "<script>alert(1)</script> hippo" }) }))!);

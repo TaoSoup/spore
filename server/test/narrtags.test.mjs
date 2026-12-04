@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   NarrTags, TagEngine, MemoryTagStore, THEMES, PRICES, DEFAULT_MODEL, BATCH, MAX_ATTEMPTS, GAVE_UP, GAVE_UP_S, BAD_RUN_PAUSE, HOT_MAX, HOT_STALE_MS, MAX_WAITING, API_BASE_URL, PER_MIN, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, OUT_BASE, OUT_PER_COIN, CAPS, TITLE_MAX, NEW_S, RECHECK_MS, META_WAIT_MS, FILL_WAIT_MS,
   cleanTitle, titleKey, cleanText, siteWords, xWords, coinBlock, stripBoilerplate, descText, hasOwnText, titleFitsName, saysSubject, stemWord, applyTagRules, RULES_VERSION, RULES_KEY, buildRequest, estimateInputTokens, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, readReply, classifyError, anthropicClientFactory, SYSTEM_TEXT, REPLY_SCHEMA, userText, PAGE_MIN_BUYERS, postSays } from "../lib/narrtags.mjs";
+import { COIN_LINE_VERSION as LINE_V } from "../lib/coin-lines.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
@@ -164,12 +165,12 @@ test("tagging a batch: existing and new narratives, a near-duplicate title merge
   assert.equal(r.ok, true);
   assert.deepEqual([[...r.done], r.missed], [[["a", 1], ["b", 1], ["c", null], ["x", 2]], ["d"]]);
   assert.deepEqual(store.narrRecent(), [{ id: 2, title: "dog in a hat", theme: "other" }, { id: 1, title: "ai bubble popping", theme: "ai" }]);
-  assert.deepEqual([store.tagGet("a"), store.tagGet("c"), store.tagGet("d")], [{ mint: "a", narrativeId: 1, at: T0, model: "claude-haiku-5-5", asks: 1, hadPost: false, bare: false, hadImg: false, line: null, lineV: 3 }, { mint: "c", narrativeId: null, at: T0, model: "claude-haiku-5-5", asks: 1, hadPost: false, bare: false, hadImg: false, line: null, lineV: 3 }, null]);
+  assert.deepEqual([store.tagGet("a"), store.tagGet("c"), store.tagGet("d")], [{ mint: "a", narrativeId: 1, at: T0, model: "claude-haiku-5-5", asks: 1, hadPost: false, bare: false, hadImg: false, line: null, lineV: LINE_V }, { mint: "c", narrativeId: null, at: T0, model: "claude-haiku-5-5", asks: 1, hadPost: false, bare: false, hadImg: false, line: null, lineV: LINE_V }, null]);
   assert.deepEqual(sentNarratives(client.calls[0].req), ["(none yet)"]);
   clock.t += 60_000;
   const r2 = await e.tag([coin("e"), coin("f", { post: { handle: "h", text: "woof" }, asks: 1 })]);
   assert.deepEqual([[...r2.done], sentNarratives(client.calls[1].req)], [[["e", 1], ["f", 2]], ["1 | ai | ai bubble popping", "2 | other | dog in a hat"]]);
-  assert.deepEqual(store.tagGet("f"), { mint: "f", narrativeId: 2, at: T0 + 60, model: "claude-haiku-5-5", asks: 2, hadPost: true, bare: false, hadImg: false, line: null, lineV: 3 });
+  assert.deepEqual(store.tagGet("f"), { mint: "f", narrativeId: 2, at: T0 + 60, model: "claude-haiku-5-5", asks: 2, hadPost: true, bare: false, hadImg: false, line: null, lineV: LINE_V });
   assert.equal(store.narrCount(), 2, "\"dogs in hats\" is the narrative that exists");
   assert.deepEqual([e.stats.requests, e.stats.ok, e.stats.newNarratives, e.stats.merged, e.stats.coinsTagged, e.stats.coinsNone, e.stats.coinsMissed], [2, 2, 2, 2, 5, 1, 1]);
   assert.equal(client.made(), 1, "one client for the engine's life");
@@ -509,7 +510,7 @@ test("a coin answered none is asked once more when the text of its linked post h
   t.offer("a", 15, { hot: true }); t.offer("b", 15, { hot: true });
   await t.pump();
   assert.deepEqual([client.calls.length, sentCoins(client.calls[1].req).map((c) => [c.symbol, c.post?.text])], [2, [["A", "the story behind it"]]]);
-  assert.deepEqual([db.tagGet("a"), t.tagOf("a").title, db.tagCounts(), t.pageStats().tagged], [{ mint: "a", narrativeId: 1, at: db.tagGet("a").at, model: DEFAULT_MODEL, asks: 2, hadPost: true, bare: false, hadImg: false, line: null, lineV: 3 }, "post story", { tagged: 1, none: 1 }, 1]);
+  assert.deepEqual([db.tagGet("a"), t.tagOf("a").title, db.tagCounts(), t.pageStats().tagged], [{ mint: "a", narrativeId: 1, at: db.tagGet("a").at, model: DEFAULT_MODEL, asks: 2, hadPost: true, bare: false, hadImg: false, line: null, lineV: LINE_V }, "post story", { tagged: 1, none: 1 }, 1]);
   // a flagged post's text is never sent
   model.add("f", { twitter: "https://x.com/who/status/1700000000000000002" });
   stored.set("1700000000000000002", { id: "1700000000000000002", state: "ok", handle: "rude", text: "", flagged: true });
@@ -808,8 +809,9 @@ test("the instructions: reuse only for the same specific story, none when unsure
   assert.doesNotMatch(SYSTEM_TEXT, /unmistakably|\n- When unsure: "none"/, "the caution no longer overrides the name rule");
   assert.doesNotMatch(SYSTEM_TEXT, /Do not guess from a ticker\.|a name that carries a listed story's distinctive word is not a guess|Any other no_text coin/, "no rule left that contradicts the name rules or reaches coins whose text names a subject");
   assert.doesNotMatch(SYSTEM_TEXT, /recommend|likely to rise|\bearly\b|\bsignal\b|\balpha\b|\binvest|\bbuy\b|\bprofit/i);
-  // the story line's section (Nov 28) added about 2 000 characters; still one cached block
-  assert.ok(SYSTEM_TEXT.length < 9_000, `compact: ${SYSTEM_TEXT.length} characters, sent (cached) with every request`);
+  // the story line's section (Nov 28) added about 2 000 characters, the Dec 4 headline rules and the owner's examples
+  // about 500 more; still one cached block
+  assert.ok(SYSTEM_TEXT.length < 10_000, `compact: ${SYSTEM_TEXT.length} characters, sent (cached) with every request`);
   const item = REPLY_SCHEMA.properties.coins.items;
   assert.deepEqual([item.properties.retitle, item.required, item.additionalProperties], [{ type: "string" }, ["n", "kind", "id", "title", "theme", "retitle", "line"], false]);
   // a full batch of answers that all carry a title or a retitle and a story line at its caps (24 + 90 characters, 3 keys)
@@ -890,7 +892,7 @@ test("the empty-coin guard: a coin with no text of its own, priced in another co
     assert.ok(ai && moo && store.narrCount() === 3, "the title a guarded coin asked for is made only by the coin with text");
     assert.deepEqual([e.stats.forcedNone, e.stats.coinsTagged, e.stats.coinsNone, e.stats.newNarratives, e.stats.merged, r.missed], [5, 6, 6, 2, 0, []]);
     assert.deepEqual([sentCoins(client.calls[0].req)[3], sentCoins(client.calls[0].req)[10].no_text], [{ n: 4, name: "Kid", symbol: "KID", paired_with: "Bigfoot (BIGFOOT)", pair_narrative: "trump files on bigfoot", no_text: true }, true], "the pairing is shown, and it does not stand in for text");
-    assert.deepEqual(store.tagGet("turkey"), { mint: "turkey", narrativeId: null, at: T0, model: DEFAULT_MODEL, asks: 1, hadPost: false, bare: true, hadImg: false, line: null, lineV: 3 }, "stored as an answer: the coin is not asked again and again");
+    assert.deepEqual(store.tagGet("turkey"), { mint: "turkey", narrativeId: null, at: T0, model: DEFAULT_MODEL, asks: 1, hadPost: false, bare: true, hadImg: false, line: null, lineV: LINE_V }, "stored as an answer: the coin is not asked again and again");
     assert.equal(sentCoins(client.calls[0].req)[0].description, undefined, "the model never saw the boilerplate");
     store.close?.();
   }
@@ -1213,12 +1215,12 @@ test("a stored answer is read again for its refs alone when the page lists it (s
   applyTagRules(db, quiet);
   const lineOf = (s) => ({ subject: s, happened: `${s} story line`, keys: [], source: "description" });
   model.add("old", { name: "Useless Shitty Dollar 1", symbol: "USD1", description: "the useless dollar" });
-  model.add("both", { name: "Both", symbol: "BOTH", description: "both is a hippo at a zoo" });
+  model.add("both", { name: "Both", symbol: "BOTH", description: "Hippo living at a zoo" });
   model.add("done", { name: "Done", symbol: "DONE" });
   db.tagSet({ mint: "old", narrativeId: null, at: T0 - 400, model: DEFAULT_MODEL, asks: 2, line: lineOf("Old"), lineV: COIN_LINE_VERSION });
   db.tagSet({ mint: "both", narrativeId: null, at: T0 - 400, model: DEFAULT_MODEL, asks: 2 });
   db.tagSet({ mint: "done", narrativeId: null, at: T0 - 400, model: DEFAULT_MODEL, asks: 2, line: lineOf("Done"), lineV: COIN_LINE_VERSION, refsV: REFS_VERSION });
-  const answer = (req) => reply(sentCoins(req).map((c) => R(c.n, { kind: "new", title: "some other story", theme: "ai", line: { subject: c.name, happened: c.symbol === "BOTH" ? "both is a hippo at a zoo" : "the useless dollar", keys: [] }, parody_of: c.symbol === "USD1" ? { ticker: "USD1", names: ["USD1 stablecoin"] } : { ticker: "", names: [] } })));
+  const answer = (req) => reply(sentCoins(req).map((c) => R(c.n, { kind: "new", title: "some other story", theme: "ai", line: { subject: c.name, happened: c.symbol === "BOTH" ? "Hippo living at a zoo" : "the useless dollar", keys: [] }, parody_of: c.symbol === "USD1" ? { ticker: "USD1", names: ["USD1 stablecoin"] } : { ticker: "", names: [] } })));
   // off: a coin with its line is not read again, and no refs are reported
   const off = tagger({ db, model, client: fakeClient(answer) });
   for (const m of ["old", "both", "done"]) { off.t.tagOf(m); off.t.reline(m, 5); }
@@ -1235,7 +1237,7 @@ test("a stored answer is read again for its refs alone when the page lists it (s
   assert.deepEqual(sentCoins(client.calls[0].req).map((c) => c.symbol), ["USD1", "BOTH"]);
   assert.equal(db.narrByKey("some other story"), null, "a re-read never files a coin");
   assert.deepEqual([db.tagGet("old").narrativeId, db.tagGet("old").line, db.tagGet("old").refsV], [null, lineOf("Old"), REFS_VERSION], "a current line is kept as it was");
-  assert.deepEqual([db.tagGet("both").line?.happened, db.tagGet("both").lineV, db.tagGet("both").refsV], ["both is a hippo at a zoo", COIN_LINE_VERSION, REFS_VERSION]);
+  assert.deepEqual([db.tagGet("both").line?.happened, db.tagGet("both").lineV, db.tagGet("both").refsV], ["Hippo living at a zoo", COIN_LINE_VERSION, REFS_VERSION]);
   assert.deepEqual([t.parodyOf("old"), t.refsOf("old")], [{ ticker: "USD1" }, [{ id: 1, name: "USD1 stablecoin", kind: "asset", how: "parody" }]]);
   for (const m of ["old", "both", "done"]) t.reline(m, 99);
   assert.equal(t.pending(), 0, "once");

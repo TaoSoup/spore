@@ -282,7 +282,7 @@ test("headerInput with an update: earlier as data, the latest coins and posts ma
 test("StoryHeaders: a newer update is a material change (the same basis otherwise), still MIN_GAP_S apart and PER_HOUR; once per wave; the checked claim is written onto the update", async () => {
   const db = new Db(":memory:"), c = { t: T0 * 1000 }, now = () => c.t;
   const ids = new StoryIds({ db, now }), up = new StoryUpdates({ db, now, log: quiet });
-  const sent = [], answers = [{ name: "Winston", claim: "Winston went viral on reddit" }, { name: "Winston", claim: "A memorial was posted for Winston" }, { name: "Winston", claim: "Winston has a new cat" }];
+  const sent = [], answers = [{ name: "Winston", claim: "Went viral on reddit" }, { name: "Winston", claim: "A memorial was posted for Winston" }, { name: "Winston", claim: "Has a new cat" }];
   const factory = async () => ({ messages: { create: async (req) => { sent.push(req); return { stop_reason: "end_turn", usage: { input_tokens: 400, output_tokens: 30 }, content: [{ type: "text", text: JSON.stringify(answers.shift()) }] }; } } });
   const h = new StoryHeaders({ db, ids, cfg: { on: true, model: "claude-sonnet-5-5", dailyUsd: 1, inUsdPerM: 3, outUsdPerM: 15 }, on: true, clientFactory: factory, now, perHour: 1, updates: up, log: quiet });
   const card = { key: "n:1", kind: "narrative", coinsN: 2, narrative: { id: 1, title: WIN }, post: null, coins: [{ mint: "a", name: "Winston", symbol: "WIN", tf: { buyers: 9 }, narrative: { id: 1, title: WIN }, storyLine: { subject: "Winston", happened: "Winston went viral on reddit, a memorial was posted for Winston, Winston has a new cat", source: "post" } }, { mint: "b", name: "Winnie", symbol: "WNE", tf: { buyers: 3 }, narrative: { id: 1, title: WIN } }] };
@@ -291,14 +291,14 @@ test("StoryHeaders: a newer update is a material change (the same basis otherwis
   const input = (id) => headerInput(card, { update: { id, earlier: null, isLatest: () => true } });
   h.headerOf(card, input(u1)); await h.pump();
   assert.equal(sent.length, 1);
-  assert.deepEqual([db.updateLatest("n:1").happened, db.updateLatest("n:1").by], ["Winston went viral on reddit", "header"], "the claim written onto the update");
+  assert.deepEqual([db.updateLatest("n:1").happened, db.updateLatest("n:1").by], ["Went viral on reddit", "header"], "the claim written onto the update");
   h.headerOf(card, input(u1)); await h.pump();
   assert.equal(sent.length, 1, "the same update and basis: not again");
   const u2 = db.updateOpen({ story_key: "n:1", at: T0, coins: 3, by: "code" });
   h.headerOf(card, input(u2)); await h.pump();
   assert.equal(sent.length, 1, "a new update within MIN_GAP_S: not yet");
   c.t += MIN_GAP_S * 1000;
-  assert.equal(h.headerOf(card, input(u2)).claim, "Winston went viral on reddit", "the old header is served meanwhile");
+  assert.equal(h.headerOf(card, input(u2)).claim, "Went viral on reddit", "the old header is served meanwhile");
   await h.pump();
   assert.equal(sent.length, 1, "PER_HOUR (1 here): the hour's request went out 30 min ago");
   c.t += MIN_GAP_S * 1000;
@@ -316,7 +316,7 @@ test("StoryHeaders: a newer update is a material change (the same basis otherwis
   assert.equal(sent.length, 2, "put in line once MIN_GAP_S passed; the hour's one request went 30 min ago");
   c.t += MIN_GAP_S * 1000;
   await h.pump();
-  assert.deepEqual([sent.length, db.updateLatest("n:1").happened], [3, "Winston has a new cat"]);
+  assert.deepEqual([sent.length, db.updateLatest("n:1").happened], [3, "Has a new cat"]);
   assert.equal(sent[2].system[0].text, SYSTEM_TEXT_UPDATES);
   db.close();
 });

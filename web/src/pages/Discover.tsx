@@ -4,7 +4,8 @@
 // stories of the story gate first; lib/discover.ts oneList keeps that order, or ranks an older server's by buyers).
 // Every coin the server lists is reachable: the first 20 entries, then "Show 20 more" with what waits behind it
 // counted ("12 more stories · 40 more coins"), and under the list the coins the server never grouped (past its cap).
-// - A story (two or more coin rows of one card) is a contained block: a header, then its rows. The header keeps the
+// - ONE CARD for everything (owner's design, Dec 4): a story and a coin alone are the same block, a header, then its
+//   rows; they differ only in size (a coin alone holds one row). A story (two or more coin rows of one card): the header keeps the
 //   story line ("Subject: what happened", components/DiscoverLine.tsx SubjectLineBlock: a model's summary of the
 //   starting post marked "AI", the poster's own words one tap away), its kind ("News", "Meme", "Person", ...) and who
 //   it is about ("about Elon Musk", KindTag), the origin (the post or X account, the lead coin's deployer;
@@ -13,9 +14,11 @@
 // - A story's rows are sorted by market cap (a toggle in the bar sorts them by volume over the timeframe; kept in this
 //   browser); the top row, the story's runner, carries a thin accent mark. Three rows show; the rest wait behind
 //   "+N more coins", which opens in place.
-// - A coin alone (a one-coin card, or a loose coin) is a plain row with one compact line under its name: its kind,
-//   "about ...", and its story line cut to one line (SoloLine; lib/discover.ts soloLine), with its post on X.
-// - Every row says who launched it ("by 7xQa…3fAb · 4 in 24 h"), its age, the measured dev and top-10 shares, and its
+// - A coin alone (a one-coin card, or a loose coin) has the same header: its line at the same size (lib/discover.ts
+//   soloCardLine; "<Name>: No story yet" when there is nothing to say), its source line ("From @x's post · 8 min ago",
+//   "From its description", the deployer; soloOrigin), its own buyers of the last 5 minutes when its card has no
+//   attention record (coinFive), then its one row (the deployer not said again there).
+// - Every row says who launched it ("by 7xQa…3fAb · 4 in 24 h"; a coin alone says it once, on its source line), its age, the measured dev and top-10 shares, and its
 //   numbers: buyers, market cap and its change, liquidity, volume and txns over the timeframe (a phone keeps buyers,
 //   market cap and volume).
 // - "N hidden as bot dust · Show": coins left out of the list (a market cap over 100 times the liquidity, or under $5
@@ -48,13 +51,13 @@ import {
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
   listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  alsoAboutView, besideOrigin, earlierView, closeShrunk, cueShown, originParts, showMore, shownStories, soloLine, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
-  type LiveTrade, type OneEntry, type OneOrder, type RowSort, type StoriesView, type StoryShown,
+  alsoAboutView, besideOrigin, coinFive, earlierView, closeShrunk, cueShown, originHasDeployer, originParts, showMore, shownStories, soloCardLine, soloOrigin, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
+  type LiveTrade, type OneEntry, type OneOrder, type OriginPart, type RowSort, type StoriesView, type StoryShown, type SubjectLine,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
 import StoryChart from "../components/StoryChart";
-import { AlsoAbout, CuePill, EarlierLine, KindTag, OriginLine, RowTags, SoloLine, SubjectLineBlock, UpdatesLine, plainRowSub } from "../components/DiscoverLine";
+import { AlsoAbout, CuePill, EarlierLine, KindTag, OriginLine, RowTags, SubjectLineBlock, UpdatesLine } from "../components/DiscoverLine";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
 import { useStats, useTick } from "../lib/hooks";
@@ -191,12 +194,12 @@ function Cols({ tf }: { tf: Tf }) {
 
 type RowOpts = { t: TradeCtl; tf: Tf; now: number; dups: ReadonlySet<string>; sort: RowSort };
 /// One coin row and, under it, the coins folded into it (same ticker and image, or a dust coin of the story's name),
-/// one line each. A plain row: the story is said once, in its header. `runner`: the story's top row; `line`: a single
-/// coin's compact story line; `sub`: a single coin's post link when it has nothing else to say.
-function RowAndCopies({ r, o, runner, line, sub }: { r: StoryShown; o: RowOpts; runner?: boolean; line?: ReactNode; sub?: { text: string; href: string | null } | null }) {
+/// one line each. A plain row: the story is said once, in its card's header. `runner`: the story's top row; `noDep`:
+/// the header's source line already names its deployer (a coin alone).
+function RowAndCopies({ r, o, runner, noDep }: { r: StoryShown; o: RowOpts; runner?: boolean; noDep?: boolean }) {
   return (
     <>
-      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} runner={runner ? RUNNER_TITLE[o.sort] : undefined} extra={<RowTags r={r} line={line} sub={sub} />} />
+      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} runner={runner ? RUNNER_TITLE[o.sort] : undefined} extra={<RowTags r={r} noDep={noDep} />} />
       {copiesOf(r).map((k) => (
         <li key={k.mint} className="dsc-copyrow" title={COPIES_TITLE}>
           <span className="dsc-vh">Same ticker and image: </span>
@@ -216,13 +219,14 @@ function Rows({ rows, o }: { rows: readonly StoryShown[]; o: RowOpts }) {
 /// The header sparkline's drawing box (CSS stretches it).
 const SPARK_W = 128, SPARK_H = 32;
 
-/// The attention figure at a header's right: the buyers of the last 5 minutes (a story with an attention record) or of
-/// the timeframe, big, and the story's last 3 hours as a small shape.
-function HeadAtt({ five, g, total, unit, distinct, tf, sp }: { five: boolean; g: ReturnType<typeof glance>; total: string; unit: string; distinct?: boolean; tf: Tf; sp: ReturnType<typeof sparkGeo> }) {
+/// The attention figure at a header's right: a number, big (the buyers of the last 5 minutes of a story with an
+/// attention record, a coin alone's own buyers of the last 5 minutes, or the buyers over the timeframe), what it counts
+/// under it, and the story's last 3 hours as a small shape when there is a series.
+function HeadAtt({ num, label, title, sp }: { num: string; label: string; title: string; sp: ReturnType<typeof sparkGeo> }) {
   return (
     <div className="dsc-hx-att">
-      <div className="dsc-hx-num" title={five ? g!.buyersTitle : distinct ? `Wallets that bought over ${tfWords(tf)}, each counted once across the coins of this story` : `Buyers over ${tfWords(tf)}, added up over the coins of this story`}>
-        <b>{five ? g!.buyers : total}</b><span>{five ? g!.buyersLabel : `${unit} · ${tfWords(tf)}`}</span>
+      <div className="dsc-hx-num" title={title}>
+        <b>{num}</b><span>{label}</span>
       </div>
       {sp && (
         <div className="dsc-hx-sp" aria-hidden="true">
@@ -234,56 +238,84 @@ function HeadAtt({ five, g, total, unit, distinct, tf, sp }: { five: boolean; g:
   );
 }
 
-/// One entry of the list. A coin alone (a one-coin card or a loose row) is a plain row with one compact line of its
-/// story under its name (its kind, "about ...", its line: SoloLine), its copies folded under it as ever; with nothing
-/// to say it keeps a link to its post. A story of several coins: a block with a header (not a control), its first three
-/// rows (the top one its runner), and "+N more coins", which opens the rest in place. `nar`: narratives are shown.
-/// `onPage` / `goTo`: whether a story (by card key) is drawn on the page, and scroll to it ("Also about ...").
+/// One entry of the list: ONE CARD for everything (the owner's design, Dec 4: a story and a single coin differ only in
+/// size). A contained block with a header (not a control): the "Subject: what happened" line (SubjectLineBlock, key
+/// points underlined), under it the source line (OriginLine: whose post and how old, the coin's own text, the deployer),
+/// on the right the buyers of the last 5 minutes, big, with the last 3 hours as a small shape when there is a series;
+/// then its rows. A story of several coins: its first three rows (the top one its runner), "+N more coins", which opens
+/// the rest in place, and the count and Chart control under a hairline. A coin alone (a one-coin card or a loose row):
+/// one row, no runner, no "+N more"; its line is soloCardLine ("<Name>: No story yet" when there is nothing to say), the
+/// deployer said once (on the source line, not again on the row), and the Chart control only when its card has a
+/// series. `nar`: narratives are shown. `onPage` / `goTo`: whether a card (by key) is drawn on the page, and scroll to
+/// it ("Also about ...").
 function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e: OneEntry; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; onPage: (key: string) => boolean; goTo: (key: string) => void }) {
   const id = useId(), chartId = useId();
-  if (!e.head) {
-    const r = e.rows[0];
-    if (!r) return null;
-    // a one-coin card the read no longer has: its row says so, as a row would
-    const row = e.left && !r.left ? { ...r, left: true, moved: e.moved } : r;
-    const L = soloLine(e.card, r, o.now, nar, e.card ? e.coinsN : 1);
-    const k = entryKind(e.card, r);
-    return <RowAndCopies r={row} o={o} line={<SoloLine L={L} k={k} />} sub={L ? null : plainRowSub(e.card)} />;
-  }
+  const one = !e.head;
+  const r0 = e.rows[0];
+  if (!r0) return null;
   const h = storyHeader(e, o.now, nar);
-  const { shown, more } = storySplit(e.rows, open);
-  const label = h.kind === "narrative" ? `Story: ${h.title}` : h.kind === "post" ? `${h.title} ${h.sub}` : h.title;
   // story attention (a newer server): the buyers of the last 5 minutes and the last 3 hours as a shape, and the control
   // that opens the chart (lib/story-attention.ts); a subject block has no attention record of its own yet
   const g = glance(e.card?.attention, o.now);
   const subj = !!e.card?.subject;
-  // the header's parts: the story line (subjectLine) with its kind beside it, its origin, the attention figure
-  const origin = originParts(e.card?.origin, o.now, { group: true, post: e.card?.post ?? null });
-  const SL0 = subjectLine(e.card, o.now, nar, { coinsN: e.coinsN });
-  const SL = SL0 ? besideOrigin(SL0, origin) : null;
-  const k = entryKind(e.card);
   const five = !!(g && e.card && !subj);
-  // the chart reads the card's series; a card with none (led by a story link alone) has no chart to open
+  // the header's parts: the line with its kind beside it, its source line. A coin alone: its own line and the source of
+  // that coin (another coin's facts left out); a story: its card's line and origin
+  let SL: SubjectLine | null, origin: OriginPart[] | null;
+  if (one) {
+    const L = soloCardLine(e.card, r0, o.now, nar, e.card ? e.coinsN : 1);
+    origin = soloOrigin(e.card, r0, L, o.now);
+    SL = besideOrigin(L, origin);
+  } else {
+    origin = originParts(e.card?.origin, o.now, { group: true, post: e.card?.post ?? null });
+    const SL0 = subjectLine(e.card, o.now, nar, { coinsN: e.coinsN });
+    SL = SL0 ? besideOrigin(SL0, origin) : null;
+  }
+  const k = one ? entryKind(e.card, r0) : entryKind(e.card);
+  // a coin alone that left the read (its card, or the row itself): the card says so once, in its header, and is dimmed
+  // as a whole (the row is not dimmed a second time)
+  const left = e.left || (one && r0.left === true);
+  const moved = one && r0.left === true ? r0.moved === true : e.moved;
+  const label = one ? `${SL!.subject} (${sym(r0)})` : h.kind === "narrative" ? `Story: ${h.title}` : h.kind === "post" ? `${h.title} ${h.sub}` : h.title;
+  // the chart reads the card's series; a card with none (led by a story link alone), and a loose coin, have no chart
   const ck = five && e.card ? chartKeyOf(e.card) : null;
   const sp = sparkGeo(e.card?.attention?.spark, SPARK_W, SPARK_H);
-  // the one "why now" pill (a server with STORY_CUES=on; absent otherwise, so nothing changes): none on a story that
+  // the big figure: a coin alone, its own 5 minutes (the buyers its row shows; the card's attention record can lag behind
+  // it: a coin with 43 buyers read "0 buyers"), else the record's; a story, the card's 5 minutes; else the timeframe's
+  const c5 = one ? coinFive(r0) : null;
+  const tfTitle = one ? `Wallets that bought this coin over ${tfWords(o.tf)}` : e.distinct ? `Wallets that bought over ${tfWords(o.tf)}, each counted once across the coins of this story` : `Buyers over ${tfWords(o.tf)}, added up over the coins of this story`;
+  const att = c5 ? { num: c5.buyers, label: c5.label, title: c5.title }
+    : five ? { num: g!.buyers, label: g!.buyersLabel, title: g!.buyersTitle }
+    : { num: h.total, label: `${h.unit} · ${tfWords(o.tf)}`, title: tfTitle };
+  // the one "why now" pill (a server with STORY_CUES=on; absent otherwise, so nothing changes): none on a card that
   // left the read (its own pill says so); a News pill only on a line that opens (a touch screen reads its note there);
   // with an Update or Back pill the update line says only "12 updates · story since Nov 21", so the age is said once; a
   // News pill hides the kind chip's own "News"
-  const cue = cueShown(e.card?.cue, o.now, { left: !!e.left, line: SL });
+  const cue = cueShown(e.card?.cue, o.now, { left, line: SL });
   const upd = updatesView(e.card?.updates, o.now, { compact: cue?.pill === "update" || cue?.pill === "back" });
   const hideWord = cue?.pill === "news" && k?.text === "News";
   // story updates and the other stories about the same subject (a server with NARRATIVE_UPDATES=on; absent otherwise)
   const also = alsoAboutView(e.card?.alsoAbout, k?.about);
   // the card's old post, when its new coins lead instead (a newer server; absent otherwise)
   const earlier = earlierView(e.card?.earlier, o.now);
-  const leftPill = e.left ? <span className="dsc-pill sm st-left" title={e.moved ? REGROUPED_TITLE : "The server stopped listing this story; it goes once the page is idle"}>{e.moved ? REGROUPED_PILL : LEFT_PILL}</span> : null;
+  const leftPill = left ? <span className="dsc-pill sm st-left" title={moved ? REGROUPED_TITLE : one ? "The server stopped listing this coin; it goes once the page is idle" : "The server stopped listing this story; it goes once the page is idle"}>{moved ? REGROUPED_PILL : LEFT_PILL}</span> : null;
+  const { shown, more } = one ? { shown: [left && r0.left ? { ...r0, left: false } : r0], more: 0 } : storySplit(e.rows, open);
+  // a story's facts under a hairline: its timeframe's buyers (unless that is the big figure's own 5 minutes), its count
+  // and the chart control; a coin alone's row already says its numbers: only the chart control, when there is one
+  const facts = one
+    ? (ck ? <div className="dsc-hx-facts"><ChartBtn chart={chart} chartId={chartId} onChart={onChart} /></div> : null)
+    : (
+      <div className="dsc-hx-facts">
+        {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={tfTitle}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
+        <span>{h.count}</span>
+        {ck && <ChartBtn chart={chart} chartId={chartId} onChart={onChart} />}
+      </div>
+    );
   return (
-    <li className={`dsc-story${e.left ? " left" : ""}`} data-entry={e.key}>
-      {/* the header: the story line (who or what, and why the coins exist: a model's summary of the starting post, the
-          poster's own words one tap away; SubjectLineBlock) with its kind and who it is about, and under it the origin
-          (post or account, deployer); on the right the buyers, big, and the story's last 3 hours as a small shape; the
-          coin count and the chart control under a hairline. */}
+    <li className={`dsc-story${one ? " one" : ""}${left ? " left" : ""}`} data-entry={e.key}>
+      {/* the header: the line (who or what, and why the coins exist; SubjectLineBlock) with its kind and who it is about,
+          under it the source line (post, the coin's own text or account, deployer); on the right the buyers, big, and
+          the last 3 hours as a small shape; a story's count and the chart control under a hairline. */}
       <div className="dsc-hx">
         <div className="dsc-hx-main">
           {SL
@@ -294,17 +326,12 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
           <UpdatesLine u={upd} />
           <AlsoAbout items={also} has={(key) => key !== e.card?.key && onPage(key)} go={goTo} />
         </div>
-        <HeadAtt five={five} g={g} total={h.total} unit={h.unit} distinct={e.distinct} tf={o.tf} sp={sp} />
-        <div className="dsc-hx-facts">
-          {/* the timeframe's buyers, unless the timeframe is the big figure's own 5 minutes */}
-          {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={e.distinct ? `Wallets that bought over ${tfWords(o.tf)}, each counted once across the coins of this story` : `Buyers over ${tfWords(o.tf)}, added up over the coins of this story`}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
-          <span>{h.count}</span>
-          {ck && <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>}
-        </div>
+        <HeadAtt num={att.num} label={att.label} title={att.title} sp={sp} />
+        {facts}
       </div>
       {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} marks={upd ? upd.items.map((x) => x.at) : undefined} /></div>}
-      <ul id={id} className="dsc-st-rows" aria-label={`Coins of ${label}`}>
-        {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={i === 0 && !r.left} /></Fragment>)}
+      <ul id={id} className="dsc-st-rows" aria-label={one ? `The coin of ${label}` : `Coins of ${label}`}>
+        {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={!one && i === 0 && !r.left} noDep={one && originHasDeployer(origin)} /></Fragment>)}
       </ul>
       {more > 0 && (
         <p className="dsc-st-more">
@@ -313,6 +340,11 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
       )}
     </li>
   );
+}
+
+/// The control that opens a card's chart (under its header's hairline).
+function ChartBtn({ chart, chartId, onChart }: { chart: boolean; chartId: string; onChart: () => void }) {
+  return <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>;
 }
 
 function AlertButton() {
@@ -574,11 +606,12 @@ export default function Discover() {
   // a ticker repeated anywhere on the page shows the start of its mint
   const dups = useMemo(() => repeatedSyms(page.shown.flatMap((e) => e.rows)), [page.shown]);
   const o: RowOpts = { t, tf: shownTf, now, dups, sort: rowSort };
-  // the stories drawn on this page, by each of their card keys, for "Also about ..." (which scrolls to one)
+  // the cards drawn on this page (a story's, a coin alone's), by each of their card keys, for "Also about ..." (which
+  // scrolls to one)
   const storyAt = useMemo(() => {
     const m = new Map<string, string>();
     for (const e of page.shown) {
-      if (!e.head || !e.card) continue;
+      if (!e.card) continue;
       for (const k of [e.card.key, ...(Array.isArray(e.card.keys) ? e.card.keys : [])]) if (typeof k === "string" && !m.has(k)) m.set(k, e.key);
     }
     return m;

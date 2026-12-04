@@ -680,8 +680,8 @@ test("stories with post lines: a post of a few words is not sent to a model (the
   // the post gets flagged: the family keeps a card without a post, headed by its coins' story lines (no counted sentence)
   records.get(X).flagged = true; records.get(X).text = "";
   c = await build();
-  assert.deepEqual([c.kind, c.post, c.line.subject, c.line.by, c.line.happened.match(/^(?:No story stated|Not read yet)/) != null, "n" in c.line, "quoted" in c], ["family", null, "$PAR", "server", true, false, false]);
-  assert.deepEqual(c.coins.slice(0, 2).map((r) => r.storyLine.happened), ["No story stated in its name, description or post", "No story stated in its name, description or post"], "a flagged post is no post of the coin's own");
+  assert.deepEqual([c.kind, c.post, c.line.subject, c.line.by, c.line.happened.match(/^(?:No story yet|Not read yet)/) != null, "n" in c.line, "quoted" in c], ["family", null, "$PAR", "server", true, false, false]);
+  assert.deepEqual(c.coins.slice(0, 2).map((r) => r.storyLine.happened), ["No story yet", "No story yet"], "a flagged post is no post of the coin's own");
   assert.equal(calls.length, 1, "no model call for any of the server's lines");
   lines.stop();
   w.close();
@@ -799,7 +799,7 @@ test("stories with post lines: a card of ONE row is a single coin, with or witho
   for (const id of [noise, link, cNoise, cLink]) {
     const c = cards.get(id);
     assert.deepEqual([c.line.by, c.line.quote, c.line.subject, c.line.happened], ["server", false, c.coins[0].storyLine.subject, c.coins[0].storyLine.happened], L.records.get(id).text);
-    assert.ok(c.line.happened.match(/^(?:No story stated|Not read yet)/) != null);
+    assert.ok(c.line.happened.match(/^(?:No story yet|Not read yet)/) != null);
   }
   // a quotable post keeps its quote under the coin's own name, also on a row with a copy (never "Both coins are named ...")
   assert.deepEqual(cards.get(says).line, { subject: "$SAYS", happened: "the bears are done for this week", kind: "thin", by: "server", quote: true, chips: [] });
@@ -820,7 +820,7 @@ test("stories with post lines: a post settled thin or refused gets the server's 
   const { w, T0, card, build, lines, calls, mints } = L;
   const thin = card("thin", LONG("thin")), bad = card("bad", LONG("bad")), mine = card("mine", LONG("mine")), other = card("other", LONG("other"));
   // a mismatch line says the post does not name THE COIN IT WAS WRITTEN FOR: stored for the card's lead coin, and for another coin
-  const mis = { subject: "Cented", happened: "Poster asks if Cented sent to the wrong person", kind: "mismatch", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai", "mismatch"] };
+  const mis = { subject: "Cented", happened: "Poster asks if Cented sent to the wrong person", kind: "mismatch", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai", "mismatch"], rulesV: 4 }; // written under the current line rules: no restyle re-ask
   w.model.db.lineSet({ postId: mine, ...mis, coin: mints.get("mine")[0] });
   w.model.db.lineSet({ postId: other, ...mis, coin: "SomeOtherCoinsMint" });
   let cards = await build();
@@ -849,13 +849,13 @@ test("stories with post lines: `chain` only for a line that took a name from it 
   const { w, T0, card, build, lines, calls, quotes, quoted, idAt } = L;
   const A = card("chain", "no moon in theos imghttps://t.co/a"), Bc = card("other", "no moon in theos imghttps://t.co/b"), C = card("plain", "no moon in theos imghttps://t.co/c"), G = card("gone", "Sending 10%https://t.co/g");
   const qa = quoted(1, "Speed says he wanted to team up with ELON for the space stream"), ch = { id: idAt(T0 - 90_000, 700), handle: "gwrldmedia", text: "IShowSpeed wants to team up with Elon Musk", at: T0 - 90_000 };
-  const row = (o) => ({ subject: "IShowSpeed", happened: "Quoted post says he wanted to team up with Elon Musk for a stream from space", kind: "claim", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, coin: null, source: "quoted", ...o });
+  const row = (o) => ({ subject: "IShowSpeed", happened: "Quoted post says he wanted to team up with Elon Musk for a stream from space", kind: "claim", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, coin: null, source: "quoted", rulesV: 4, ...o });
   w.model.db.lineSet({ postId: A, ...row({ quotedId: qa.id, chainId: ch.id, chips: ["ai", "via_quoted", "names_chain"] }) });
   w.model.db.lineSet({ postId: Bc, ...row({ quotedId: qa.id, chainId: "1111111111111111111", chips: ["ai", "via_quoted", "names_chain"] }) }); // written with another chain post
   w.model.db.lineSet({ postId: C, ...row({ quotedId: qa.id, chainId: ch.id, chips: ["ai", "via_quoted"] }) }); // took no name from it
   for (const id of [A, Bc, C]) quotes.set(id, { state: "ok", kind: "post", host: null, quoted: qa, chain: ch, retry: false });
   const qg = quoted(2);
-  w.model.db.lineSet({ postId: G, subject: "Wizard cat", happened: "Quoted post says a wizard cat walked across a wide stage", kind: "claim", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, coin: null, source: "quoted", quotedId: qg.id, chainId: null, chips: ["ai", "via_quoted"] });
+  w.model.db.lineSet({ postId: G, subject: "Wizard cat", happened: "Quoted post says a wizard cat walked across a wide stage", kind: "claim", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, coin: null, source: "quoted", quotedId: qg.id, chainId: null, chips: ["ai", "via_quoted"], rulesV: 4 });
   quotes.set(G, { state: "ok", kind: "post", host: null, quoted: qg, chain: null, retry: false });
   let cards = await build();
   assert.deepEqual(cards.get(A).chain, { id: ch.id, handle: "gwrldmedia", at: T0 - 90_000, url: `https://x.com/i/status/${ch.id}` }, "who and when, never its text");
@@ -1004,7 +1004,7 @@ test("story lines in the stories body: a model's line rides on its row and heads
   const client = async () => ({ messages: { create: async (req) => {
     const coins = JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
     calls.push(coins.map((c) => c.symbol));
-    const line = (c) => (c.symbol === "NEEDLE" ? { subject: "AI bubble", happened: "The AI bubble about to pop", keys: ["AI bubble"] } : c.symbol === "OLDTAG" ? { subject: "Zoo hippo", happened: "A hippo was born at the zoo", keys: ["hippo"] } : { subject: "", happened: "", keys: [] });
+    const line = (c) => (c.symbol === "NEEDLE" ? { subject: "AI bubble", happened: "Said to be about to pop", keys: ["about to pop"] } : c.symbol === "OLDTAG" ? { subject: "Zoo hippo", happened: "A hippo was born at the zoo", keys: ["hippo"] } : { subject: "", happened: "", keys: [] });
     return { stop_reason: "end_turn", usage: { input_tokens: 900, output_tokens: 90 }, content: [{ type: "text", text: JSON.stringify({ coins: coins.map((c) => ({ n: c.n, ...(c.symbol === "OLDTAG" ? { kind: "new", id: 0, title: "some other story", theme: "animals" } : { kind: "new", id: 0, title: "AI Bubble Popping", theme: "ai" }), retitle: "", line: line(c) })) }) }] };
   } } });
   const narr = new NarrTags({ model: w.model, db: w.db, cfg: { on: true, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10 }, clientFactory: client, now: w.clock.now, perMin: 600, hotFillMs: 0, log: quiet });
@@ -1022,8 +1022,8 @@ test("story lines in the stories body: a model's line rides on its row and heads
   w.clock.t += 5_000;
   b = await w.rows.stories("5m");
   const card = b.cards[0];
-  assert.deepEqual(card.coins.map((r) => [r.symbol, r.storyLine.by, r.storyLine.happened]), [["NEEDLE", "model", "The AI bubble about to pop"], ["SWAN", "server", "No story stated in its name, description or post"]]);
-  assert.deepEqual(card.line, { subject: "AI bubble", happened: "The AI bubble about to pop", kind: "event", by: "model", quote: false, chips: ["ai", "coin_line", "ai_group"], keys: ["AI bubble"], of: { mint: A, symbol: "NEEDLE" } });
+  assert.deepEqual(card.coins.map((r) => [r.symbol, r.storyLine.by, r.storyLine.happened]), [["NEEDLE", "model", "Said to be about to pop"], ["SWAN", "server", "No story yet"]]);
+  assert.deepEqual(card.line, { subject: "AI bubble", happened: "Said to be about to pop", kind: "event", by: "model", quote: false, chips: ["ai", "coin_line", "ai_group"], keys: ["about to pop"], of: { mint: A, symbol: "NEEDLE" } });
   // OLDTAG kept its answer ("none": no story card), and now has its line
   assert.deepEqual([loose("OLDTAG").storyLine, w.db.tagGet(D).narrativeId, w.db.narrByKey("some other story")], [{ subject: "Zoo hippo", happened: "A hippo was born at the zoo", keys: ["hippo"], by: "model", source: "description" }, null, null]);
   assert.equal(narr.pending(), 0, "read once: not queued again");
@@ -1039,7 +1039,7 @@ test("sticky groups in the stories body: a card's header coin is chosen once and
   for (const [m, n] of [[A, 12], [C, 11]]) for (let i = 0; i < n; i++) w.trade(m, `${m.slice(0, 4)}w${i}`, T0 + i, { usd: 20 });
   const client = async () => ({ messages: { create: async (req) => {
     const coins = JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
-    const line = (c) => (c.symbol === "NEEDLE" ? { subject: "AI bubble", happened: "The AI bubble about to pop", keys: ["AI bubble"] } : { subject: "AI bubble", happened: "The AI bubble set to pop", keys: ["AI bubble"] });
+    const line = (c) => (c.symbol === "NEEDLE" ? { subject: "AI bubble", happened: "Said to be about to pop", keys: ["about to pop"] } : { subject: "AI bubble", happened: "Said to be set to pop", keys: ["set to pop"] });
     return { stop_reason: "end_turn", usage: { input_tokens: 900, output_tokens: 90 }, content: [{ type: "text", text: JSON.stringify({ coins: coins.map((c) => ({ n: c.n, kind: "new", id: 0, title: "AI Bubble Popping", theme: "ai", retitle: "", line: line(c) })) }) }] };
   } } });
   const narr = new NarrTags({ model: w.model, db: w.db, cfg: { on: true, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10 }, clientFactory: client, now: w.clock.now, perMin: 600, hotFillMs: 0, log: quiet });
@@ -1201,7 +1201,7 @@ test("stories with post lines: a stored post line that describes a picture never
   const L = await lineWorld();
   const { w, T0, card, build, mints } = L;
   const vis = card("vis", LONG("vis"));
-  w.model.db.lineSet({ postId: vis, subject: "Wizard cat", happened: "A cat wearing a wizard hat drawn in neon pink", kind: "event", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai"], coin: mints.get("vis")[0] });
+  w.model.db.lineSet({ postId: vis, subject: "Wizard cat", happened: "A cat wearing a wizard hat drawn in neon pink", kind: "event", state: "ok", asks: 1, model: "claude-haiku-5-5", at: T0, source: "post", quotedId: null, chainId: null, chips: ["ai"], coin: mints.get("vis")[0], rulesV: 4 });
   const c = (await build()).get(vis);
   assert.deepEqual(c.line, { subject: "$VISA", happened: LONG("vis"), kind: "thin", by: "server", quote: true, chips: [] });
   assert.equal(c.origin.source.kind, "post");

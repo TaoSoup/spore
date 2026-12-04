@@ -155,8 +155,8 @@
 .dsc-why { min-width: 0; font-size: var(--fs-2xs); color: var(--muted); text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsc-why a { color: var(--muted); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
 .dsc-trend { padding-top: 10px; padding-bottom: 6px; }
-/* one list: a story is a contained block (its own border, a tinted ground, rounded corners) holding a header and its
-   coin rows; a single coin is a plain row between blocks. The block reaches --dsc-bx into the card's padding on each
+/* one list, one card: every entry is a contained block (its own border, a tinted ground, rounded corners) holding a
+   header and its coin rows; a story and a coin alone (.one: one row, no count line) differ only in size. The block reaches --dsc-bx into the card's padding on each
    side and pads back by the same amount (less its 1 px border), so its rows' content box is exactly the list's: the
    same row grid, the same container width, every column in line with the header and the single rows */
 .dsc-story { --dsc-bx: 8px; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; margin: 10px calc(-1 * var(--dsc-bx)); padding: 0 calc(var(--dsc-bx) - 1px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--glass); transition: opacity var(--dur-2); }
@@ -186,28 +186,17 @@
 /* "Show 20 more" and, beside it, what waits behind it ("12 more stories · 40 more coins") */
 .dsc-page-more { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 12px; margin: 0; }
 .dsc-page-n { font-size: var(--fs-xs); color: var(--muted); }
-/* a single coin's post link, or its one compact story line: one muted line under its name, in line with the ticker */
+/* a coin's post link: one muted line under its name, in line with the ticker */
 .dsc-csub { display: block; min-width: 0; padding-left: var(--dsc-ind); font-size: var(--fs-2xs); color: var(--muted); overflow: hidden; white-space: nowrap; }
 .dsc-csub > a, .dsc-csub > span { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; color: var(--muted); }
 .dsc-csub span span, .dsc-csub a span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .dsc-csub a:hover, .dsc-csub a:focus-visible { color: var(--ink); }
-/* a single coin's story line: its kind chip, "about ...", the line cut on one line (the whole of it in the title), the
-   AI mark and the post's X mark */
-.dsc-csub.dsc-solo-ln { display: flex; align-items: baseline; gap: 6px; }
-.dsc-csub.dsc-solo-ln > .dsc-solo-t { display: block; }
-.dsc-solo-t { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
-.dsc-solo-t b { font-weight: 600; color: var(--ink-2); }
-.dsc-solo-ln .dsc-ln-ai { flex: none; align-self: center; }
 .dsc-x { flex: none; color: var(--muted); }
-.dsc-solo-x { flex: none; align-self: center; display: inline-flex; color: var(--muted); }
-.dsc-solo-x:hover, .dsc-solo-x:focus-visible { color: var(--ink); }
 /* what a story is about: a small neutral chip ("News", "Meme", "Person") and "about Elon Musk" in plain words, on the
-   same line as the header's subject or a single coin's line, on a phone too */
+   same line as the header's subject, on a phone too */
 .dsc-kindt { display: inline; white-space: nowrap; }
-.dsc-csub .dsc-kindt { flex: none; }
 .dsc-kind { display: inline-block; margin-right: 6px; padding: 0 5px; border: 1px solid var(--line); border-radius: 4px; font-size: 10px; font-weight: 500; line-height: 14px; color: var(--ink-2); vertical-align: 1px; }
 .dsc-about { margin-right: 8px; font-size: var(--fs-xs); color: var(--ink-2); }
-.dsc-csub .dsc-about { margin-right: 0; font-size: inherit; }
 .dsc-hx-kind { margin: 0; }/* a coin folded under the row above it (same ticker and image): one muted line, in line with the ticker */
 .dsc-copyrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; padding: 4px 0 4px var(--dsc-ind); border-bottom: 1px solid var(--line-soft); font-size: var(--fs-2xs); color: var(--muted); }
 .dsc-copyrow:last-child { border-bottom: 0; }

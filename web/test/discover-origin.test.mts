@@ -9,7 +9,7 @@ const D = await import("../src/lib/discover.ts");
 const { createElement } = await import("react");
 const { renderToStaticMarkup } = await import("react-dom/server");
 const { MemoryRouter } = await import("react-router-dom");
-const { KindTag, OriginLine, SoloLine, SubjectLineBlock, RowTags } = await import("../src/components/DiscoverLine.tsx");
+const { KindTag, OriginLine, SubjectLineBlock, RowTags } = await import("../src/components/DiscoverLine.tsx");
 
 const NOW = 1_770_000_000, ID = "1895000000000000001";
 const WALLET = `7xQa${"B".repeat(36)}3fAb`;
@@ -178,14 +178,8 @@ test("profiles 3b. an entry's kind: the card's storyKind from the server, else i
   assert.equal(D.aboutBeside(k, "Profile picture"), "Elon Musk");
   assert.equal(D.aboutBeside(k, null), "Elon Musk");
   assert.equal(D.aboutBeside(D.kindView("animal"), "x"), null);
-  // drawn: a small chip and "about ..." in plain words, text only; a coin alone's one compact line
-  let html = renderToStaticMarkup(createElement(KindTag, { k, subject: "Profile picture" })).replaceAll("&#x27;", "'");
+  // drawn: a small chip and "about ..." in plain words, text only (a coin alone's card: test/discover-onecard.test.mts)
+  const html = renderToStaticMarkup(createElement(KindTag, { k, subject: "Profile picture" })).replaceAll("&#x27;", "'");
   assert.ok(html.includes(`<span class="dsc-kind" title="About Elon Musk. ${D.KIND_NOTE}">Person</span><span class="dsc-about">about Elon Musk</span>`), html);
   assert.equal(renderToStaticMarkup(createElement(KindTag, { k: null })), "");
-  const L = { subject: "<b>Pepe</b>", happened: "frog <i>meme</i>", auto: true, badge: { text: "AI", title: "x" }, tone: "normal", quote: false, chips: [], who: null, when: "", old: null, href: `https://x.com/i/status/${ID}`, words: null, quoted: null, keys: [] };
-  html = renderToStaticMarkup(createElement(SoloLine, { L: L as never, k: D.kindView("meme_character", "Pepe") }));
-  assert.ok(html.startsWith("<span class=\"dsc-csub dsc-solo-ln\""), html);
-  assert.ok(html.includes("<b>&lt;b&gt;Pepe&lt;/b&gt;:</b> frog &lt;i&gt;meme&lt;/i&gt;") && !html.includes("<i>"), "a model's text is text");
-  assert.ok(html.includes(">Meme</span>") && html.includes("class=\"dsc-ln-ai\"") && html.includes(`href="https://x.com/i/status/${ID}"`));
-  assert.equal(renderToStaticMarkup(createElement(SoloLine, { L: null, k: null })), "");
 });

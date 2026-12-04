@@ -15,7 +15,7 @@
 // - by "server": everything else, written here from facts only (coinServerLine): a description, else the linked post,
 //   in quote marks when the server's quote rules let it through (lib/post-lines.mjs quoteText: no prediction, promise
 //   of gain or call to buy, no block-list, hype or price words, not noise, no picture description) and the model has not
-//   read the coin (or its line was dropped); otherwise NO_STORY ("No story stated in its name, description or post": it
+//   read the coin (or its line was dropped); otherwise NO_STORY ("No story yet": it
 //   has nothing, or the model read it and found no story), or "Not read yet: its ..." while what it has waits for the
 //   model. A coin whose name spells out a known ticker as a joke ("Useless Shitty Dollar 1" for USD1, found by the
 //   tagger with STORY_LINKS on, lib/entities.mjs) gets that fact instead of NO_STORY: "Ticker USD1 re-expanded as a
@@ -38,11 +38,20 @@ import { cleanText } from "./narrtags.mjs";
 // 2 (Nov 28): headline lines without a source opener ("Description says ..." read mechanical); v1 lines are read again.
 // 3 (Nov 28): the line is the NARRATIVE (what the coin refers to and why it exists), never a description of its
 // picture (lineVisual: "A cat wearing sunglasses drawn in neon pink and purple"); v2 lines are read again.
-export const COIN_LINE_VERSION = 3;
-/** The line of a coin whose name, description and post state no story (it has nothing, or it was read and nothing is stated). */
-export const NO_STORY = "No story stated in its name, description or post";
-/** The header of a card whose coins state no story. */
-export const NO_STORY_MANY = "No story stated in these coins' names, descriptions or posts";
+// 4 (Dec 4, the one-card Discover): "who or what + why now", about 10 words, at most 14 (lib/post-lines.mjs caps), the
+// subject never again at the start, no "A coin about ..." filler. v3 lines are read again (reline), and KEEP SHOWING
+// until they are: COIN_LINE_SHOWN is the oldest version whose stored line is still shown.
+export const COIN_LINE_VERSION = 4;
+/** The oldest line version still shown while it waits for its re-read (lib/narrtags.mjs storyLineOf): v3 lines differ in style only. */
+export const COIN_LINE_SHOWN = 3;
+/** The line of a coin whose name, description and post state no story (it has nothing, or it was read and nothing is
+ * stated). Dec 4: short and plain under the coin's name ("Bonk Cat: No story yet"), from "No story stated in its name,
+ * description or post". */
+export const NO_STORY = "No story yet";
+/** The header of a card whose coins state no story, after their count: "3 coins, no story yet" (noStoryMany). */
+export const NO_STORY_MANY = "coins, no story yet";
+/** The header of a card of `n` coins that state no story: "3 coins, no story yet". */
+export const noStoryMany = (n) => `${Number.isInteger(n) && n >= 2 ? n : "Several"} ${NO_STORY_MANY}`;
 /** How a coin's line starts while what it has was not read by the model yet ("Not read yet: its description"). */
 export const NOT_READ = "Not read yet";
 /** The header of a card whose coins have something, none of it read by the model yet. */
@@ -68,9 +77,14 @@ export const linePromises = (l) => { const t = `${l?.subject ?? ""} : ${l?.happe
 // "Site points to", "Linked post says", "Its post: ...", "This coin is", "The token refers to", "According to its post",
 // "Per its description", "X post says", "Ticker refers to", "Name refers to", "Dev says". The source is on the page already (the row's `source`, the AI badge's title); a light
 // attribution later in the line ("..., per its post") is not an opener.
+// A filler opening that says only that the coin is a coin (Dec 4): "A coin about ...", "A token for ...", "A memecoin
+// named ...", "Meme coin inspired by ..."; refused as an opener too. "Meme of Iron Man's AI ..." names the story and passes.
+const FILLER_RE = /^[\s"'“‘(]*(?:(?:a|an|the|this|its)\s+)?(?:(?:solana|sol|new|official|community|fun|meme|memecoin|crypto)\s+)*(?:coin|token|memecoin|meme\s*coin|project)\s+(?:about|for|named|called|inspired\s+by|based\s+on|dedicated\s+to|celebrating|honou?ring|themed\s+(?:on|around|after)|built\s+(?:on|around)|that|which)(?![\p{L}\p{N}])/iu;
+// "of" alone is too wide ("Token of love from a frog" is a story), so only "the official coin of" counts as filler with it.
+const OFFICIAL_RE = /^[\s"'“‘(]*(?:the\s+)?official\s+(?:coin|token|memecoin|meme\s*coin)\s+of(?![\p{L}\p{N}])/iu;
 const OPENER_RE = /^[\s"'“‘(]*(?:(?:per|according\s+to|from|in)\s+(?:its|the|this|that)\s+(?:coin['’]s\s+)?(?:description|desc|picture|pic|image|logo|site|website|page|post|tweet|bio|text)(?![\p{L}\p{N}])|(?:(?:the|its|this|that|a|an|their|his|her|linked|quoted|pinned|x|twitter|(?:coin|token|dev|creator)['’]s)\s+)*(?:description|desc|picture|pic|image|logo|site|website|page|post|tweet|thread|bio|caption|text|coin|token|name|ticker|symbol|dev|developer|creator)\s*(?::|(?:says|said|say|shows|showed|show|depicts|depicted|points|pointed|reads|states|stated|claims|claimed|describes|described|mentions|calls|links|refers|references|means|features|names|is|was)(?![\p{L}\p{N}])))/iu;
 /** Whether a coin line's `happened` opens with its source ("Description says ...") instead of what the coin is about. */
-export const lineOpener = (happened) => OPENER_RE.test(String(happened ?? ""));
+export const lineOpener = (happened) => OPENER_RE.test(String(happened ?? "")) || FILLER_RE.test(String(happened ?? "")) || OFFICIAL_RE.test(String(happened ?? ""));
 // A line built around what the coin's PICTURE looks like instead of its story (the owner, Nov 28: "A low-poly guy with a
 // lightbulb over his head" tells the reader nothing about the coin). Most single picture words are common in real news
 // headlines too ("Trump wearing a garbage vest", "Gold and silver hit record highs", "Standing ovation for Jensen",
@@ -275,7 +289,8 @@ export const nameOnly = (l) => !l || l.source === "name";
  * chips: ["ai", "coin_line"], keys, of }`, a quote `{ kind: "thin", by: "server", quote: true, chips: ["coin_line"],
  * of }` (`of`: `{ mint, symbol }` of that coin, so the page can say whose line it is). No such coin: one row keeps its
  * own "No story stated" / "Not read yet" line; several get their shared name (sharedWord, else the title, the family's
- * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else NO_STORY_MANY. A line
+ * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else "N coins, no story
+ * yet" (noStoryMany, N the rows given). A line
  * that describes a picture (lineVisual) is never chosen. "ai_group" is added for a grouping
  * a model made (`grouped`). `from` (a Set of mints, or null for every row): only those rows' lines may head the card
  * (lib/coinrows.mjs passes the runner's story: a minor member's line never does); with none of them saying more than
@@ -305,7 +320,7 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
   const subject = w?.word ?? (title && t !== "This coin" ? t.replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : fam && fam !== "This coin" ? `$${fam.replace(/^\$+/, "")}` : nameSubject(list[0].name, list[0].symbol, flag));
   const h = list.map((r) => r.storyLine.happened);
   // every coin not read yet (or with nothing at all), at least one not read: "Not read yet"; else "No story stated"
-  const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : NO_STORY_MANY;
+  const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : noStoryMany(list.length);
   return { mint: null, line: { subject, happened, kind: "thin", by: "server", quote: false, chips: g } };
 }
 

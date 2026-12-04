@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  COIN_LINE_VERSION, NAME_ONLY, NAME_ONLY_MANY, NAME_ONLY_UNREAD, NAME_ONLY_SOME, NO_STORY, NO_STORY_MANY, NO_STORY_UNREAD, readCoinLine, checkCoinLine, lineSource, storedLine, coinServerLine, coinStoryLine, headerLine, nameOnly, lineOpener, lineVisual,
+  COIN_LINE_VERSION, COIN_LINE_SHOWN, noStoryMany, NAME_ONLY, NAME_ONLY_MANY, NAME_ONLY_UNREAD, NAME_ONLY_SOME, NO_STORY, NO_STORY_MANY, NO_STORY_UNREAD, readCoinLine, checkCoinLine, lineSource, storedLine, coinServerLine, coinStoryLine, headerLine, nameOnly, lineOpener, lineVisual,
 } from "../lib/coin-lines.mjs";
 import {
   NarrTags, TagEngine, MemoryTagStore, DEFAULT_MODEL, REPLY_SCHEMA, SYSTEM_TEXT, SYSTEM_TEXT_PICTURES, OUT_BASE, OUT_PER_COIN, buildRequest, readReply, userText, RELINE_MAX, applyTagRules,
@@ -51,7 +51,9 @@ test("the instructions and the schema carry the line; its caps are the post line
   assert.deepEqual(item.properties.line, { type: "object", properties: { subject: { type: "string" }, happened: { type: "string" }, keys: { type: "array", items: { type: "string" } } }, required: ["subject", "happened", "keys"], additionalProperties: false });
   assert.equal(OUT_PER_COIN, 112);
   assert.equal(buildRequest({ coins: [hippo, hippo, hippo, hippo, hippo, hippo, hippo] }).max_tokens, OUT_BASE + 7 * OUT_PER_COIN);
-  assert.equal(COIN_LINE_VERSION, 3);
+  // Dec 4 headline rules: version 4 re-lines page coins; version 3 lines keep showing until then
+  assert.equal(COIN_LINE_VERSION, 4);
+  assert.equal(COIN_LINE_SHOWN, 3);
   assert.ok(CHIPS.includes("coin_line"));
 });
 
@@ -86,8 +88,10 @@ test("the checks: the post lines' checks over the coin's own texts; a picture le
   // with its picture sent the name or number may be the picture's; a price or hype word never is
   const bare = { ...hippo, description: null };
   assert.equal(bad("Moo Deng", "Baby hippo Moo Deng and the 67 meme", bare, { picture: true }), null);
-  assert.equal(bad("Duck King", "Duck King in a golden crown", bare, { picture: true }), null);
-  assert.equal(bad("Duck King", "Duck King in a golden crown", bare), "ungrounded");
+  assert.equal(bad("Duck King", "A golden crown on Duck King", bare, { picture: true }), null);
+  assert.equal(bad("Duck King", "A golden crown on Duck King", bare), "ungrounded");
+  // Dec 4: the line never opens with its subject again (the page prints "Duck King:" before it)
+  assert.equal(bad("Duck King", "Duck King in a golden crown", bare, { picture: true }), "repeat");
   assert.equal(bad("Duck King", "A 10x gem with a crown", bare, { picture: true }), "hype");
 });
 
@@ -102,7 +106,7 @@ test("the source rule: post, then description, then picture; name when the line 
 test("the server's own line: never blank; a quote of the coin's own text while the model has not read it; \"No story stated\" or \"Not read yet\" otherwise", () => {
   const f = (o) => coinServerLine({ name: "Bonk Cat", symbol: "BCAT", ...o }, { flag });
   assert.deepEqual(f({}), { subject: "Bonk Cat", happened: NO_STORY, keys: [], by: "server", source: "name" });
-  assert.equal(NO_STORY, "No story stated in its name, description or post");
+  assert.equal(NO_STORY, "No story yet");
   assert.deepEqual([NAME_ONLY, NAME_ONLY_MANY, NAME_ONLY_UNREAD, NAME_ONLY_SOME], [NO_STORY, NO_STORY_MANY, NO_STORY_UNREAD, NO_STORY_MANY], "the old names are the new lines");
   assert.deepEqual(f({ description: "a cat that bonks people on the head" }), { subject: "Bonk Cat", happened: "a cat that bonks people on the head", keys: [], by: "server", source: "description", quote: true });
   assert.deepEqual(f({ post: "the cat bonked a dog on stream https://t.co/x" }), { subject: "Bonk Cat", happened: "the cat bonked a dog on stream", keys: [], by: "server", source: "post", quote: true });
@@ -149,15 +153,18 @@ test("the card header: the most-bought coin whose line says more than its name, 
   // nothing but names: one row keeps its own line; several their shared name and what they lack
   assert.deepEqual(headerLine([row("a", 1, nameOnlyL("Whited"))]).line, { subject: "Whited", happened: NO_STORY, kind: "thin", by: "server", quote: false, chips: [] });
   const many = (lines) => headerLine(lines.map((l, i) => row(`w${i}`, 1, l, { name: `Whited ${i}`, symbol: `W${i}` })), { familySymbol: "PAR" }).line;
-  assert.deepEqual(many([nameOnlyL("x"), nameOnlyL("y")]), { subject: "Whited", happened: NO_STORY_MANY, kind: "thin", by: "server", quote: false, chips: [] });
-  assert.equal(NO_STORY_MANY, "No story stated in these coins' names, descriptions or posts");
+  assert.deepEqual(many([nameOnlyL("x"), nameOnlyL("y")]), { subject: "Whited", happened: noStoryMany(2), kind: "thin", by: "server", quote: false, chips: [] });
+  assert.equal(noStoryMany(2), "2 coins, no story yet");
+  assert.equal(noStoryMany(1), "Several coins, no story yet", "never a count of one for a group");
   assert.equal(many([nameOnlyL("x"), nameOnlyL("y", "Not read yet: its picture")]).happened, NO_STORY_UNREAD);
   assert.equal(NO_STORY_UNREAD, "Not read yet: what these coins say");
   assert.equal(many([nameOnlyL("x", "Not read yet: its picture"), nameOnlyL("y", "Not read yet: its description")]).happened, NO_STORY_UNREAD);
   assert.equal(headerLine([row("a", 1, nameOnlyL("a")), row("b", 1, nameOnlyL("b"))], { familySymbol: "PAR" }).line.subject, "$PAR", "no shared word: the family's ticker");
   assert.equal(headerLine([row("a", 1, nameOnlyL("a")), row("b", 1, nameOnlyL("b"))], { title: "turkey pardon" }).line.subject, "Turkey pardon");
   assert.deepEqual(headerLine([]), { mint: null, line: null });
-  for (const l of [h.line, many([nameOnlyL("x"), nameOnlyL("y")])]) assert.doesNotMatch(l.happened, /\d+ coins|are named|launched under/);
+  for (const l of [h.line, many([nameOnlyL("x"), nameOnlyL("y")])]) assert.doesNotMatch(l.happened, /are named|launched under/);
+  // Dec 4: the one count left is the short "N coins, no story yet" the owner chose
+  assert.match(many([nameOnlyL("x"), nameOnlyL("y")]).happened, /^\d+ coins, no story yet$/);
 });
 
 // ---------------------------------------------------------------- storage and the tagger
@@ -179,7 +186,7 @@ test("the engine stores each coin's checked line beside its tag; a line that fai
   const r = await e.tag([hippo, { ...hippo, mint: "hype", symbol: "HYPE" }, { ...hippo, mint: "bare", symbol: "BARE" }]);
   assert.equal(r.ok, true);
   assert.deepEqual(store.tagGet("hippo").line, { subject: "Moo Deng", happened: "Baby pygmy hippo at a zoo in Thailand", keys: ["pygmy hippo"], source: "description" }, "a key phrase not in the sentence is dropped");
-  assert.deepEqual([store.tagGet("hippo").lineV, store.tagGet("hype").narrativeId, store.tagGet("hype").line, store.tagGet("bare").line, store.tagGet("bare").lineV], [3, 1, { dropped: true }, null, 3]);
+  assert.deepEqual([store.tagGet("hippo").lineV, store.tagGet("hype").narrativeId, store.tagGet("hype").line, store.tagGet("bare").line, store.tagGet("bare").lineV], [COIN_LINE_VERSION, 1, { dropped: true }, null, COIN_LINE_VERSION]);
   assert.deepEqual([e.stats.linesKept, e.stats.linesDropped, e.stats.linesEmpty, e.stats.lastLineDrop], [1, 1, 1, "hype"]);
   assert.deepEqual([...r.lines.keys()], ["hippo", "hype", "bare"]);
 });
@@ -232,7 +239,7 @@ test("re-read for the line alone: a listed coin answered before lines waits once
   for (const m of ["a", "b", "c"]) t.reline(m, 99);
   assert.equal(t.pending(), 0);
   const h = t.snapshot();
-  assert.deepEqual([h.lines.version, h.lines.reread, h.lines.rereadWaiting, h.lines.kept, h.lines.stored, h.tagged, h.none], [3, 3, 0, 3, 4, 3, 2]);
+  assert.deepEqual([h.lines.version, h.lines.reread, h.lines.rereadWaiting, h.lines.kept, h.lines.stored, h.tagged, h.none], [COIN_LINE_VERSION, 3, 0, 3, 4, 3, 2]);
   assert.equal(client.calls.length, 1);
   assert.ok(RELINE_MAX >= 100);
   t.stop(); db.close();
@@ -247,7 +254,7 @@ test("a re-read that keeps failing is given up for its line only: the tag stays 
   const { t } = tagger({ db, model, client });
   t.tagOf("a"); t.reline("a", 4);
   for (let i = 0; i < 4 && t.pending(); i++) await t.pump();
-  assert.deepEqual([db.tagGet("a").model, db.tagGet("a").asks, db.tagGet("a").line, db.tagGet("a").lineV, t.snapshot().lines.rereadGaveUp], [DEFAULT_MODEL, 2, { dropped: true }, 3, 1]);
+  assert.deepEqual([db.tagGet("a").model, db.tagGet("a").asks, db.tagGet("a").line, db.tagGet("a").lineV, t.snapshot().lines.rereadGaveUp], [DEFAULT_MODEL, 2, { dropped: true }, COIN_LINE_VERSION, 1]);
   t.reline("a", 4);
   assert.equal(t.pending(), 0);
   t.stop(); db.close();
@@ -266,7 +273,7 @@ test("the checks: a coin line never carries a prediction, a promise of gain or a
     ["A frog; don't miss it", true],
   ]) assert.equal(checkCoinLine(L("Pepe King", happened), d, { picture }).why, "promise", happened);
   assert.equal(checkCoinLine(L("Rich Frog", "A frog in a crown"), d, { picture: true }).why, "promise", "the subject is checked too");
-  assert.equal(checkCoinLine(L("Pepe King", "Pepe King, the frog crowned king of memes"), d, { picture: true }).why, null);
+  assert.equal(checkCoinLine(L("Pepe King", "Frog crowned king of memes as Pepe King"), d, { picture: true }).why, null);
   assert.equal(checkCoinLine(L("Pepe King", "A frog that can run fast and grow a beard, per its description"), { ...d, description: "the frog can run fast and grow a beard" }).why, null, "ordinary words stay");
   // the server's own line refuses to quote the same description: the coin falls back to Name only
   assert.equal(coinServerLine({ name: "Pepe King", symbol: "PK", description: d.description, post: null, image: false, read: true, dropped: true }).happened, NO_STORY);
@@ -305,23 +312,28 @@ test("a headline, not a report: a line that opens with its source is refused (\"
   for (const [subject, happened] of [
     ["Fries cat", "McDonald's fries bag cat meme called tato"],
     ["Moo Deng", "People article on viral pygmy hippo Moo Deng"],
-    ["Elon Musk", "Elon Musk posted a frog, per its post"],
+    ["Frog", "Elon Musk posted a frog, per its post"],
     ["MoonBoy", "One small step for MoonBoy"],
   ]) {
     assert.equal(lineOpener(happened), false, happened);
     assert.equal(checkCoinLine(L(subject, happened), d, { picture: true }).why, null, happened);
   }
   // words that only look like a source stay: a name, a kind of thing, a source word later in the line
+  // Dec 4: "A coin about ..." filler is refused like an opener; the coin's story is told, not that it is a coin
+  for (const happened of ["A coin about a hippo at a zoo", "Token for the frog meme", "The official coin of the Dog Day parade", "Meme coin inspired by a cat"]) assert.equal(lineOpener(happened), true, happened);
   for (const happened of ["Post Malone fan art", "Page Six story on a hippo", "Token of love from a frog", "Pictures of cats in hats", "Text message meme from a dog", "Launchpad linking Hyperliquid perps to coins", "Name tag on a frog", "Dev team meme from a cat", "Ticker tape parade for a dog", "X marks the spot treasure map"]) assert.equal(lineOpener(happened), false, happened);
   assert.equal(lineOpener(""), false);
   assert.equal(lineOpener(null), false);
   // the instructions ask for the headline and name the openers to avoid; the old "Description says ..." example is gone
   for (const t of [SYSTEM_TEXT, SYSTEM_TEXT_PICTURES]) {
-    assert.match(t, /Aim for 6 to 12 words/);
+    // Dec 4 headline rules: about 10 words, the hard cap said, no repeat of the subject, no "A coin about" filler
+    assert.match(t, /About 10 words; never more than 14 words or 80 characters/);
+    assert.match(t, /happened never opens with the subject's name again/);
+    assert.match(t, /No filler: never "A coin about"/);
     assert.match(t, /Never open with the source \("Description says", "Picture shows", "Site points to", "Linked post says", "This coin is"\)/);
     assert.match(t, /"Forgotten 4chan meme from 2018 meant to replace Pepe"/);
     assert.doesNotMatch(t, /"A cat peeking out of a McDonald's fries bag"|shown as a Shiba/, "no picture description is an example any more");
-    assert.match(t, /per its post/);
+    assert.match(t, /its verb says whose word it is/);
     assert.doesNotMatch(t, /An opinion, a claim or a plan is attributed: "Description says/);
   }
 });
@@ -397,8 +409,8 @@ test("version 3: a line that describes the coin's picture is refused (\"visual\"
   assert.deepEqual(checkCoinLine(L("Bright idea", "A low-poly guy with a lightbulb over his head"), d), { line: null, why: "visual" });
   assert.deepEqual(checkCoinLine(L("Cool cat", "A cat wearing sunglasses drawn in neon pink and purple"), { ...d, description: null }, { picture: true }), { line: null, why: "visual" });
   const gta = { name: "GTA 6", symbol: "GTA6", description: null, website: null, twitter: null, post: null };
-  assert.equal(checkCoinLine(L("Rockstar Games", "Rockstar Games logo meme for GTA 6"), gta, { picture: true }).why, null, "a brand recognised in the picture may be named");
-  assert.equal(checkCoinLine(L("Rockstar Games", "Rockstar Games logo meme for GTA 6"), gta).why, "ungrounded", "without the picture, a name the texts do not have is not");
+  assert.equal(checkCoinLine(L("GTA 6", "Rockstar Games logo meme for GTA 6"), gta, { picture: true }).why, null, "a brand recognised in the picture may be named");
+  assert.equal(checkCoinLine(L("GTA 6", "Rockstar Games logo meme for GTA 6"), gta).why, "ungrounded", "without the picture, a name the texts do not have is not");
 });
 
 test("version 3: a stored picture description is never shown; the coin's own words are quoted instead, else \"No story stated\"; a header never picks one", () => {
@@ -478,9 +490,68 @@ test("version 3: a coin whose line was written under version 2 (a picture descri
   assert.equal(t.storyLineOf("cat").read, false);
   t.reline("cat", 3);
   await t.pump();
-  assert.deepEqual([db.tagGet("cat").lineV, db.tagGet("cat").line.happened], [3, "Cat from the 2016 deal with it meme"]);
+  assert.deepEqual([db.tagGet("cat").lineV, db.tagGet("cat").line.happened], [COIN_LINE_VERSION, "Cat from the 2016 deal with it meme"]);
   t.stop(); db.close();
 });
+
+test("version 4 (Dec 4 headlines): a version 3 line keeps showing until the coin is re-lined; the re-read replaces it with the new style", async () => {
+  const db = new Db(":memory:"), model = fakeModel();
+  applyTagRules(db, quiet);
+  model.add("hip", { name: "Moo Deng", symbol: "MOO", description: "moo deng the baby pygmy hippo at a zoo in thailand" });
+  const OLD = { subject: "Moo Deng", happened: "Moo Deng is a baby pygmy hippo at a zoo in Thailand", keys: ["pygmy hippo"], source: "description" };
+  db.tagSet({ mint: "hip", narrativeId: null, at: T0 - 400, model: DEFAULT_MODEL, asks: 1, line: OLD, lineV: 3 });
+  const client = fakeClient((req) => reply(sentCoins(req).map((c) => none(c.n, L("Moo Deng", "Baby pygmy hippo at a zoo in Thailand", ["pygmy hippo"])))));
+  const { t } = tagger({ db, model, client });
+  t.tagOf("hip");
+  assert.deepEqual([t.storyLineOf("hip").read, t.storyLineOf("hip").line.happened], [true, OLD.happened], "shown meanwhile: no page coin goes blank");
+  t.reline("hip", 3);
+  assert.equal(t.pending(), 1, "re-read once for its line");
+  await t.pump();
+  assert.deepEqual([db.tagGet("hip").lineV, db.tagGet("hip").line.happened], [4, "Baby pygmy hippo at a zoo in Thailand"]);
+  t.reline("hip", 3);
+  assert.equal(t.pending(), 0, "re-lined: not asked again");
+  t.stop(); db.close();
+});
+
+test("version 4 re-read: a shown version 3 line stays when the re-read states none, its line fails the newer checks, or it gives up; stamped version 4, not asked again, counted", async () => {
+  const OLD = { subject: "Moo Deng", happened: "Moo Deng is a baby pygmy hippo at a zoo in Thailand", keys: ["pygmy hippo"], source: "description" };
+  const scene = (answer, rows) => {
+    const db = new Db(":memory:"), model = fakeModel();
+    applyTagRules(db, quiet);
+    for (const [mint, line, lineV] of rows) {
+      model.add(mint, { name: "Moo Deng", symbol: mint.toUpperCase(), description: "moo deng the baby pygmy hippo at a zoo in thailand" });
+      db.tagSet({ mint, narrativeId: null, at: T0 - 400, model: DEFAULT_MODEL, asks: 1, line, lineV });
+    }
+    const client = fakeClient(answer);
+    return { db, ...tagger({ db, model, client }) };
+  };
+  // "empty": nothing stated; "repeat": the subject again (refused by v4 only); "opener": filler; "old2": a version 2
+  // line (not shown) and "drop3": a dropped version 3 line are not kept: the re-read's answer is stored as before
+  const answers = { EMPTY: L("", ""), REPEAT: L("Moo Deng", "Moo Deng is a baby pygmy hippo at a zoo in Thailand"), FILLER: L("Moo Deng", "Token that is about a baby pygmy hippo at a zoo"), OLD2: L("", ""), DROP3: L("", "") };
+  const s = scene((req) => reply(sentCoins(req).map((c) => none(c.n, answers[c.symbol]))), [["empty", OLD, 3], ["repeat", OLD, 3], ["filler", OLD, 3], ["old2", OLD, 2], ["drop3", { dropped: true }, 3]]);
+  for (const m of ["empty", "repeat", "filler", "old2", "drop3"]) { s.t.tagOf(m); s.t.reline(m, 3); }
+  assert.equal(s.t.pending(), 5);
+  await s.t.pump();
+  for (const m of ["empty", "repeat", "filler"]) {
+    assert.deepEqual([db0(s, m).lineV, db0(s, m).line], [COIN_LINE_VERSION, OLD], `${m}: the shown line stays, stamped with the current version`);
+    assert.deepEqual([s.t.storyLineOf(m).read, s.t.storyLineOf(m).line.happened, s.t.storyLineOf(m).dropped], [true, OLD.happened, false]);
+  }
+  assert.deepEqual([db0(s, "old2").line, db0(s, "old2").lineV, db0(s, "drop3").line, db0(s, "drop3").lineV], [null, COIN_LINE_VERSION, null, COIN_LINE_VERSION]);
+  for (const m of ["empty", "repeat", "filler", "old2", "drop3"]) s.t.reline(m, 3);
+  assert.equal(s.t.pending(), 0, "not asked again");
+  assert.equal(s.t.snapshot().lines.rereadKept, 3);
+  s.t.stop(); s.db.close();
+  // a re-read that gives up keeps the shown line too
+  const g = scene(() => reply([]), [["gone", OLD, 3]]);
+  g.t.tagOf("gone"); g.t.reline("gone", 4);
+  for (let i = 0; i < 4 && g.t.pending(); i++) await g.t.pump();
+  assert.deepEqual([db0(g, "gone").line, db0(g, "gone").lineV, g.t.snapshot().lines.rereadGaveUp, g.t.snapshot().lines.rereadKept], [OLD, COIN_LINE_VERSION, 1, 1]);
+  assert.equal(g.t.storyLineOf("gone").line.happened, OLD.happened);
+  g.t.reline("gone", 4);
+  assert.equal(g.t.pending(), 0);
+  g.t.stop(); g.db.close();
+});
+const db0 = (s, m) => s.db.tagGet(m);
 
 test("a joke ticker: a coin read with no story of its own gets the fact that its name spells out a known ticker, source name; a quote or a model line still wins", async () => {
   const { parodyLine, coinServerLine: line, coinStoryLine: story, headerLine: header, NO_STORY: none } = await import("../lib/coin-lines.mjs");

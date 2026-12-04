@@ -312,6 +312,9 @@ const varietyKey = (nk) => foldWord(String(nk).replace(/\p{N}+/gu, "")).replace(
 // already passed lib/post-lines.mjs checkLine): only the line's opening "Poster says" / "Quoted post says" is replaced
 // by who said it; the rest of the sentence is kept byte for byte, so no fact the line did not hold can appear, and since
 // every header opens with a source and a reporting verb a death or an arrest is never stated in Spore's own voice.
+// A line of rules 4 (Dec 4) has no opener: the whole sentence is the rest, the voice is the line's own source (`via`:
+// written from the quoted post) and the verb "says" ("said" for a line in the past tense is not told apart: a header
+// built from an event line is about a fresh post, sourceMaxAgeS), so the header still opens with who said it.
 // No model, no queue, no spend: the text exists the moment the row is sourced.
 
 /** EVENT_HEADERS modes. */
@@ -326,6 +329,45 @@ export const EVENT_HEADER_MAX_CHARS = 100, EVENT_HEADER_MAX_WORDS = 20;
 export const GRAVE_RE = /(?<![\p{L}\p{N}])(?:died|dies|dead|death|passe[sd] away|has passed|rip|mourn(?:s|ed|ing)?|funeral|killed|murdered|assassinated|stabbed|shot|overdosed?|critical condition|life support|missing|kidnapped|arrested|detained|custody|charged|indicted|convicted|pleads? guilty|pleaded guilty|sentenced|jailed|prison|raided|sued|lawsuit|hospitali[sz]ed)(?![\p{L}\p{N}])/iu;
 /** The attribution a stored line opens with (lib/post-lines.mjs ATTRIBUTION, at the very start): who and the verb. */
 const LEAD_RE = /^(poster|quoted post) (says|said|argues|argued|asks|asked|proposes|proposed|announces|announced|names|named) (?=\S)/iu;
+/** A rules-4 line's first word that is no name and goes lower case behind "<source> says" ("A runaway horse ..." → "says a runaway horse ..."). */
+const PLAIN_OPENERS = new Set(["a", "an", "the", "its", "his", "her", "their", "this", "that", "these", "those", "one", "two", "three", "some", "many", "new", "over", "more", "fans", "players", "people", "officials", "police", "reports"]);
+/**
+ * The only first words of a rules-4 line read as a verb (the subject left out): plain verb forms that are no common
+ * name. A closed list on purpose: an "-s" / "-ed" / "-ing" ending also fits names ("Texas", "Ted", "Ming") and nouns
+ * ("Starlink outage hits ...": "Starlink" is the actor), and a name taken for a verb would be lower-cased and put behind
+ * the subject ("Moo Deng zoo names ..."). Left out as possible names: will is kept (only with a lower-case second word,
+ * "Will Smith" stays), but may, mark, bill, sue, drew, rob, grant, hit, set, left, lost are not.
+ */
+const OPEN_VERBS = new Set([
+  "will", "would", "can", "could", "should", "must", "might", "has", "have", "had", "is", "was", "are", "were", "did", "does",
+  "says", "said", "denies", "denied", "confirms", "confirmed", "plans", "planned", "unveils", "unveiled", "launches", "launched",
+  "announces", "announced", "reveals", "revealed", "releases", "released", "rejects", "rejected", "calls", "called",
+  "wins", "loses", "signs", "signed", "buys", "bought", "sells", "files", "filed", "raises", "raised", "becomes", "became",
+  "returns", "returned", "joins", "joined", "leaves", "steps", "stepped", "reaches", "reached", "agrees", "agreed",
+  "completes", "completed", "acquires", "acquired", "adds", "added", "posts", "posted", "shares", "shared", "tweets", "tweeted",
+  "warns", "warned", "claims", "claimed", "accuses", "accused", "approves", "approved", "blocks", "blocked", "bans", "banned",
+  "delays", "delayed", "cancels", "cancelled", "canceled", "expands", "expanded", "deploys", "deployed", "introduces", "introduced",
+  "partners", "partnered", "invests", "invested", "hires", "hired", "fires", "fired", "resigns", "resigned", "tests", "tested",
+]);
+/**
+ * The rest of a header built from a rules-4 line (no opener): the sentence as what was said. It opens with a plain
+ * word ("A runaway horse ...": lower case behind "says"), with a verb, since rules 4 never repeat the subject ("NVIDIA:
+ * Will deploy ..."): then the line's subject goes in front and the verb goes lower case ("NVIDIA will deploy ..."), when
+ * the sentence names no word of the subject itself; or with anything else, kept as written ("Hao Shuai says ...",
+ * "Denmark rejects ...", "Zoo names her new sibling": a name or a noun is never lower-cased and no subject is put in
+ * front of it, so the header stays the line's own words). A verb opening is an OPEN_VERBS word, capitalised, followed
+ * by a lower-case word.
+ */
+function plainRest(h, w, subject) {
+  const low = (t) => t.charAt(0).toLowerCase() + t.slice(1);
+  if (PLAIN_OPENERS.has(w.toLowerCase())) return low(h);
+  const ws = h.split(/\s+/), second = ws[1] ?? "";
+  const verbOpen = /^\p{Lu}\p{Ll}*$/u.test(w) && OPEN_VERBS.has(w.toLowerCase()) && /^\p{Ll}/u.test(second);
+  const subj = typeof subject === "string" ? subject.trim() : "";
+  const sw = subj.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [], hl = h.toLowerCase();
+  if (verbOpen && subj && !sw.some((x) => hl.includes(x))) return `${subj} ${low(h)}`;
+  return h;
+}
 /** The only opening verbs a header keeps: a report of what happened (never asks, argues, proposes, announces, names). */
 const REPORT_VERBS = Object.freeze(["says", "said"]);
 /** A second voice in the rest of the sentence ("...; poster names ...", "FT reports ...", "reports claim ..."). */
@@ -390,9 +432,14 @@ export function eventHeader(row, { textOf = null } = {}) {
   const line = sourceLineOf(row);
   if (!line || typeof line.happened !== "string") return { ok: false, why: "no_line" };
   if (!EVENT_KINDS.includes(line.kind)) return { ok: false, why: "kind" };
-  const m = LEAD_RE.exec(line.happened);
-  if (!m) return { ok: false, why: "shape" };
-  const rest = line.happened.slice(m[0].length);
+  // rules 1-3 lines open with "Poster says"; a rules-4 line has no opener (lib/post-lines.mjs LINE_RULES_VERSION 4): the
+  // whole sentence is what was said, by the line's own source (shape: no opener, but one later in the sentence is refused)
+  const m0 = LEAD_RE.exec(line.happened);
+  if (!m0 && /(?<![\p{L}\p{N}])(?:poster|quoted post)(?![\p{L}\p{N}])/iu.test(line.happened)) return { ok: false, why: "shape" };
+  const h0 = line.happened.trim(), w0 = h0.split(/\s+/)[0] ?? "";
+  const m = m0 ?? [null, line.via ? "quoted post" : "poster", "says"];
+  const rest = m0 ? line.happened.slice(m0[0].length) : plainRest(h0, w0, line.subject || row.subject); // (lines stored before evidence kept a subject: the row's)
+  if (!rest) return { ok: false, why: "shape" };
   if (!REPORT_VERBS.includes(m[2].toLowerCase())) return { ok: false, why: "verb" };
   if (VOICE_RE.test(rest)) return { ok: false, why: "two_voices" };
   const quotedVoice = m[1].toLowerCase() === "quoted post", fromQuoted = !!line.via;

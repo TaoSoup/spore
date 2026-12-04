@@ -58,7 +58,7 @@ function stockScene() {
   return { model, posts, stock };
 }
 const STOCK_CARD = (stock, buyers = 12) => ({ key: "b:stock", mints: stock, lead: "memestock", burst: { stem: "stock", named: 8, deployers: 6, spanS: 540 }, title: null, buyers });
-const GROUP_LINE = { subject: "Stock pairings", happened: "Stock pairings removed, memes take their place", keys: ["Stock pairings"] };
+const GROUP_LINE = { subject: "Stock pairings", happened: "Removed, so memes take their place", keys: ["memes take their place"] };
 
 test("off: NARRATIVE_BATCH off (or absent) sends exactly today's requests, with one engine and no batch health", async () => {
   const run = async (batch) => {
@@ -219,8 +219,8 @@ test("group line checks: 2+ coins of the request, grounded in their own texts on
   assert.equal(why([], NO_LINE), "same_story");
   assert.equal(why([1, 2], NO_LINE), "empty");
   assert.equal(why([2, 3], { subject: "EXRDEV", happened: "Stock pairings removed", keys: [] }), "handle");
-  assert.equal(why([1, 2], { subject: "Stock pairings", happened: "Stock pairings removed by Coinbase", keys: [] }), "ungrounded", "Coinbase is only in a coin outside same_story");
-  assert.equal(why([1, 2, 4], { subject: "Stock pairings", happened: "Stock pairings removed by Coinbase", keys: [] }), null);
+  assert.equal(why([1, 2], { subject: "Stock pairings", happened: "Removed by Coinbase", keys: [] }), "ungrounded", "Coinbase is only in a coin outside same_story");
+  assert.equal(why([1, 2, 4], { subject: "Stock pairings", happened: "Removed by Coinbase", keys: [] }), null);
   assert.equal(why([1, 2], { subject: "Stock", happened: "A frog wearing sunglasses drawn in neon pink", keys: [] }), "visual");
   assert.equal(checkGroupLine(null, coins).why, "missing");
 });
@@ -439,7 +439,7 @@ test("careful reads: a coin the careful reply leaves out is stored as tried, so 
 
 test("careful reads: a quick line that passed stays when the careful reply states none or fails the checks; a careful line that passes replaces it", async () => {
   const PIC = { subject: "Moo Deng", happened: "A frog wearing sunglasses drawn in neon pink", keys: [] };
-  const NEW = { subject: "Moo Deng", happened: "Moo Deng the pygmy hippo went viral", keys: [] };
+  const NEW = { subject: "Moo Deng", happened: "The pygmy hippo went viral", keys: [] };
   const w = await carefulScene((cs) => reply(cs.map((c) => ({ ...existing(c.n, 1), line: c.symbol === "A" ? NO_LINE : PIC }))));
   w.clock.t += CAREFUL_WAIT_MS; await w.t.pump();
   for (const m of ["a", "b"]) {
@@ -454,6 +454,16 @@ test("careful reads: a quick line that passed stays when the careful reply state
   assert.deepEqual(["a", "b"].map((m) => v.db.tagGet(m).line), [{ ...NEW, source: "description" }, { ...NEW, source: "description" }]);
   assert.equal(v.t.snapshot().careful.linesKept, 0);
   w.t.stop(); w.db.close(); v.t.stop(); v.db.close();
+});
+
+test("careful reads: a quick line of an older version still shown (COIN_LINE_SHOWN) stays when the careful reply states none, stored under the current version", async () => {
+  const w = await carefulScene((cs) => reply(cs.map((c) => ({ ...existing(c.n, 1), line: NO_LINE }))));
+  for (const m of ["a", "b"]) w.t.cache.get(m).lineV = m === "a" ? 3 : 2; // a: v3, still shown; b: v2, not shown
+  w.clock.t += CAREFUL_WAIT_MS; await w.t.pump();
+  assert.deepEqual([w.db.tagGet("a").line, w.db.tagGet("a").lineV], [w.QUICK_LINE, 4], "a: its shown line kept");
+  assert.deepEqual([w.db.tagGet("b").line, w.db.tagGet("b").lineV], [null, 4], "b: nothing to keep");
+  assert.equal(w.t.snapshot().careful.linesKept, 1);
+  w.t.stop(); w.db.close();
 });
 
 test("health `capped` is the first reads' engine: the day's cap refusing quick reads shows although the careful engine never tried", async () => {

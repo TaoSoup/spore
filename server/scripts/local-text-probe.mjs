@@ -49,7 +49,7 @@ import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
 import { PostLines, planOf, postBlock, BATCH, LOCAL_LINE_EXAMPLES, shownKind } from "../lib/post-lines.mjs";
 import { StoryHeaders, headerInput, headerHash, readReply as readHeaderReply, LOCAL_HEADER_EXAMPLES } from "../lib/story-headers.mjs";
-import { coinStoryLine, storedLine, COIN_LINE_VERSION } from "../lib/coin-lines.mjs";
+import { coinStoryLine, storedLine, COIN_LINE_SHOWN } from "../lib/coin-lines.mjs";
 import { GAVE_UP, estimateInputTokens } from "../lib/narrtags.mjs";
 import { postOf, postTime, flagText } from "../lib/narrative.mjs";
 import { XPosts } from "../lib/xposts.mjs";
@@ -257,7 +257,7 @@ export function headerRebuilder(db) {
       // the coin's own story line as lib/narrtags.mjs storyLineOf and lib/coinrows.mjs #rowStoryLine read it
       let sl = null;
       if (tag && tag.model !== GAVE_UP) {
-        const read = (Number(tag.line_v) || 0) >= COIN_LINE_VERSION;
+        const read = (Number(tag.line_v) || 0) >= COIN_LINE_SHOWN; // (Dec 4: a version 3 line shows until re-lined)
         let line = null;
         try { line = tag.line ? JSON.parse(tag.line) : null; } catch { line = null; }
         sl = { read, line: read ? storedLine(line, { visual: false }) : null, hadImg: !!tag.had_img, dropped: read && !!line?.dropped };

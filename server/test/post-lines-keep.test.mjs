@@ -5,7 +5,7 @@
 // batch size option, and that with all of them off every request and stored row is as before. A fake client, no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PostLines, BATCH, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, LOCAL_LINE_EXAMPLES, KINDS, buildRequest, checkLine, keepKeys, keepMissing, keepNumbers, keepNames, keepHint, postText, planOf } from "../lib/post-lines.mjs";
+import { PostLines, BATCH, SYSTEM_TEXT, LOCAL_SYSTEM_TEXT, LOCAL_LINE_EXAMPLES, LOCAL_WORDS_MIN, LOCAL_WORDS_MAX, WORDS_MAX, KINDS, buildRequest, checkLine, keepKeys, keepMissing, keepNumbers, keepNames, keepHint, postText, planOf } from "../lib/post-lines.mjs";
 import { DEFAULT_MODEL, userText } from "../lib/narrtags.mjs";
 import { Db } from "../lib/db.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
@@ -119,11 +119,14 @@ test("variant and batch: the local instructions only when chosen, with the examp
   assert.equal(loc.system[0].text, LOCAL_SYSTEM_TEXT);
   assert.deepEqual([loc.messages, loc.output_config.format, loc.max_tokens], [std.messages, std.output_config.format, std.max_tokens]);
   assert.ok(!SYSTEM_TEXT.includes("EXAMPLES"));
-  assert.match(LOCAL_SYSTEM_TEXT, /9-15 words/); assert.match(LOCAL_SYSTEM_TEXT, /A question stays a question/); assert.match(LOCAL_SYSTEM_TEXT, /"ig" stays "IG"/); assert.match(LOCAL_SYSTEM_TEXT, /Keep every name, number and who-did-what/); assert.match(LOCAL_SYSTEM_TEXT, /Never describe the post, the card, the data or the input/);
+  assert.match(LOCAL_SYSTEM_TEXT, new RegExp(`${LOCAL_WORDS_MIN}-${LOCAL_WORDS_MAX} words`)); assert.ok(LOCAL_WORDS_MAX < WORDS_MAX, "rules 4: the local ask sits under the hard cap"); assert.match(LOCAL_SYSTEM_TEXT, /A question stays a question/); assert.match(LOCAL_SYSTEM_TEXT, /"ig" stays "IG"/); assert.match(LOCAL_SYSTEM_TEXT, /Who did what: keep the names and numbers that matter/); assert.match(LOCAL_SYSTEM_TEXT, /Never describe the post, the card, the data or the input/);
   // the examples: 8 to 15, the five common kinds (announce since Dec 3), each in the text, each passing the checks, its keys and the keep check
   assert.ok(LOCAL_LINE_EXAMPLES.length >= 8 && LOCAL_LINE_EXAMPLES.length <= 15);
-  // v3: every example inside the asked local length
-  for (const e of LOCAL_LINE_EXAMPLES) assert.ok(e.happened.split(/\s+/).length <= 15, e.subject);
+  // rules 4: every example inside the asked local length, and none opens with a "Poster says" lead
+  for (const e of LOCAL_LINE_EXAMPLES) {
+    assert.ok(e.happened.split(/\s+/).length <= LOCAL_WORDS_MAX, e.subject);
+    assert.doesNotMatch(e.happened, /^(Poster|Quoted post)\b/, e.subject);
+  }
   assert.deepEqual([...new Set(LOCAL_LINE_EXAMPLES.map((e) => e.kind))].sort(), ["announce", "claim", "event", "personal", "pitch"]);
   // Dec 3: one announce example, its post from the project's own account ('by' is what makes it the poster's own)
   const own = LOCAL_LINE_EXAMPLES.filter((e) => e.kind === "announce");
@@ -131,7 +134,7 @@ test("variant and batch: the local instructions only when chosen, with the examp
   assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ post: own[0].post })), "the example shows who posted it");
   for (const e of LOCAL_LINE_EXAMPLES) {
     const t = postText(e.post.text);
-    assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ subject: e.subject, happened: e.happened, kind: e.kind, keys: e.keys })), e.subject);
+    assert.ok(LOCAL_SYSTEM_TEXT.includes(JSON.stringify({ subject: e.subject, happened: e.happened, kind: e.kind, keys: e.keys, from: "post" })), e.subject);
     assert.ok(KINDS.includes(e.kind));
     assert.equal(checkLine(e, t, {}), null, e.subject);
     assert.deepEqual(keepKeys(e.keys, e.happened), e.keys, e.subject);
