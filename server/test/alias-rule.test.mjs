@@ -7,9 +7,11 @@ import { aliasDistinctive, wordsAgree, strongWords, commonFromBaseline, WEAK } f
 const BUFFETT = { key: "warren buffett", kind: "person" };
 
 test("Warren Buffett's 28 stored aliases: the distinctive ones kept, the loose ones dropped", () => {
-  const kept = ["buffett", "buffettcoin", "buffettworld", "warrenbuffet", "warrenbuffett", "warren buffett", "warren baffett", "warren buffcat", "warren buffet", "warren buffets", "warrent buffett", "werrun beffutt"];
+  const kept = ["buffett", "buffettcoin", "warrenbuffet", "warrenbuffett", "warren buffett", "warren baffett", "warren buffcat", "warren buffet", "warren buffets", "warrent buffett", "werrun beffutt"];
   // 2+ words that are not a spelling of his name are no join key either (review: "warren currency" shares only the given name)
-  const dropped = ["warren", "buffet", "him", "currency", "berkshire", "buffetpad", "barkshire", "berk30", "buffcat", "buffdroid", "buffois", "warrennn", "warren buffmas", "warren currency", "warren house", "warren wisdom"];
+  const dropped = ["warren", "buffet", "him", "currency", "berkshire", "buffetpad", "barkshire", "berk30", "buffcat", "buffdroid", "buffois", "warrennn", "warren buffmas", "warren currency", "warren house", "warren wisdom",
+    // Dec 4: a glued word that adds letters of its own names something else, as "warren buffett world" would
+    "buffettworld"];
   assert.equal(kept.length + dropped.length, 28);
   for (const a of kept) assert.equal(aliasDistinctive(a, BUFFETT).ok, true, a);
   for (const a of dropped) assert.equal(aliasDistinctive(a, BUFFETT).ok, false, a);
@@ -70,4 +72,48 @@ test("2+ word aliases must spell the entity's own name: a wrong link is no join 
   assert.equal(aliasDistinctive("spider man", { key: "spiderman", kind: "person" }).why, "glued");
   assert.equal(aliasDistinctive("peter parker", { key: "spider man", kind: "person" }).ok, false);
   assert.equal(aliasDistinctive("pump fun", { key: "pump fun", kind: "org" }).why, "key");
+});
+
+test("an alias or ref name that adds a word of its own names something else (review of the shadow switches, Dec 4)", () => {
+  const FN2 = { key: "fortnite 2", kind: "product" }, PQC = { key: "post quantum crypto narrative", kind: "product" };
+  // the two wrong subject_new joins of Dec 3: "inu" is weak, so the strong words alone passed as "words"
+  assert.deepEqual(aliasDistinctive("fortnite inu", FN2), { ok: false, why: "added_words" });
+  assert.deepEqual(aliasDistinctive("post quantum inu", PQC), { ok: false, why: "added_words" });
+  for (const [a, e] of [["tesla cat", { key: "tesla", kind: "org" }], ["schrodinger cat", { key: "erwin schrodinger", kind: "person" }], ["girl wojak", { key: "wojak", kind: "event" }], ["grok bot dog", { key: "grok", kind: "product" }], ["post quantum money", PQC]])
+    assert.equal(aliasDistinctive(a, e).ok, false, a);
+  assert.equal(wordsAgree("fortnite inu", FN2), false);
+  assert.equal(wordsAgree("post quantum inu", PQC), false);
+  assert.equal(wordsAgree("fortnite 2", FN2), true);
+  // neutral words, descriptors, memorial words: the same thing
+  for (const [a, e] of [["rip warren buffett", BUFFETT], ["the buffett coin", BUFFETT], ["fortnite game", { key: "fortnite", kind: "product" }], ["grok ai", { key: "grok", kind: "product" }], ["simpsons episode", { key: "simpsons", kind: "product" }], ["official shiba inu token", { key: "shiba inu", kind: "asset" }]])
+    assert.equal(aliasDistinctive(a, e).ok, true, a);
+  assert.equal(wordsAgree("rip warren buffett coin", BUFFETT), true);
+  // numbers: a version of a thing with no number is the same thing; another number than the key's is not
+  for (const [a, e] of [["grok 5", { key: "grok", kind: "product" }], ["rsa 2048", { key: "rsa encryption", kind: "asset" }], ["optimus v3", { key: "optimus", kind: "product" }], ["fortnite ii", FN2]])
+    assert.equal(aliasDistinctive(a, e).ok, true, a);
+  assert.deepEqual(aliasDistinctive("fortnite 3", FN2), { ok: false, why: "added_words" });
+  assert.equal(wordsAgree("fortnite 3", FN2), false);
+  // a ticker inside a key word; the key's letters split differently ("glued", checked after the added word)
+  assert.equal(aliasDistinctive("dogecoin doge", { key: "dogecoin", kind: "asset" }).ok, true);
+  assert.equal(aliasDistinctive("dogwifhat wif", { key: "dogwifhat", kind: "asset" }).ok, true);
+  for (const [a, k] of [["4 chan", "4chan"], ["space x", "spacex"], ["mr beast", "mrbeast"], ["pause ai", "pauseai"], ["youtu be", "youtube"]])
+    assert.equal(aliasDistinctive(a, { key: k, kind: "org" }).ok, true, a);
+  // site endings as the last word; "year of the ..."; 2-letter function words in memorial phrases
+  assert.equal(aliasDistinctive("axiom trade", { key: "axiom", kind: "product" }).ok, true);
+  assert.equal(aliasDistinctive("j7tracker io", { key: "j7tracker", kind: "product" }).ok, true);
+  assert.equal(aliasDistinctive("year of the fire goat", { key: "fire goat", kind: "event" }).ok, true);
+  assert.equal(aliasDistinctive("rest in peace warren buffett", BUFFETT).ok, true);
+  // "7up", "5g", "100x" are not version numbers; "v3" and "3" are the same version
+  assert.equal(aliasDistinctive("fortnite 7up", { key: "fortnite", kind: "product" }).ok, false);
+  assert.equal(aliasDistinctive("optimus 3", { key: "optimus v3", kind: "product" }).ok, true);
+  assert.equal(aliasDistinctive("haru 4b", { key: "haru", kind: "product" }).ok, true);
+});
+
+test("one glued word adds nothing besides its key word: the Dec 3 wrong joins written as one word stay refused (review, Dec 4)", () => {
+  const FN2 = { key: "fortnite 2", kind: "product" }, BTC = { key: "bitcoin", kind: "asset" };
+  for (const [a, e] of [["fortniteinu", FN2], ["postquantuminu", { key: "post quantum crypto narrative", kind: "product" }], ["schrodingerscat", { key: "erwin schrodinger", kind: "person" }], ["qbitcoin", BTC], ["huangmas", { key: "jensen huang", kind: "person" }], ["buffettworld", BUFFETT], ["bitcoinsat", BTC], ["isabitcoin", BTC], ["fortnite3", FN2]])
+    assert.deepEqual(aliasDistinctive(a, e), { ok: false, why: "added_letters" }, a);
+  for (const [a, e] of [["buffettcoin", BUFFETT], ["thebuffett", BUFFETT], ["bitcoins", BTC], ["bitcoin2026", BTC], ["anthropicai", { key: "anthropic", kind: "org" }], ["postquantum", { key: "post quantum crypto narrative", kind: "product" }]])
+    assert.equal(aliasDistinctive(a, e).ok, true, a);
+  assert.equal(aliasDistinctive("space x", { key: "spacex", kind: "org" }).why, "glued");
 });

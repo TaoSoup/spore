@@ -17,10 +17,47 @@ import { NAME_FILLER, FUNCTION_WORDS } from "./name-features.mjs";
 export const MEMORIAL_WORDS = Object.freeze(["rip", "rest", "peace", "memorial", "memory", "farewell", "goodbye"]);
 /** Words that never make a name or alias distinctive. */
 export const WEAK = new Set([...Object.values(NEVER).flat(), ...STOP, ...NAME_FILLER, ...FUNCTION_WORDS, ...MEMORIAL_WORDS]);
+/**
+ * Words a 2+ word alias or a ref's name may add to the entity's own name and still name it: function words, memorial
+ * words, wrapper words and plain descriptors that never make another thing ("rip warren buffett", "the buffett coin",
+ * "official shiba inu token", "fortnite game", "grok ai", "simpsons episode"). Any other added word, weak or not, names
+ * something else: "fortnite inu" is a dog meme, not Fortnite 2; "post quantum inu" is not the post-quantum crypto
+ * narrative; "tesla cat" is not Tesla. Numbers are judged apart (addedWords).
+ */
+export const NEUTRAL = new Set([...FUNCTION_WORDS, ...MEMORIAL_WORDS, "a", "an", "of", "on", "in", "to", "is", "at", "by", "my", "it", "as", "the", "coin", "token", "official",
+  "sol", "solana", "real", "og", "classic", "game", "games", "ai", "bot", "meme", "memes", "stock", "episode", "app", "year"]);
+/** Web address endings: as an alias's last word they are the thing's own site ("axiom trade" for axiom.trade, "j7tracker io"). */
+const SITE_ENDINGS = new Set(["io", "com", "net", "org", "xyz", "fun", "app", "trade", "gg", "tv", "co", "so", "me", "ai"]);
 const STANDING_NAMES = new Set(NEVER.standing);
 const letters = (w) => (String(w).match(/\p{L}/gu) ?? []).length;
 /** The strong words of a key (an entityKey: lower case, words split by single spaces): 3+ letters, not WEAK. */
 export const strongWords = (key) => String(key ?? "").split(" ").filter((w) => w && letters(w) >= 3 && !WEAK.has(w));
+const ROMAN = { i: "1", ii: "2", iii: "3", iv: "4", v: "5", vi: "6", vii: "7", viii: "8", ix: "9", x: "10" };
+/** A number word as its digits: Roman numerals mapped, a version's "v" dropped ("ii" and "v2" are "2"). */
+const numeral = (w) => ROMAN[w] ?? String(w).replace(/^v(?=\d)/, "");
+/**
+ * A version or number word: digits, a version ("v3") or a size ("4b", "512m", "8gb"), or a Roman numeral of 2+ letters
+ * ("ii", "vi"; "x" and "v" alone are names). Words like "7up", "5g" or "100x" are not numbers.
+ */
+const numberWord = (w) => /^v?\d+(?:b|m|k|gb)?$/.test(w) || (w.length >= 2 && w in ROMAN);
+/** Whether number word `w` adds a number to a key whose numbers are `keyNums`: a key with none takes any; else only its own. */
+const numberAdded = (w, keyNums) => keyNums.length > 0 && !keyNums.includes(numeral(w));
+/**
+ * The words of `words` that the entity's key words `ks` do not hold: not a key word or a near spelling of one, not
+ * NEUTRAL, not 3+ letters inside a key word of 5+ ("doge" of dogecoin, "wif" of dogwifhat), and not a number when the
+ * key has none ("grok 5", "rsa 2048": a version of the same thing). A number is the key's own only when it is the key's
+ * number written either way ("fortnite ii" for fortnite 2); another number is added ("fortnite 3" is not Fortnite 2).
+ */
+function addedWords(words, ks) {
+  const keyNums = ks.filter(numberWord).map(numeral);
+  return words.filter((w, i) => {
+    if (NEUTRAL.has(w)) return false;
+    if (i === words.length - 1 && i > 0 && SITE_ENDINGS.has(w)) return false;
+    if (numberWord(w)) return numberAdded(w, keyNums);
+    if (ks.some((k) => nearWord(w, k))) return false;
+    return !(letters(w) >= 3 && ks.some((k) => letters(k) >= 5 && k !== w && k.includes(w)));
+  });
+}
 
 /** Levenshtein distance of two short strings, stopping past `max` (returns max + 1). */
 function dist(a, b, max) {
@@ -42,8 +79,6 @@ export function nearWord(w, k) {
   if (n < 4) return false;
   return dist(w, k, n >= 5 ? 2 : 1) <= (n >= 5 ? 2 : 1);
 }
-const ROMAN = { i: "1", ii: "2", iii: "3", iv: "4", v: "5", vi: "6", vii: "7", viii: "8", ix: "9", x: "10" };
-const numeral = (w) => ROMAN[w] ?? w;
 /**
  * Whether alias words `ws` are key words `ks` with a leading run of 2+ key words written as its initials ("gta 6",
  * "gta vi" for grand theft auto vi): the first alias word is those initials, the rest are the key's remaining words
@@ -62,8 +97,9 @@ function acronymForm(ws, ks) {
  * Whether `alias` (an entityKey) may stand for entity `e` (`{ key, kind }`) as a join key: `{ ok, why }`.
  * - the entity's own key: ok ("key");
  * - 2+ words: ok only as a spelling of the entity's own name: every strong word a key word or a near spelling of one
- *   (nearWord), one of them not the person's given name ("words"); the key's words glued otherwise ("glued"); its
- *   initials and tail ("acronym"); else "other_words" (no strong word: "weak_words");
+ *   (nearWord), one of them not the person's given name, and no added word but NEUTRAL ones ("words"; an added word, weak
+ *   or not: "added_words", "fortnite inu" for Fortnite 2); the key's words glued otherwise ("glued"); its initials and
+ *   tail ("acronym"); else "other_words" (no strong word: "weak_words");
  * - 1 word: ok when it is a standing name that is a non-given word of the key ("trump" for Donald Trump: "standing_name");
  *   not ok when under 4 letters or WEAK ("weak"); ok when it is the key's words glued ("warrenbuffett") or a
  *   person's given name glued to 4+ letters of the surname ("warrenbuffet") ("glued"), or when it holds a key word of 5+
@@ -87,10 +123,13 @@ export function aliasDistinctive(alias, e, { common = null } = {}) {
     if (!sw.length) return { ok: false, why: "weak_words" };
     const near = (w) => ks.find((k) => nearWord(w, k)) ?? null;
     const hits = sw.map(near);
-    if (hits.every(Boolean) && hits.some((k) => k !== given)) return { ok: true, why: "words" };
+    // ... and it adds no word of its own but NEUTRAL ones: "fortnite inu" for Fortnite 2 ("inu" is weak, so its strong
+    // words alone would pass) names a dog meme, not the game ("added_words")
+    const spelt = hits.every(Boolean) && hits.some((k) => k !== given);
+    if (spelt && !addedWords(words, ks).length) return { ok: true, why: "words" };
     if (words.join("") === ks.join("")) return { ok: true, why: "glued" };
     if (acronymForm(words, ks)) return { ok: true, why: "acronym" };
-    return { ok: false, why: "other_words" };
+    return { ok: false, why: spelt ? "added_words" : "other_words" };
   }
   // a standing name that is a word of the entity's own key ("trump" for Donald Trump, "musk" for Elon Musk) names it
   if (STANDING_NAMES.has(alias) && ks.includes(alias) && alias !== given) return { ok: true, why: "standing_name" };
@@ -101,19 +140,47 @@ export function aliasDistinctive(alias, e, { common = null } = {}) {
   if (!hit) return { ok: false, why: alias === given ? "given_name" : "no_key_word" };
   if (alias === hit && typeof common === "function") { let c = false; try { c = !!common(alias); } catch { c = false; } if (c) return { ok: false, why: "common" }; }
   if (alias === hit && e.kind !== "person" && ks.length >= 2) return { ok: false, why: "part_of_name" };
+  // what the glued word holds besides the key word must add nothing ("fortniteinu", "schrodingerscat", "qbitcoin",
+  // "huangmas" name other things; "buffettcoin", "bitcoins", "postquantum", "thebuffett" do not): "added_letters"
+  const at = alias.indexOf(hit);
+  if (!gluedRestOk(alias.slice(0, at), ks) || !gluedRestOk(alias.slice(at + hit.length), ks)) return { ok: false, why: "added_letters" };
   return { ok: true, why: "key_word" };
 }
 
 /**
+ * Whether `rest`, the letters a one-word alias holds before or after its key word, adds nothing: empty, a plural "s",
+ * NEUTRAL words of 3+ letters ("ai" too) or the key's own words glued (in any run: "thebuffett", "buffettcoin", "rsa2048", "postquantum"), or a
+ * number when the key has none (as addedWords).
+ */
+function gluedRestOk(rest, ks) {
+  if (!rest) return true;
+  const keyNums = ks.filter(numberWord).map(numeral);
+  const parts = new Set([...[...NEUTRAL].filter((w) => w.length >= 3), ...ks, "s", "ai"]); // no other 1-2 letter fillers: "bitcoinsat" is not bitcoin + s + at
+  // split `rest` into known parts left to right (short strings: a plain search)
+  const ok = (s) => {
+    if (!s) return true;
+    for (let n = s.length; n >= 1; n--) {
+      const p = s.slice(0, n);
+      if ((parts.has(p) || (numberWord(p) && !numberAdded(p, keyNums))) && ok(s.slice(n))) return true;
+    }
+    return false;
+  };
+  return ok(rest);
+}
+
+/**
  * Whether a ref (its name's key `key`, its span's key `sk`) offered as entity `e` names that entity by its words: every
- * strong word of the name's key is a word of the entity's key, and one of them is not the person's given name. "Buffett"
+ * strong word of the name's key is a word of the entity's key, one of them is not the person's given name, and the name
+ * adds no word but NEUTRAL ones ("Fortnite Inu" does not name Fortnite 2). "Buffett"
  * and "Warren Buffett" agree with Warren Buffett; "Elizabeth Warren", "Jimmy Buffett" and "Warren" alone do not.
  */
 export function wordsAgree(key, e) {
   if (!key || !e?.key) return false;
   const ks = e.key.split(" ").filter(Boolean), own = new Set(ks), given = e.kind === "person" && ks.length >= 2 ? ks[0] : null;
   const sw = strongWords(key);
-  return sw.length > 0 && sw.every((w) => own.has(w)) && sw.some((w) => w !== given);
+  if (!(sw.length > 0 && sw.every((w) => own.has(w)) && sw.some((w) => w !== given))) return false;
+  // a name that adds a word of its own ("Fortnite Inu" offered as Fortnite 2) names something else (NEUTRAL)
+  return addedWords(String(key).split(" ").filter(Boolean), ks).length === 0;
 }
 
 /**
