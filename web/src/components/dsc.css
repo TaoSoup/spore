@@ -159,7 +159,7 @@
    header and its coin rows; a story and a coin alone (.one: one row, no count line) differ only in size. The block reaches --dsc-bx into the card's padding on each
    side and pads back by the same amount (less its 1 px border), so its rows' content box is exactly the list's: the
    same row grid, the same container width, every column in line with the header and the single rows */
-.dsc-story { --dsc-bx: 8px; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; margin: 10px calc(-1 * var(--dsc-bx)); padding: 0 calc(var(--dsc-bx) - 1px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--glass); transition: opacity var(--dur-2); }
+.dsc-story { --dsc-bx: 8px; display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; margin: 6px calc(-1 * var(--dsc-bx)); padding: 0 calc(var(--dsc-bx) - 1px); border: 1px solid var(--line); border-radius: var(--radius); background: var(--glass); transition: opacity var(--dur-2); }
 .dsc-story + .dsc-story { margin-top: 0; }
 /* the row just above a block: the block's border is the separator */
 .dsc-one > li:has(+ .dsc-story) { border-bottom: 0; }
@@ -318,7 +318,7 @@
    5-minute buyers big on the right with the story's last 3 hours as a small green shape, one facts line under a hairline.
    Compact by design: about 110 px on a wide screen, 170 px on a phone. */
 .dsc-story { background: linear-gradient(180deg, rgba(var(--accent-rgb), .045), rgba(var(--accent-rgb), .015)); }
-.dsc-hx { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main att" "facts facts"; column-gap: 20px; min-width: 0; padding: 10px 6px 8px; border-bottom: 1px solid var(--line-soft); }
+.dsc-hx { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "main att" "facts facts"; column-gap: 20px; min-width: 0; padding: 8px 6px 7px; border-bottom: 1px solid var(--line-soft); }
 .dsc-hx-main { grid-area: main; display: grid; gap: 4px; min-width: 0; align-content: start; }
 .dsc-hx-att { grid-area: att; align-self: center; display: flex; align-items: center; gap: 12px; }
 .dsc-hx-num { min-width: 64px; text-align: right; }
@@ -330,11 +330,20 @@
 .dsc-hx-sp .l { fill: none; stroke: var(--accent); stroke-opacity: .85; stroke-width: 1.5; stroke-linejoin: round; }
 .dsc-hx-sp span { display: flex; justify-content: space-between; margin-top: 3px; font: 10px/10px var(--mono); color: var(--muted); }
 .dsc-hx-sp em { font-style: normal; }
-.dsc-hx-facts { grid-area: facts; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin-top: 8px; padding-top: 7px; border-top: 1px solid var(--line-soft); font-size: var(--fs-xs); line-height: 18px; color: var(--muted); min-width: 0; }
+.dsc-hx-facts { grid-area: facts; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--line-soft); font-size: var(--fs-xs); line-height: 18px; color: var(--muted); min-width: 0; }
 .dsc-hx-facts b { font-family: var(--mono); font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
-.dsc-hx-chart { margin-left: auto; font-size: var(--fs-2xs); }
+.dsc-hx-chart { font-size: var(--fs-2xs); }
+/* the small shape as the chart control (no "Chart" line of its own: the owner, Dec 4): a plain button, the shape
+   brightens and its right label reads "chart ›" */
+.dsc-hx-spb { display: block; margin: 0; padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dsc-hx-spb em:last-child { color: var(--ink-2); }
+.dsc-hx-spb:hover .l, .dsc-hx-spb:focus-visible .l { stroke-opacity: 1; stroke-width: 2; }
+.dsc-hx-spb:hover .a, .dsc-hx-spb:focus-visible .a { fill: rgba(var(--accent-rgb), .26); }
+.dsc-hx-spb:hover em:last-child, .dsc-hx-spb:focus-visible em:last-child { color: var(--accent); }
+.dsc-hx-spb:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.dsc-hx-spb[aria-expanded="true"] em:last-child { color: var(--accent); }
 @media (max-width: 680px) {
-  .dsc-hx { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main" "att" "facts"; padding: 10px 4px 8px; }
+  .dsc-hx { grid-template-columns: minmax(0, 1fr); grid-template-areas: "main" "att" "facts"; padding: 8px 4px 7px; }
   .dsc-hx-att { margin-top: 6px; gap: 14px; }
   .dsc-hx-num { min-width: 0; text-align: left; flex: none; }
   .dsc-hx-num b { font-size: 24px; }
@@ -342,6 +351,8 @@
   .dsc-hx-sp svg { height: 22px; }
   .dsc-hx-sp span { margin-top: 2px; }
   .dsc-hx-facts { margin-top: 6px; padding-top: 5px; gap: 0 12px; }
+  /* a coin alone whose big figure is only its row's buyers again (Discover.tsx "bare"): the row says it, once */
+  .dsc-story.bare .dsc-hx-att { display: none; }
 }
 
 /* The subject line (pages/Discover.tsx SubjectLineBlock): "Subject: what happened", the same on a single coin's card

@@ -221,19 +221,27 @@ const SPARK_W = 128, SPARK_H = 32;
 
 /// The attention figure at a header's right: a number, big (the buyers of the last 5 minutes of a story with an
 /// attention record, a coin alone's own buyers of the last 5 minutes, or the buyers over the timeframe), what it counts
-/// under it, and the story's last 3 hours as a small shape when there is a series.
-function HeadAtt({ num, label, title, sp }: { num: string; label: string; title: string; sp: ReturnType<typeof sparkGeo> }) {
+/// under it, and the story's last 3 hours as a small shape when there is a series. The small shape is itself the control
+/// that opens the card's chart when it has one (the owner, Dec 4: a "Chart" link on its own line wasted a card's height;
+/// the shape says "there is a chart" already), so no line of the card is spent on it.
+function HeadAtt({ num, label, title, sp, chart }: { num: string; label: string; title: string; sp: ReturnType<typeof sparkGeo>; chart?: { open: boolean; id: string; onChart: () => void } | null }) {
+  const shape = sp && (
+    <>
+      <svg viewBox={`0 0 ${SPARK_W} ${SPARK_H}`} preserveAspectRatio="none" aria-hidden="true"><path className="a" d={sp.area} /><path className="l" d={sp.line} vectorEffect="non-scaling-stroke" /></svg>
+      <span aria-hidden="true"><em>3 h ago</em><em>{chart ? (chart.open ? "hide chart" : "chart ›") : "now"}</em></span>
+    </>
+  );
   return (
     <div className="dsc-hx-att">
       <div className="dsc-hx-num" title={title}>
         <b>{num}</b><span>{label}</span>
       </div>
-      {sp && (
-        <div className="dsc-hx-sp" aria-hidden="true">
-          <svg viewBox={`0 0 ${SPARK_W} ${SPARK_H}`} preserveAspectRatio="none"><path className="a" d={sp.area} /><path className="l" d={sp.line} vectorEffect="non-scaling-stroke" /></svg>
-          <span><em>3 h ago</em><em>now</em></span>
-        </div>
-      )}
+      {shape
+        ? (chart
+          ? <button type="button" className="dsc-hx-sp dsc-hx-spb" aria-expanded={chart.open} aria-controls={chart.id} aria-label={chart.open ? "Hide the chart" : "Open the chart of the last 3 hours"} title={chart.open ? "Hide the chart" : "Open the chart"} onClick={chart.onChart}>{shape}</button>
+          : <div className="dsc-hx-sp" aria-hidden="true">{shape}</div>)
+        // a chart but no shape yet (a series too short to draw): the word alone, beside the number, still no line of its own
+        : chart && <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart.open} aria-controls={chart.id} onClick={chart.onChart}>{chart.open ? "Hide chart" : "Chart"}</button>}
     </div>
   );
 }
@@ -243,10 +251,10 @@ function HeadAtt({ num, label, title, sp }: { num: string; label: string; title:
 /// points underlined), under it the source line (OriginLine: whose post and how old, the coin's own text, the deployer),
 /// on the right the buyers of the last 5 minutes, big, with the last 3 hours as a small shape when there is a series;
 /// then its rows. A story of several coins: its first three rows (the top one its runner), "+N more coins", which opens
-/// the rest in place, and the count and Chart control under a hairline. A coin alone (a one-coin card or a loose row):
-/// one row, no runner, no "+N more"; its line is soloCardLine ("<Name>: No story yet" when there is nothing to say), the
-/// deployer said once (on the source line, not again on the row), and the Chart control only when its card has a
-/// series. `nar`: narratives are shown. `onPage` / `goTo`: whether a card (by key) is drawn on the page, and scroll to
+/// the rest in place, and the count under a hairline. A coin alone (a one-coin card or a loose row): one row, no runner,
+/// no "+N more", no facts line; its line is soloCardLine ("<Name>: No story yet" when there is nothing to say), the
+/// deployer said once (on the source line, not again on the row). Either way the chart opens from the small shape on the
+/// right, when the card has a series (no line of its own). `nar`: narratives are shown. `onPage` / `goTo`: whether a card (by key) is drawn on the page, and scroll to
 /// it ("Also about ...").
 function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e: OneEntry; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; onPage: (key: string) => boolean; goTo: (key: string) => void }) {
   const id = useId(), chartId = useId();
@@ -300,19 +308,21 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   const earlier = earlierView(e.card?.earlier, o.now);
   const leftPill = left ? <span className="dsc-pill sm st-left" title={moved ? REGROUPED_TITLE : one ? "The server stopped listing this coin; it goes once the page is idle" : "The server stopped listing this story; it goes once the page is idle"}>{moved ? REGROUPED_PILL : LEFT_PILL}</span> : null;
   const { shown, more } = one ? { shown: [left && r0.left ? { ...r0, left: false } : r0], more: 0 } : storySplit(e.rows, open);
-  // a story's facts under a hairline: its timeframe's buyers (unless that is the big figure's own 5 minutes), its count
-  // and the chart control; a coin alone's row already says its numbers: only the chart control, when there is one
-  const facts = one
-    ? (ck ? <div className="dsc-hx-facts"><ChartBtn chart={chart} chartId={chartId} onChart={onChart} /></div> : null)
-    : (
-      <div className="dsc-hx-facts">
-        {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={tfTitle}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
-        <span>{h.count}</span>
-        {ck && <ChartBtn chart={chart} chartId={chartId} onChart={onChart} />}
-      </div>
-    );
+  // a story's facts under a hairline: its timeframe's buyers (unless that is the big figure's own 5 minutes) and its
+  // count; a coin alone's row already says its numbers, so it has no facts line at all. The chart control is the small
+  // shape on the right (HeadAtt), never a line of its own (the owner, Dec 4: no height wasted)
+  const facts = one ? null : (
+    <div className="dsc-hx-facts">
+      {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={tfTitle}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
+      <span>{h.count}</span>
+    </div>
+  );
+  const chartCtl = ck ? { open: chart, id: chartId, onChart } : null;
   return (
-    <li className={`dsc-story${one ? " one" : ""}${left ? " left" : ""}`} data-entry={e.key}>
+    // "bare": a coin alone with no shape and no chart, whose big figure is exactly its row's own buyers again (the 5-minute
+    // timeframe, no copies folded in); a phone (where the row shows its buyers under it) drops the figure instead of
+    // spending a line on it twice
+    <li className={`dsc-story${one ? " one" : ""}${one && !sp && !chartCtl && c5 && o.tf === "5m" && !r0.copies?.length ? " bare" : ""}${left ? " left" : ""}`} data-entry={e.key}>
       {/* the header: the line (who or what, and why the coins exist; SubjectLineBlock) with its kind and who it is about,
           under it the source line (post, the coin's own text or account, deployer); on the right the buyers, big, and
           the last 3 hours as a small shape; a story's count and the chart control under a hairline. */}
@@ -326,7 +336,7 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
           <UpdatesLine u={upd} />
           <AlsoAbout items={also} has={(key) => key !== e.card?.key && onPage(key)} go={goTo} />
         </div>
-        <HeadAtt num={att.num} label={att.label} title={att.title} sp={sp} />
+        <HeadAtt num={att.num} label={att.label} title={att.title} sp={sp} chart={chartCtl} />
         {facts}
       </div>
       {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} marks={upd ? upd.items.map((x) => x.at) : undefined} /></div>}
@@ -342,10 +352,6 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   );
 }
 
-/// The control that opens a card's chart (under its header's hairline).
-function ChartBtn({ chart, chartId, onChart }: { chart: boolean; chartId: string; onChart: () => void }) {
-  return <button type="button" className="linkish dsc-link dsc-hx-chart" aria-expanded={chart} aria-controls={chartId} onClick={onChart}>{chart ? "Hide chart" : "Chart"}</button>;
-}
 
 function AlertButton() {
   const { ui, toggle } = useWakeAlertSwitch();
