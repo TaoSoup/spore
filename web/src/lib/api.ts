@@ -351,8 +351,11 @@ export type NarrativeRef = { id: number; title: string; theme: string; kind?: Na
 /// its `head`, a story by its card's line.
 /// `source`: where its substance is from, read by the server ("name": it says nothing beyond the coin's name).
 /// `keys`: up to 3 phrases of `happened` drawn brighter (a model's line only; checked again by the page).
+/// `filed` (a newer server, COIN_LINE_FALLBACK=on): a server line "Filed under: <title>", the title of the narrative the
+/// tagger filed a read coin under when nothing of its own could be quoted (source "name"); a model's grouping, so a coin
+/// alone headed by it carries the "AI group" chip. Never in quote marks.
 export type CoinLineSource = "description" | "picture" | "post" | "name";
-export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean };
+export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean; filed?: boolean };
 /// Where a story comes from (a newer server: StoryCard.origin, a loose row's `head.origin`), facts only.
 /// `source`: the card's post (`kind` "post": its handle, `at` unix s, `url`), else the post the lead coin links, else
 /// the lead coin's metadata X account (`kind` "account", a profile, never a post or a community), else null. The web

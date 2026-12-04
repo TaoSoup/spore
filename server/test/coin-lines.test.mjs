@@ -573,3 +573,69 @@ test("a joke ticker: a coin read with no story of its own gets the fact that its
   ];
   assert.equal(header(rows).mint, "w");
 });
+
+// COIN_LINE_FALLBACK (docs/HEADER-FALLBACK-SPEC.md): a coin the model read but wrote no line for. On: its description
+// quoted, else its post quoted (the same quote rules), else the parody fact, else "Filed under: <narrative title>",
+// else "No story yet". Off: as before.
+test("fallback on: a read coin with no line is quoted (description, then post), else parody, else filed under its narrative's title, else No story yet", async () => {
+  const { coinServerLine: line, coinStoryLine: story, headerLine: header, filedLine, FILED_UNDER } = await import("../lib/coin-lines.mjs");
+  const on = (o) => line({ name: "Bonk Cat", symbol: "BCAT", read: true, image: true, ...o }, { flag, fallback: true });
+  // 1. a description that passes the quote rules: quoted, as for an unread coin
+  assert.deepEqual(on({ description: "a cat that bonks people on the head", filedTitle: "warren buffett tribute" }), { subject: "Bonk Cat", happened: "a cat that bonks people on the head", keys: [], by: "server", source: "description", quote: true });
+  // 2. a boilerplate description and a post that passes: the post quoted
+  assert.deepEqual(on({ description: "Deployed using https://j7tracker.io", post: "the cat bonked a dog on stream https://t.co/x", filedTitle: "warren buffett tribute" }), { subject: "Bonk Cat", happened: "the cat bonked a dog on stream", keys: [], by: "server", source: "post", quote: true });
+  // the quote rules are not loosened: a promise of gain, one word, launcher text are still refused
+  for (const description of ["next 100x gem, send it", "buy now before it is too late", "lol", "Deployed using https://j7tracker.io"]) assert.equal(on({ description }).happened, NO_STORY, description);
+  // 3. nothing quotable, filed under a narrative: "Filed under: <title>", source name, filed; the header of a coin alone
+  // carries "ai_group" (a model's grouping) and no quote marks
+  const filed = on({ description: "lol", filedTitle: "warren buffett tribute" });
+  assert.deepEqual(filed, { subject: "Bonk Cat", happened: "Filed under: warren buffett tribute", keys: [], by: "server", source: "name", filed: true });
+  assert.equal(FILED_UNDER, "Filed under");
+  assert.deepEqual(header([{ mint: "b", name: "Bonk Cat", symbol: "BCAT", tf: { buyers: 3 }, buyers5m: 3, storyLine: filed }]), { mint: null, line: { subject: "Bonk Cat", happened: "Filed under: warren buffett tribute", kind: "thin", by: "server", quote: false, chips: ["ai_group"] } });
+  assert.deepEqual(header([{ mint: "b", name: "Bonk Cat", symbol: "BCAT", tf: { buyers: 3 }, buyers5m: 3, storyLine: filed }], { grouped: true }).line.chips, ["ai_group"], "never twice");
+  // through coinStoryLine: a read coin with no stored line, and one whose stored line was dropped
+  assert.equal(story({ read: true, line: null, hadImg: false, dropped: false }, { name: "Bonk Cat", symbol: "BCAT", filedTitle: "warren buffett tribute" }, { flag, fallback: true }).happened, "Filed under: warren buffett tribute");
+  assert.equal(story({ read: true, line: null, hadImg: false, dropped: true }, { name: "Bonk Cat", symbol: "BCAT", filedTitle: "warren buffett tribute" }, { flag, fallback: true }).filed, true);
+  // a coin the model has not read keeps "Not read yet": the filed line is for a read coin only
+  assert.equal(line({ name: "Bonk Cat", symbol: "BCAT", image: true, filedTitle: "warren buffett tribute" }, { flag, fallback: true }).happened, "Not read yet: its picture");
+  // 4. a title that only repeats the coin's name or ticker: "No story yet"
+  assert.equal(line({ name: "Fiona the Hippo", symbol: "FIONA", read: true, filedTitle: "fiona the hippo" }, { flag, fallback: true }).happened, NO_STORY);
+  assert.equal(line({ name: "Fiona Hippo", symbol: "FIONA", read: true, filedTitle: "the fiona" }, { flag, fallback: true }).happened, NO_STORY, "a stop word adds nothing");
+  assert.equal(filedLine("fiona the hippo tribute", { name: "Fiona the Hippo", symbol: "FIONA" }, flag), "Filed under: fiona the hippo tribute");
+  // 5. a flagged title, an empty one: "No story yet"
+  assert.equal(on({ filedTitle: "badword tribute" }).happened, NO_STORY);
+  for (const filedTitle of [undefined, null, "", "  ", "!!"]) assert.equal(on({ filedTitle }).happened, NO_STORY, String(filedTitle));
+  // 6. the parody fact beats the filed line
+  assert.deepEqual([on({ parody: { ticker: "USD1" }, filedTitle: "warren buffett tribute" }).happened, on({ parody: { ticker: "USD1" }, filedTitle: "warren buffett tribute" }).filed], ["Ticker USD1 re-expanded as a joke name", undefined]);
+  // a long title is cut so the line stays within the caps
+  assert.ok([...on({ filedTitle: "a very long narrative title ".repeat(6) }).happened].length <= HAPPENED_MAX);
+});
+
+test("fallback: a card of several coins with only filed lines keeps the header it has today; a filed line never heads a card", async () => {
+  const { coinServerLine: line, headerLine: header } = await import("../lib/coin-lines.mjs");
+  const row = (mint, buyers, storyLine, o = {}) => ({ mint, symbol: mint.toUpperCase(), name: `Whited ${mint}`, tf: { buyers }, buyers5m: buyers, storyLine, ...o });
+  const facts = (o) => ({ name: o.name, symbol: o.symbol, read: true, filedTitle: "warren buffett tribute" });
+  // 7. the same rows with the switch off and on: the same shared-name header
+  for (const extra of [[], [row("u", 1, line({ name: "Whited u", symbol: "U", image: true }, { flag }))]]) {
+    const mk = (fallback) => [row("a", 9, line(facts({ name: "Whited a", symbol: "A" }), { flag, fallback })), row("b", 5, line(facts({ name: "Whited b", symbol: "B" }), { flag, fallback })), ...extra];
+    const off = header(mk(false), { familySymbol: "PAR", grouped: true }), on = header(mk(true), { familySymbol: "PAR", grouped: true });
+    assert.equal(mk(true)[0].storyLine.happened, "Filed under: warren buffett tribute");
+    assert.deepEqual(on, off, `rows: ${2 + extra.length}`);
+    assert.equal(on.mint, null);
+  }
+  assert.deepEqual(header([row("a", 9, line(facts({ name: "Whited a", symbol: "A" }), { flag, fallback: true })), row("b", 5, line(facts({ name: "Whited b", symbol: "B" }), { flag, fallback: true }))], { grouped: true }).line, { subject: "Whited", happened: noStoryMany(2), kind: "thin", by: "server", quote: false, chips: ["ai_group"] });
+  // a quote of a read coin (on) heads a card like any quote; its filed neighbour never does
+  const q = line({ name: "Whited q", symbol: "Q", read: true, description: "a cat that bonks people on the head" }, { flag, fallback: true });
+  assert.equal(header([row("a", 9, line(facts({ name: "Whited a", symbol: "A" }), { flag, fallback: true })), row("q", 1, q)]).mint, "q");
+});
+
+test("fallback off: every server line is what it was (deep-equal over the existing cases), the facts' filedTitle is ignored", () => {
+  const cases = [{}, { description: "a cat that bonks people on the head" }, { post: "the cat bonked a dog on stream https://t.co/x" }, { description: "Deployed using https://j7tracker.io" }, { image: true }, { read: true, description: "a cat that bonks people", image: true, hadImg: true }, { read: true }, { read: true, dropped: true, description: "a cat that bonks people on the head" }, { read: true, parody: { ticker: "USD1" } }];
+  for (const c of cases) {
+    const before = coinServerLine({ name: "Bonk Cat", symbol: "BCAT", ...c }, { flag });
+    assert.deepEqual(coinServerLine({ name: "Bonk Cat", symbol: "BCAT", ...c, filedTitle: "warren buffett tribute" }, { flag }), before, JSON.stringify(c));
+    assert.deepEqual(coinServerLine({ name: "Bonk Cat", symbol: "BCAT", ...c, filedTitle: "warren buffett tribute" }, { flag, fallback: false }), before, JSON.stringify(c));
+    assert.equal(before.filed, undefined);
+  }
+  assert.deepEqual(coinStoryLine({ read: true, line: null, hadImg: false, dropped: false }, { name: "Bonk Cat", symbol: "BCAT", description: "a cat that bonks people on the head", filedTitle: "warren buffett tribute" }), { subject: "Bonk Cat", happened: NO_STORY, keys: [], by: "server", source: "name" });
+});

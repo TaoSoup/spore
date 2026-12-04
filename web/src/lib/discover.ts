@@ -1519,7 +1519,8 @@ function lineNarrative(card: StoryCard | null | undefined, nar: boolean, row: { 
 /// A coin's own story line (StoryRow.storyLine, a newer server) as the same "Subject: what happened" line, or null (an
 /// older server, a damaged value). A model's line: the "AI" badge, its title naming what the model read (the server's
 /// `source`), its key phrases checked again (lineKeysOf); a quote of the coin's own description or post: in quote marks,
-/// no keys; "No story stated ..." / "Not read yet: ...": light, no badge. No chips: one calm line. Every text is drawn as text.
+/// no keys; "No story stated ..." / "Not read yet: ...": light, no badge, no chips. A filed line ("Filed under: <title>",
+/// `filed`): light, no badge, no quote marks, the "AI group" chip (the title is a model's grouping). Every text is drawn as text.
 export function rowLine(r: { storyLine?: unknown } | null | undefined): SubjectLine | null {
   const l = r && typeof r === "object" ? (r.storyLine as Partial<CoinStoryLine> | null | undefined) : null;
   if (!l || typeof l !== "object" || typeof l.subject !== "string" || typeof l.happened !== "string") return null;
@@ -1529,6 +1530,7 @@ export function rowLine(r: { storyLine?: unknown } | null | undefined): SubjectL
   const base = { subject, happened, auto: false, badge: null, tone: "normal" as const, quote: false, chips: [] as LineChipView[], who: null, when: "", old: null, href: null, words: null, quoted: null, keys: [] as string[] };
   if (l.by === "model") return { ...base, auto: true, badge: { text: AI_BADGE, title: COIN_AI_TITLE[source] }, keys: lineKeysOf({ line: l }, happened) ?? [] };
   if (l.quote === true) return { ...base, quote: true };
+  if (l.filed === true) return { ...base, tone: "light", chips: [{ text: AI_GROUP_CHIP, title: AI_GROUP_TITLE }] };
   return { ...base, tone: "light" };
 }
 /// The one header of a coin drawn alone (a one-coin card, or a loose row: Discover draws no line on a row, only one header

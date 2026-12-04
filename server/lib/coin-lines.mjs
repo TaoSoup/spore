@@ -19,19 +19,20 @@
 //   has nothing, or the model read it and found no story), or "Not read yet: its ..." while what it has waits for the
 //   model. A coin whose name spells out a known ticker as a joke ("Useless Shitty Dollar 1" for USD1, found by the
 //   tagger with STORY_LINKS on, lib/entities.mjs) gets that fact instead of NO_STORY: "Ticker USD1 re-expanded as a
-//   joke name" (parodyLine, source "name"). Never blank.
+//   joke name" (parodyLine, source "name"). With COIN_LINE_FALLBACK=on a coin the model read but wrote no line for is
+//   quoted the same way, else named by the narrative it is filed under ("Filed under: <title>", filedLine). Never blank.
 //
 // `source` (where the line's substance is from; the server's reading, never the model's word):
 // - a model line: the first of "post", "description" that holds a content word of the line that the coin's name and
 //   ticker do not; else "picture" when its picture was sent (words a picture shows cannot be checked against text);
 //   else the first text the coin has ("description", "post"); "name" when the line adds nothing to the name at all.
-// - a server line: "description" or "post" for a quote, "name" for every "No story stated" / "Not read yet" line.
+// - a server line: "description" or "post" for a quote, "name" for every "No story stated" / "Not read yet" / "Filed under" line.
 // A line of source "name" is "name only": it never heads a card while another coin of the card has more.
 //
 // COIN_LINE_VERSION names the rules and instructions a stored line was made under (coin_tags.line_v). A coin whose
 // stored answer is older (0: made before lines existed) is read once more for its line when it is listed on Discover
 // (lib/narrtags.mjs NarrTags reline): its tag is kept, only its line is written.
-import { checkLine, cleanField, keepKeys, quoteText, quoteRefused, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX } from "./post-lines.mjs";
+import { checkLine, cleanField, keepKeys, quoteText, quoteRefused, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
 import { flagText } from "./narrative.mjs";
 import { cleanText } from "./narrtags.mjs";
 
@@ -233,23 +234,46 @@ export function parodyLine(ticker) {
   return /^[\p{Lu}\p{N}]{2,6}$/u.test(t) && !flagText(t) ? `Ticker ${t} re-expanded as a joke name` : null;
 }
 
+/** How a coin's line names the narrative the tagger filed it under (COIN_LINE_FALLBACK=on): "Filed under: <title>". */
+export const FILED_UNDER = "Filed under";
+/**
+ * The line of a coin filed under the narrative `title` (the tagger's own lower-case phrase): "Filed under: warren
+ * buffett tribute". Only the title is used, never the narrative's `about` or `kind` (they can name someone else). null
+ * when the title is empty, flagged, or says nothing beyond the coin's own name: every word of it that carries substance
+ * (STOP words aside) is a word of the coin's name or ticker ("fiona the hippo" for a coin named "Fiona the Hippo").
+ */
+export function filedLine(title, { name = "", symbol = "" } = {}, flag = flagText) {
+  // at most what keeps "Filed under: " and the title within the line caps (read here: post-lines.mjs imports this file)
+  const t = cleanField(cleanText(typeof title === "string" ? title : "", HAPPENED_MAX - FILED_UNDER.length - 2));
+  if (!hasWords(t)) return null;
+  try { if (flag(t)) return null; } catch { return null; }
+  const own = new Set(wordsOf(`${name ?? ""} ${symbol ?? ""}`)), words = wordsOf(t).filter((w) => !STOP.has(w));
+  if (!words.length || words.every((w) => own.has(w))) return null;
+  return `${FILED_UNDER}: ${t}`;
+}
+
 /**
  * The line the server writes for a coin with no model line to show: `{ subject, happened, keys: [], by: "server",
- * source, quote? }`. `f`: `{ name, symbol, description (raw), post (the linked post's raw text, or null), image (the coin
- * has a picture), read (the model read it under COIN_LINE_VERSION), hadImg (its picture was sent), dropped (the
- * model's line failed the checks), parody (`{ ticker }`: the tagger found its name spells out that known ticker as a
- * joke, lib/entities.mjs) }`.
+ * source, quote?, filed? }`. `f`: `{ name, symbol, description (raw), post (the linked post's raw text, or null), image
+ * (the coin has a picture), read (the model read it under COIN_LINE_VERSION), hadImg (its picture was sent), dropped
+ * (the model's line failed the checks), parody (`{ ticker }`: the tagger found its name spells out that known ticker as
+ * a joke, lib/entities.mjs), filedTitle (the title of the narrative the tagger filed it under, or null) }`.
  * - Not read by the model, or its line was dropped: its description, else its post, in quote marks when quoteText lets
  *   it through and it does not describe a picture (lineVisual) (`quote: true`, source "description" / "post").
  * - Else, a parody: parodyLine ("Ticker USD1 re-expanded as a joke name"), source "name".
  * - Nothing at all, or read by the model: NO_STORY. Not read yet: "Not read yet: its <what it has>".
+ * `fallback` (COIN_LINE_FALLBACK=on, docs/HEADER-FALLBACK-SPEC.md): a coin the model READ with no line to show tries, in
+ * order, its description quoted, its post quoted (the same quote rules, not loosened), the parody fact, then the
+ * narrative it is filed under (filedLine: "Filed under: <title>", source "name", `filed: true`), and only then NO_STORY.
+ * Its linked post's stored model line still comes before its post quoted (lib/coinrows.mjs #rowStoryLine keeps it).
+ * Off (the default): exactly the lines above.
  */
-export function coinServerLine(f, { flag = flagText } = {}) {
+export function coinServerLine(f, { flag = flagText, fallback = false } = {}) {
   const subject = nameSubject(f?.name, f?.symbol, flag);
   const desc = coinText(f?.description ?? ""), post = cleanPost(f?.post ?? ""), image = !!f?.image;
   const mk = (happened, source, quote = false) => ({ subject, happened, keys: [], by: "server", source, ...(quote ? { quote: true } : null) });
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }];
-  if (!f?.read || f?.dropped) {
+  if (!f?.read || f?.dropped || fallback) {
     const d = desc ? quoteText(desc, coins, { flag }) : null;
     if (d && !lineVisual(d)) return mk(d, "description", true);
     const p = post ? quoteText(f.post, coins, { flag }) : null;
@@ -259,22 +283,26 @@ export function coinServerLine(f, { flag = flagText } = {}) {
   // fact, in place of "No story stated". Source "name", so it never heads a card while another coin has more.
   const joke = parodyLine(f?.parody?.ticker);
   if (joke) return mk(joke, "name");
+  // COIN_LINE_FALLBACK=on: a read coin with nothing quoted is named by the narrative it is filed under. Source "name",
+  // so it never heads a card of several coins (the card shows its narrative already); it heads a coin alone.
+  if (fallback && f?.read) { const fl = filedLine(f?.filedTitle, coins[0], flag); if (fl) return { ...mk(fl, "name"), filed: true }; }
   if (f?.read || (!desc && !post && !image)) return mk(NO_STORY, "name");
   return mk(`${NOT_READ}: its ${listOf([desc && "description", image && "picture", post && "post"].filter(Boolean))}`, "name");
 }
 
 /**
  * A coin's story line as a row carries it: the model's stored line (`m`: lib/narrtags.mjs NarrTags storyLineOf, `{ line,
- * read, hadImg, dropped }` or null) when there is one, `by: "model"`; else coinServerLine over the facts `f`.
+ * read, hadImg, dropped }` or null) when there is one, `by: "model"`; else coinServerLine over the facts `f` (`fallback`:
+ * COIN_LINE_FALLBACK=on, passed through).
  */
-export function coinStoryLine(m, f, { flag = flagText } = {}) {
+export function coinStoryLine(m, f, { flag = flagText, fallback = false } = {}) {
   const own = `${f?.name ?? ""} ${f?.symbol ?? ""}`;
   const l = m?.read ? storedLine(m.line, { own }) : null;
   if (l) return { subject: l.subject, happened: l.happened, keys: l.keys, by: "model", source: l.source };
   // a stored line refused on the way out (a picture's description) counts as dropped: the coin's own words may be quoted
   let refused = false;
   if (m?.read && m.line != null && !m.dropped) { try { const o = typeof m.line === "string" ? JSON.parse(m.line) : m.line; refused = !!o && !o.dropped && hasWords(o.happened); } catch { refused = false; } }
-  return coinServerLine({ ...f, read: !!m?.read, hadImg: !!m?.hadImg, dropped: !!m?.dropped || refused }, { flag });
+  return coinServerLine({ ...f, read: !!m?.read, hadImg: !!m?.hadImg, dropped: !!m?.dropped || refused }, { flag, fallback });
 }
 
 /** Whether a story line is "name only" (it says nothing beyond the coin's name). */
@@ -290,7 +318,8 @@ export const nameOnly = (l) => !l || l.source === "name";
  * of }` (`of`: `{ mint, symbol }` of that coin, so the page can say whose line it is). No such coin: one row keeps its
  * own "No story stated" / "Not read yet" line; several get their shared name (sharedWord, else the title, the family's
  * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else "N coins, no story
- * yet" (noStoryMany, N the rows given). A line
+ * yet" (noStoryMany, N the rows given). A filed line ("Filed under: ...", COIN_LINE_FALLBACK=on) is name only: one row
+ * keeps it with the "ai_group" chip, several read it as NO_STORY. A line
  * that describes a picture (lineVisual) is never chosen. "ai_group" is added for a grouping
  * a model made (`grouped`). `from` (a Set of mints, or null for every row): only those rows' lines may head the card
  * (lib/coinrows.mjs passes the runner's story: a minor member's line never does); with none of them saying more than
@@ -313,12 +342,17 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
     return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: true, chips: ["coin_line", ...g], of } };
   }
   if (!list.length) return { mint: null, line: null };
-  if (list.length === 1) { const l0 = list[0].storyLine, l = lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY } : l0; return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: g } }; }
+  // one row: its own line; a filed line ("Filed under: ...", COIN_LINE_FALLBACK=on) is a model's grouping, so "ai_group"
+  if (list.length === 1) {
+    const l0 = list[0].storyLine, l = lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY, filed: false } : l0;
+    return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: l.filed === true && !g.length ? ["ai_group"] : g } };
+  }
   const w = sharedWord(list.map((r) => ({ name: r.name, symbol: r.symbol })), flag);
   const t = title ? nameSubject(title, null, flag) : "";
   const fam = familySymbol ? nameSubject(null, familySymbol, flag) : "";
   const subject = w?.word ?? (title && t !== "This coin" ? t.replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : fam && fam !== "This coin" ? `$${fam.replace(/^\$+/, "")}` : nameSubject(list[0].name, list[0].symbol, flag));
-  const h = list.map((r) => r.storyLine.happened);
+  // a filed line counts as NO_STORY here: the card of several coins shows its narrative already (header as without it)
+  const h = list.map((r) => (r.storyLine.filed === true ? NO_STORY : r.storyLine.happened));
   // every coin not read yet (or with nothing at all), at least one not read: "Not read yet"; else "No story stated"
   const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : noStoryMany(list.length);
   return { mint: null, line: { subject, happened, kind: "thin", by: "server", quote: false, chips: g } };

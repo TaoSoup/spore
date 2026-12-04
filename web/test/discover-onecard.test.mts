@@ -102,6 +102,24 @@ test("3. nothing to say: \"<Name>: No story yet\", light, no keys, no AI badge; 
   assert.ok(!evil.includes("<img"), evil);
 });
 
+test("3a. a filed line (COIN_LINE_FALLBACK=on, \"Filed under: <title>\"): light, no quote marks, the AI group chip; on a one-coin card and a loose row", () => {
+  const filed: CoinStoryLine = { subject: "Warren Coin", happened: "Filed under: warren buffett tribute", keys: [], by: "server", source: "name", filed: true };
+  const r = row({ name: "Warren Coin", symbol: "WBT", storyLine: filed, head: null });
+  const card = { kind: "narrative", key: "n:7", narrative: { id: 7, title: "warren buffett tribute", theme: "other" }, family: null, post: null, buyers5m: 3, coinsN: 1, coins: [r],
+    line: { subject: "Warren Coin", happened: "Filed under: warren buffett tribute", kind: "thin", by: "server", quote: false, chips: ["ai_group"] } } as unknown as StoryCard;
+  const loose = row({ name: "Warren Coin", symbol: "WBT", storyLine: filed, head: { line: { subject: "Warren Coin", happened: "Filed under: warren buffett tribute", kind: "thin", by: "server", quote: false, chips: ["ai_group"] }, origin: null } } as never);
+  for (const [what, L] of [["one-coin card", D.soloCardLine(card, r, NOW)], ["loose row", D.soloCardLine(null, loose, NOW)], ["row line only", D.soloCardLine(null, r, NOW)]] as const) {
+    assert.deepEqual([L.subject, L.happened, L.quote, L.auto, L.badge, L.tone, L.chips.map((c) => c.text)], ["Warren Coin", "Filed under: warren buffett tribute", false, false, null, "light", [D.AI_GROUP_CHIP]], what);
+    const html = drawLine(L);
+    assert.ok(html.includes("<span class=\"dsc-ln-h\">Filed under: warren buffett tribute</span>") && html.includes(D.AI_GROUP_CHIP), `${what}: ${html}`);
+    assert.ok(!/[“”"]Filed under/.test(html) && !html.includes("dsc-ln-quote"), `${what}: no quote marks`);
+    // no "From its ..." own-text source: a filed line is not read from the coin's own text
+    assert.equal(D.ownTextSource(r, L), null, what);
+  }
+  // a plain "No story yet" row line still has no chip
+  assert.deepEqual(D.soloCardLine(null, row({ storyLine: { ...filed, happened: "No story yet", filed: undefined }, head: null }), NOW).chips, []);
+});
+
 test("3b. own-text source plus an X account: every origin part has its own key (React keys stay unique)", () => {
   const acc = row({ head: { line: null, origin: { source: { kind: "account", handle: "RockstarGames", url: "x" }, deployer: dep, deployers: 1, lead: "M1" } } });
   const parts = D.soloOrigin(null, acc, D.soloCardLine(null, acc, NOW), NOW)!;

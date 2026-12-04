@@ -53,7 +53,7 @@ import { StoryMemory } from "./story-memory.mjs";
 import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
-import { coinStoryLine, headerLine, lineVisual, burstHeader, twinHeader } from "./coin-lines.mjs";
+import { coinStoryLine, headerLine, lineVisual, burstHeader, twinHeader, NO_STORY } from "./coin-lines.mjs";
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle, sharesWord } from "./story-headers.mjs";
@@ -420,6 +420,10 @@ export class CoinRows {
     this.burstShadow = { mem: null, at: 0, hash: null };
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
     this.sameName = "off"; this.sameStats = null; // SAME_NAME (attach({ sameName }))
+    // COIN_LINE_FALLBACK (attach({ lineFallback }), docs/HEADER-FALLBACK-SPEC.md): "on" or "off". Health
+    // coinRows.lineFallback: the last served 5m build's read coins with no model line, by what the fallback gives them
+    // (filled with the switch off too: what "on" would show)
+    this.lineFallback = "off"; this.fallbackStats = { mode: "off", description: 0, post: 0, filed: 0, none: 0 };
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -437,7 +441,9 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback } = {}) {
+    // COIN_LINE_FALLBACK (lib/coin-lines.mjs coinServerLine `fallback`): "on", else off
+    if (lineFallback !== undefined) { this.lineFallback = lineFallback === "on" ? "on" : "off"; this.fallbackStats = { ...this.fallbackStats, mode: this.lineFallback }; }
     // SAME_NAME (lib/stories.mjs sameName): "shadow" or "on", else off; health coinRows.sameName (the last counted build)
     if (sameName !== undefined) {
       this.sameName = sameName === "shadow" || sameName === "on" ? sameName : "off";
@@ -505,7 +511,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null) }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats } }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -1548,8 +1554,14 @@ export class CoinRows {
    * on), else the server's own from the coin's facts: its description, its linked post's stored text (never fetched
    * here), whether it has a picture; with neither a model line nor a description, its post's stored line (post lines
    * on). Memory and at most two indexed reads (the tagger's answer and the post's line, each cached).
+   * COIN_LINE_FALLBACK (docs/HEADER-FALLBACK-SPEC.md): `filedTitle` (the title of the narrative the tagger filed the coin
+   * under, or null) goes into the facts; with the switch on a coin the model read with no line of its own is quoted, else
+   * "Filed under: <title>" (lib/coin-lines.mjs coinServerLine), but a quote of its post never takes the place of the
+   * post's own stored line (the order: description quoted, the post's line, the post quoted, parody, filed). `count` (`{ description, post, filed, none }`, or null):
+   * a read coin with no model line adds one to what the switch on gives it in the end (a quote of its description or
+   * post, its filed line, or NO_STORY; a parody fact or its post's stored line is not counted), in both modes.
    */
-  #rowStoryLine(r, ids, nt, posts) {
+  #rowStoryLine(r, ids, nt, posts, { filedTitle = null, count = null } = {}) {
     const c = this.model.coins.get(r.mint), pl = this.lines?.on ? this.lines : null;
     let meta = null, post = null;
     try { meta = c ? this.model.metaFor(c) : null; } catch { meta = null; }
@@ -1560,7 +1572,31 @@ export class CoinRows {
     // a coin whose name spells out a known ticker as a joke (story links shadow or on: parody_of, lib/entities.mjs): that fact, not "No story"
     let parody = null;
     try { parody = this.links ? nt?.parodyOf?.(r.mint) ?? null : null; } catch { parody = null; }
-    const own = coinStoryLine(m, { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image), ...(parody ? { parody } : null) });
+    const f = { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image), ...(parody ? { parody } : null), ...(typeof filedTitle === "string" && filedTitle ? { filedTitle } : null) };
+    const on = this.lineFallback === "on";
+    // the line shown with the fallback on or off: with it on, a post quote the fallback added (the line without it is no
+    // post quote) gives way to the post's stored line, as without the fallback
+    const lineWith = (fallback, l = coinStoryLine(m, f, { fallback })) => {
+      if (fallback && l?.quote === true && l.source === "post") {
+        const was = coinStoryLine(m, f, { fallback: false });
+        if (!(was?.quote === true && was.source === "post")) { const v = this.#viaPostLine(was, r, id, post, parody, pl, posts); if (v?.by === "model") return v; }
+      }
+      return this.#viaPostLine(l, r, id, post, parody, pl, posts);
+    };
+    const own = coinStoryLine(m, f, { fallback: on });
+    const shown = lineWith(on, own);
+    if (count && m?.read && own?.by !== "model") {
+      try {
+        const would = on ? shown : lineWith(true);
+        const k = would?.by === "model" ? null : would?.quote === true ? would.source : would?.filed === true ? "filed" : would?.happened === NO_STORY ? "none" : null;
+        if (k === "description" || k === "post" || k === "filed" || k === "none") count[k]++;
+      } catch { /* counted only: the row's line stands */ }
+    }
+    return shown;
+  }
+
+  /** A row's own line `own` (#rowStoryLine), or its linked post's stored line in its place (below). */
+  #viaPostLine(own, r, id, post, parody, pl, posts) {
     // No model line and no words quoted from the coin's description or post: its linked post's stored line (the post lines read
     // the post, its quoted post included), so a coin whose post is only a link is not "No story stated". Never a
     // "mismatch" line (written for another coin, or saying the post does not name this one), one describing a picture,
@@ -1889,15 +1925,19 @@ export class CoinRows {
     // shows who launched each of its coins. Only the head of the list (SPEND_CARDS, SPEND_LOOSE) is put in line to be read again.
     if (!background) {
       const posts = model.wakeups?.narrative?.posts ?? null, dep = new Map();
-      const put = (r, reline) => {
-        try { r.storyLine = this.#rowStoryLine(r, ids, nt, posts); } catch (e) { r.storyLine = coinStoryLine(null, { name: r.name, symbol: r.symbol }); this.log.warn?.(`coinrows: story line ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
+      // COIN_LINE_FALLBACK: the listed rows' counts (cards and single coins, not dust), of the 5m build only
+      const fb = tf === TF_DEFAULT ? { description: 0, post: 0, filed: 0, none: 0 } : null;
+      const put = (r, reline, count = fb) => {
+        // the title of the narrative the tagger filed it under: this build's tag (`tags`, as the row's own narrative)
+        try { r.storyLine = this.#rowStoryLine(r, ids, nt, posts, { filedTitle: tags.get(r.mint)?.title ?? null, count }); } catch (e) { r.storyLine = coinStoryLine(null, { name: r.name, symbol: r.symbol }); this.log.warn?.(`coinrows: story line ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
         try { r.deployer = this.#deployerOf(r.mint, snap.nowS, dep); } catch { r.deployer = null; }
         if (reline && nt) { try { nt.reline(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
       };
       n = 0;
       for (const card of g.cards) { const sp = spends(card); for (const r of card.coins ?? []) { if ((++n & 31) === 0) yield; put(r, sp); } }
       for (const r of g.loose) { if ((++n & 31) === 0) yield; put(r, spends(r)); }
-      for (const r of g.dust) { if ((++n & 31) === 0) yield; put(r, false); }
+      for (const r of g.dust) { if ((++n & 31) === 0) yield; put(r, false, null); }
+      if (fb) this.fallbackStats = { mode: this.lineFallback, ...fb };
       yield "lines";
     }
     // Card lines (never in the background build): each listed card carries `line` once there is something to say, one

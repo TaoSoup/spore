@@ -2011,3 +2011,78 @@ test("old heads and Discover's post reads: the head's posts are asked at full pr
     w.close();
   }
 });
+
+test("COIN_LINE_FALLBACK: off, the story lines as before with health counting what on would show; on, a read coin is quoted or filed under its narrative's title; off again, the same body", async () => {
+  const w = world();
+  const T0 = K0 * B, tags = new Map();
+  // four coins the model read without a line: a quotable description, filed under a narrative, a title that only repeats
+  // its name, nothing at all; and one the model has not read
+  const mk = (i, sym, name, { description = null, title = null } = {}) => {
+    const m = w.coin(mintN(900 + i), sym, { parent: null });
+    w.model.setMint({ mint: m, decimals: 6, tokenProgram: T22, name, symbol: sym, uri: `https://ipfs.io/ipfs/${m}`, onchainAt: 1 });
+    w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: `https://ipfs.io/ipfs/img-${sym}`, description, twitter: null, telegram: null, website: null, fetchedAt: 1, ok: true });
+    if (title) tags.set(m, { id: 50 + i, title, theme: "other" });
+    for (let k = 0; k < 2 + i; k++) w.trade(m, `${m.slice(0, 5)}f${k}`, T0 + k, { usd: 20 });
+    return m;
+  };
+  const Q = mk(0, "BCAT", "Bonk Cat", { description: "a cat that bonks people on the head", title: "bonking cats" });
+  const F = mk(1, "WBT", "Warren Coin", { title: "warren buffett tribute" });
+  const N = mk(2, "FIONA", "Fiona the Hippo", { title: "fiona the hippo" });
+  const E = mk(3, "NADA", "Nada");
+  const U = mk(4, "UNRD", "Unread");
+  w.clock.t = (T0 + 100) * 1000;
+  const narr = { on: true, offer() {}, tagOf: (m) => tags.get(m) ?? null, newCoins1h: () => 0, answered: () => true, storyLineOf: (m) => (m === U ? null : { read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: tags.size, pending: 0, capped: false }), snapshot: () => ({}) };
+  w.rows.attach({ narr });
+  const build = async () => { w.clock.t += 6_000; w.wk.forget(); w.rows.story.clear(); return w.rows.stories("5m"); };
+  const rowsOf = (b) => [...b.cards.flatMap((c) => c.coins ?? []), ...b.loose];
+  const lineOf = (b, m) => rowsOf(b).find((r) => r.mint === m)?.storyLine;
+  const headOf = (b, m) => { const c = b.cards.find((c) => c.coins?.length === 1 && c.coins[0].mint === m); return c ? c.line : b.loose.find((r) => r.mint === m)?.head?.line; };
+  const view = (b) => JSON.stringify({ cards: b.cards.map((c) => [c.key, c.line, (c.coins ?? []).map((r) => [r.mint, r.storyLine, r.head ?? null])]), loose: b.loose.map((r) => [r.mint, r.storyLine, r.head ?? null]) });
+  try {
+    // off (the default): every read coin is "No story yet", as today; the counters say what on would give
+    const off = await build();
+    assert.equal(rowsOf(off).length, 5);
+    for (const m of [Q, F, N, E]) assert.equal(lineOf(off, m).happened, "No story yet", m);
+    assert.equal(lineOf(off, U).happened, "Not read yet: its picture", "the coin the model has not read");
+    assert.deepEqual(w.rows.snapshot().lineFallback, { mode: "off", description: 1, post: 0, filed: 1, none: 2 });
+    // on: the quote, the filed line (its header with the ai_group chip, no quote marks), the rest unchanged
+    w.rows.attach({ lineFallback: "on" });
+    const on = await build();
+    assert.deepEqual(lineOf(on, Q), { subject: "Bonk Cat", happened: "a cat that bonks people on the head", keys: [], by: "server", source: "description", quote: true });
+    assert.deepEqual(lineOf(on, F), { subject: "Warren Coin", happened: "Filed under: warren buffett tribute", keys: [], by: "server", source: "name", filed: true });
+    assert.deepEqual(headOf(on, F), { subject: "Warren Coin", happened: "Filed under: warren buffett tribute", kind: "thin", by: "server", quote: false, chips: ["ai_group"] });
+    assert.deepEqual([lineOf(on, N).happened, lineOf(on, E).happened, lineOf(on, U).happened], ["No story yet", "No story yet", lineOf(off, U).happened]);
+    assert.deepEqual(w.rows.snapshot().lineFallback, { mode: "on", description: 1, post: 0, filed: 1, none: 2 });
+    // off again: the body is what it was
+    w.rows.attach({ lineFallback: "off" });
+    const again = await build();
+    assert.equal(view(again), view(off));
+    assert.deepEqual(w.rows.snapshot().lineFallback, { mode: "off", description: 1, post: 0, filed: 1, none: 2 });
+  } finally { w.close(); }
+});
+
+test("COIN_LINE_FALLBACK on: a read coin with no line of its own and a boilerplate description shows its linked post's stored line, never the post quoted in its place; the quote only without one", async () => {
+  const L = await lineWorld();
+  const { w, card, mints } = L;
+  const id = card("solo", LONG("solo"), { one: true });
+  const m = mints.get("solo")[0];
+  w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: `https://ipfs.io/ipfs/img-SOLO`, description: "Deployed using https://j7tracker.io", twitter: `https://x.com/a/status/${id}`, telegram: null, website: null, fetchedAt: 1, ok: true });
+  const narr = { on: true, offer() {}, tagOf: () => ({ id: 9, title: "wizard cat stage", theme: "other" }), newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: 1, pending: 0, capped: false }) };
+  const POST_LINE = { subject: "Wizard cat", happened: "Poster says a wizard cat walks across a stage", kind: "claim", by: "model", quote: false, chips: ["ai"], keys: [] };
+  const stored = new Map([[id, POST_LINE]]);
+  w.rows.attach({ narr, lines: { on: true, offer: () => "known", lineOf: (pid) => stored.get(pid) ?? null, stateOf: () => "ok", lacksQuote: () => false, refsOf: () => ({ quotedId: null, chainId: null }) } });
+  const lineOf = async () => { w.clock.t += 6_000; w.wk.forget(); w.rows.story.clear(); const b = await w.rows.stories("5m"); return [...b.cards.flatMap((c) => c.coins ?? []), ...b.loose].find((r) => r.mint === m)?.storyLine; };
+  const FROM_POST = { subject: "Wizard cat", happened: "Poster says a wizard cat walks across a stage", keys: [], by: "model", source: "post" };
+  try {
+    const off = await lineOf();
+    assert.deepEqual(off, FROM_POST, "off: the post's stored line, as today");
+    w.rows.attach({ lineFallback: "on" });
+    assert.deepEqual(await lineOf(), off, "on: the same post line, not the post quoted");
+    assert.deepEqual(w.rows.snapshot().lineFallback, { mode: "on", description: 0, post: 0, filed: 0, none: 0 }, "a coin on its post's line is not counted");
+    // without a stored post line the fallback quotes the post
+    stored.clear();
+    const q = await lineOf();
+    assert.deepEqual([q.by, q.source, q.quote, q.happened], ["server", "post", true, "solo: a cat in a wizard hat walks across a wide stage"]);
+    assert.equal(w.rows.snapshot().lineFallback.post, 1);
+  } finally { L.close(); }
+});

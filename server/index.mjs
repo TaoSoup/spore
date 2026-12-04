@@ -132,6 +132,9 @@ if (cfg.storyHeads.fresh || cfg.storyHeads.unread !== "off" || cfg.storyHeads.da
 // SAME_NAME (shadow|on; docs/SAME-NAME-SPEC.md): coins with the same name and ticker are one Discover card (shadow:
 // counted in health coinRows.sameName, the page unchanged)
 if (cfg.sameName.mode !== "off") { model.coinRows?.attach({ sameName: cfg.sameName.mode }); log.info(`same name: ${cfg.sameName.mode}${cfg.sameName.mode === "shadow" ? " (5m builds group twice; counted in health, no card changes)" : ""}`); }
+// COIN_LINE_FALLBACK=on (docs/HEADER-FALLBACK-SPEC.md): a read coin with no line of its own is quoted, else named by
+// the narrative it is filed under, before "No story yet" (health coinRows.lineFallback counts it in both modes)
+if (cfg.lineFallback.mode === "on") { model.coinRows?.attach({ lineFallback: "on" }); log.info("coin line fallback: on (read coins with no line: quote, else Filed under)"); }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.

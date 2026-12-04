@@ -404,3 +404,13 @@ test("SAME_NAME: off by default, shadow or on, anything else refused", () => {
     assert.throws(() => loadConfig({ ...base, SAME_NAME: "1" }, { here: dir }), /SAME_NAME="1" must be one of off, shadow, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("COIN_LINE_FALLBACK: off by default, on, anything else refused", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).lineFallback, { mode: "off" });
+    for (const mode of ["on", "off"]) assert.deepEqual(loadConfig({ ...base, COIN_LINE_FALLBACK: mode }, { here: dir }).lineFallback, { mode });
+    assert.throws(() => loadConfig({ ...base, COIN_LINE_FALLBACK: "shadow" }, { here: dir }), /COIN_LINE_FALLBACK="shadow" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
