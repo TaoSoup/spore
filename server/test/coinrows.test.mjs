@@ -2153,3 +2153,61 @@ test("KIND_NEWS on: a coin alone on its post (a card of one row) is News by the 
     assert.deepEqual(w.rows.snapshot().kindNews, { mode: "on", news: 0, newsEventHidden: 0 });
   } finally { L.close(); }
 });
+
+test("WAVE_CARDS: off and shadow serve the same body (shadow fills health and topic_hours); on puts the coins of a hot tag on one v: card, its members' keys summed, ranked again, its rows saying their tags", async () => {
+  const L = await lineWorld();
+  const { w, T0, card, coin, mints } = L;
+  // four coins alone on their own posts, one card of two coins, all tagged "wave" (one deployer each, launched now);
+  // a card of two untagged coins; 46 untagged coins alone, so "wave" stays under 12% of the page
+  const solo = ["sa", "sb", "sc", "sd"].map((t) => { card(t, LONG(t), { one: true }); return mints.get(t)[0]; });
+  card("pair", LONG("pair"));
+  card("plain", LONG("plain"));
+  const pad = Array.from({ length: 46 }, (_, i) => coin(`PD${i}`, null, 1));
+  const tagged = [...solo, ...mints.get("pair")];
+  const topics = new Map(tagged.map((m) => [m, ["wave", "sea"]]));
+  for (const [i, m] of [...tagged, ...mints.get("plain"), ...pad].entries()) { const c = w.model.coins.get(m); c.launcher = `L${i}`; c.createdAt = T0 - 600; }
+  w.rows.attach({ narr: { on: true, offer() {}, tagOf: () => null, newCoins1h: () => 0, answered: () => true, storyLineOf: () => ({ read: true, line: null, hadImg: false, dropped: false }), reline() {}, pageStats: () => ({ on: true, tagged: 0, pending: 0, capped: false }), snapshot: () => ({}), topicsOf: (m) => topics.get(m) ?? null } });
+  const at = async (s) => { w.clock.t = s * 1000; w.wk.forget(); w.rows.story.clear(); return w.rows.stories("5m"); };
+  const t1 = T0 + 110, t2 = t1 + 61;
+  try {
+    const O1 = await at(t1);
+    assert.equal(w.rows.snapshot().waveCards, undefined, "off: no health entry");
+    w.rows.attach({ waveCards: "shadow" });
+    const S1 = await at(t1);
+    assert.equal(JSON.stringify(S1), JSON.stringify(O1), "shadow: the body exactly as off");
+    assert.deepEqual(w.rows.snapshot().waveCards, { mode: "shadow", hot: [{ tag: "sea", coins: 6, deployers: 6, lift: null }, { tag: "wave", coins: 6, deployers: 6, lift: null }], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [] }, "hot once: not shown yet");
+    const hour = Math.floor(t1 / 3600) * 3600;
+    assert.deepEqual(w.model.db.topicHoursAt(hour).map((x) => [x.tag, x.coins, x.pageCoins]).sort(), [["", 54, 54], ["sea", 6, 54], ["wave", 6, 54]].sort(), "the hour written once");
+    const S2 = await at(t2);
+    const h = w.rows.snapshot().waveCards;
+    assert.deepEqual([h.waves, h.entriesWouldJoin, h.coinsWouldJoin, h.strays], [1, 5, 6, 0]);
+    assert.deepEqual(h.last[0].subs, [], "sea: as many coins as wave, so neither nests in the other: a coin goes with its first-listed");
+    assert.equal(h.last[0].tag, "wave");
+    w.rows.attach({ waveCards: "off" });
+    const O2 = await at(t2);
+    assert.equal(JSON.stringify(S2), JSON.stringify(O2), "shadow with a wave shown: still the body exactly as off");
+    assert.equal(w.rows.snapshot().waveCards, undefined);
+    // on: shown after two builds a minute apart
+    w.rows.attach({ waveCards: "on" });
+    const N1 = await at(t2);
+    assert.equal(N1.cards.some((c) => c.key.startsWith("v:")), false, "hot once: not shown yet");
+    const N2 = await at(t2 + 61);
+    const v = N2.cards.find((c) => c.key === "v:wave");
+    assert.ok(v, "the wave card");
+    assert.deepEqual(v.coins.map((r) => r.mint).sort(), [...tagged].sort());
+    assert.equal(N2.cards.some((c) => c !== v && c.coins.some((r) => tagged.includes(r.mint))), false, "its members left the page");
+    assert.equal(N2.loose.some((r) => tagged.includes(r.mint)), false);
+    const memberKeys = O2.cards.filter((c) => c.coins.some((r) => tagged.includes(r.mint))).map((c) => c.key);
+    assert.deepEqual([...v.keys].sort(), [...memberKeys].sort(), "keys: the members'");
+    assert.deepEqual(v.parts.map((p) => p.key).sort(), [...memberKeys].sort());
+    assert.deepEqual([v.wave.tag, v.wave.coinsN, v.wave.deployers, v.wave.entries], ["wave", 6, 6, 5]);
+    assert.deepEqual([v.line.subject, v.line.happened, v.line.by, v.line.chips], ["Wave", "6 coins from 6 deployers: sea 6", "server", ["ai_group"]]);
+    assert.ok(v.origin && "deployers" in v.origin, "an origin as any card");
+    assert.equal(v.buyers, O2.cards.filter((c) => memberKeys.includes(c.key)).reduce((s, c) => s + c.buyers, 0), "buyers: the members' summed");
+    const ranks = [...N2.cards.map((c) => c.rank), ...N2.loose.map((r) => r.rank)].sort((a, b) => a - b);
+    assert.deepEqual(ranks, ranks.map((_, i) => i), "one list ranked again");
+    assert.deepEqual(v.coins[0].topics, ["wave", "sea"], "on: a row says its own tags");
+    assert.equal(N2.cards.find((c) => c.coins.some((r) => r.mint === mints.get("plain")[0])).coins[0].topics, undefined, "an untagged row has none");
+    assert.equal(w.rows.snapshot().waveCards.mode, "on");
+  } finally { L.close(); }
+});

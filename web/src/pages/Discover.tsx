@@ -51,7 +51,7 @@ import {
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
   listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, pairMix, pairView, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  alsoAboutView, besideOrigin, coinFive, earlierView, closeShrunk, cueShown, originHasDeployer, originParts, showMore, shownStories, soloCardLine, soloOrigin, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
+  alsoAboutView, besideOrigin, coinFive, earlierView, closeShrunk, cueShown, originHasDeployer, originParts, showMore, shownStories, soloCardLine, soloOrigin, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, rowTitle, urlPrefs, waveSubsText, writePref,
   type LiveTrade, type OneEntry, type OneOrder, type OriginPart, type RowSort, type StoriesView, type StoryShown, type SubjectLine,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
@@ -137,7 +137,7 @@ function CoinRow({ c, t, tf, now, extra, dup, runner }: { c: StoryShown; t: Trad
     </>
   );
   return (
-    <li className={`dsc-coin${c.left ? " left" : ""}${runner ? " runner" : ""}`} title={whyText(c.why) || undefined}>
+    <li className={`dsc-coin${c.left ? " left" : ""}${runner ? " runner" : ""}`} title={rowTitle(c) || undefined}>
       <div className="dsc-coin-main">
         <Link to={coinLink(c.mint)} className="dsc-coin-name" title={nameOf(c)}>
           <Logo src={c.image} label={c.symbol} size={36} />
@@ -318,11 +318,14 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   // the story's coins are priced in when any has a pair ("all priced in $ZEC", "2 in $ZEC · 3 in SOL"); a coin alone
   // says its pair on its row
   const mix = one ? null : pairMix(e.rows);
+  // a wave card (a server with WAVE_CARDS=on): the hot tags nested in its tag, with their coins
+  const subs = one ? null : waveSubsText(e.card?.wave);
   const facts = one ? null : (
     <div className="dsc-hx-facts">
       {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={tfTitle}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
       <span>{h.count}</span>
       {mix && <span title="What the coins of this story are priced in: a coin priced in another token moves with it">{mix}</span>}
+      {subs && <span title="Topic tags inside this wave, with how many of its coins carry each (a model's reading of each coin)">{subs}</span>}
     </div>
   );
   const chartCtl = ck ? { open: chart, id: chartId, onChart } : null;

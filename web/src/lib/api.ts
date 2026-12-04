@@ -389,8 +389,9 @@ export type StoryKind = { value: string; about: string | null };
 export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "twin" | "child" | "name" | "held";
 export type StoryWhy = { how: StoryWhyHow; ref: string | null };
 /// `deployer` (a newer server, every row): the coin's launching wallet (StoryDeployer), null when unknown. `rank` (a
-/// newer server, a loose row): its place on the one list of cards and single coins (0 first).
-export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number };
+/// newer server, a loose row): its place on the one list of cards and single coins (0 first). `topics` (a server with
+/// WAVE_CARDS=on; absent otherwise and on a coin with none): the coin's topic tags as the tagger's model gave them.
+export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[] };
 export type DustReason = "paper" | "tiny";
 export type DustRow = StoryRow & { reason: DustReason };
 /// `unread`: a post nothing is stored of yet (STORY_POST_UNREAD=on): the coins share it; no handle or text until it is read.
@@ -461,6 +462,11 @@ export type StoryCard = {
   /// Same-name coins (a server with SAME_NAME=on): a card held only by coins of one name and ticker (key "w:<name>|<ticker>"),
   /// the name and ticker as its most-bought coin wrote them, its coins and their distinct deployers. Counts only.
   twin?: { name: string; symbol: string | null; coinsN: number; deployers: number } | null;
+  /// Wave cards (a server with WAVE_CARDS=on): the cards and single coins whose coins share a topic tag running hot now,
+  /// on one card (key "v:<tag>", no series of its own: its `keys` are its members'), the tag, the hot tags nested inside
+  /// it (`subs`, with their coins), its coins, their distinct deployers and how many cards and single coins joined. Its
+  /// rows keep their own `why`. Counts only; the tags are a model's reading of each coin.
+  wave?: { tag: string; subs: { tag: string; coinsN: number }[]; coinsN: number; deployers: number; entries: number } | null;
   /// A newer server: the card's place on the one list of cards and single coins (0 first), and what its story is about
   /// (its narrative's kind, else its runner's, else its most-bought coin's that has one; StoryKind).
   rank?: number;

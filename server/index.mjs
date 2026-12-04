@@ -138,6 +138,10 @@ if (cfg.lineFallback.mode === "on") { model.coinRows?.attach({ lineFallback: "on
 // KIND_NEWS=on (docs/KIND-TAG-SPEC.md Part A): a headline that is a fresh post line of kind "event" carries `news`, and
 // the page draws "News" from it alone (health coinRows.kindNews counts it in both modes)
 if (cfg.kindNews.mode === "on") { model.coinRows?.attach({ kindNews: "on" }); log.info("kind news: on (News from the post line, not the narrative kind)"); }
+// WAVE_CARDS=shadow|on (docs/THEME-CARDS-SPEC.md Stage 2, lib/wave-cards.mjs): the cards and single coins whose coins share
+// a topic tag running hot now are one Discover card (shadow: counted in health coinRows.waveCards, the page unchanged).
+// The tags are the tagger's (TOPIC_TAGS); without the tagger there is nothing to read and the pass does not run.
+if (cfg.waveCards.mode !== "off") { model.coinRows?.attach({ waveCards: cfg.waveCards.mode, waveStanding: { add: cfg.waveCards.standing, allow: cfg.waveCards.allow } }); log.info(`wave cards: ${cfg.waveCards.mode}, standing tags ${model.coinRows?.waveStanding?.size ?? "?"} (WAVE_STANDING +${cfg.waveCards.standing.length}, WAVE_ALLOW -${cfg.waveCards.allow.length})${cfg.waveCards.mode === "shadow" ? " (counted in health, topic_hours written hourly; no card changes)" : ""}${cfg.narrTags.on ? "" : " (no tagger: NARRATIVES is off, nothing to read)"}`); }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.

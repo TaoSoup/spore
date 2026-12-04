@@ -186,6 +186,11 @@ CREATE INDEX IF NOT EXISTS event_coins_started ON event_coins(started_at);
 -- what it measured (why: JSON) and the mode it ran in.
 CREATE TABLE IF NOT EXISTS story_gate (story_key TEXT NOT NULL, hour INTEGER NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT, buyers INTEGER, lift REAL, inflow_sol REAL, coins5 INTEGER, word TEXT, why TEXT NOT NULL, PRIMARY KEY (story_key, hour)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS story_gate_at ON story_gate(at);
+-- Wave cards (lib/wave-cards.mjs, WAVE_CARDS=shadow|on; docs/THEME-CARDS-SPEC.md Stage 2): once an hour (the first 5m
+-- stories build of the hour whose page has tagged coins) the page's topic tags: per tag key with 2+ page coins its
+-- coins and distinct deployers, beside the page's own coins (page_coins); tag '' is the page itself. hour: unix s of
+-- the hour's start. Read back at the same hour of the 7 days before (the lift rule); trimmed at 30 days.
+CREATE TABLE IF NOT EXISTS topic_hours (hour INTEGER NOT NULL, tag TEXT NOT NULL, coins INTEGER NOT NULL, deployers INTEGER NOT NULL, page_coins INTEGER NOT NULL, PRIMARY KEY (hour, tag)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS trend_gate (mint TEXT PRIMARY KEY, at INTEGER NOT NULL, created_at INTEGER, outcome TEXT NOT NULL, symbol TEXT, name TEXT, mcap_usd REAL, why TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS trend_gate_at ON trend_gate(at);
 CREATE TABLE IF NOT EXISTS launch_flow (mint TEXT PRIMARY KEY, bought REAL NOT NULL, sold REAL NOT NULL, created_at INTEGER NOT NULL, sniped REAL) WITHOUT ROWID;
@@ -630,6 +635,10 @@ export class Db {
       lastPriceUsd: p("SELECT price_usd FROM trades WHERE mint = ? AND price_usd > 0 ORDER BY time DESC LIMIT 1"),
       launchFlowGet: p("SELECT bought, sold, created_at, sniped FROM launch_flow WHERE mint = ?"),
       sniperFlow: p("SELECT COALESCE(SUM(CAST(base_amount AS REAL)), 0) AS amt FROM trades WHERE mint = ?1 AND time >= ?2 AND time <= ?3 AND is_buy = 1 AND user != ?4 AND (time <= ?5 OR slot = ?6)"),
+      // Wave cards' topic hours (lib/wave-cards.mjs): insert-only, the first write of an hour wins; trimmed oldest first in chunks.
+      topicHourPut: p("INSERT OR IGNORE INTO topic_hours (hour, tag, coins, deployers, page_coins) VALUES (?, ?, ?, ?, ?)"),
+      topicHoursAt: p("SELECT tag, coins, deployers, page_coins FROM topic_hours WHERE hour = ?"),
+      topicHoursTrim: p("DELETE FROM topic_hours WHERE (hour, tag) IN (SELECT hour, tag FROM topic_hours WHERE hour < ? ORDER BY hour LIMIT ?)"),
       storyGatePut: p("INSERT OR IGNORE INTO story_gate (story_key, hour, at, mode, title, buyers, lift, inflow_sol, coins5, word, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
       // Story events (lib/story-events.mjs): one upsert per dirty row, batched; restore by updated_at; trim in chunks.
       storyEventPut: p(`INSERT INTO story_events (subject_key, started_at, subject, first_seen, first_burst_at, burst_creators, words_at, words_kind, sourced_at, source_handle, source_post_id, source_label, news_type, withdrawn_at, mode, updated_at, evidence)
@@ -1140,6 +1149,15 @@ export class Db {
   /** Deletes up to `limit` timing records and `limit` coins of rows that started before `cut` (unix s); the count deleted. */
   eventTimesTrim(cut, limit) { return Number(this.q.eventTimesTrim.run(cut, limit).changes) + Number(this.q.eventCoinsTrim.run(cut, limit).changes); }
   /** A story gate pass (lib/story-gate.mjs `v`), once per story per hour; false when that hour already has one. */
+  /**
+   * Wave cards: one hour's page tags (`rows`: `[{ tag, coins, deployers }]`, tag "" the page itself; `pageCoins` the
+   * page's coins), one transaction; rows of an hour already written stay (the first write wins). Returns rows inserted.
+   */
+  topicHoursPut(hour, rows, pageCoins) { let n = 0; if (rows?.length) this.transaction(() => { for (const r of rows) n += Number(this.q.topicHourPut.run(hour, r.tag, r.coins, r.deployers, pageCoins).changes); }); return n; }
+  /** The rows of one hour: `[{ tag, coins, deployers, pageCoins }]` (empty when that hour was not written). */
+  topicHoursAt(hour) { return this.q.topicHoursAt.all(hour).map((x) => ({ tag: x.tag, coins: x.coins, deployers: x.deployers, pageCoins: x.page_coins })); }
+  /** Deletes the hours before `cutHour`, `limit` rows a statement until none is left; returns rows deleted. */
+  topicHoursTrim(cutHour, limit = 5_000) { let n = 0, k; do { k = Number(this.q.topicHoursTrim.run(cutHour, limit).changes); n += k; } while (k === limit); return n; }
   storyGatePut({ key, hour, at, mode, title = null, v }) { return Number(this.q.storyGatePut.run(key, hour, at, mode, title, v.buyers, v.lift, v.inflowSol, v.coins5, v.word?.word ?? null, JSON.stringify(v)).changes) > 0; }
   /** The story gate's passes since `since` (unix s), newest first. */
   storyGateRecent(since, limit = 200) { return this.q.storyGateRecent.all(since, limit).map((x) => ({ key: x.story_key, hour: x.hour, at: x.at, mode: x.mode, title: x.title, buyers: x.buyers, lift: x.lift, inflowSol: x.inflow_sol, coins5: x.coins5, word: x.word, why: JSON.parse(x.why) })); }

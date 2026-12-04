@@ -62,6 +62,7 @@ import { buyerTimes } from "./tag-timing.mjs";
 import { subjectKeyOf, standingKey } from "./subject-join.mjs";
 import { entityKey } from "./entities.mjs";
 import { cardCue, eventIsDeath } from "./story-cues.mjs";
+import { waveCards, topicHourRows, WaveMemory, HISTORY_DAYS, STANDING, standingSet } from "./wave-cards.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -156,6 +157,8 @@ export const FIRST_MAX = 20_000;
 export const LAUNCH_S = 86_400, LAUNCH_TTL_MS = 60_000, LAUNCH_MAX = 2_000;
 /** A wallet's packed times (tfAgg): seconds past the window start, capped under OFF_N (the longest window is 3 600 s plus block-time slack). */
 const OFF_N = 8192;
+/** topic_hours (WAVE_CARDS) keeps this many seconds of hours. */
+const TOPIC_KEEP_S = 30 * 86_400;
 /** The gate timer skips its build when a visitor's 5-minute build made the verdicts this many seconds ago or less. */
 const GATE_REUSE_S = 55;
 /** sqlite prices memoized per snapshot, at most. */
@@ -440,6 +443,10 @@ export class CoinRows {
     // served 5m build's listed cards and single coins whose headline is News (`news`), and those whose narrative kind
     // "news_event" says "News" today but whose headline is not (`newsEventHidden`); filled with the switch off too
     this.kindNews = "off"; this.kindNewsStats = { mode: "off", news: 0, newsEventHidden: 0 };
+    // WAVE_CARDS (attach({ waveCards }), docs/THEME-CARDS-SPEC.md Stage 2, lib/wave-cards.mjs): "shadow" or "on", else off.
+    // Health coinRows.waveCards: the last counted 5m build's hot tags and waves (shadow: what "on" would show). The
+    // stability memory (WaveMemory) and the topic_hours history read once an hour are memory only.
+    this.waveCards = "off"; this.waveStats = null; this.waveMem = null; this.waveHist = null; this.waveHourAt = null; this.waveStanding = STANDING;
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -457,7 +464,15 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding } = {}) {
+    // WAVE_STANDING / WAVE_ALLOW (`{ add, allow }`): the standing tags in force (lib/wave-cards.mjs standingSet)
+    if (waveStanding !== undefined) this.waveStanding = standingSet(waveStanding ?? {});
+    // WAVE_CARDS: "shadow" or "on", else off (nothing computed, nothing read)
+    if (wc !== undefined) {
+      this.waveCards = wc === "shadow" || wc === "on" ? wc : "off";
+      this.waveStats = this.waveCards !== "off" ? { mode: this.waveCards, hot: [], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [] } : null;
+      this.waveMem = this.waveCards !== "off" ? this.waveMem ?? new WaveMemory() : null;
+    }
     // COIN_LINE_FALLBACK (lib/coin-lines.mjs coinServerLine `fallback`): "on", else off
     if (lineFallback !== undefined) { this.lineFallback = lineFallback === "on" ? "on" : "off"; this.fallbackStats = { ...this.fallbackStats, mode: this.lineFallback }; }
     // KIND_NEWS (newsLine): "on", else off
@@ -529,7 +544,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, kindNews: { ...this.kindNewsStats } }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, kindNews: { ...this.kindNewsStats }, ...(this.waveStats ? { waveCards: structuredClone(this.waveStats) } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -1333,6 +1348,69 @@ export class CoinRows {
     }
     if (this.storyGate.mode === "on") this.#gateMark(cards, vals);
     this.gateStats.built++; this.gateStats.passing = passing; this.gateStats.lastMs = r2(performance.now() - t0);
+  }
+  /**
+   * One wave pass (#storyGen): lib/wave-cards.mjs over `g`'s cards and loose rows, the stability memory, the history of
+   * this hour of the day (#topicHistory). Health coinRows.waveCards takes its counts; the first build of an hour whose
+   * page has tagged coins writes the hour to topic_hours (and trims past 30 days). `apply` (WAVE_CARDS=on, a served
+   * build): `g.cards` / `g.loose` become the page with the wave cards in, each with its `origin` and `storyKind` as any
+   * card, and the one list is ranked again (rankOne: a wave card's buyers are its members' summed).
+   */
+  #waves(g, nt, nowS, { apply, ids }) {
+    const model = this.model, dm = new Map();
+    // a coin's launching wallet, as the same-name counts read it (lib/model.mjs creatorKey, else the curve's creator)
+    const creatorOf = (r) => { if (!dm.has(r.mint)) { let v = null; try { const c = model.coins.get(r.mint); v = c ? model.creatorKey?.(c) ?? c.creator ?? null : null; } catch { v = null; } dm.set(r.mint, typeof v === "string" && v ? v : null); } return dm.get(r.mint); };
+    const res = waveCards({ cards: g.cards, loose: g.loose, topicsOf: (m) => nt.topicsOf(m), creatorOf, nowS, history: this.#topicHistory(nowS), memory: this.waveMem, apply, standing: this.waveStanding });
+    this.waveStats = { mode: this.waveCards, ...res.stats };
+    const hour = Math.floor(nowS / 3600) * 3600;
+    if (this.waveHourAt !== hour && typeof model.db?.topicHoursPut === "function") {
+      const rows = topicHourRows(res.topics);
+      if (rows.length) {
+        this.waveHourAt = hour;
+        try { model.db.topicHoursPut(hour, rows, res.topics.pageCoins); model.db.topicHoursTrim?.(hour - TOPIC_KEEP_S); }
+        catch (e) { this.log.warn?.(`coinrows: topic hours not stored (${e?.code ?? e?.message ?? "error"})`); }
+      }
+    }
+    if (!apply) return;
+    for (const card of res.waveCards) {
+      // no member card shows a post (single coins carry none): the post its most-bought coin links, when that post is
+      // stored and readable with words (read only, never queued), so the card still shows a member's own words
+      if (!card.post) {
+        try {
+          const by = (r) => (Number(r.tf?.buyers) || 0) * 1e6 + (Number(r.buyers5m) || 0);
+          for (const r of [...card.coins].sort((a, b) => by(b) - by(a))) {
+            const id = ids.get(r.mint); if (!id) continue;
+            const x = this.#storyPost(id, { queue: false });
+            if (x && wordCount(x.text) > 0) { card.post = { id, handle: x.handle, text: x.text, at: postTime(id, nowS * 1000), url: postUrl(id) }; break; }
+          }
+        } catch (e) { this.log.warn?.(`coinrows: wave post ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+      }
+      try { card.origin = this.#originOf(card.coins, { lead: null, post: card.post?.id ? card.post : null, ids, nowS }); }
+      catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+      try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
+    }
+    g.cards = res.cards; g.loose = res.loose;
+    CoinRows.rankOne(g);
+  }
+  /**
+   * The lift rule's history (lib/wave-cards.mjs liftOf): topic_hours at this hour of the day on each of the HISTORY_DAYS
+   * days before, the hours that were written (`[{ pageCoins, tags: Map tag → coins }]`). Read once an hour (at most 7
+   * indexed reads), kept in memory; [] without a store.
+   */
+  #topicHistory(nowS) {
+    const hour = Math.floor(nowS / 3600) * 3600;
+    if (this.waveHist?.hour === hour) return this.waveHist.slots;
+    const db = this.model.db, slots = [];
+    if (typeof db?.topicHoursAt === "function") {
+      for (let d = 1; d <= HISTORY_DAYS; d++) {
+        let rows = [];
+        try { rows = db.topicHoursAt(hour - d * 86_400); } catch (e) { this.log.warn?.(`coinrows: topic hours not read (${e?.code ?? e?.message ?? "error"})`); }
+        const page = rows.find((x) => x.tag === "");
+        if (page && page.pageCoins > 0) slots.push({ pageCoins: page.pageCoins, tags: new Map(rows.filter((x) => x.tag).map((x) => [x.tag, x.coins])) });
+      }
+    }
+    this.waveHist = { hour, slots };
+    return slots;
   }
   /** Mode "on": each card the gate scored carries `gate` (the one list, #rankOne, puts passing stories first by their score). */
   #gateMark(cards, vals) {
@@ -2175,6 +2253,16 @@ export class CoinRows {
         r.head = { line, origin, storyKind };
       }
       if (KN) this.kindNewsStats = { mode: this.kindNews, ...KN };
+    }
+    // Wave cards (WAVE_CARDS shadow / on, lib/wave-cards.mjs): the 5m build's cards and single coins as grouped, ranked and
+    // headed above (the story memory recorded the grouping before: it never sees a "v:" key, and the members' paid
+    // work, lines and headers ran as for any card), put on wave cards by their coins' topic tags. Every 5m build but an
+    // early one counts (the gate's background build too, so the stability memory and topic_hours run while nobody
+    // looks); only a served build with "on" changes the page, ranked again. After this nothing rewrites a card's line.
+    if (this.waveStats && tf === TF_DEFAULT && !tagsOnly && typeof nt?.topicsOf === "function") {
+      try { this.#waves(g, nt, snap.nowS, { apply: this.waveCards === "on" && !background, ids }); }
+      catch (e) { this.log.warn?.(`coinrows: wave cards: ${e?.code ?? e?.name ?? "error"}`); }
+      yield "waves";
     }
     let tagging = { on: false, tagged: 0, pending: 0, capped: false };
     try { if (nt) tagging = nt.pageStats(); } catch { /* reads as off */ }

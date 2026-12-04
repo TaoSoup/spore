@@ -1037,6 +1037,20 @@ export function whyText(why: StoryWhy | null | undefined): string {
     default: return "";
   }
 }
+/// A row's hover text: why it is in its story (whyText) and, when the server sends them (WAVE_CARDS=on), its own topic
+/// tags ("Tags: hanukkah, jewish"); "" when there is neither.
+export function rowTitle(r: { why?: StoryWhy | null; topics?: unknown }): string {
+  const why = whyText(r?.why);
+  const tags = Array.isArray(r?.topics) ? r.topics.filter((t): t is string => typeof t === "string" && t.trim() !== "").map((t) => plainText(t).slice(0, 24)).slice(0, 3) : [];
+  return [why, tags.length ? `Tags: ${tags.join(", ")}` : ""].filter(Boolean).join(" · ");
+}
+/// A wave card's sub-tags for its facts line (StoryCard.wave, WAVE_CARDS=on): "hanukkah 7 · rabbi 3", or null without
+/// any (or on any other card).
+export function waveSubsText(w: StoryCard["wave"] | null | undefined): string | null {
+  if (!w || typeof w !== "object" || !Array.isArray(w.subs)) return null;
+  const parts = w.subs.filter((x) => x && typeof x.tag === "string" && x.tag.trim() && finite(x.coinsN)).slice(0, 3).map((x) => `${plainText(x.tag).slice(0, 24)} ${count(whole(x.coinsN))}`);
+  return parts.length ? parts.join(" · ") : null;
+}
 /// The view after a read. Idle (`hold` false): the server's cards and lists as sent (a broken or repeated card or row
 /// is dropped; a coin shows once). In use (`hold`: a mouse over the lists, a tap in the last few seconds, keyboard
 /// focus): nothing on screen moves. Cards keep their order and their coins' order with fresh numbers, a new card or

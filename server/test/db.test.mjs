@@ -352,3 +352,17 @@ test("batched first reads: coin_tags.quick is added to an older table (0 in its 
     } finally { db.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("topic_hours (WAVE_CARDS): one hour's page tags, the first write of an hour wins, read back by hour, trimmed before a cut", () => {
+  const db = new Db(":memory:");
+  const H = 1_796_410_800;
+  assert.equal(db.topicHoursPut(H, [{ tag: "", coins: 300, deployers: 250 }, { tag: "jewish", coins: 15, deployers: 15 }], 300), 2);
+  assert.equal(db.topicHoursPut(H, [{ tag: "jewish", coins: 99, deployers: 99 }, { tag: "quantum", coins: 25, deployers: 23 }], 310), 1, "insert-only: the hour's jewish row stays");
+  assert.deepEqual(db.topicHoursAt(H).sort((a, b) => (a.tag < b.tag ? -1 : 1)), [
+    { tag: "", coins: 300, deployers: 250, pageCoins: 300 }, { tag: "jewish", coins: 15, deployers: 15, pageCoins: 300 }, { tag: "quantum", coins: 25, deployers: 23, pageCoins: 310 }]);
+  assert.deepEqual(db.topicHoursAt(H - 3600), []);
+  db.topicHoursPut(H - 3600, [{ tag: "", coins: 1, deployers: 1 }], 1);
+  assert.equal(db.topicHoursTrim(H, 1), 1, "chunks until none is left");
+  assert.equal(db.topicHoursAt(H).length, 3);
+  db.close();
+});

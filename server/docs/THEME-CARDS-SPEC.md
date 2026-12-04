@@ -45,8 +45,11 @@ built; `lib/stories.mjs` is not touched), on the 5m build.
    A tag is hot when ALL hold:
    - 4+ coins from 3+ deployers, and 2+ of them launched in the last 6 h;
    - it is not a standing tag: the seed list (meme, crypto, solana, bitcoin, ai, cat, dog, inu, gaming, finance,
-     trading, tech, anime, internet culture, holiday, animal, pump fun, token, coin, community) and any tag carried by
-     more than 12% of the page's coins;
+     trading, tech, anime, internet culture, holiday, animal, pump fun, token, coin, community; extended Dec 4 after the
+     first live builds, where "memecoin" and "doge" gathered unrelated coins, with words that name a kind of coin or the
+     market rather than a subject: memecoin, doge, pepe, runner, pve, degen, rug, airdrop, brainrot, money, news, ...,
+     the full list in lib/wave-cards.mjs STANDING_SEED), plus the words of WAVE_STANDING and less those of WAVE_ALLOW
+     (comma-separated, compared by topicKey), and any tag carried by more than 12% of the page's coins;
    - once 3 days of history exist: its share of page coins is 3x or more its own median share over the prior 7 days
      at this hour (a new table `topic_hours`: hour, tag, coins, deployers, page coins; written once an hour from the
      5m build; trimmed at 30 days). Before that, the first two tests alone decide.
@@ -55,7 +58,8 @@ built; `lib/stories.mjs` is not touched), on the 5m build.
    first-listed one.
 3. **Which cards join.** A wave takes whole entries, never single coins out of a card: a card joins when half or more
    of its coins (copies folded) carry the wave's tag or a sub-tag; a single coin joins when it carries it. A tagged
-   coin inside a card that does not join stays where it is and is counted (`strays`).
+   coin inside a card that does not join stays where it is and is counted (`strays`). A wave forms only when it joins
+   2 or more entries (cards and/or single coins): one card whose coins all share the tag is not wrapped on its own.
 4. **The wave card.** `{ kind: "narrative", key: "v:<tag key>", wave: { tag, subs: [{ tag, coinsN }], coinsN,
    deployers, entries }, keys, parts, coins, ... }`: the member cards' coins as rows (each keeps its own `why`), `keys`
    and `parts` the union of the members' (so the 5-minute attention series still sums them, as for any card of several
@@ -88,7 +92,7 @@ counted; keys / parts union; stability (two builds, 10-minute hold); shadow = ou
 filled; off = output exactly as today.
 Fixture: the Dec 4 19:50 page with the tags from Test F (scratchpad `kind/h.json`, `kind/topics-out.json`): expected
 one "jewish" wave holding Rabbi x3, goy, GOY, Goyim, Hanukkoin, the hanukkah-celebration card, Happy Hannukah,
-Hanukkah Inu, Juicy Enormous Waifu; jewdog a stray (it sits on a 3-coin card of another story).
+Hanukkah Inu, Juicy Enormous Waifu, and Infinite Callout Glitch (a single coin tagged "jewish"); jewdog a stray (it sits on a 3-coin card of another story).
 
 ## Build order for Opus
 

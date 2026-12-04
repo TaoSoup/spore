@@ -43,6 +43,10 @@ test("chartKeyOf: keys with no series (e:, c:, t:) are left out", () => {
   // a same-name card (SAME_NAME, "w:") has no series, as a burst card ("b:")
   assert.equal(A.chartKeyOf({ key: "w:falcon|falcon", keys: ["w:falcon|falcon"] }), null);
   assert.equal(A.chartKeyOf({ key: "n:7", keys: ["n:7", "w:falcon|falcon", "b:stock"] }), "n:7");
+  // a wave card (WAVE_CARDS, "v:") has no series of its own: its members' keys are read
+  assert.equal(A.chartKeyOf({ key: "v:jewish", keys: ["w:rabbi|rabbi", "2128933606391509453", "n:3161"] }), "2128933606391509453,n:3161");
+  assert.equal(A.chartKeyOf({ key: "v:jewish", keys: ["w:rabbi|rabbi"] }), null);
+  assert.equal(A.chartKeyOf({ key: "v:jewish" }), null);
 });
 
 test("storiesView: a story id a card already took never drops the next card; it goes by its kind and key", () => {
@@ -54,4 +58,16 @@ test("storiesView: a story id a card already took never drops the next card; it 
   ] } as never, null);
   assert.deepEqual(v.cards.map((c) => D.cardKey(c)), ["s:12", "narrative:n:2"]);
   assert.deepEqual(v.cards[1].coins.map((r) => r.mint), ["c", "d"]);
+});
+
+test("rowTitle: the why, then the row's own topic tags when the server sends them (WAVE_CARDS=on); waveSubsText: a wave card's sub-tags", () => {
+  assert.equal(D.rowTitle({ why: { how: "post", ref: "x" } }), "Links the same post as this story", "no tags: as whyText");
+  assert.equal(D.rowTitle({ why: { how: "post", ref: "x" }, topics: ["hanukkah", "jewish"] }), "Links the same post as this story · Tags: hanukkah, jewish");
+  assert.equal(D.rowTitle({ topics: ["rabbi", 5, "", "jewish"] }), "Tags: rabbi, jewish", "a coin alone: its tags only; junk left out");
+  assert.equal(D.rowTitle({ why: null, topics: [] }), "");
+  assert.equal(D.rowTitle({}), "");
+  assert.equal(D.waveSubsText({ tag: "jewish", subs: [{ tag: "hanukkah", coinsN: 7 }, { tag: "rabbi", coinsN: 3 }], coinsN: 15, deployers: 15, entries: 9 }), "hanukkah 7 · rabbi 3");
+  assert.equal(D.waveSubsText({ tag: "quantum", subs: [], coinsN: 23, deployers: 22, entries: 18 }), null);
+  assert.equal(D.waveSubsText(null), null);
+  assert.equal(D.waveSubsText({ subs: "x" } as never), null);
 });

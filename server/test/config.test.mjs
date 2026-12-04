@@ -437,3 +437,15 @@ test("KIND_NEWS: off by default, on, anything else refused", () => {
     assert.throws(() => loadConfig({ ...base, KIND_NEWS: "shadow" }, { here: dir }), /KIND_NEWS="shadow" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("WAVE_CARDS: off by default, shadow and on, anything else refused", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).waveCards, { mode: "off", standing: [], allow: [] });
+    for (const mode of ["shadow", "on", "off"]) assert.deepEqual(loadConfig({ ...base, WAVE_CARDS: mode }, { here: dir }).waveCards, { mode, standing: [], allow: [] });
+    // WAVE_STANDING / WAVE_ALLOW: comma-separated words, blanks dropped
+    assert.deepEqual(loadConfig({ ...base, WAVE_CARDS: "on", WAVE_STANDING: " sigma, ,Chad ", WAVE_ALLOW: "pepe" }, { here: dir }).waveCards, { mode: "on", standing: ["sigma", "Chad"], allow: ["pepe"] });
+    assert.throws(() => loadConfig({ ...base, WAVE_CARDS: "yes" }, { here: dir }), /WAVE_CARDS="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

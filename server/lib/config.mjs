@@ -431,6 +431,14 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // the page draws "News" from it alone (a narrative's "news_event" kind no longer does). off: the body as before; health
   // coinRows.kindNews counts what on would mark either way.
   const kindNews = { mode: oneOf("KIND_NEWS", "off", ["off", "on"]) };
+  // WAVE_CARDS=off|shadow|on (lib/wave-cards.mjs, docs/THEME-CARDS-SPEC.md Stage 2; default off; reads the topic tags of
+  // TOPIC_TAGS, so it needs NARRATIVES=on): after the grouping, the 5m build puts the cards and single coins whose coins
+  // share a tag that runs hot now on one card ("v:<tag>"). shadow: counted (health coinRows.waveCards) and the hourly
+  // topic_hours written, the page unchanged.
+  // WAVE_STANDING / WAVE_ALLOW (comma-separated words, empty by default): tags added to the seed standing list (never a
+  // wave), and seed words taken out of it (a seed word that became a real wave); compared by lib/topics.mjs topicKey.
+  const words = (k) => get(k, "").split(",").map((s) => s.trim()).filter(Boolean);
+  const waveCards = { mode: oneOf("WAVE_CARDS", "off", ["off", "shadow", "on"]), standing: words("WAVE_STANDING"), allow: words("WAVE_ALLOW") };
   // POSTER_STATS=on|off (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md 1; default on): who posted the posts coins link,
   // counted from stored rows only (the coins that link each handle's posts, their deployers): a measured role per handle
   // and the curated labels of data/known-posters.json beside Discover's origin line. No network, no model, no spend.
@@ -535,5 +543,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, kindNews, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, kindNews, waveCards, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }
