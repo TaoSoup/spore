@@ -6,6 +6,7 @@
 import type { CoinLineSource, CoinRow, CoinSafety, CoinStoryLine, DiscoverOne, DustReason, LineChip, NarrativeKind, NarrativeRef, PostLineKind, PosterFacts, PosterRole, Stories, StoryAlsoAbout, StoryCard, StoryCopy, StoryCue, StoryDeployer, StoryKind, StoryOrigin, StoryPostLine, StoryRow, StoryUpdate, StoryUpdates, StoryWhy, Tf, Trade, TrendRow, WakeCoin, WakeEvent, WakeFamily, WakePost } from "./api";
 import { compact, count, plural, short, usd } from "./format";
 import { postHandle, postText, safePostUrl } from "./narrative";
+import { plainQuote } from "./priced-in";
 
 /// How often the page reads the list while its tab is visible (the server caches it 5 s). A wake-up is measured per
 /// 5-minute bucket, so a read every 10 s shows a closed bucket within seconds of the server.
@@ -747,6 +748,42 @@ export const groupChip = (g: TrendGroup): string => (g.open ? `Hide ${count(g.n)
 export const GROUP_TITLE = "Other coins with this ticker under the same parent, folded under the first of them in this order";
 /// The small tags of a trending row: "under $FIONA" (its parent) and the family's state when it is on Discover.
 export const parentTag = (r: Pick<TrendRow, "parent">): string | null => (r.parent && typeof r.parent.mint === "string" ? `under ${r.parent.symbol ? `$${r.parent.symbol}` : short(r.parent.mint)}` : null);
+/// What a coin row is priced in (its pair: the parent its pool is quoted in), for the row's small chip: `tick` "$ZEC"
+/// (the short mint when the parent has no symbol), `text` "in $ZEC", `title` what that means. Nothing for a row with no
+/// parent, or a parent that is SOL or a dollar stablecoin (lib/priced-in.ts plainQuote: its price says nothing).
+export type PairView = { mint: string; tick: string; image: string | null; text: string; title: string };
+export function pairView(r: { parent?: { mint?: unknown; symbol?: string | null; image?: string | null } | null } | null | undefined): PairView | null {
+  const p = r?.parent;
+  if (!p || typeof p.mint !== "string" || !p.mint || plainQuote(p.mint)) return null;
+  const tick = p.symbol ? `$${p.symbol}` : short(p.mint);
+  return { mint: p.mint, tick, image: typeof p.image === "string" && p.image ? p.image : null, text: `in ${tick}`, title: `Priced in ${tick}: its price and market cap move with ${tick}` };
+}
+/// PAIR_MIX_MAX pairs are named in a card's mix; the coins of the others are counted as "+N more".
+const PAIR_MIX_MAX = 3;
+/// The pairs of a card's coin rows, for its head: "all priced in $ZEC" when every row has the same pair, else the
+/// counts, largest first, the coins priced in SOL last ("2 in $ZEC · 1 in $WBTC · 3 in SOL"; past three pairs the rest
+/// as "+N more", N coins). Nothing for fewer than two rows, or when no row has a pair (all in SOL: nothing to tell apart).
+export function pairMix(rows: readonly { parent?: { mint?: unknown; symbol?: string | null; image?: string | null } | null }[]): string | null {
+  if (rows.length < 2) return null;
+  const groups = new Map<string, { tick: string; n: number }>();
+  let sol = 0;
+  for (const r of rows) {
+    const p = pairView(r);
+    if (!p) { sol++; continue; }
+    const g = groups.get(p.mint);
+    if (g) g.n++; else groups.set(p.mint, { tick: p.tick, n: 1 });
+  }
+  if (!groups.size) return null;
+  const gs = [...groups.values()];
+  if (gs.length === 1 && !sol) return `all priced in ${gs[0].tick}`;
+  // a stable sort: pairs of the same count keep the order of their first row
+  gs.sort((a, b) => b.n - a.n);
+  const parts = gs.slice(0, PAIR_MIX_MAX).map((g) => `${count(g.n)} in ${g.tick}`);
+  const rest = gs.slice(PAIR_MIX_MAX).reduce((s, g) => s + g.n, 0);
+  if (rest > 0) parts.push(`+${count(rest)} more`);
+  if (sol > 0) parts.push(`${count(sol)} in SOL`);
+  return parts.join(" · ");
+}
 export const familyPill = (r: Pick<TrendRow, "family">): string | null => (r.family === "live" ? "waking up" : r.family === "cooling" ? "cooling" : null);
 
 // ---- stories (GET /api/stories): the page's one view, grouped by the post or the family behind the buying

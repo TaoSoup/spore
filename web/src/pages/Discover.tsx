@@ -50,7 +50,7 @@ import {
   AGO_TICK_MS, ALERT_LABEL, ALERT_TITLE, COPIES_TITLE, DISCOVER_POLL_MS, DUST_NOTE, FOOT_NOTE, GRAD_TITLE, LEFT_PILL, LIQ_TITLE, MINT_PREFIX_TITLE, MODEL_NOTE, REGROUPED_PILL, REGROUPED_TITLE,
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
-  listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
+  listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, pairMix, pairView, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
   alsoAboutView, besideOrigin, coinFive, earlierView, closeShrunk, cueShown, originHasDeployer, originParts, showMore, shownStories, soloCardLine, soloOrigin, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, urlPrefs, whyText, writePref,
   type LiveTrade, type OneEntry, type OneOrder, type OriginPart, type RowSort, type StoriesView, type StoryShown, type SubjectLine,
 } from "../lib/discover";
@@ -126,11 +126,13 @@ function Safety({ s }: { s: CoinSafety | undefined }) {
 /// row's own chips (its deployer, copies, why it is dust, a single coin's line); `runner`: the top row of a story (a
 /// thin accent mark; `runnerTitle` says by what).
 function CoinRow({ c, t, tf, now, extra, dup, runner }: { c: StoryShown; t: TradeCtl; tf: Tf; now: number; extra?: ReactNode; dup?: boolean; runner?: string }) {
-  const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c);
-  // written twice: in the name line, and first on the tags line of a phone-width list (dsc.css shows one of the two)
+  const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c), pair = pairView(c);
+  // written twice: in the name line, and first on the tags line of a phone-width list (dsc.css shows one of the two).
+  // The pair chip ("in $ZEC", what the coin is priced in) is plain text: it sits inside the row's link
   const meta = (
     <>
       {c.graduated === true && <i className="dsc-tag grad" title={GRAD_TITLE}>grad</i>}
+      {pair && <span className="dsc-pair" title={pair.title}><Logo src={pair.image} label={pair.tick} size={12} /><span className="dsc-pair-t"><span className="dsc-vh">priced </span>{pair.text}</span></span>}
       <span className="dsc-age" title={ag.title}>{ag.text}</span>
     </>
   );
@@ -310,11 +312,15 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   const { shown, more } = one ? { shown: [left && r0.left ? { ...r0, left: false } : r0], more: 0 } : storySplit(e.rows, open);
   // a story's facts under a hairline: its timeframe's buyers (unless that is the big figure's own 5 minutes) and its
   // count; a coin alone's row already says its numbers, so it has no facts line at all. The chart control is the small
-  // shape on the right (HeadAtt), never a line of its own (the owner, Dec 4: no height wasted)
+  // shape on the right (HeadAtt), never a line of its own (the owner, Dec 4: no height wasted). After the count, what
+  // the story's coins are priced in when any has a pair ("all priced in $ZEC", "2 in $ZEC · 3 in SOL"); a coin alone
+  // says its pair on its row
+  const mix = one ? null : pairMix(e.rows);
   const facts = one ? null : (
     <div className="dsc-hx-facts">
       {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={tfTitle}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
       <span>{h.count}</span>
+      {mix && <span title="What the coins of this story are priced in: a coin priced in another token moves with it">{mix}</span>}
     </div>
   );
   const chartCtl = ck ? { open: chart, id: chartId, onChart } : null;

@@ -105,6 +105,11 @@
 .dsc-coin-top { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; }
 .dsc-coin-top b { flex: none; max-width: 100%; text-transform: none; font-family: var(--mono); font-size: var(--fs-base); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: color var(--dur-2); }
 .dsc-tag { flex: 0 1 auto; min-width: 0; padding: 0 5px; border: 1px solid var(--line-soft); border-radius: 4px; font-size: var(--fs-2xs); font-style: normal; line-height: 15px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* what the coin is priced in ("in $ZEC" after the parent's 12 px logo): a tag's size and ink, no border; it gives way
+   like the tag (cut with an ellipsis), never pushing the ticker out */
+.dsc-pair { display: inline-flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; max-width: 100%; font-size: var(--fs-2xs); line-height: 15px; color: var(--muted); white-space: nowrap; overflow: hidden; }
+.dsc-pair .logo { flex: none; width: 12px; height: 12px; border-radius: 50%; font-size: 8px; line-height: 12px; }
+.dsc-pair-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* the start of the mint on a repeated ticker: part of the identity, so it keeps its width like the ticker */
 .dsc-mintp { flex: none; font-family: var(--mono); font-size: var(--fs-2xs); color: var(--muted); }
 /* the tag and the age are written twice: in the name line (.in, shown here) and at the start of the tags line (.out,
@@ -238,7 +243,7 @@
   /* Txns ("B 80  S 40") carries a second figure, so it gets the wider track */
   .dsc-nums { grid-area: nums; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) minmax(0, 1.5fr); gap: 6px; min-width: 0; align-items: start; }
   .dsc-num { justify-items: start; font-size: var(--fs-xs); }
-  .dsc-sub2, .dsc-tag, .dsc-age, .dsc-mintp, .dsc-chip, .dsc-dep, .dsc-csub { font-size: var(--fs-xs); }
+  .dsc-sub2, .dsc-tag, .dsc-pair, .dsc-age, .dsc-mintp, .dsc-chip, .dsc-dep, .dsc-csub { font-size: var(--fs-xs); }
   .dsc-bs { justify-content: flex-start; }
   .dsc-k { position: static; width: auto; height: auto; margin: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; clip: auto; display: block; font-family: var(--sans); font-size: var(--fs-2xs); color: var(--muted); }
   /* a blocked coin's reason is long nowrap text: on its own third line, so the auto column stays the Buy's width */
@@ -263,6 +268,8 @@
   .dsc-ptags, .dsc-safety, .dsc-meta.out { display: contents; }
   .dsc-meta.in { display: none; }
   .dsc-coin-tags .dsc-tag, .dsc-coin-tags .dsc-age { flex: none; }
+  /* the pair keeps its width on the wrapping tags line too; only one wider than the row is cut */
+  .dsc-coin-tags .dsc-pair { flex: none; max-width: 100%; }
   .dsc-csub { flex: 0 0 100%; }
   .dsc-sub2 { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
   .dsc-mc { display: flex; flex-wrap: wrap; column-gap: 4px; }
@@ -279,7 +286,7 @@
    header's and the line's half (facts line, who posted, the line's meta and chips) sits after the line's rules
    further down, since a rule of the same weight only wins when it comes after the base rule */
 @media (max-width: 940px) {
-  .dsc-sub2, .dsc-age, .dsc-tag, .dsc-mintp, .dsc-chip, .dsc-dep, .dsc-csub, .dsc-csub > a, .dsc-csub > span, .dsc-copyrow, .dsc-coin-nm { color: var(--ink-2); }
+  .dsc-sub2, .dsc-age, .dsc-tag, .dsc-pair, .dsc-mintp, .dsc-chip, .dsc-dep, .dsc-csub, .dsc-csub > a, .dsc-csub > span, .dsc-copyrow, .dsc-coin-nm { color: var(--ink-2); }
 }
 /* a phone's header: the story timeline link and the alert button share one line under the title; the button gives
    way (its words cut with an ellipsis) and is never pushed off the right edge */
