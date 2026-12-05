@@ -1,6 +1,6 @@
 # Wave cards: every coin of one wave on one card (TOPIC_TAGS, WAVE_CARDS)
 
-Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0), and Stage 3 Part A (3e793a0); Stage 4 is built too; Stage 3 Part B is not. Coding is Opus's job; this is the brief.
+Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0), and Stage 3 Part A (3e793a0); Stage 4 is built too; Stage 3 Part B and Stage 5 (themes) are not. Coding is Opus's job; this is the brief.
 
 ## Why
 
@@ -260,3 +260,67 @@ The live page showed two waves about one thing: "Quantum" and "Post-quantum". Ru
 - on: a held "post quantum" wave is dropped in the build where "quantum" is hot.
 - on: equal counts (every "quantum" carrier is implied from "post quantum" plus 2 stored... build a case where both have the same coins): the short key is the parent.
 - the Dec 5 fixture still passes with the switch off.
+
+## Stage 5: themes: different tag words, one story (WAVE_THEMES=off|shadow|on)
+
+Design by Fable, Dec 5 2026. The shadow part is built by Opus the same day (build steps 1 and 2 and the wiring: lib/themes.mjs, table tag_links, health, log); step 3 (the wave pass counting themes) is not, so the page is the same in every mode and `on` behaves as shadow for now.
+
+Found while building: "job" and "work" are seed standing tags, so they can be neither root nor member; on the Dec 5 page the job theme can only form around "jobcoin" / "employment" unless WAVE_ALLOW takes them out. Decide from the shadow links. As built: tag_links is keyed (a, b, kind) and also keeps each tag's ask; a pricing-token key is "$" + the parent's mint; requests go only while the tagger is idle and its route answers locally (NARRATIVE_LOCAL=fallback: only during a Claude refusal spell).
+
+### Why
+
+Dec 5 ~08:00 UTC the page held one joke in four places: a "Jobcoin" card, a "Mcdonalds" wave of 2, "Employim" and "Employed" alone. The coins were read, but their tags were job / jobcoin / work / employment / mcdonalds / grimace / fries / neet: no tag on 4 coins, so no wave. Stage 2 compares tags as words and Stage 4 only folds a phrase into a word inside it. Two things were missing: a way to know that different words name one subject, and the fact that most of these coins were priced in $MCDx (the McDonald's stock token), which no rule reads.
+
+### What was probed (free, gemma4:12b, think off, Dec 5; scratchpad kind/link-*.mjs)
+
+| Question | Result |
+|---|---|
+| **Pick**: one tag + the page's ~260 tags as a numbered list, "which name the same subject or a direct part of it" | job → employment, jobcoin, work, worker, worky. mcdonalds → fries, grimace. employment → job, jobcoin, work, worker, worky. quantum → post-quantum, pqc, quantum computing, quantus, qubit. hanukkah → jewish. spongebob → patrick star. pumpfun → pumping fun. gold → none. Loose but defensible: elon musk → grok, tesla, tsla; cryptography → cybersecurity, hacking, post-quantum, pqc, sha256. 1 to 12 s a tag. |
+| **Pair**: two tags with up to 4 coins each and the evidence, "one shared story? yes/no" | 19 of 19 unrelated pairs answered no (14 random page pairs, 5 hand-made). Synonyms mostly yes (job+jobcoin, employment+job, job+work, grimace+mcdonalds), one miss (employment+work). The cross link was not reliable: job+mcdonalds no, jobcoin+mcdonalds yes for the wrong reason. On 45 live pairs that only shared a pricing token or a card it said yes 3 times, each one right. |
+
+Reading: the model is good at "same subject, other word" and at saying no; it cannot be trusted to see a joke that joins two subjects (a job at McDonald's). That bridge has to come from facts in code: the pricing token and coins that carry both.
+
+### The rule
+
+A **theme** is a root tag and the tags linked straight to it. Everything in Stages 2 to 4 that counts a tag counts a theme instead (hot test, the 12% standing share, lift, nesting, joining, hold). Nothing else in the wave pass changes.
+
+1. **Pricing-token tag (code).** A page coin priced in a token other than a base token carries one more key, `$<symbol>` by the parent's mint ("$MCDx"), counted like a stored tag. Base tokens never make one: SOL, USDC, USDT, WBTC, BTC, ETH, PUMP (WAVE_BASES adds to the list), and the 12% share rule covers the rest. Shown as "priced in $MCDx" wherever a tag would be shown. With this alone, 4+ coins from 3+ deployers priced in $MCDx is a wave.
+2. **Links (local model, the Pick question).** Each non-standing page tag is asked once against the page's current tag list (pricing tokens are in the list by name: "McDonald's xStock ($MCDx)"). Each pick is then confirmed the other way round with a short list (the first tag among 20 random page tags): both must pick each other. A confirmed link is stored (table `tag_links`: a, b, at; both keys by topicKey) and holds for LINK_TTL (24 h: a link is true for a story, not for ever); a tag is asked again when its last ask is older than that and it is still on the page. Only the local model, never Claude; one request at a time, after the tagger's own work, at most LINK_ASKS_MIN (20) a minute. The coins' text is not sent: tags only.
+3. **Themes from links (code).** Root = the linked tag with the most page coins (then the shorter key, then the key). A tag belongs to the theme of the biggest root it is linked to directly; friends of friends do not come along (job - work - "worky" is fine because each is linked to job; cryptography - hacking - "4chan" is not). A standing tag is never a root and never a member.
+4. **Bridges (code, then one Pair question).** Two themes are one when BRIDGE_COINS (2) or more coins from 2+ deployers carry both (McJOB tagged job + mcdonalds; Jobcoin tagged job and priced in $MCDx) and the Pair question, shown those coins, says yes. Stored and aged like a link. This is the weakest step in the probe: in shadow its verdicts are logged with the coins shown, and it goes on only if they read right.
+5. **The card.** Titled by the root's stored spelling; the other member tags are its sub-tags (rule 5 / `wave.also` as today). Key `v:<root key>`; when the root changes, the wave memory moves with the theme (same members, new key) so a card does not blink out for the hold time.
+6. **Guards.** A theme over 12% of the page is standing (as a tag is). At most THEME_TAGS (12) tags a theme: the ones with most coins. A link whose two tags both have 0 fresh coins is not asked. The join rule is unchanged: a card still needs the theme's carriers to outnumber coins tagged otherwise.
+7. **Modes.** off: byte for byte as today, no request. shadow: links are asked and stored, themes are worked out and reported, the page is unchanged. on: the wave pass counts themes.
+
+### What the Dec 5 08:00 page would have given (by hand, from the probe)
+
+- Theme **mcdonalds**: mcdonalds + fries + grimace + $MCDx. Carriers: the Jobcoin card's coins priced in $MCDx, Fries In The Bag, McDonalds Inu, McJOB, Grimacecoin: 9+ coins, hot, one wave.
+- Theme **job**: job + jobcoin + employment + work + worker + worky. Carriers: the jobcoins, DogWifJob, Employim, Employed, jobcat.
+- Bridge: Jobcoin and McJOB carry both, so the Pair question is asked; on yes, one wave of all of them. On no, two waves, and Employim / Employed sit with the job wave only if it is hot on its own (4 coins, 3 deployers, 2 fresh).
+
+### Health and review
+
+`coinRows.waveCards.themes { mode, tags, asked, links, bridges, themes: [{ root, tags, coins }] (top 10), pendingAsks, lastAskMs }`. Shadow also appends each new link and bridge verdict to `local/data/theme-links.log` (one JSON line: at, a, b, kind, verdict, coins shown).
+
+Pass marks before `on` (a day of shadow, read by Fable): 9 in 10 stored links right by reading; no theme over 12% of the page; every bridge yes right; the tagger's queue not slower (health narr pending).
+
+### Code
+
+- new `lib/themes.mjs`: the pick and pair requests (texts, schemas, parse), the asker (queue, pace, TTL, LocalRoute.askLocal only), themesOf(links, counts) pure.
+- `lib/db.mjs`: table `tag_links` (a, b, kind link|bridge, verdict, at; primary key a, b), get all younger than TTL, put.
+- `lib/wave-cards.mjs`: pageTopics takes `themeOf` (key → root key) and `bases`; a coin's counted keys are mapped through it (stored `keys` / `tags` untouched, as Stage 4 does with `all`); the `$symbol` key.
+- `lib/coinrows.mjs`, `lib/config.mjs` (WAVE_THEMES, WAVE_BASES), `index.mjs`, README row.
+- Web: none (a wave card as today; "priced in $MCDx" is a tag spelling).
+
+### Tests (named files only)
+
+themes.test.mjs: parse of both replies (bad JSON, numbers out of range); mutual confirm; star rule (no friends of friends); root pick and ties; TTL; standing never root or member; cap of 12 tags. wave-cards.test.mjs: off = today; `$MCDx` key counted, base tokens not; a theme of four 1-coin tags is hot where no tag is; bridge on / off; root change keeps the members. config.test.mjs: the two settings.
+
+### Build order for Opus
+
+1. themes.mjs pure parts + tests. 2. tag_links + the asker, shadow only, health + log. 3. wave-cards `themeOf` + `$symbol` + tests. 4. wiring and README. Stop after 2 if asked: shadow can run a day before 3 is needed.
+
+### Open for the owner
+
+- Is "elon musk → tesla, grok" one story for you, or three? (The Pick prompt can be made stricter; the probe wording allows "a thing that belongs to it".)
+- Should every token a coin can be priced in count, or only stock tokens (xStocks)?

@@ -148,6 +148,15 @@ if (cfg.waveHeader.mode === "on") { model.coinRows?.attach({ waveHeader: "on" })
 // WAVE_WORDS=on (docs/THEME-CARDS-SPEC.md Stage 4, lib/wave-cards.mjs rule 8): a tag that contains another ("post quantum")
 // also counts for it ("quantum") when 2+ page coins store that one; counting only, rows keep their stored tags; off: as before
 if (cfg.waveWords.mode === "on") { model.coinRows?.attach({ waveWords: "on" }); log.info(`wave words: on${cfg.waveCards.mode === "off" ? " (WAVE_CARDS is off: nothing is counted)" : ""}`); }
+// WAVE_THEMES=shadow|on (docs/THEME-CARDS-SPEC.md Stage 5, lib/themes.mjs): the local model is asked which page tags name
+// the same subject (tags only; the tagger's local route only, never Claude), links stored in tag_links and joined into
+// themes, reported in health coinRows.waveCards.themes and theme-links.log in the data dir. The page is unchanged in both
+// modes: "on" behaves as shadow until the wave pass counts themes.
+if (cfg.waveThemes.mode !== "off") {
+  model.coinRows?.attach({ waveThemes: { mode: cfg.waveThemes.mode, bases: cfg.waveThemes.bases, logFile: join(cfg.dataDir, "theme-links.log") } });
+  const why = [cfg.waveCards.mode === "off" ? "WAVE_CARDS is off: no page is counted, nothing is asked" : null, cfg.narrTags.local?.mode === "off" ? "NARRATIVE_LOCAL is off: no local model, nothing is asked" : null].filter(Boolean);
+  log.info(`wave themes: ${cfg.waveThemes.mode}${cfg.waveThemes.mode === "on" ? " (behaves as shadow for now: themes are not counted by the wave pass)" : ""}, links asked of the local model only, page unchanged (WAVE_BASES +${cfg.waveThemes.bases.length}; log ${join(cfg.dataDir, "theme-links.log")})${why.length ? ` (${why.join("; ")})` : ""}`);
+}
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.

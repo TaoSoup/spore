@@ -63,6 +63,7 @@ import { subjectKeyOf, standingKey } from "./subject-join.mjs";
 import { entityKey } from "./entities.mjs";
 import { cardCue, eventIsDeath } from "./story-cues.mjs";
 import { waveCards, topicHourRows, WaveMemory, HISTORY_DAYS, STANDING, standingSet } from "./wave-cards.mjs";
+import { ThemeLinks } from "./themes.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -453,6 +454,10 @@ export class CoinRows {
     // WAVE_WORDS (attach({ waveWords }), Stage 4, lib/wave-cards.mjs rule 8): "on" or "off"; health
     // coinRows.waveCards.words { mode, implied } only when on (the waves and the topic_hours rows count implied keys)
     this.waveWords = "off";
+    // WAVE_THEMES (attach({ waveThemes }), Stage 5, lib/themes.mjs): the asker (ThemeLinks) in shadow or on (on behaves as
+    // shadow: the wave pass does not count themes yet), else null. Each counted wave pass hands it the page (a reference
+    // only); it asks the local model on its own timer. Health coinRows.waveCards.themes only while it runs.
+    this.themes = null;
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -470,7 +475,26 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader, waveWords } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader, waveWords, waveThemes } = {}) {
+    // WAVE_THEMES (`{ mode: "shadow" | "on", bases (WAVE_BASES), logFile, start? }`, tests add ThemeLinks options such
+    // as `ask`, `idle`, `now`), else off: the asker stopped and dropped. Its requests go to the tagger's local route only
+    // (LocalRoute.askLocal), and only while the tagger leaves room (#themesIdle).
+    if (waveThemes !== undefined) {
+      this.themes?.stop(); this.themes = null;
+      const { mode, bases = [], logFile = null, start = true, ...over } = waveThemes ?? {};
+      if (mode === "shadow" || mode === "on") {
+        const db = this.model?.db;
+        this.themes = new ThemeLinks({
+          mode, bases, logFile, log: this.log, now: this.now,
+          store: typeof db?.tagLinkPut === "function" ? db : null,
+          nameOf: (m) => this.model?.nameOf?.(m) ?? null,
+          ask: (req, opts) => { const r = this.narr?.localRoute; if (!r) throw Object.assign(new Error("no local route"), { local: true, notLocal: true }); return r.askLocal(req, opts); },
+          idle: () => this.#themesIdle(),
+          ...over,
+        });
+        if (start) this.themes.start();
+      }
+    }
     // WAVE_WORDS: "on", else off
     if (waveWords !== undefined) { this.waveWords = waveWords === "on" ? "on" : "off"; if (this.waveStats) { const { words: _w, ...s } = this.waveStats; this.waveStats = this.waveWords === "on" ? { ...s, words: { mode: "on", implied: 0 } } : s; } }
     // WAVE_STANDING / WAVE_ALLOW (`{ add, allow }`): the standing tags in force (lib/wave-cards.mjs standingSet)
@@ -536,6 +560,25 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), tf, wakes, { background: true, tagsOnly: true }));
     } finally { this.earlyBusy = false; }
   }
+  /** Health coinRows.waveCards: the last counted pass's, with `themes` (lib/themes.mjs ThemeLinks health, read now) while WAVE_THEMES runs. */
+  #waveHealth() {
+    const h = structuredClone(this.waveStats);
+    if (this.themes) { try { h.themes = this.themes.health(); } catch (e) { h.themes = { mode: this.themes.mode, error: e?.code ?? e?.name ?? "error" }; } }
+    return h;
+  }
+  /**
+   * WAVE_THEMES: whether the tagger leaves the local model to the themes' asker now: the tagger on with a local route
+   * that answers (routesLocal), no request to the local model in flight (LocalRoute.inFlight: first, careful and second
+   * reads, lines, headers, the tags-only ask), no pump pass running, no tags-only ask out, and no stories-page coin waiting
+   * for its first read (`hot`). The asker goes after all of the tagger's own work, as the tags-only ask does.
+   */
+  #themesIdle() {
+    const nt = this.narr, r = nt?.localRoute;
+    if (!nt || !r || !nt.on || nt.stopped) return false;
+    if (typeof r.routesLocal !== "function" || !r.routesLocal() || r.inFlight > 0) return false;
+    if (nt.running || nt.tp?.inFlight) return false;
+    return !(nt.hot?.size > 0);
+  }
   stopStoryGate() { clearInterval(this.gateTimer); if (this.earlyTimer != null) { clearTimeout(this.earlyTimer); this.earlyTimer = null; } this.early.clear(); }
   /**
    * The gate's own build with nobody asking (once a minute): the 5-minute stories over the current snapshot, run apart
@@ -554,7 +597,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, kindNews: { ...this.kindNewsStats }, ...(this.waveStats ? { waveCards: structuredClone(this.waveStats) } : null) }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, kindNews: { ...this.kindNewsStats }, ...(this.waveStats ? { waveCards: this.#waveHealth() } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -1388,6 +1431,9 @@ export class CoinRows {
     const header = this.waveHeader;
     const res = waveCards({ cards: g.cards, loose: g.loose, topicsOf: (m) => nt.topicsOf(m), creatorOf, nowS, history: this.#topicHistory(nowS), memory: this.waveMem, apply, standing: this.waveStanding, header, postIdOf: (m) => ids?.get(m) ?? null, postOf, words: this.waveWords === "on" });
     this.waveStats = { mode: this.waveCards, ...res.stats };
+    // WAVE_THEMES: the page as counted (pageTopics' result: its coins, rows and tag counts), a reference only; the asker
+    // works it out on its own timer, never here (no model call on the build path)
+    if (this.themes) { try { this.themes.note(res.topics, { standing: this.waveStanding }); } catch (e) { this.log.warn?.(`coinrows: themes: ${e?.code ?? e?.name ?? "error"}`); } }
     const hour = Math.floor(nowS / 3600) * 3600;
     if (this.waveHourAt !== hour && typeof model.db?.topicHoursPut === "function") {
       const rows = topicHourRows(res.topics);

@@ -469,3 +469,15 @@ test("WAVE_WORDS: off by default, on, anything else refused (as every switch)", 
     assert.throws(() => loadConfig({ ...base, WAVE_WORDS: "shadow" }, { here: dir }), /WAVE_WORDS="shadow" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("WAVE_THEMES: off by default, shadow and on, anything else refused; WAVE_BASES a comma list", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).waveThemes, { mode: "off", bases: [] });
+    for (const mode of ["shadow", "on", "off"]) assert.deepEqual(loadConfig({ ...base, WAVE_THEMES: mode }, { here: dir }).waveThemes, { mode, bases: [] });
+    // WAVE_BASES: comma-separated symbols, blanks dropped, spelling kept (compared in upper case by lib/themes.mjs)
+    assert.deepEqual(loadConfig({ ...base, WAVE_THEMES: "shadow", WAVE_BASES: " jup, ,Bonk " }, { here: dir }).waveThemes, { mode: "shadow", bases: ["jup", "Bonk"] });
+    assert.throws(() => loadConfig({ ...base, WAVE_THEMES: "yes" }, { here: dir }), /WAVE_THEMES="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
