@@ -466,7 +466,15 @@ export type StoryCard = {
   /// on one card (key "v:<tag>", no series of its own: its `keys` are its members'), the tag, the hot tags nested inside
   /// it (`subs`, with their coins), its coins, their distinct deployers and how many cards and single coins joined. Its
   /// rows keep their own `why`. Counts only; the tags are a model's reading of each coin.
-  wave?: { tag: string; subs: { tag: string; coinsN: number }[]; coinsN: number; deployers: number; entries: number } | null;
+  /// A server with WAVE_HEADER=on: `also`, its coins' other tags (the facts line, after `subs`); with no post about the
+  /// wave (`post` null), `lead` (its most-bought coin listing the tag first, else the most bought, with that coin's own
+  /// story line or null) and `firstAt` / `lastAt` (unix s, its oldest and newest launch; absent with fewer than 2 known).
+  wave?: {
+    tag: string; subs: { tag: string; coinsN: number }[]; coinsN: number; deployers: number; entries: number;
+    also?: { tag: string; coinsN: number }[];
+    lead?: { mint: string; name: string | null; symbol: string | null; buyers5m: number; line: string | null };
+    firstAt?: number; lastAt?: number;
+  } | null;
   /// A newer server: the card's place on the one list of cards and single coins (0 first), and what its story is about
   /// (its narrative's kind, else its runner's, else its most-bought coin's that has one; StoryKind).
   rank?: number;

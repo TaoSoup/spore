@@ -1,6 +1,6 @@
 # Wave cards: every coin of one wave on one card (TOPIC_TAGS, WAVE_CARDS)
 
-Design by Fable, Dec 4 2026. Not built. Coding is Opus's job; this is the brief.
+Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0); Stage 3 is not. Coding is Opus's job; this is the brief.
 
 ## Why
 
@@ -74,6 +74,83 @@ built; `lib/stories.mjs` is not touched), on the 5m build.
    deployers, lift }], waves, entriesWouldJoin, coinsWouldJoin, strays, last: [{ tag, subs, entries: [keys] }] }`.
    `scripts/wave-replay.mjs --snaps <dir> --db <sqlite>` prints the waves for saved page snapshots
    (`scripts/story-snapshot.mjs` files), for reading before the switch goes on.
+
+## Stage 3: the wave header (WAVE_HEADER=off|on, default off)
+
+Design by Fable, Dec 5 2026. Not built.
+
+**What is wrong today** (live page, Dec 5, three waves): the header reads "Quantum: 9 coins from 9 deployers: pokemon 2"
+and under it, as the wave's source, the post of its most-bought member: "@thealexmorgan15: The first ever cat to appear
+on the blockchain is Bitcat". That post is about one coin, not about quantum. So a wave either shows a post that is not
+its own, or (no member has a post) nothing but a count. Both fail "a header simply explains the story".
+
+Two parts. A is the fix and has no model in it. B is optional and was probed.
+
+### Part A: a header built from the wave itself
+
+1. **The line.** `subject`: the tag (as today). `happened`: `<N> coins from <D> deployers` and, when 2 or
+   more launched in the last 6 h, `, <F> launched in the last 6 hours` (the tag is not repeated: the title says it;
+   owner, Dec 5). The other tags leave the sentence and go to the
+   facts line (rule 4). Chips: `ai_group`; never `no_post` (its wording, "No coin of this story links a starting post",
+   is not what a wave without its own post means).
+2. **The wave's post.** A member's post is shown as the wave's source only when it is ABOUT the wave. It qualifies when
+   any holds:
+   - its text, or the text of the post it quotes, names the tag or a sub-tag (word match by `topicKey`, plural folded);
+   - the coin it belongs to lists the tag or a sub-tag FIRST among its topics (covers spellings: "hanukah" in the
+     post, "hanukkah" the tag; Bitcat lists cat, solana, quantum, so its post does not qualify);
+   - two or more member entries hang on the same post (same post id, or the same quoted post).
+   Among those: the one with the most member entries, then the most buyers, then the earliest. None qualifies:
+   `post: null`. The rows keep their own posts either way.
+3. **The lead, when there is no wave post.** `wave.lead = { mint, name, symbol, buyers5m, line }`: the most-bought coin
+   that lists the tag or a sub-tag first (none: the most-bought coin), `line` its own story line when it has one that is
+   not "No story yet". And `wave.firstAt` / `wave.lastAt`: the oldest and newest launch among its coins that have a
+   launch time (left out when fewer than 2 have one).
+4. **The facts line.** `wave.also: [{ tag, coinsN }]`: what `waveLine` lists today (the coins' other tags, standing
+   tags left out, a tag that is no sub-tag only with 2+ coins, at most 3). `wave.subs` unchanged.
+5. **WAVE_HEADER=off:** the card is byte for byte as today (line, post, no `lead` / `also` / `firstAt` / `lastAt`).
+   Health `coinRows.waveCards.header { mode, withPost, withLead }`.
+
+**Web.** A wave card with `post: null` and a `wave.lead` shows, where the source line sits:
+`Most bought: <Name> ($SYM) · "<its line>" · first coin 2 d ago, newest 12 min ago` (the name links to the coin; the
+line is marked as that coin's own, not the wave's). The facts line shows `subs`, then `also`, one list, no tag twice.
+A server without these fields: exactly today's card.
+
+Worked on the live page: `Quantum` / "9 coins from 9 deployers, 4 launched in the last 6 hours" / source:
+"@gettindevvy" only if Quantum Friday's post qualifies (it lists quantum first: it does); the Bitcat post no longer
+stands for the wave. `Pumpfun` (3 coins): no qualifying post unless one names pumpfun; else "Most bought: ...".
+
+### Part B: a sentence from the local model (probed Dec 5, not recommended yet)
+
+Probe (scratchpad `kind/wave-line.mjs`, gemma4:12b, free): one request per wave, the tag plus up to 12 coins with
+their own lines, "one sentence, what are these coins riding; only what the lines say". 6 to 19 s a wave, the same
+answer on two runs.
+
+| Wave | Answer |
+|---|---|
+| quantum (11 coins) | "These coins are related to quantum technology, security, and energy." |
+| post-quantum (11) | "These coins focus on post-quantum cryptography, security, and quantum-proof solutions for Bitcoin and wallets." |
+| pumpfun (5) | "These coins are related to PumpFun and Ansem." |
+| jewish (saved Dec 4 page, 15) | "These coins are related to Jewish culture, religious figures, and Hanukkah celebrations." |
+| hanukkah (saved page, 7) | "These coins are related to the Hanukkah celebration and its historical context." |
+
+True, stable, and it says little more than the tags do. It cannot say WHY NOW ("Hanukkah began today; Pump.fun posted
+about it"): that is in no coin's line. Its "two or more lines point to one event" flag was wrong (true for pumpfun).
+So Part B is worth building only together with a source for the trigger: the wave post of rule A2 given to the model
+with the date. Kept for after Part A has run.
+
+### Tests (Part A)
+
+The line with and without fresh launches; a post that names the tag qualifies; a post whose coin lists the tag first
+qualifies; a post of a coin that lists it third does not (the Bitcat case, from the live page); one post under two
+entries qualifies; the pick order; no qualifying post gives `post: null` + `lead` (first-tag coin before a more-bought
+one that lists it later); `firstAt` / `lastAt` only with 2+ launch times; `also` equals today's list; off = deep-equal
+to today's card; the fixture page's "jewish" wave. Web: the lead line; the facts line with subs and also; an old server.
+
+### Build order for Opus
+
+Code check first (where the member card's post text and quoted text are at hand in `waveCards`, or must be passed in;
+how `originParts` draws a card with no post). `lib/wave-cards.mjs`, config / index / README row, `web/src/lib/api.ts`,
+`discover.ts`, `Discover.tsx`. Only the touched test files; no restart, no dist build, no commit, no server.env edit.
 
 ## Web
 

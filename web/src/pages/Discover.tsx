@@ -51,7 +51,7 @@ import {
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, STORIES_SUB, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
   buyLabel, buyersCell, carryLiveStories, chgText, coinSparkLabel, coinSparkPath, copiesOf, copyFacts, dustLine, emptyTrending, entryKind,
   listStatus, liveStories, mintPrefix, moreCoins, moreCounts, nameIfDiffers, narrativesOn, normSym, oneList, pageEntries, pairMix, pairView, parseRowSort, parseTf, pausedLine, prefsUrl, readPref, repeatedSyms, rowAge, safetyChips,
-  alsoAboutView, besideOrigin, coinFive, earlierView, closeShrunk, cueShown, originHasDeployer, originParts, showMore, shownStories, soloCardLine, soloOrigin, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, rowTitle, urlPrefs, waveSubsText, writePref,
+  alsoAboutView, besideOrigin, coinFive, earlierView, closeShrunk, cueShown, originHasDeployer, originParts, showMore, shownStories, soloCardLine, soloOrigin, sparkGeo, storiesView, storyHeader, storyMints, storySplit, subjectLine, tfWords, tradesByMint, txns, ungroupedLine, updatesView, rowTitle, urlPrefs, waveLeadView, waveSubsText, writePref, type WaveLeadView,
   type LiveTrade, type OneEntry, type OneOrder, type OriginPart, type RowSort, type StoriesView, type StoryShown, type SubjectLine,
 } from "../lib/discover";
 import { count, short, usd } from "../lib/format";
@@ -249,6 +249,19 @@ function HeadAtt({ num, label, title, sp, chart }: { num: string; label: string;
   );
 }
 
+/// A wave card's source line when no post is about the wave (lib/discover.ts waveLeadView): "Most bought: <Name> ($SYM)"
+/// (the name opens the coin's page) · "<that coin's own line>" (titled as the coin's, not the wave's) · when its first
+/// and newest coins launched. Text nodes only.
+function WaveLead({ v }: { v: WaveLeadView }) {
+  return (
+    <p className="dsc-origin dsc-wave-lead">
+      <span className="dsc-or-source">Most bought: <Link to={coinLink(v.mint)} title="Open this coin">{v.name}</Link>{v.tick && ` (${v.tick})`}</span>
+      {v.line && <span className="dsc-wl-line"><span className="dsc-dot" aria-hidden="true"> · </span><q title={v.lineTitle ?? undefined}>{v.line}</q></span>}
+      {v.when && <span className="dsc-wl-when"><span className="dsc-dot" aria-hidden="true"> · </span>{v.when}</span>}
+    </p>
+  );
+}
+
 /// One entry of the list: ONE CARD for everything (the owner's design, Dec 4: a story and a single coin differ only in
 /// size). A contained block with a header (not a control): the "Subject: what happened" line (SubjectLineBlock, key
 /// points underlined), under it the source line (OriginLine: whose post and how old, the coin's own text, the deployer),
@@ -273,12 +286,15 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   // the header's parts: the line with its kind beside it, its source line. A coin alone: its own line and the source of
   // that coin (another coin's facts left out); a story: its card's line and origin
   let SL: SubjectLine | null, origin: OriginPart[] | null;
+  // a wave card with no post about the wave (WAVE_HEADER=on): its most-bought coin where the source line sits, in place
+  // of the origin line (whose facts are that coin's, not the wave's)
+  const wl = one ? null : waveLeadView(e.card, o.now);
   if (one) {
     const L = soloCardLine(e.card, r0, o.now, nar, e.card ? e.coinsN : 1);
     origin = soloOrigin(e.card, r0, L, o.now);
     SL = besideOrigin(L, origin);
   } else {
-    origin = originParts(e.card?.origin, o.now, { group: true, post: e.card?.post ?? null });
+    origin = wl ? null : originParts(e.card?.origin, o.now, { group: true, post: e.card?.post ?? null });
     const SL0 = subjectLine(e.card, o.now, nar, { coinsN: e.coinsN });
     SL = SL0 ? besideOrigin(SL0, origin) : null;
   }
@@ -320,12 +336,15 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
   const mix = one ? null : pairMix(e.rows);
   // a wave card (a server with WAVE_CARDS=on): the hot tags nested in its tag, with their coins
   const subs = one ? null : waveSubsText(e.card?.wave);
+  const subsTitle = e.card?.wave?.also?.length
+    ? "Topic tags of this wave's coins, with how many coins carry each (a model's reading of each coin)"
+    : "Topic tags inside this wave, with how many of its coins carry each (a model's reading of each coin)";
   const facts = one ? null : (
     <div className="dsc-hx-facts">
       {five && (o.tf !== "5m" || h.total !== g!.buyers) && <span title={tfTitle}><b>{h.total}</b> {h.unit} · {tfWords(o.tf)}</span>}
       <span>{h.count}</span>
       {mix && <span title="What the coins of this story are priced in: a coin priced in another token moves with it">{mix}</span>}
-      {subs && <span title="Topic tags inside this wave, with how many of its coins carry each (a model's reading of each coin)">{subs}</span>}
+      {subs && <span title={subsTitle}>{subs}</span>}
     </div>
   );
   const chartCtl = ck ? { open: chart, id: chartId, onChart } : null;
@@ -340,9 +359,9 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
       <div className="dsc-hx">
         <div className="dsc-hx-main">
           {SL
-            ? <SubjectLineBlock L={SL} bare={!!origin?.length} pill={<>{leftPill}<KindTag k={k} subject={SL.subject} hideWord={hideWord} /><CuePill c={cue} /></>} foot={cue?.pill === "news" ? cue.title : undefined} />
+            ? <SubjectLineBlock L={SL} bare={!!origin?.length || !!wl} pill={<>{leftPill}<KindTag k={k} subject={SL.subject} hideWord={hideWord} /><CuePill c={cue} /></>} foot={cue?.pill === "news" ? cue.title : undefined} />
             : (leftPill || k || cue) && <p className="dsc-hx-kind">{leftPill}<KindTag k={k} hideWord={hideWord} /><CuePill c={cue} /></p>}
-          <OriginLine parts={origin} />
+          {wl ? <WaveLead v={wl} /> : <OriginLine parts={origin} />}
           <EarlierLine e={earlier} />
           <UpdatesLine u={upd} />
           <AlsoAbout items={also} has={(key) => key !== e.card?.key && onPage(key)} go={goTo} />

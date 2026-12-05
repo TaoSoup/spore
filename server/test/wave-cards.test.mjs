@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import { waveCards, hotTags, pageTopics, liftOf, topicHourRows, WaveMemory, STANDING, standingSet, SHOW_AFTER_S, HOLD_S, FRESH_S } from "../lib/wave-cards.mjs";
+import { waveCards, waveLine, waveLead, namesTag, hotTags, pageTopics, liftOf, topicHourRows, WaveMemory, STANDING, standingSet, SHOW_AFTER_S, HOLD_S, FRESH_S } from "../lib/wave-cards.mjs";
 
 const NOW = 1_796_412_552;
 /** A row: `tags` its stored topic tags, `dep` its deployer, `age` seconds since launch (null: unknown). */
@@ -206,4 +206,137 @@ test("the Dec 4 19:50 page (Test F tags): one jewish wave with hanukkah inside, 
   assert.ok(names.includes("Infinite Callout Glitch"));
   assert.deepEqual(j.strays.map((x) => x.name), ["jewdog"], "jewdog sits on a 3-coin card of another story");
   assert.equal(r.waveCards.find((c) => c.key === "v:jewish").line.happened, "15 coins from 15 deployers: hanukkah 7, rabbi 3, goy 2");
+});
+
+// ---- Stage 3 Part A: the wave header (WAVE_HEADER, lib/wave-cards.mjs rule 7)
+
+/**
+ * A "quantum" wave: four single coins tagged quantum first (q0 the most bought among them, 6 buyers) and the members
+ * `cards` brings; `posts` id → the post postOf gives, `links` mint → the post it links.
+ */
+const quantum = (cards, { posts = {}, links = {}, loose = [], header = "on" } = {}) => {
+  const tags = {};
+  const qs = looseN("q", 4, ["quantum"], tags).map((r, i) => ({ ...r, tf: { buyers: i === 0 ? 6 : 1 }, buyers5m: i === 0 ? 6 : 1, createdAt: NOW - 600 * (i + 1) }));
+  for (const c of cards) for (const r of c.coins) tags[r.mint] = r.tags;
+  for (const r of loose) tags[r.mint] = r.tags;
+  return waveCards({ cards, loose: [...qs, ...loose, ...pad(60)], topicsOf: (m) => tags[m] ?? null, nowS: NOW, header, postIdOf: (m) => links[m] ?? null, postOf: (id) => posts[id] ?? null }).waveCards[0];
+};
+/** A member card of one coin with `tags` and `b` buyers, showing `post`; its coin links that post. */
+const pcard = (key, mint, tags, b, post, extra = {}) => card(key, [{ ...row(mint, { b }), tags }], { buyers: b, buyers5m: b, post, ...extra });
+const bitcat = (text = "The first ever cat to appear on the blockchain is Bitcat") => pcard("n:1", "bitcat", ["cat", "solana", "quantum"], 50, { id: "100", handle: "thealexmorgan15", text, at: NOW - 3000 });
+
+test("wave header: the line says counts and fresh launches, no tags; the tags go to also (exactly the list the old line named)", () => {
+  const tags = {};
+  const loose = [...looseN("w", 4, ["wave", "extra"], tags), ...looseN("o", 2, ["wave"], tags, { age: FRESH_S + 60 }), ...pad(60)];
+  const off = waveCards({ cards: [], loose, topicsOf: (m) => tags[m] ?? null, nowS: NOW }).waveCards[0];
+  const on = waveCards({ cards: [], loose, topicsOf: (m) => tags[m] ?? null, nowS: NOW, header: "on" }).waveCards[0];
+  assert.equal(off.line.happened, "6 coins from 6 deployers: extra 4");
+  assert.deepEqual(on.line, { ...off.line, happened: "6 coins from 6 deployers, 4 launched in the last 6 hours" });
+  assert.deepEqual(on.wave.also, [{ tag: "extra", coinsN: 4 }]);
+  assert.equal(`${off.line.happened.split(": ")[1]}`, on.wave.also.map((e) => `${e.tag} ${e.coinsN}`).join(", "));
+  assert.deepEqual(on.wave.subs, off.wave.subs);
+  // fewer than 2 fresh (a held wave's coins aged): the counts alone
+  assert.equal(waveLine({ key: "wave", tag: "wave", subs: [] }, [], { coinsN: 6, deployers: 5, header: true, fresh: 1 }).happened, "6 coins from 5 deployers");
+  assert.equal(waveLine({ key: "wave", tag: "wave", subs: [] }, [], { coinsN: 6, deployers: 5, header: true, fresh: 2 }).happened, "6 coins from 5 deployers, 2 launched in the last 6 hours");
+});
+
+test("wave header: the Bitcat post (quantum listed third, no word of it) is not the wave's; post null, the lead the most-bought coin listing quantum first, first and newest launch", () => {
+  const c = quantum([bitcat()], { links: { bitcat: "100" } });
+  assert.equal(c.post, null);
+  assert.deepEqual(c.wave.lead, { mint: "q0", name: "q0", symbol: "Q0", buyers5m: 6, line: null }, "q0 (6 buyers) before Bitcat (50), which lists quantum third");
+  assert.equal(c.wave.firstAt, NOW - 2400); assert.equal(c.wave.lastAt, NOW - 600);
+  assert.deepEqual(Object.keys(c.wave), ["tag", "subs", "coinsN", "deployers", "entries", "also", "lead", "firstAt", "lastAt"]);
+  // its own story line, unless it says nothing
+  const told = quantum([bitcat()], { loose: [{ ...row("qq", { b: 9 }), tags: ["quantum"], storyLine: { happened: "Google's chip broke a key" } }] });
+  assert.deepEqual(told.wave.lead, { mint: "qq", name: "qq", symbol: "QQ", buyers5m: 9, line: "Google's chip broke a key" });
+  assert.equal(quantum([bitcat()], { loose: [{ ...row("qq", { b: 9 }), tags: ["quantum"], storyLine: { happened: "No story yet" } }] }).wave.lead.line, null);
+  // nobody lists quantum first: the most bought
+  const tags = {};
+  // ("solana" is standing: zeta is listed second by every coin)
+  const loose = [...looseN("z", 4, ["solana", "zeta"], tags).map((r, i) => ({ ...r, tf: { buyers: i + 1 }, createdAt: i < 2 ? NOW - 60 - i : null })), ...pad(60)];
+  const z = waveCards({ cards: [], loose, topicsOf: (m) => tags[m] ?? null, nowS: NOW, header: "on" }).waveCards[0];
+  assert.equal(z.key, "v:zeta");
+  assert.equal(z.wave.lead.mint, "z3");
+  assert.deepEqual([z.wave.firstAt, z.wave.lastAt], [NOW - 61, NOW - 60], "two launch times of four coins");
+  const one = waveLead({ keys: new Set(["zeta"]), rowsInfo: [{ row: { mint: "a", createdAt: NOW }, keys: ["zeta"] }, { row: { mint: "b", createdAt: null }, keys: ["zeta"] }] });
+  assert.equal("firstAt" in one || "lastAt" in one, false, "one launch time: left out");
+});
+
+test("wave header: a post qualifies when its text or its quoted post names the tag (plural folded), or its coin lists the tag first", () => {
+  assert.equal(quantum([bitcat("Quantums are coming for bitcoin")], { links: { bitcat: "100" } }).post.id, "100", "its text names it");
+  assert.equal(quantum([bitcat("gm")], { links: { bitcat: "100" } }).post, null);
+  // the card's quoted post
+  assert.equal(quantum([{ ...bitcat("gm"), quoted: { id: "900", text: "#QUANTUM computing is here" } }], { links: { bitcat: "100" } }).post.id, "100", "the quoted post names it");
+  // a single coin's post read through postOf, its quoted post with it
+  const s = { ...row("s0", { b: 3 }), tags: ["cat", "quantum"] };
+  const c = quantum([], { loose: [s], links: { s0: "500" }, posts: { 500: { id: "500", handle: "x", text: "look", at: NOW - 100, url: "u", quoted: { id: "901", text: "new wallets" } } } });
+  assert.equal(c.post, null);
+  assert.equal(quantum([], { loose: [s], links: { s0: "500" }, posts: { 500: { id: "500", handle: "x", text: "look", at: NOW - 100, url: "u", quoted: { id: "901", text: "post-quantum wallets" } } } }).post.id, "500", "a hyphen parts words, as topicKey reads it");
+  const c2 = quantum([], { loose: [s], links: { s0: "500" }, posts: { 500: { id: "500", handle: "x", text: "look", at: NOW - 100, url: "u", quoted: { id: "901", text: "quantum wallets" } } } });
+  assert.deepEqual(c2.post, { id: "500", handle: "x", text: "look", at: NOW - 100, url: "u" });
+  // the coin it belongs to lists the tag first (Quantum Friday): its card's post, though it says nothing of it
+  const fri = pcard("n:2", "friday", ["quantum", "friday"], 5, { id: "200", handle: "gettindevvy", text: "gm", at: NOW - 50 });
+  assert.equal(quantum([bitcat(), fri], { links: { bitcat: "100", friday: "200" } }).post.id, "200");
+  // the card's post but no coin of it links that post: no coin it belongs to
+  assert.equal(quantum([fri], { links: {} }).post, null);
+});
+
+test("wave header: one post under two member entries qualifies (same id, or the same quoted post); the pick: most entries, then buyers, then the earliest", () => {
+  const p = (id, at, quoted = null) => ({ id, handle: `h${id}`, text: "gm", at, url: `u${id}`, quoted });
+  const s0 = { ...row("s0", { b: 1 }), tags: ["cat", "quantum"] }, s1 = { ...row("s1", { b: 1 }), tags: ["cat", "quantum"] };
+  // two single coins linking post 300: it qualifies, and beats the more-bought Quantum Friday (one entry)
+  const fri = pcard("n:2", "friday", ["quantum", "friday"], 40, { id: "200", handle: "gettindevvy", text: "gm", at: NOW - 50 });
+  const posts = { 300: p("300", NOW - 900), 301: p("301", NOW - 800, { id: "999", text: "gm" }), 302: p("302", NOW - 700, { id: "999", text: "gm" }) };
+  assert.equal(quantum([fri], { loose: [s0, s1], links: { s0: "300", s1: "300", friday: "200" }, posts }).post.id, "300");
+  assert.equal(quantum([], { loose: [s0], links: { s0: "300" }, posts }).post, null, "one entry: not");
+  // two posts quoting the same post: each qualifies; the earlier of equal buyers
+  assert.equal(quantum([], { loose: [s0, s1], links: { s0: "301", s1: "302" }, posts }).post.id, "301");
+  // a card's post and a single coin quoting it hang on it together
+  const card9 = pcard("n:9", "c9", ["cat", "quantum"], 2, { id: "999", handle: "src", text: "gm", at: NOW - 5000 });
+  assert.equal(quantum([card9], { loose: [s0], links: { s0: "301", c9: "999" }, posts }).post.id, "999", "2 entries, 3 buyers beat the quoting post's 1");
+  // equal entries: the most buyers, then the earliest
+  const a = pcard("n:3", "a", ["quantum"], 9, { id: "31", handle: "a", text: "gm", at: NOW - 10 });
+  const b = pcard("n:4", "b", ["quantum"], 4, { id: "32", handle: "b", text: "gm", at: NOW - 900 });
+  const b2 = pcard("n:4", "b", ["quantum"], 9, { id: "32", handle: "b", text: "gm", at: NOW - 900 });
+  assert.equal(quantum([a, b], { links: { a: "31", b: "32" } }).post.id, "31", "more buyers");
+  assert.equal(quantum([a, b2], { links: { a: "31", b: "32" } }).post.id, "32", "same buyers: the earlier");
+});
+
+test("wave header off: the card deep-equal to today's (line with tags, the most-bought member's post, no new fields); health header counts what on gives", () => {
+  // the same page through today's call (no header, no post callbacks) and with WAVE_HEADER=off and the callbacks
+  const page = (more) => { const tags = { bitcat: ["cat", "solana", "quantum"] }; const qs = looseN("q", 4, ["quantum"], tags).map((r, i) => ({ ...r, tf: { buyers: i === 0 ? 6 : 1 } })); return waveCards({ cards: [pcard("n:1", "bitcat", undefined, 50, bitcat().post)], loose: [...qs, ...pad(60)], topicsOf: (m) => tags[m] ?? null, nowS: NOW, ...more }); };
+  const today = page({}), off = page({ header: "off", postIdOf: () => "100", postOf: () => ({ id: "100", handle: "x", text: "quantum", quoted: null }) });
+  assert.deepEqual(off.waveCards, today.waveCards);
+  assert.equal(off.waveCards[0].line.happened, "5 coins from 5 deployers");
+  assert.deepEqual(off.waveCards[0].post, bitcat().post, "today: the most-bought member's post");
+  assert.deepEqual(Object.keys(off.waveCards[0].wave), ["tag", "subs", "coinsN", "deployers", "entries"]);
+  assert.deepEqual(today.stats.header, { mode: "off", withPost: 0, withLead: 1 }, "on would show the lead");
+  const on = quantum([bitcat("quantum")], { links: { bitcat: "100" } });
+  assert.equal(on.post.id, "100");
+  assert.equal("lead" in on.wave || "firstAt" in on.wave, false, "a wave post: no lead");
+});
+
+test("wave header on the Dec 4 19:50 page: the jewish wave keeps the Rabbi card's post (jewish listed first); quantum drops the Charizard post for OP_CAT's", () => {
+  const f = JSON.parse(readFileSync(new URL("./fixtures/wave-cards/dec4-page.json", import.meta.url), "utf8"));
+  // the fixture has no link map: each coin of a card that shows a post links that post
+  const link = new Map();
+  for (const c of f.cards) if (c.post?.id) for (const r of c.coins) link.set(r.mint, c.post.id);
+  const r = waveCards({ cards: f.cards, loose: f.loose, topicsOf: (m) => f.topics[m] ?? null, nowS: f.asOf, header: "on", postIdOf: (m) => link.get(m) ?? null });
+  const j = r.waveCards.find((c) => c.key === "v:jewish");
+  assert.equal(j.line.happened, "15 coins from 15 deployers, 12 launched in the last 6 hours");
+  assert.deepEqual(j.post, { id: "2128934267845562851", handle: "noahxsol" });
+  assert.deepEqual(j.wave.also, [{ tag: "hanukkah", coinsN: 7 }, { tag: "rabbi", coinsN: 3 }, { tag: "goy", coinsN: 2 }]);
+  assert.deepEqual(j.wave.subs, [{ tag: "hanukkah", coinsN: 7 }]);
+  const q = r.waveCards.find((c) => c.key === "v:quantum");
+  assert.equal(q.post.handle, "ChimpRH", "Post Quantum Charizard's card (141 buyers) lists charizard first and its post says nothing: not the wave's");
+  assert.deepEqual(r.stats.header, { mode: "on", withPost: 3, withLead: 0 });
+});
+
+test("namesTag: words and two words in a row by topicKey, plural folded, punctuation and hashtags apart", () => {
+  const k = new Set(["hanukkah", "post quantum"]);
+  assert.equal(namesTag("Happy #Hanukkahs everyone", k), true);
+  assert.equal(namesTag("Post-Quantum wallets", k), true);
+  assert.equal(namesTag("hanukah", k), false, "another spelling: only the first-tag rule covers it");
+  assert.equal(namesTag("quantum", k), false);
+  assert.equal(namesTag(null, k), false);
 });

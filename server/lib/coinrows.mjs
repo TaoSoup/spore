@@ -447,6 +447,9 @@ export class CoinRows {
     // Health coinRows.waveCards: the last counted 5m build's hot tags and waves (shadow: what "on" would show). The
     // stability memory (WaveMemory) and the topic_hours history read once an hour are memory only.
     this.waveCards = "off"; this.waveStats = null; this.waveMem = null; this.waveHist = null; this.waveHourAt = null; this.waveStanding = STANDING;
+    // WAVE_HEADER (attach({ waveHeader }), Stage 3 Part A, lib/wave-cards.mjs rule 7): "on" or "off"; health
+    // coinRows.waveCards.header counts what "on" gives in both modes
+    this.waveHeader = "off";
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -464,13 +467,15 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader } = {}) {
     // WAVE_STANDING / WAVE_ALLOW (`{ add, allow }`): the standing tags in force (lib/wave-cards.mjs standingSet)
     if (waveStanding !== undefined) this.waveStanding = standingSet(waveStanding ?? {});
+    // WAVE_HEADER: "on", else off
+    if (waveHeader !== undefined) { this.waveHeader = waveHeader === "on" ? "on" : "off"; if (this.waveStats) this.waveStats = { ...this.waveStats, header: { ...this.waveStats.header, mode: this.waveHeader } }; }
     // WAVE_CARDS: "shadow" or "on", else off (nothing computed, nothing read)
     if (wc !== undefined) {
       this.waveCards = wc === "shadow" || wc === "on" ? wc : "off";
-      this.waveStats = this.waveCards !== "off" ? { mode: this.waveCards, hot: [], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [] } : null;
+      this.waveStats = this.waveCards !== "off" ? { mode: this.waveCards, hot: [], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [], header: { mode: this.waveHeader, withPost: 0, withLead: 0 } } : null;
       this.waveMem = this.waveCards !== "off" ? this.waveMem ?? new WaveMemory() : null;
     }
     // COIN_LINE_FALLBACK (lib/coin-lines.mjs coinServerLine `fallback`): "on", else off
@@ -1360,7 +1365,23 @@ export class CoinRows {
     const model = this.model, dm = new Map();
     // a coin's launching wallet, as the same-name counts read it (lib/model.mjs creatorKey, else the curve's creator)
     const creatorOf = (r) => { if (!dm.has(r.mint)) { let v = null; try { const c = model.coins.get(r.mint); v = c ? model.creatorKey?.(c) ?? c.creator ?? null : null; } catch { v = null; } dm.set(r.mint, typeof v === "string" && v ? v : null); } return dm.get(r.mint); };
-    const res = waveCards({ cards: g.cards, loose: g.loose, topicsOf: (m) => nt.topicsOf(m), creatorOf, nowS, history: this.#topicHistory(nowS), memory: this.waveMem, apply, standing: this.waveStanding });
+    // the wave header's posts (WAVE_HEADER, rule 7): the post a coin links and that post as stored (read only, never
+    // queued), with the post it quotes when that is stored; one read per post a build
+    const xp = model.wakeups?.narrative?.posts ?? null, pm = new Map();
+    const postOf = (id) => {
+      if (pm.has(id)) return pm.get(id);
+      let v = null;
+      const x = this.#storyPost(id, { queue: false });
+      if (x) {
+        let q = null;
+        try { const o = xp?.quoteOf?.(id, { queue: false })?.quoted; if (o?.id && typeof o.text === "string") q = { id: o.id, text: o.text }; } catch { q = null; }
+        v = { id, handle: x.handle, text: x.text, at: postTime(id, nowS * 1000), url: postUrl(id), quoted: q };
+      }
+      pm.set(id, v);
+      return v;
+    };
+    const header = this.waveHeader;
+    const res = waveCards({ cards: g.cards, loose: g.loose, topicsOf: (m) => nt.topicsOf(m), creatorOf, nowS, history: this.#topicHistory(nowS), memory: this.waveMem, apply, standing: this.waveStanding, header, postIdOf: (m) => ids?.get(m) ?? null, postOf });
     this.waveStats = { mode: this.waveCards, ...res.stats };
     const hour = Math.floor(nowS / 3600) * 3600;
     if (this.waveHourAt !== hour && typeof model.db?.topicHoursPut === "function") {
@@ -1374,8 +1395,9 @@ export class CoinRows {
     if (!apply) return;
     for (const card of res.waveCards) {
       // no member card shows a post (single coins carry none): the post its most-bought coin links, when that post is
-      // stored and readable with words (read only, never queued), so the card still shows a member's own words
-      if (!card.post) {
+      // stored and readable with words (read only, never queued), so the card still shows a member's own words.
+      // WAVE_HEADER=on: the pass chose the wave's own post or none (rule 7); no other post stands for the wave
+      if (!card.post && header !== "on") {
         try {
           const by = (r) => (Number(r.tf?.buyers) || 0) * 1e6 + (Number(r.buyers5m) || 0);
           for (const r of [...card.coins].sort((a, b) => by(b) - by(a))) {
@@ -1385,8 +1407,12 @@ export class CoinRows {
           }
         } catch (e) { this.log.warn?.(`coinrows: wave post ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
       }
-      try { card.origin = this.#originOf(card.coins, { lead: null, post: card.post?.id ? card.post : null, ids, nowS }); }
-      catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+      try {
+        card.origin = this.#originOf(card.coins, { lead: header === "on" ? card.wave?.lead?.mint ?? null : null, post: card.post?.id ? card.post : null, ids, nowS });
+        // WAVE_HEADER=on with no wave post: the lead coin's own post or account is not the wave's source (the page says
+        // "Most bought: ..." there)
+        if (header === "on" && !card.post) card.origin.source = null;
+      } catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
       try { card.storyKind = CoinRows.storyKindOf(card); } catch { card.storyKind = null; }
     }
     g.cards = res.cards; g.loose = res.loose;

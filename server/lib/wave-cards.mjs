@@ -23,9 +23,17 @@
 //    most-bought member card that shows one.
 // 6. Stability (WaveMemory, memory only): a wave is shown once it was hot in two builds SHOW_AFTER_S or more apart, and
 //    kept (as it was last defined) until it was not hot for HOLD_S; a member entry leaves HOLD_S after it last joined.
+// 7. The wave header (WAVE_HEADER=on, docs/THEME-CARDS-SPEC.md Stage 3 Part A; off: the card as rules 4-5 give it, byte
+//    for byte): the line is "<N> coins from <D> deployers[, <F> launched in the last 6 hours]" (F 2+), the tags leave it
+//    for `wave.also` (what rule 5 named); the card's post is a member's post only when it is about the wave (wavePost:
+//    its text or its quoted post's names the tag or a sub-tag, its coin lists one first, or 2+ member entries hang on
+//    it), else `post: null` with `wave.lead` (the most-bought coin listing one first, else the most bought) and
+//    `wave.firstAt` / `wave.lastAt` (2+ launch times). Health `header { mode, withPost, withLead }` counts what "on" gives
+//    in both modes.
 //
-// Pure apart from the WaveMemory passed in, and the rows' `topics` with `apply` (WAVE_CARDS=on). One pass over the
-// page's coins and their tags (at most 3 a coin): linear in the page.
+// Pure apart from the WaveMemory passed in, and the rows' `topics` with `apply` (WAVE_CARDS=on); a single coin's post is
+// read through the `postIdOf` / `postOf` callbacks given. One pass over the page's coins and their tags (at most 3 a
+// coin): linear in the page.
 import { topicKey } from "./topics.mjs";
 
 export const HOT_COINS = 4, HOT_DEPLOYERS = 3, HOT_FRESH = 2, FRESH_S = 21_600;
@@ -211,14 +219,100 @@ function stableWaves(now, mem, nowS) {
   return out;
 }
 
-/** Rule 5: the header line of a wave: its tag, its coins and deployers, its sub-tags and its coins' other tags by size. */
-export function waveLine(wave, rowsInfo, { coinsN, deployers, standing = STANDING }) {
+/**
+ * Rule 5's tags: its sub-tags and its coins' other tags by size (standing tags left out, a tag that is no sub-tag only
+ * with LINE_TAG_MIN+ coins, at most LINE_TAGS): `[{ tag, coinsN }]` (WAVE_HEADER=on: `wave.also`).
+ */
+export function waveTags(wave, rowsInfo, standing = STANDING) {
   const n = new Map();
   for (const x of rowsInfo) x.keys.forEach((k, j) => { if (k === wave.key || standing.has(k)) return; const e = n.get(k) ?? { tag: x.tags[j], n: 0 }; e.n++; n.set(k, e); });
   const subs = new Set(wave.subs.map((s) => s.key));
-  const list = [...n].filter(([k, e]) => subs.has(k) || e.n >= LINE_TAG_MIN).sort((a, b) => b[1].n - a[1].n || (a[0] < b[0] ? -1 : 1)).slice(0, LINE_TAGS);
+  return [...n].filter(([k, e]) => subs.has(k) || e.n >= LINE_TAG_MIN).sort((a, b) => b[1].n - a[1].n || (a[0] < b[0] ? -1 : 1)).slice(0, LINE_TAGS).map(([, e]) => ({ tag: e.tag, coinsN: e.n }));
+}
+/**
+ * Rule 5: the header line of a wave: its tag, its coins and deployers, its sub-tags and its coins' other tags by size.
+ * `header` (WAVE_HEADER=on, rule 7): no tags; `fresh` (its coins launched in the last FRESH_S) said when HOT_FRESH+.
+ */
+export function waveLine(wave, rowsInfo, { coinsN, deployers, standing = STANDING, header = false, fresh = 0 }) {
   const head = `${plural(coinsN, "coin", "coins")} from ${plural(deployers, "deployer", "deployers")}`;
-  return { subject: upper1(wave.tag), happened: list.length ? `${head}: ${list.map(([, e]) => `${e.tag} ${e.n}`).join(", ")}` : head, kind: "thin", by: "server", quote: false, chips: ["ai_group"], n: coinsN };
+  const list = header ? [] : waveTags(wave, rowsInfo, standing);
+  const happened = header ? (fresh >= HOT_FRESH ? `${head}, ${fresh} launched in the last 6 hours` : head) : list.length ? `${head}: ${list.map((e) => `${e.tag} ${e.coinsN}`).join(", ")}` : head;
+  return { subject: upper1(wave.tag), happened, kind: "thin", by: "server", quote: false, chips: ["ai_group"], n: coinsN };
+}
+
+/** lib/coin-lines.mjs NO_STORY: a coin's line that says nothing (not imported: this module stays light). */
+const NO_STORY = "No story yet";
+/** Whether `text` names one of the tag keys `keys` (rule 7): its words, and each two words in a row, compared by topicKey. */
+export function namesTag(text, keys) {
+  if (typeof text !== "string" || !text || !keys?.size) return false;
+  const w = text.normalize("NFKC").toLowerCase().replace(/['’]/g, "").split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean);
+  for (let i = 0; i < w.length; i++) {
+    if (keys.has(topicKey(w[i]))) return true;
+    if (i + 1 < w.length && keys.has(topicKey(`${w[i]} ${w[i + 1]}`))) return true;
+  }
+  return false;
+}
+/** Post ids are X snowflakes: the earlier the smaller (by length, then as text). */
+const idCmp = (a, b) => { const x = String(a), y = String(b); return x.length - y.length || (x < y ? -1 : x > y ? 1 : 0); };
+const byBought = (a, b) => (Number(b.tf?.buyers) || 0) - (Number(a.tf?.buyers) || 0) || (Number(b.buyers5m) || 0) - (Number(a.buyers5m) || 0) || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0);
+
+/**
+ * Rule 7: the wave's own post, or null. `w`: the wave (its `keys`, its `entries`, its `rowsInfo`). A member card's post
+ * is its `post` (its quoted post `quoted`, else postOf's); a single coin's the post it links (postIdOf, then postOf, which
+ * gives `{ id, handle, text, at, url, quoted: { id, text } | null }` or null when it cannot be shown). It qualifies when
+ * its text or its quoted post's names the tag or a sub-tag, when a coin it belongs to (a card's coins linking it; the
+ * single coin) lists the tag or a sub-tag first, or when 2+ member entries hang on it (the same post id, or the same
+ * quoted post). Pick: the most entries hanging on it, then their buyers, then the earliest.
+ */
+export function wavePost(w, { postIdOf = null, postOf = null } = {}) {
+  const info = new Map(w.rowsInfo.map((x) => [x.row, x]));
+  const firstIn = (r) => { const k = info.get(r)?.keys?.[0]; return !!k && w.keys.has(k); };
+  const linkOf = (r) => { if (!postIdOf) return null; for (const m of [r.mint, ...(r.copies ?? []).map((c) => c.mint)]) { let id = null; try { id = postIdOf(m); } catch { id = null; } if (id != null && id !== "") return String(id); } return null; };
+  const read = (id) => { if (!postOf) return null; try { return postOf(id) ?? null; } catch { return null; } };
+  const cand = [];
+  for (const m of w.entries) {
+    if (m.card) {
+      const c = m.card, p = c.post?.id ? c.post : null;
+      if (!p) continue;
+      const id = String(p.id), q = c.quoted?.id ? c.quoted : read(id)?.quoted ?? null;
+      const b = fin(c.buyers) ? c.buyers : (c.coins ?? []).reduce((s, r) => s + rowBuyers(r), 0);
+      cand.push({ post: p, id, qid: q?.id ? String(q.id) : null, qtext: q?.text ?? null, b, rows: (c.coins ?? []).filter((r) => linkOf(r) === id) });
+    } else {
+      const id = linkOf(m.row), x = id ? read(id) : null;
+      if (!x) continue;
+      const { quoted: q, ...p } = x;
+      cand.push({ post: { ...p, id }, id, qid: q?.id ? String(q.id) : null, qtext: q?.text ?? null, b: rowBuyers(m.row), rows: [m.row] });
+    }
+  }
+  let best = null;
+  for (const P of cand) {
+    // the member entries hanging on P: its post, a post quoting it, or one with the same quoted post
+    const on = cand.filter((E) => E.id === P.id || E.qid === P.id || (P.qid && (E.id === P.qid || E.qid === P.qid)));
+    const ok = on.length >= 2 || namesTag(P.post.text, w.keys) || namesTag(P.qtext, w.keys) || P.rows.some(firstIn);
+    if (!ok) continue;
+    const s = { P, n: on.length, b: on.reduce((t, E) => t + E.b, 0) };
+    const at = (x) => (fin(x.P.post.at) ? x.P.post.at : Infinity);
+    if (!best || s.n > best.n || (s.n === best.n && (s.b > best.b || (s.b === best.b && (at(s) < at(best) || (at(s) === at(best) && idCmp(s.P.id, best.P.id) < 0)))))) best = s;
+  }
+  return best ? best.P.post : null;
+}
+/**
+ * Rule 7, no wave post: `{ lead: { mint, name, symbol, buyers5m, line }, firstAt?, lastAt? }`: the most-bought coin
+ * listing the tag or a sub-tag first (none: the most bought), `line` its own story line unless "No story yet"; the
+ * oldest and newest launch among its coins with one (left out with fewer than 2).
+ */
+export function waveLead(w) {
+  const rows = w.rowsInfo.map((x) => x.row);
+  const first = w.rowsInfo.filter((x) => x.keys.length && w.keys.has(x.keys[0])).map((x) => x.row);
+  const r = [...(first.length ? first : rows)].sort(byBought)[0] ?? null;
+  const out = {};
+  if (r) {
+    const h = r.storyLine?.happened;
+    out.lead = { mint: r.mint, name: r.name ?? null, symbol: r.symbol ?? null, buyers5m: Number(r.buyers5m) || 0, line: typeof h === "string" && h.trim() && h.trim() !== NO_STORY ? h : null };
+  }
+  const at = rows.map((x) => x.createdAt).filter((t) => fin(t) && t > 0);
+  if (at.length >= 2) { out.firstAt = Math.min(...at); out.lastAt = Math.max(...at); }
+  return out;
 }
 
 /**
@@ -226,12 +320,16 @@ export function waveLine(wave, rowsInfo, { coinsN, deployers, standing = STANDIN
  * `creatorOf(row)`: its launching wallet or null (default the row's `deployer.wallet`). `history`: see liftOf (null:
  * none). `memory`: a WaveMemory (null: no stability, every wave hot now is shown, as the replay script does by default).
  * `standing`: the standing tags in force (standingSet; default the seed).
+ * `header`: WAVE_HEADER, "on" or else off (rule 7). `postIdOf(mint)`: the post a coin links, or null; `postOf(id)`: that
+ * post as wavePost reads it, or null (both optional: without them only member cards' posts are read).
  * `apply`: return the page with the wave cards in (their members out, not ranked again: the caller ranks), and every
  * listed row carrying `topics` (its stored tags) when it has some; false: `cards` / `loose` are the ones given, untouched.
  * Returns `{ cards, loose, waves: [{ key, tag, subs, coinsN, deployers, entries: [{ key, card, row, held }], strays: [row] }],
  * wave cards (`waveCards`), stats (health coinRows.waveCards without `mode`), topics (pageTopics, for topic_hours) }`.
  */
-export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) => r?.deployer?.wallet ?? null, nowS, history = null, memory = null, apply = false, standing = STANDING } = {}) {
+export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) => r?.deployer?.wallet ?? null, nowS, history = null, memory = null, apply = false, standing = STANDING, header = "off", postIdOf = null, postOf = null } = {}) {
+  const H = header === "on";
+  let withPost = 0, withLead = 0;
   const pt = pageTopics({ cards, loose, topicsOf, creatorOf, nowS });
   const hot = hotTags(pt, history, standing);
   const shown = stableWaves(nestTags(hot, pt.coins), memory, nowS);
@@ -320,7 +418,14 @@ export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) =>
       ...(hasNew ? { newN, olderN } : null),
       coins, keys, parts: [...parts.values()], buyers,
     };
-    card.line = waveLine(w, w.rowsInfo, { coinsN, deployers: deps.size, standing });
+    // rule 7: the wave's own post (or its lead) is worked out in both modes (health counts it); only "on" shows it
+    const own = wavePost(w, { postIdOf, postOf });
+    if (own) withPost++; else withLead++;
+    if (!H) { card.line = waveLine(w, w.rowsInfo, { coinsN, deployers: deps.size, standing }); return card; }
+    card.line = waveLine(w, w.rowsInfo, { coinsN, deployers: deps.size, standing, header: true, fresh: w.rowsInfo.filter((x) => x.fresh).length });
+    card.post = own;
+    card.wave.also = waveTags(w, w.rowsInfo, standing);
+    if (!own) Object.assign(card.wave, waveLead(w));
     return card;
   });
   const stats = {
@@ -330,6 +435,7 @@ export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) =>
     coinsWouldJoin: formed.reduce((s, w) => s + w.rowsInfo.length, 0),
     strays: formed.reduce((s, w) => s + w.strays.length, 0),
     last: formed.slice(0, LAST_MAX).map((w) => ({ tag: w.tag, subs: w.subs.map((s) => s.tag), entries: w.entries.slice(0, LAST_ENTRIES).map((e) => e.key) })),
+    header: { mode: H ? "on" : "off", withPost, withLead },
   };
   const report = formed.map((w, i) => ({ key: w.key, tag: w.tag, subs: w.subs.map((s) => ({ tag: s.tag, coinsN: s.coinsN })), held: !!w.held, coinsN: waveCardsOut[i].coinsN, rows: w.rowsInfo.length, deployers: waveCardsOut[i].wave.deployers, entries: w.entries.map(({ key, card, row, held: h }) => ({ key, card, row, held: h })), strays: w.strays, line: waveCardsOut[i].line }));
   if (!apply) return { cards, loose, waves: report, waveCards: waveCardsOut, stats, topics: pt };

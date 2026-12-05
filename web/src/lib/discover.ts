@@ -1044,13 +1044,41 @@ export function rowTitle(r: { why?: StoryWhy | null; topics?: unknown }): string
   const tags = Array.isArray(r?.topics) ? r.topics.filter((t): t is string => typeof t === "string" && t.trim() !== "").map((t) => plainText(t).slice(0, 24)).slice(0, 3) : [];
   return [why, tags.length ? `Tags: ${tags.join(", ")}` : ""].filter(Boolean).join(" · ");
 }
-/// A wave card's sub-tags for its facts line (StoryCard.wave, WAVE_CARDS=on): "hanukkah 7 · rabbi 3", or null without
-/// any (or on any other card).
+/// A wave card's tags for its facts line (StoryCard.wave, WAVE_CARDS=on): its sub-tags, then (WAVE_HEADER=on) `also`,
+/// its coins' other tags, one list with no tag twice: "hanukkah 7 · rabbi 3 · goy 2"; null without any (or on any other
+/// card). An older server (no `also`): the sub-tags alone.
 export function waveSubsText(w: StoryCard["wave"] | null | undefined): string | null {
   if (!w || typeof w !== "object" || !Array.isArray(w.subs)) return null;
-  const parts = w.subs.filter((x) => x && typeof x.tag === "string" && x.tag.trim() && finite(x.coinsN)).slice(0, 3).map((x) => `${plainText(x.tag).slice(0, 24)} ${count(whole(x.coinsN))}`);
+  const ok = (x: { tag?: unknown; coinsN?: unknown } | null | undefined): x is { tag: string; coinsN: number } => !!x && typeof x.tag === "string" && !!plainText(x.tag) && finite(x.coinsN);
+  const seen = new Set<string>(), parts: string[] = [];
+  const add = (list: unknown) => {
+    for (const x of (Array.isArray(list) ? list : []).filter(ok).slice(0, 3)) {
+      const t = plainText(x.tag).slice(0, 24), k = t.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k); parts.push(`${t} ${count(whole(x.coinsN))}`);
+    }
+  };
+  add(w.subs); add(w.also);
   return parts.length ? parts.join(" · ") : null;
 }
+/// The source line of a wave card with no post about the wave (WAVE_HEADER=on: `post` null, `wave.lead`): its most-bought
+/// coin (a link to its page), that coin's own story line (in quote marks, titled as the coin's, not the wave's), and when
+/// its first and newest coins launched. Parts with no data are left out; null for any other card (an older server, a
+/// wave with a post), which draws its origin line as before.
+export type WaveLeadView = { mint: string; name: string; tick: string | null; line: string | null; lineTitle: string | null; when: string | null };
+export function waveLeadView(card: Pick<StoryCard, "post" | "wave"> | null | undefined, nowS: number): WaveLeadView | null {
+  const w = card?.wave, L = w && typeof w === "object" ? w.lead : null;
+  if (!card || card.post || !L || typeof L !== "object" || typeof L.mint !== "string" || !L.mint) return null;
+  const sym0 = typeof L.symbol === "string" ? plainText(L.symbol).slice(0, 16) : "";
+  const name = (typeof L.name === "string" ? plainText(L.name).slice(0, 40) : "") || sym0 || short(L.mint);
+  const line = typeof L.line === "string" ? plainText(L.line).slice(0, 200) : "";
+  const first = relTime(w!.firstAt, nowS), newest = relTime(w!.lastAt, nowS);
+  const when = [first && `first coin ${first}`, newest && `newest ${newest}`].filter(Boolean).join(", ");
+  return { mint: L.mint, name, tick: sym0 ? `$${sym0}` : null, line: line || null, lineTitle: line ? `${name}'s own story line, not the wave's` : null, when: when || null };
+}
+/// The wave lead as plain text: `Most bought: Rabbi ($RABBI) · "a line" · first coin 2 d ago, newest 12 min ago`.
+export const waveLeadText = (v: WaveLeadView | null): string =>
+  (v ? [`Most bought: ${v.name}${v.tick ? ` (${v.tick})` : ""}`, v.line ? `"${v.line}"` : "", v.when ?? ""].filter(Boolean).join(" · ") : "");
 /// The view after a read. Idle (`hold` false): the server's cards and lists as sent (a broken or repeated card or row
 /// is dropped; a coin shows once). In use (`hold`: a mouse over the lists, a tap in the last few seconds, keyboard
 /// focus): nothing on screen moves. Cards keep their order and their coins' order with fresh numbers, a new card or

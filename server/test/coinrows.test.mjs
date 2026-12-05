@@ -2175,7 +2175,7 @@ test("WAVE_CARDS: off and shadow serve the same body (shadow fills health and to
     w.rows.attach({ waveCards: "shadow" });
     const S1 = await at(t1);
     assert.equal(JSON.stringify(S1), JSON.stringify(O1), "shadow: the body exactly as off");
-    assert.deepEqual(w.rows.snapshot().waveCards, { mode: "shadow", hot: [{ tag: "sea", coins: 6, deployers: 6, lift: null }, { tag: "wave", coins: 6, deployers: 6, lift: null }], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [] }, "hot once: not shown yet");
+    assert.deepEqual(w.rows.snapshot().waveCards, { mode: "shadow", hot: [{ tag: "sea", coins: 6, deployers: 6, lift: null }, { tag: "wave", coins: 6, deployers: 6, lift: null }], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [], header: { mode: "off", withPost: 0, withLead: 0 } }, "hot once: not shown yet");
     const hour = Math.floor(t1 / 3600) * 3600;
     assert.deepEqual(w.model.db.topicHoursAt(hour).map((x) => [x.tag, x.coins, x.pageCoins]).sort(), [["", 54, 54], ["sea", 6, 54], ["wave", 6, 54]].sort(), "the hour written once");
     const S2 = await at(t2);
@@ -2209,5 +2209,23 @@ test("WAVE_CARDS: off and shadow serve the same body (shadow fills health and to
     assert.deepEqual(v.coins[0].topics, ["wave", "sea"], "on: a row says its own tags");
     assert.equal(N2.cards.find((c) => c.coins.some((r) => r.mint === mints.get("plain")[0])).coins[0].topics, undefined, "an untagged row has none");
     assert.equal(w.rows.snapshot().waveCards.mode, "on");
+    assert.deepEqual(w.rows.snapshot().waveCards.header, { mode: "off", withPost: 1, withLead: 0 }, "header off: counted, the card as before");
+    // WAVE_HEADER=on: the counts and fresh launches, the tags in `also`; every coin lists "wave" first, so a member's post
+    // is the wave's: the pair card's (the most buyers of the one-entry posts)
+    w.rows.attach({ waveHeader: "on" });
+    const pairPost = O2.cards.find((c) => c.coins.some((r) => r.mint === mints.get("pair")[0])).post;
+    const H1 = (await at(t2 + 122)).cards.find((c) => c.key === "v:wave");
+    assert.deepEqual([H1.line.happened, H1.wave.also, H1.post?.id, H1.origin.source?.handle], ["6 coins from 6 deployers, 6 launched in the last 6 hours", [{ tag: "sea", coinsN: 6 }], pairPost.id, "poster"]);
+    assert.equal("lead" in H1.wave, false);
+    assert.deepEqual(w.rows.snapshot().waveCards.header, { mode: "on", withPost: 1, withLead: 0 });
+    // no coin lists it first and no post names it: no post, the lead, and no source in the origin (not the lead's post)
+    for (const m of tagged) topics.set(m, ["solana", "wave", "sea"]);
+    const H2 = (await at(t2 + 183)).cards.find((c) => c.key === "v:wave");
+    assert.equal(H2.post, null);
+    assert.ok(tagged.includes(H2.wave.lead.mint), "the most-bought coin");
+    assert.deepEqual([H2.wave.firstAt, H2.wave.lastAt], [T0 - 600, T0 - 600]);
+    assert.equal(H2.origin.source, null);
+    assert.equal(H2.origin.lead, H2.wave.lead.mint, "the deployer facts are the lead's");
+    assert.deepEqual(w.rows.snapshot().waveCards.header, { mode: "on", withPost: 0, withLead: 1 });
   } finally { L.close(); }
 });

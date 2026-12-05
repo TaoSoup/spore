@@ -431,6 +431,9 @@ summary.dsc-ln-sum .dsc-ln-m::after { content: "\203A"; flex: none; align-self: 
 .dsc-origin a:hover, .dsc-origin a:focus-visible { color: var(--ink); }
 .dsc-or-deployer > span, .dsc-or-when > span { font-family: var(--mono); }
 .dsc-or-deployer > span { cursor: help; }
+/* a wave card's most-bought coin in the source line's place (WAVE_HEADER=on, no post about the wave): its own line in
+   quote marks (the q element's), upright as the origin's other words */
+.dsc-wave-lead q { font-style: normal; cursor: help; }
 /* a story's updates (NARRATIVE_UPDATES=on): one quiet line of facts under the origin, in the origin's size and ink; no
    badge, no colour. A click opens its updates, oldest first, one small line each (when, what happened, @handle, coins).
    "Also about ...": the other stories on the page about the same subject, a click scrolls to one */
