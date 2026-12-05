@@ -17,14 +17,16 @@
 //    already picked the first, no short ask is needed). A pick whose two tags both have 0 fresh coins is not confirmed.
 //    Each verdict (yes and no) is stored (table tag_links, both keys by topicKey, a < b) and holds LINK_TTL_S; a tag is
 //    asked again when its last ask is older than that and it is still on the page. Stored rows younger than the TTL are
-//    read at start, so a restart asks nothing again.
+//    read at start, so a restart asks nothing again; only rows of the current PICK_VERSION (asks, links and bridges
+//    alike), so a new Pick text asks every page tag again (older rows stay in the table for review until trimmed).
 // 3. Themes (themesOf, pure). Root = the linked tag with the most page coins (then the shorter key, then the key). In that
 //    order each tag not yet in a theme becomes a root and takes the linked tags that are in none yet, at most THEME_TAGS
 //    with itself (the most coins first): a tag joins the biggest root it is linked to DIRECTLY (star rule: friends of
 //    friends do not come along). A root that takes nobody stays a plain tag. Standing tags are never root or member.
 //    A theme over STANDING_SHARE of the page is reported `standing: true`.
 // 4. Bridges (bridgesOf, pure; then one Pair question, PAIR_TEXT). Two themes (2+ tags each) that BRIDGE_COINS+ page
-//    coins from BRIDGE_DEPLOYERS+ deployers carry both are put to the model with up to PAIR_COINS coins a side (name,
+//    coins from BRIDGE_DEPLOYERS+ deployers carry both, and those coins are BRIDGE_SHARE+ of EACH theme's page coins
+//    (under that share: crossovers, no question, nothing stored, counted in health), are put to the model with up to PAIR_COINS coins a side (name,
 //    symbol, pricing token, the coin's story line when it has one; the coins carrying both first). Stored and aged as a
 //    link, keyed by the two roots; skipped when both themes have 0 fresh coins. Logged with the coins shown.
 // 5. The asker (ThemeLinks): one request at a time, only through the tagger's local route (LocalRoute.askLocal: the
@@ -34,7 +36,7 @@
 //    reference, no work); the snapshot and themes are worked out on the timer once per page. A failed request (the model
 //    down, a timeout) leaves its item waiting and holds every ask LINK_RETRY_MS; nothing else changes. An unusable reply
 //    is final for its item (a pick asks nothing, a confirmation or bridge is a "no"), so nothing is asked in a loop.
-// 6. Log: each new link and bridge verdict is one JSON line in theme-links.log (data dir): { at, kind, a, b, verdict,
+// 6. Log: each new link and bridge verdict is one JSON line in theme-links.log (data dir): { at, v, kind, a, b, verdict,
 //    picked?, coins?, story?, why?, keys? }; past LOG_MAX_BYTES it is moved to theme-links.log.1 (one rotation).
 //
 // No filtering or blocking of crude or offensive text anywhere (the owner's rule, Dec 3): text is only cut to length.
@@ -50,6 +52,17 @@ export const LINK_ASKS_MIN = 20;
 export const THEME_TAGS = 12;
 /** Rule 4: two themes are a bridge candidate with this many coins carrying both, from this many deployers. */
 export const BRIDGE_COINS = 2, BRIDGE_DEPLOYERS = 2;
+/**
+ * Rule 4 (first tightening, Dec 5): the coins carrying both must also be at least this share of EACH theme's page coins
+ * (exactly the share passes); below it they are crossover coins: no question, nothing stored, counted in health.
+ */
+export const BRIDGE_SHARE = 1 / 3;
+/**
+ * The Pick question's version (PICK_TEXT). Asks, links and bridges stored under another version are not read at start
+ * (they stay in tag_links for review until trimmed), so every page tag is asked again under this one. Rows from before
+ * versions are version 1.
+ */
+export const PICK_VERSION = 2;
 /** The confirmation's short list: the first tag among this many random page tags. */
 export const CONFIRM_OTHERS = 20;
 /** The Pair question shows at most this many coins a side. */
@@ -180,14 +193,17 @@ export function themesOf(links, counts, { standing = STANDING, pageCoins = 0, ca
 /**
  * Rule 4 (pure): the bridge candidates among `themes` (themesOf's; only themes of 2+ tags) over the snapshot's `coins`
  * (`[{ keys, deployer }]`): `[{ a, b (roots, a < b), idx: [coin index carrying both], deployers }]` with `minCoins`+
- * coins from `minDeployers`+ deployers, the most coins first. One pass over the coins.
+ * coins from `minDeployers`+ deployers that are also `share`+ of EACH theme's page coins (the coins carrying any of its
+ * tags), the most coins first. Pairs passing the first two but under the share are crossovers: pushed to `crossovers`
+ * (an array, when given) in the same shape, never returned. One pass over the coins.
  */
-export function bridgesOf(themes, coins, { minCoins = BRIDGE_COINS, minDeployers = BRIDGE_DEPLOYERS } = {}) {
-  const of = new Map();
+export function bridgesOf(themes, coins, { minCoins = BRIDGE_COINS, minDeployers = BRIDGE_DEPLOYERS, share = BRIDGE_SHARE, crossovers = null } = {}) {
+  const of = new Map(), size = new Map();
   for (const t of themes ?? []) if (t.tags?.length >= 2) for (const k of t.tags) of.set(k, t.root);
   const pairs = new Map();
   (coins ?? []).forEach((c, i) => {
     const rs = [...new Set((c.keys ?? []).map((k) => of.get(k)).filter(Boolean))].sort(byKey);
+    for (const r of rs) size.set(r, (size.get(r) ?? 0) + 1);
     for (let x = 0; x < rs.length; x++) for (let y = x + 1; y < rs.length; y++) {
       const id = `${rs[x]}\n${rs[y]}`;
       let e = pairs.get(id);
@@ -196,16 +212,29 @@ export function bridgesOf(themes, coins, { minCoins = BRIDGE_COINS, minDeployers
       if (c.deployer) e.deps.add(c.deployer);
     }
   });
-  return [...pairs.values()].filter((e) => e.idx.length >= minCoins && e.deps.size >= minDeployers)
-    .map((e) => ({ a: e.a, b: e.b, idx: e.idx, deployers: e.deps.size }))
-    .sort((p, q) => q.idx.length - p.idx.length || byKey(p.a, q.a) || byKey(p.b, q.b));
+  // the share with a hair of room, so exactly 1/3 (2 of 6) passes whatever the float rounding
+  const shareOk = (e, r) => e.idx.length >= share * (size.get(r) ?? 0) - 1e-9;
+  const out = [];
+  for (const e of [...pairs.values()].sort((p, q) => q.idx.length - p.idx.length || byKey(p.a, q.a) || byKey(p.b, q.b))) {
+    if (e.idx.length < minCoins || e.deps.size < minDeployers) continue;
+    const c = { a: e.a, b: e.b, idx: e.idx, deployers: e.deps.size };
+    if (shareOk(e, e.a) && shareOk(e, e.b)) out.push(c);
+    else if (Array.isArray(crossovers)) crossovers.push(c);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- the two questions
-/** The Pick question (the Dec 5 probe's wording, scratchpad kind/link-pick.mjs): one tag, a numbered list of page tags. */
+/**
+ * The Pick question, version 2 (PICK_VERSION; docs/THEME-CARDS-SPEC.md Stage 5 first tightening A, probed in scratchpad
+ * kind/pick3.mjs): one tag, a numbered list of page tags. The confirmation the other way uses the same text.
+ */
 export const PICK_TEXT = `You get ONE topic tag from a meme coin and a numbered LIST of other tags from coins trending now.
-Pick the tags in the LIST that name the SAME subject as the tag, or a direct part of it: another spelling, a synonym, the same person, brand, event or occasion, or a thing that belongs to it (a brand's mascot or product, an event's symbol).
-Do not pick tags that are only in the same broad category, and do not pick loosely related ideas. Most tags have no match: then return [].
+Pick the tags in the LIST that name the SAME subject as the tag, or a direct part of it: another spelling or language, a synonym, the same person, brand, company, event or occasion, or a thing that belongs to it (a brand's mascot or product, a person's company, an occasion's own symbol or figure).
+An entry written as "Name ($TICKER)" is a coin or a stock token: it matches tags that name that same coin, company or brand, not tags about the wider field it is in.
+If the TAG is itself a general kind of thing ("mascot", "billionaire", "energy", "animal", "religion", "science"), return []: examples of a kind are not the same subject.
+Do not pick: a general kind for one example of it; a neighbouring field or idea ("cryptography" and "math", "death" and "doom"); a mood, activity or quality many subjects share ("gift-giving", "motivation"); a different occasion, person or brand, however alike.
+Most tags have no match: then return [].
 Return JSON only: {"same":[numbers]}`;
 export const PICK_SCHEMA = Object.freeze({
   type: "object",
@@ -304,7 +333,10 @@ export class ThemeLinks {
   }
   #nowS() { return Math.floor(this.now() / 1000); }
   #live(at) { return this.#nowS() - at < this.ttlS; }
-  /** The stored asks and verdicts younger than the TTL (a restart asks nothing again); older rows past LINK_KEEP_S trimmed. */
+  /**
+   * The stored asks and verdicts younger than the TTL and of the current PICK_VERSION (a restart asks nothing again; a
+   * new version asks everything again); rows past LINK_KEEP_S trimmed, whatever their version.
+   */
   #load() {
     if (!this.store) return;
     const t = this.#nowS();
@@ -312,6 +344,7 @@ export class ThemeLinks {
     let rows = [];
     try { rows = this.store.tagLinksSince?.(t - this.ttlS + 1) ?? []; } catch (e) { this.log.warn?.(`themes: tag links not read (${e?.code ?? e?.message ?? "error"})`); }
     for (const r of rows) {
+      if ((r.v ?? 1) !== PICK_VERSION) continue;
       if (r.kind === "ask") {
         let picks = [];
         try { const p = JSON.parse(r.verdict); if (Array.isArray(p)) picks = p.filter((k) => typeof k === "string"); } catch { picks = []; }
@@ -359,7 +392,8 @@ export class ThemeLinks {
     const { themes, themeOf } = themesOf(links, counts, { standing: this.page.standing, pageCoins: S.pageCoins, idxOf: (k) => S.tags.get(k)?.idx ?? [] });
     const fresh = new Map();
     for (const t of themes) { let f = 0; const seen = new Set(); for (const k of t.tags) for (const i of S.tags.get(k)?.idx ?? []) if (!seen.has(i)) { seen.add(i); if (S.coins[i].fresh) f++; } fresh.set(t.root, f); }
-    this.view = { ver: this.ver, themes, themeOf, fresh, bridges: bridgesOf(themes, S.coins) };
+    const crossovers = [];
+    this.view = { ver: this.ver, themes, themeOf, fresh, bridges: bridgesOf(themes, S.coins, { crossovers }), crossovers };
     return this.view;
   }
   #label(k, S = this.snap) { return S?.tags.get(k)?.label ?? k; }
@@ -419,10 +453,10 @@ export class ThemeLinks {
     if (v.kind === "ask") this.asks.set(v.a, { at, picks: extra.picks });
     else this.verdicts.set(pairKey(v.kind, v.a, v.b), row);
     this.ver++;
-    try { this.store?.tagLinkPut?.({ a: v.a, b: v.kind === "ask" ? "" : v.b, kind: v.kind, verdict: v.kind === "ask" ? JSON.stringify(extra.picks) : v.verdict, at }); }
+    try { this.store?.tagLinkPut?.({ a: v.a, b: v.kind === "ask" ? "" : v.b, kind: v.kind, verdict: v.kind === "ask" ? JSON.stringify(extra.picks) : v.verdict, at, v: PICK_VERSION }); }
     catch (e) { this.stats.lastError = "store"; this.log.warn?.(`themes: tag link not stored (${e?.code ?? e?.message ?? "error"})`); }
     if (v.kind !== "ask") {
-      const line = { at, kind: v.kind, a: this.#label(v.a, S), b: this.#label(v.b, S), verdict: v.verdict, ...extra };
+      const line = { at, v: PICK_VERSION, kind: v.kind, a: this.#label(v.a, S), b: this.#label(v.b, S), verdict: v.verdict, ...extra };
       if (v.a.startsWith("$") || v.b.startsWith("$")) line.keys = [v.a, v.b];
       this.#log(line);
     }
@@ -525,7 +559,8 @@ export class ThemeLinks {
   /**
    * Health (coinRows.waveCards.themes): `{ mode, tags (page tags counted, standing left out), asked (of those, asked
    * within the TTL), links / bridges (confirmed "yes" within the TTL), themes (top THEMES_TOP: root and tags as spelled,
-   * distinct coins), pendingAsks, lastAskMs, requests, failed, malformed, lastError }`.
+   * distinct coins), pendingAsks, lastAskMs, requests, failed, malformed, lastError, version (PICK_VERSION), crossovers
+   * (theme pairs on the latest page whose shared coins pass BRIDGE_COINS / BRIDGE_DEPLOYERS but not BRIDGE_SHARE) }`.
    */
   health() {
     const v = this.#view(), S = this.snap;
@@ -538,6 +573,7 @@ export class ThemeLinks {
       themes: (v?.themes ?? []).slice(0, THEMES_TOP).map((t) => ({ root: this.#label(t.root), tags: t.tags.map((k) => this.#label(k)), coins: t.coins, ...(t.standing ? { standing: true } : null) })),
       pendingAsks: v ? this.#pending(v, true).length : 0,
       lastAskMs: this.stats.lastAskMs, requests: this.stats.requests, failed: this.stats.failed, malformed: this.stats.malformed, lastError: this.stats.lastError,
+      version: PICK_VERSION, crossovers: v?.crossovers.length ?? 0,
     };
   }
 }

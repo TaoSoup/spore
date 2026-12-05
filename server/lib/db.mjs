@@ -195,8 +195,10 @@ CREATE TABLE IF NOT EXISTS topic_hours (hour INTEGER NOT NULL, tag TEXT NOT NULL
 -- tags. kind 'link' (two tags name one subject: both picked each other) and 'bridge' (two themes are one story; a, b
 -- their root keys): verdict 'yes' or 'no'; kind 'ask' (b ''): a tag's full Pick ask, verdict the JSON list of the keys
 -- it picked. Keys by lib/topics.mjs topicKey, or '$' + mint for a pricing token; a < b. at: unix s. Rows younger than
--- LINK_TTL_S count (read at start, so a restart asks nothing again); kept 7 days for review, then trimmed.
-CREATE TABLE IF NOT EXISTS tag_links (a TEXT NOT NULL, b TEXT NOT NULL, kind TEXT NOT NULL, verdict TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (a, b, kind)) WITHOUT ROWID;
+-- LINK_TTL_S count (read at start, so a restart asks nothing again); kept 7 days for review, then trimmed. v: the Pick
+-- version it was asked under (lib/themes.mjs PICK_VERSION; 1 = rows from before versions); only the current one is read,
+-- and v is in the key, so a re-ask under a new version leaves the older row in place for review.
+CREATE TABLE IF NOT EXISTS tag_links (a TEXT NOT NULL, b TEXT NOT NULL, kind TEXT NOT NULL, verdict TEXT NOT NULL, at INTEGER NOT NULL, v INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (a, b, kind, v)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS tag_links_at ON tag_links(at);
 CREATE TABLE IF NOT EXISTS trend_gate (mint TEXT PRIMARY KEY, at INTEGER NOT NULL, created_at INTEGER, outcome TEXT NOT NULL, symbol TEXT, name TEXT, mcap_usd REAL, why TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS trend_gate_at ON trend_gate(at);
@@ -592,6 +594,23 @@ export class Db {
       } catch (e) { try { this.db.exec("ROLLBACK"); } catch { /* none open */ } throw e; }
     }
     if (this.rebuild || calibFirst === "t") this.db.exec("DROP INDEX IF EXISTS calib_t"); // a story-first table still needs it (its trim)
+    // `tag_links.v` (Dec 5, lib/themes.mjs PICK_VERSION 2): the Pick version a row was asked under; rows from before are
+    // version 1. Added when absent (metadata-only), then, the server only, the small table is rebuilt once in one
+    // transaction with v in its key, so a re-ask under a new version keeps the older row for review. A script (rebuild
+    // off) gets the column only: its writes replace the row of the same (a, b, kind), whatever its version.
+    {
+      const tl = this.db.prepare("PRAGMA table_info(tag_links)").all();
+      if (!tl.some((c) => c.name === "v")) this.db.exec("ALTER TABLE tag_links ADD COLUMN v INTEGER NOT NULL DEFAULT 1");
+      if (this.rebuild && !(tl.find((c) => c.name === "v")?.pk > 0)) {
+        this.db.exec("BEGIN");
+        try {
+          this.db.exec(`CREATE TABLE tag_links_new (a TEXT NOT NULL, b TEXT NOT NULL, kind TEXT NOT NULL, verdict TEXT NOT NULL, at INTEGER NOT NULL, v INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (a, b, kind, v)) WITHOUT ROWID;
+            INSERT INTO tag_links_new (a, b, kind, verdict, at, v) SELECT a, b, kind, verdict, at, v FROM tag_links; DROP TABLE tag_links; ALTER TABLE tag_links_new RENAME TO tag_links;
+            CREATE INDEX IF NOT EXISTS tag_links_at ON tag_links(at);`);
+          this.db.exec("COMMIT");
+        } catch (e) { try { this.db.exec("ROLLBACK"); } catch { /* none open */ } throw e; }
+      }
+    }
     if (current < SCHEMA_VERSION) this.db.prepare("INSERT OR REPLACE INTO kv (key, value) VALUES ('schema_version', ?)").run(String(SCHEMA_VERSION));
   }
 
@@ -647,8 +666,8 @@ export class Db {
       topicHoursAt: p("SELECT tag, coins, deployers, page_coins FROM topic_hours WHERE hour = ?"),
       topicHoursTrim: p("DELETE FROM topic_hours WHERE (hour, tag) IN (SELECT hour, tag FROM topic_hours WHERE hour < ? ORDER BY hour LIMIT ?)"),
       // Themes' tag links (lib/themes.mjs): one row per (a, b, kind), the newest verdict wins; read by age; trimmed by age.
-      tagLinkPut: p("INSERT OR REPLACE INTO tag_links (a, b, kind, verdict, at) VALUES (?, ?, ?, ?, ?)"),
-      tagLinksSince: p("SELECT a, b, kind, verdict, at FROM tag_links WHERE at >= ?"),
+      tagLinkPut: p("INSERT OR REPLACE INTO tag_links (a, b, kind, verdict, at, v) VALUES (?, ?, ?, ?, ?, ?)"),
+      tagLinksSince: p("SELECT a, b, kind, verdict, at, v FROM tag_links WHERE at >= ?"),
       tagLinksTrim: p("DELETE FROM tag_links WHERE at < ?"),
       storyGatePut: p("INSERT OR IGNORE INTO story_gate (story_key, hour, at, mode, title, buyers, lift, inflow_sol, coins5, word, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
       // Story events (lib/story-events.mjs): one upsert per dirty row, batched; restore by updated_at; trim in chunks.
@@ -1169,10 +1188,10 @@ export class Db {
   topicHoursAt(hour) { return this.q.topicHoursAt.all(hour).map((x) => ({ tag: x.tag, coins: x.coins, deployers: x.deployers, pageCoins: x.page_coins })); }
   /** Deletes the hours before `cutHour`, `limit` rows a statement until none is left; returns rows deleted. */
   topicHoursTrim(cutHour, limit = 5_000) { let n = 0, k; do { k = Number(this.q.topicHoursTrim.run(cutHour, limit).changes); n += k; } while (k === limit); return n; }
-  /** Themes: one ask or verdict (`{ a, b, kind, verdict, at }`), replacing the row of the same (a, b, kind). */
-  tagLinkPut({ a, b = "", kind, verdict, at }) { return Number(this.q.tagLinkPut.run(a, b, kind, String(verdict), at).changes) > 0; }
-  /** Themes: the rows written at `since` (unix s) or later: `[{ a, b, kind, verdict, at }]`. */
-  tagLinksSince(since) { return this.q.tagLinksSince.all(since).map((x) => ({ a: x.a, b: x.b, kind: x.kind, verdict: x.verdict, at: x.at })); }
+  /** Themes: one ask or verdict (`{ a, b, kind, verdict, at, v }`, v the Pick version, 1 when absent), replacing the row of the same (a, b, kind, v). */
+  tagLinkPut({ a, b = "", kind, verdict, at, v = 1 }) { return Number(this.q.tagLinkPut.run(a, b, kind, String(verdict), at, v).changes) > 0; }
+  /** Themes: the rows written at `since` (unix s) or later, every version: `[{ a, b, kind, verdict, at, v }]`. */
+  tagLinksSince(since) { return this.q.tagLinksSince.all(since).map((x) => ({ a: x.a, b: x.b, kind: x.kind, verdict: x.verdict, at: x.at, v: x.v })); }
   /** Themes: deletes the rows written before `cut` (unix s); returns rows deleted (a small table: one statement). */
   tagLinksTrim(cut) { return Number(this.q.tagLinksTrim.run(cut).changes); }
   storyGatePut({ key, hour, at, mode, title = null, v }) { return Number(this.q.storyGatePut.run(key, hour, at, mode, title, v.buyers, v.lift, v.inflowSol, v.coins5, v.word?.word ?? null, JSON.stringify(v)).changes) > 0; }

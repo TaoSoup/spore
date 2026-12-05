@@ -324,3 +324,27 @@ themes.test.mjs: parse of both replies (bad JSON, numbers out of range); mutual 
 
 - Is "elon musk → tesla, grok" one story for you, or three? (The Pick prompt can be made stricter; the probe wording allows "a thing that belongs to it".)
 - Should every token a coin can be priced in count, or only stock tokens (xStocks)?
+
+### Stage 5, first tightening (Dec 5, after 41 minutes of shadow: 95 links, 4 bridges)
+
+Read by Fable: about 80 of 95 links right. The loose ones were of three kinds: a general kind picked for one example (billionaire = warren buffett, energy = oil, jesus = religion), a neighbouring idea (cryptography = math, death = doom, gift-giving = hanukkah), and a coin used as pricing token linked to its whole field ("Act I : The AI Prophecy ($ACT)" = five AI tags). Bridges: 2 of 4 right (buddy + justice, $SPCX + tesla); the other 2 ($SPCX + quantum, elon musk + quantum) were true of the 2 to 4 crossover coins shown ("Post Quantum X Money" priced in $SPCX) but would have merged a 22-coin theme with a 6-coin one.
+
+**A. The Pick prompt, version 2** (probed on 22 tags, scratchpad kind/pick3.mjs: mcdonalds still picks fries, grimace and the stock token; elon musk still picks musk, tesla, grok and both stock tokens; quantum's family unchanged; mascot, cryptography, math, oil and warren buffett now pick nothing; gift-giving no longer picks hanukkah; still loose one way: billionaire → warren buffett, energy → oil, death → doom, religion → five tags, $ACT → four AI tags, which the confirmation the other way must stop):
+
+```
+You get ONE topic tag from a meme coin and a numbered LIST of other tags from coins trending now.
+Pick the tags in the LIST that name the SAME subject as the tag, or a direct part of it: another spelling or language, a synonym, the same person, brand, company, event or occasion, or a thing that belongs to it (a brand's mascot or product, a person's company, an occasion's own symbol or figure).
+An entry written as "Name ($TICKER)" is a coin or a stock token: it matches tags that name that same coin, company or brand, not tags about the wider field it is in.
+If the TAG is itself a general kind of thing ("mascot", "billionaire", "energy", "animal", "religion", "science"), return []: examples of a kind are not the same subject.
+Do not pick: a general kind for one example of it; a neighbouring field or idea ("cryptography" and "math", "death" and "doom"); a mood, activity or quality many subjects share ("gift-giving", "motivation"); a different occasion, person or brand, however alike.
+Most tags have no match: then return [].
+Return JSON only: {"same":[numbers]}
+```
+
+The confirmation the other way uses the same text. PICK_VERSION = 2: asks, links and bridges stored under an older version are not read (they stay in the table for review until trimmed) and every page tag is asked again.
+
+**B. The bridge rule.** Rule 4 becomes: two themes are bridge candidates when the coins carrying both are 2+ from 2+ deployers AND are BRIDGE_SHARE (1/3) or more of EACH theme's page coins. Under that share they are crossover coins: no question is asked, nothing is stored, and the health counts them (`crossovers`). Checked on the four logged bridges: buddy + justice 2 of 3 and 2 of 3, asked; $SPCX + quantum 4 of 6 but 4 of 22, not asked; elon musk + quantum 2 of 22, not asked. The Dec 5 job case: about 7 of 9 and 7 of 15, asked.
+
+**C. Review help.** Each log line carries `v` (the pick version). Health `themes` gains `version` and `crossovers`.
+
+Tests: the version gate (older rows ignored at start and re-asked; rows of the current version kept); the share rule on both sides, at the edge (exactly 1/3 passes), and that a crossover pair sends no request; the prompt text constant is the one above.

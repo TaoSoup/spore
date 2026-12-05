@@ -12,7 +12,10 @@ import { Db } from "../lib/db.mjs";
 import {
   ThemeLinks, themesOf, bridgesOf, themeSnapshot, pricingTag, basesOf, buildPickRequest, readPickReply, buildPairRequest, readPairReply,
   PICK_TEXT, PAIR_TEXT, PICK_SCHEMA, PAIR_SCHEMA, PICK_MAX, THEME_TAGS, LINK_TTL_S, LINK_ASKS_MIN, LINK_RETRY_MS, CONFIRM_OTHERS, PAIR_COINS,
+  PICK_VERSION, BRIDGE_SHARE,
 } from "../lib/themes.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 
 const NOW_S = 1_796_412_552;
 const quiet = { info() {}, warn() {} };
@@ -154,6 +157,32 @@ test("bridges: two themes that 2+ coins from 2+ deployers carry both; one deploy
   assert.deepEqual(bridgesOf(themes, coins.slice(0, 1)), []);
 });
 
+test(`bridges: the coins carrying both are ${BRIDGE_SHARE.toFixed(3)}+ of EACH theme's page coins (exactly 1/3 passes); under it a crossover`, () => {
+  const themes = [{ root: "a", tags: ["a", "a2"] }, { root: "b", tags: ["b", "b2"] }];
+  const both = [{ keys: ["a", "b"], deployer: "d1" }, { keys: ["a2", "b2"], deployer: "d2" }];
+  const aOnly = (n) => Array.from({ length: n }, (_, i) => ({ keys: ["a"], deployer: `da${i}` }));
+  const bOnly = (n) => Array.from({ length: n }, (_, i) => ({ keys: ["b2"], deployer: `db${i}` }));
+  const pair = { a: "a", b: "b", idx: [0, 1], deployers: 2 };
+  // a: 2 of 6 (exactly 1/3), b: 2 of 3: passes
+  let x = [];
+  assert.deepEqual(bridgesOf(themes, [...both, ...aOnly(4), ...bOnly(1)], { crossovers: x }), [pair]);
+  assert.deepEqual(x, []);
+  // a: 2 of 7, under 1/3: a crossover, not a candidate
+  x = [];
+  assert.deepEqual(bridgesOf(themes, [...both, ...aOnly(5), ...bOnly(1)], { crossovers: x }), []);
+  assert.deepEqual(x, [pair]);
+  // the other side: b 2 of 7, a 2 of 2
+  x = [];
+  assert.deepEqual(bridgesOf(themes, [...both, ...bOnly(5)], { crossovers: x }), []);
+  assert.deepEqual(x, [pair]);
+  // exactly 1/3 on both sides (2 of 6 and 2 of 6)
+  assert.deepEqual(bridgesOf(themes, [...both, ...aOnly(4), ...bOnly(4)]), [pair]);
+  // one deployer is neither a candidate nor a crossover
+  x = [];
+  assert.deepEqual(bridgesOf(themes, [...both.map((c) => ({ ...c, deployer: "same" })), ...aOnly(10)], { crossovers: x }), []);
+  assert.deepEqual(x, []);
+});
+
 // ---------------------------------------------------------------- the asker
 /** A fake model: `picks` tag spelling → spellings it calls the same; `pairs` "a|b" → yes. Counts what it was asked. */
 function fakeModel({ picks = {}, pairs = {}, fail = null } = {}) {
@@ -183,14 +212,15 @@ function memStore() {
  * The test page: quantum 4 coins, post quantum 2, qubit 1, pqc 1, mcdonalds 2, fries 1, grimace 1; two coins (two
  * deployers) carry quantum and mcdonalds; 40 filler coins. Every coin fresh unless `age` says otherwise.
  */
-function testPage({ age = 600 } = {}) {
+function testPage({ age = 600, moreQuantum = 0, fill = 40 } = {}) {
   const tags = {
     q1: ["quantum"], q2: ["quantum", "post quantum"], q3: ["post quantum"], q4: ["qubit"], q5: ["pqc"],
     m1: ["mcdonalds"], m2: ["fries"], m3: ["grimace"],
     x1: ["quantum", "mcdonalds"], x2: ["quantum", "mcdonalds"],
   };
+  for (let i = 0; i < moreQuantum; i++) tags[`qq${i}`] = ["quantum"];
   const rows = Object.keys(tags).map((m) => row(m, { age, b: m.startsWith("x") ? 9 : 1, line: m === "x1" ? "Quantum burgers" : null }));
-  return pageOf([...rows, ...filler(40, tags, age)], tags);
+  return pageOf([...rows, ...filler(fill, tags, age)], tags);
 }
 const BRAIN = {
   quantum: ["qubit", "post quantum", "pqc"], qubit: ["quantum"], "post quantum": ["quantum", "pqc"], pqc: ["post quantum"],
@@ -256,9 +286,9 @@ test("asker: links confirmed both ways, themes by the star rule, a bridge asked 
 test("asker: a link both full asks already picked needs no short ask; a refused confirmation is a stored no", async () => {
   const clock = clockAt(), store = memStore();
   // stored full asks: quantum picked qubit and pqc; qubit picked quantum; pqc picked nothing
-  store.tagLinkPut({ a: "quantum", b: "", kind: "ask", verdict: JSON.stringify(["qubit", "pqc"]), at: NOW_S - 10 });
-  store.tagLinkPut({ a: "qubit", b: "", kind: "ask", verdict: JSON.stringify(["quantum"]), at: NOW_S - 10 });
-  store.tagLinkPut({ a: "pqc", b: "", kind: "ask", verdict: "[]", at: NOW_S - 10 });
+  store.tagLinkPut({ a: "quantum", b: "", kind: "ask", verdict: JSON.stringify(["qubit", "pqc"]), at: NOW_S - 10, v: PICK_VERSION });
+  store.tagLinkPut({ a: "qubit", b: "", kind: "ask", verdict: JSON.stringify(["quantum"]), at: NOW_S - 10, v: PICK_VERSION });
+  store.tagLinkPut({ a: "pqc", b: "", kind: "ask", verdict: "[]", at: NOW_S - 10, v: PICK_VERSION });
   const model = fakeModel({ picks: {} });
   const L = new ThemeLinks({ ask: model.ask, store, now: clock.now, rng: () => 0, log: quiet });
   L.note(testPage());
@@ -274,7 +304,7 @@ test("asker: a link both full asks already picked needs no short ask; a refused 
 
 test("asker: a pick whose two tags both have 0 fresh coins is not confirmed", async () => {
   const clock = clockAt(), store = memStore();
-  store.tagLinkPut({ a: "quantum", b: "", kind: "ask", verdict: JSON.stringify(["qubit"]), at: NOW_S - 10 });
+  store.tagLinkPut({ a: "quantum", b: "", kind: "ask", verdict: JSON.stringify(["qubit"]), at: NOW_S - 10, v: PICK_VERSION });
   const model = fakeModel({ picks: {} });
   const L = new ThemeLinks({ ask: model.ask, store, now: clock.now, log: quiet });
   L.note(testPage({ age: 30 * 3600 }));
@@ -409,4 +439,106 @@ test("asker: a pricing token is in the Pick list by name and can join a theme", 
   await drain(L, clock);
   assert.ok(model.asked.some((u) => u.startsWith("TAG: McDonald's xStock ($MCDx)\n")));
   assert.deepEqual(L.health().themes, [{ root: "burger", tags: ["burger", "McDonald's xStock ($MCDx)", "fries"], coins: 3 }]);
+});
+
+// ---------------------------------------------------------------- Stage 5 first tightening (Dec 5): version 2, the bridge share
+test("Pick text: version 2, character for character the spec's block (docs/THEME-CARDS-SPEC.md, first tightening A)", () => {
+  const spec = readFileSync(fileURLToPath(new URL("../docs/THEME-CARDS-SPEC.md", import.meta.url)), "utf8").replace(/\r\n/g, "\n");
+  const from = spec.indexOf("**A. The Pick prompt, version 2**");
+  assert.ok(from > 0);
+  const open = spec.indexOf("```\n", from) + 4, close = spec.indexOf("\n```", open);
+  assert.equal(PICK_TEXT, spec.slice(open, close));
+  assert.equal(PICK_VERSION, 2);
+  assert.equal(buildPickRequest({ tag: "x", list: ["y"] }).system[0].text, PICK_TEXT, "the full ask and the confirmation share the text");
+});
+
+test("asker: a crossover pair (under 1/3 of a theme) sends no Pair request, stores nothing, is counted in health", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "themes-"));
+  try {
+    // quantum's theme: 8 coins (2 more carry quantum), mcdonalds' 5; x1 and x2 carry both: 2 of 8 is under 1/3
+    const clock = clockAt(), store = memStore(), model = fakeModel({ picks: BRAIN, pairs: { "quantum|mcdonalds": true } });
+    const file = join(dir, "theme-links.log");
+    const L = new ThemeLinks({ ask: model.ask, store, logFile: file, now: clock.now, rng: () => 0.42, log: quiet });
+    L.note(testPage({ moreQuantum: 2, fill: 60 }));
+    await drain(L, clock);
+    const h = L.health();
+    assert.deepEqual(h.themes.map((t) => [t.root, t.coins, !!t.standing]), [["quantum", 8, false], ["mcdonalds", 5, false]]);
+    assert.equal(model.asked.filter((u) => u.startsWith('TAG "')).length, 0, "no Pair request");
+    assert.equal(h.bridges, 0);
+    assert.equal(h.crossovers, 1);
+    assert.equal(h.version, PICK_VERSION);
+    assert.equal(h.pendingAsks, 0);
+    assert.equal([...store.rows.values()].filter((r) => r.kind === "bridge").length, 0, "nothing stored");
+    const log = readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.ok(log.length > 0 && log.every((x) => x.v === PICK_VERSION && x.kind === "link"), "each log line carries v; no bridge line");
+    // the plain page (2 of 6, exactly 1/3): asked, no crossover
+    const L2 = new ThemeLinks({ ask: fakeModel({ picks: BRAIN, pairs: { "quantum|mcdonalds": true } }).ask, now: clock.now, rng: () => 0.42, log: quiet });
+    L2.note(testPage());
+    await drain(L2, clock);
+    assert.equal(L2.health().bridges, 1);
+    assert.equal(L2.health().crossovers, 0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("asker: the version gate: rows of an older version (or none) are not read at start and every tag is asked again; current rows are", async () => {
+  const clock = clockAt();
+  const old = memStore(), model = fakeModel({ picks: BRAIN });
+  // a whole page asked under the old version (rows with no v, as every row in the table today)
+  const L0 = new ThemeLinks({ ask: model.ask, store: old, now: clock.now, rng: () => 0.42, log: quiet });
+  L0.note(testPage());
+  await drain(L0, clock);
+  assert.ok([...old.rows.values()].every((r) => r.v === PICK_VERSION));
+  for (const r of old.rows.values()) delete r.v;
+  const old1 = memStore();
+  for (const r of old.rows.values()) old1.tagLinkPut({ ...r, v: 1 });
+  for (const store of [old, old1]) {
+    const m = fakeModel({ picks: BRAIN });
+    const L = new ThemeLinks({ ask: m.ask, store, now: clock.now, rng: () => 0.42, log: quiet });
+    L.note(testPage());
+    const h0 = L.health();
+    assert.equal(h0.asked, 0, "nothing of the old version read");
+    assert.equal(h0.links, 0);
+    assert.equal(h0.pendingAsks > 0, true);
+    await drain(L, clock);
+    assert.equal(m.asked.filter((u) => u.startsWith("TAG: ") && u.split("\n").length > 3 + CONFIRM_OTHERS + 1).length, 47, "every page tag asked again");
+    assert.equal(L.health().links, 5);
+  }
+  // rows of the current version: read at start, nothing asked
+  const m2 = fakeModel({ picks: BRAIN });
+  const L2 = new ThemeLinks({ ask: m2.ask, store: old1, now: clock.now, log: quiet });
+  L2.note(testPage());
+  assert.equal(await drain(L2, clock), 0);
+  assert.equal(L2.health().asked, 47);
+});
+
+test("tag_links: an old table (no v) gets v = 1 in its key; old rows stay beside the new version's and are not read", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "themes-"));
+  const file = join(dir, "old.sqlite");
+  let db = null;
+  try {
+    const raw = new DatabaseSync(file);
+    raw.exec("CREATE TABLE tag_links (a TEXT NOT NULL, b TEXT NOT NULL, kind TEXT NOT NULL, verdict TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (a, b, kind)) WITHOUT ROWID; CREATE INDEX tag_links_at ON tag_links(at);");
+    raw.prepare("INSERT INTO tag_links (a, b, kind, verdict, at) VALUES (?, ?, ?, ?, ?)").run("quantum", "", "ask", JSON.stringify(["qubit"]), NOW_S - 10);
+    raw.prepare("INSERT INTO tag_links (a, b, kind, verdict, at) VALUES (?, ?, ?, ?, ?)").run("quantum", "qubit", "link", "yes", NOW_S - 10);
+    raw.close();
+    db = new Db(file);
+    const cols = db.db.prepare("PRAGMA table_info(tag_links)").all();
+    assert.ok(cols.find((c) => c.name === "v")?.pk > 0, "v is in the key");
+    assert.deepEqual(db.tagLinksSince(0).map((r) => `${r.a}|${r.b}|${r.kind}|${r.v}`).sort(), ["quantum|qubit|link|1", "quantum||ask|1"]);
+    const clock = clockAt(), model = fakeModel({ picks: BRAIN });
+    const L = new ThemeLinks({ ask: model.ask, store: db, now: clock.now, rng: () => 0.42, log: quiet });
+    L.note(testPage());
+    assert.equal(L.health().links, 0, "the old link is not read");
+    await drain(L, clock);
+    assert.ok(model.asked.some((u) => u.startsWith("TAG: quantum\n")), "quantum asked again");
+    const rows = db.tagLinksSince(0);
+    assert.equal(rows.find((r) => r.a === "quantum" && r.kind === "ask" && r.v === 1)?.verdict, JSON.stringify(["qubit"]), "the old ask kept for review");
+    assert.ok(rows.some((r) => r.a === "quantum" && r.kind === "ask" && r.v === PICK_VERSION));
+    assert.ok(rows.some((r) => r.a === "quantum" && r.b === "qubit" && r.kind === "link" && r.v === 1));
+    assert.ok(rows.some((r) => r.a === "quantum" && r.b === "qubit" && r.kind === "link" && r.v === PICK_VERSION && r.verdict === "yes"));
+    db.close(); db = null;
+    // opened again: no rebuild, the rows as they were
+    db = new Db(file);
+    assert.equal(db.tagLinksSince(0).length, rows.length);
+  } finally { db?.close(); rmSync(dir, { recursive: true, force: true }); }
 });
