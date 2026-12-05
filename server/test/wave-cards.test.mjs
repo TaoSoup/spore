@@ -73,14 +73,14 @@ test("nesting: hanukkah (all its coins also jewish) is a sub-tag inside the jewi
   assert.equal(r.waveCards[0].line.subject, "Jewish");
 });
 
-test("joining: a card joins at half its coins (copies folded) and not below; a carrying coin of a card that does not join is a stray", () => {
+test("joining: a card joins when its carriers outnumber its coins tagged otherwise (copies folded, untagged coins count for neither); a carrying coin of a card that does not join is a stray", () => {
   const tags = {};
   const loose = [...looseN("w", 4, ["wave"], tags), ...pad(60)];
-  // half of 4 rows join (a copy under a row is the row's coin); 1 of 3 does not
+  // 2 carriers of 4 rows against 1 tagged otherwise (h3 untagged) join (a copy under a row is the row's coin); 1 against 2 does not
   const half = card("half", [row("h0"), row("h1", { extra: { copies: [{ mint: "h1c", buyers: 2 }] } }), row("h2"), row("h3")], { coinsN: 5 });
   tags.h0 = ["wave"]; tags.h1 = ["Waves"]; tags.h2 = ["other"];
   const third = card("third", [row("t0"), row("t1"), row("t2")]);
-  tags.t0 = ["wave"];
+  tags.t0 = ["wave"]; tags.t1 = ["other"]; tags.t2 = ["else"];
   const r = run([half, third], loose, tags);
   const w = r.waves[0];
   assert.deepEqual(w.entries.map((e) => e.key), ["half", "w0", "w1", "w2", "w3"]);
@@ -89,6 +89,50 @@ test("joining: a card joins at half its coins (copies folded) and not below; a c
   assert.equal(r.stats.entriesWouldJoin, 5);
   assert.equal(r.stats.coinsWouldJoin, 8, "4 rows of the card and 4 single coins (the copy folded)");
   assert.equal(r.waveCards[0].coinsN, 9, "the card's coinsN counts its copy, as any card's");
+});
+
+test("joining (Dec 5): a 1-1 tie does not join (xmas inu + Post-Quantum Cat); 1 carrier + 1 untagged joins; 2 against 1 joins, 1 against 2 and 0 carriers do not", () => {
+  const tags = {};
+  const loose = [...looseN("q", 4, ["quantum"], tags), ...pad(60)];
+  const amazon = card("e:264", [row("xmas"), row("pqcat")]);
+  tags.xmas = ["christmas", "doge", "dog"]; tags.pqcat = ["quantum", "ai", "tech"];
+  const r = run([amazon], loose, tags);
+  assert.deepEqual(r.waves.map((w) => [w.tag, w.entries.map((e) => e.key)]), [["quantum", ["q0", "q1", "q2", "q3"]]], "the wave forms from its other entries");
+  assert.deepEqual(r.waves[0].strays.map((x) => x.mint), ["pqcat"]);
+  // a twin pair, one copy unread: joins
+  const twin = card("twin", [row("t0"), row("t1")]);
+  tags.t0 = ["quantum"];
+  const two = card("two", [row("a0"), row("a1"), row("a2")]), one = card("one", [row("b0"), row("b1"), row("b2")]), none = card("none", [row("n0"), row("n1")]);
+  tags.a0 = ["quantum"]; tags.a1 = ["Quantums", "cat"]; tags.a2 = ["xa"];
+  tags.b0 = ["quantum"]; tags.b1 = ["xb"]; tags.b2 = ["yb"];
+  const r2 = run([twin, two, one, none], loose, tags);
+  assert.deepEqual(r2.waves[0].entries.map((e) => e.key), ["twin", "two", "q0", "q1", "q2", "q3"]);
+  assert.deepEqual(r2.waves[0].strays.map((x) => x.mint), ["b0"]);
+});
+
+test("hold (Dec 5): a member kept only by the hold stays while a third of its tagged coins carry the wave; under that it leaves at once and its hold is dropped", () => {
+  const go = (keep) => {
+    const tags = {};
+    const ws = looseN("w", 4, ["wave"], tags);
+    const ms = ["m0", "m1", "m2", "m3", "m4", "m5"];
+    const big = card("big", ms.map((m) => row(m)));
+    ms.forEach((m, i) => { tags[m] = i < 4 ? ["wave"] : [`o${i}`]; });
+    const mem = new WaveMemory();
+    const at = (t) => waveCards({ cards: [big], loose: [...ws, ...pad(60)], topicsOf: (m) => tags[m] ?? null, nowS: NOW + t, memory: mem });
+    at(0);
+    assert.deepEqual(at(SHOW_AFTER_S).waves[0].entries.find((e) => e.key === "big"), { key: "big", card: big, row: null, held: false }, "4 of 6: joins");
+    // same key, its coins changed: `keep` of 6 tagged coins carry it
+    ms.forEach((m, i) => { tags[m] = i < keep ? ["wave"] : [`o${i}`]; });
+    return { r: at(SHOW_AFTER_S + 30), mem, tags, at };
+  };
+  const stay = go(2);
+  assert.deepEqual(stay.r.waves[0].entries.filter((e) => e.held).map((e) => e.key), ["big"], "2 of 6: held");
+  const leave = go(1);
+  assert.equal(leave.r.waves[0].entries.some((e) => e.key === "big"), false, "1 of 6: leaves");
+  assert.equal(leave.mem.members.get("wave").has("big"), false, "its hold entry dropped");
+  // back to 2 of 6 a build later: it does not join on its own and has no hold left
+  leave.tags.m1 = ["wave"];
+  assert.equal(leave.at(SHOW_AFTER_S + 60).waves[0].entries.some((e) => e.key === "big"), false);
 });
 
 test("the wave card: keys and parts the union of the members', buyers summed, the most-bought member's post, single coins lose their head and rank; apply replaces the members, off leaves the page untouched", () => {
@@ -158,15 +202,15 @@ test("standing words never make a wave (the first live builds, Dec 4 21:03: meme
 test("stability: shown once hot in two builds a minute apart, kept 10 minutes after it was last hot; a member leaves 10 minutes after it last joined", () => {
   const tags = {};
   const ws = looseN("w", 4, ["wave"], tags);
-  const big = card("big", [row("c0"), row("c1")]);
-  tags.c0 = ["wave"];
+  const big = card("big", [row("c0"), row("c1"), row("c2")]);
+  tags.c0 = ["wave"]; tags.c1 = ["wave"]; tags.c2 = ["other"];
   const mem = new WaveMemory();
   const at = (t, loose, cards = [big]) => waveCards({ cards, loose: [...loose, ...pad(60)], topicsOf: (m) => tags[m] ?? null, nowS: NOW + t, memory: mem });
   assert.equal(at(0, ws).stats.waves, 0, "first build: not yet");
   assert.equal(at(SHOW_AFTER_S - 1, ws).stats.waves, 0, "under a minute later: not yet");
   assert.deepEqual(at(SHOW_AFTER_S, ws).waves.map((w) => [w.tag, w.entries.map((e) => e.key)]), [["wave", ["big", "w0", "w1", "w2", "w3"]]]);
-  // the card's carrier leaves its tags: it no longer joins but is held for HOLD_S
-  tags.c0 = ["other"];
+  // a carrier leaves its tags (1 of 3 tagged coins still carries it): it no longer joins but is held for HOLD_S
+  tags.c1 = ["other"];
   const t1 = SHOW_AFTER_S + 30;
   assert.deepEqual(at(t1, ws).waves[0].entries.filter((e) => e.held).map((e) => e.key), ["big"]);
   // not hot any more (two coins left the page): held as it was
@@ -196,7 +240,11 @@ test("the Dec 4 19:50 page (Test F tags): one jewish wave with hanukkah inside, 
   const ms = (performance.now() - t0) / 20;
   assert.ok(ms < 25, `one pass over ${f.cards.length} cards and ${f.loose.length} single coins took ${ms.toFixed(2)} ms`);
   // every wave the page forms, with its coins (copies folded) and entries
-  assert.deepEqual(r.waves.map((w) => [w.tag, w.rows, w.entries.length, w.subs.map((s) => s.tag)]), [["quantum", 23, 18, []], ["christmas", 14, 12, []], ["jewish", 15, 9, ["hanukkah"]]]);
+  assert.deepEqual(r.waves.map((w) => [w.tag, w.rows, w.entries.length, w.subs.map((s) => s.tag)]), [["quantum", 21, 17, []], ["christmas", 14, 12, []], ["jewish", 15, 9, ["hanukkah"]]]);
+  // Dec 5: the "Amazon" card e:264 (xmas inu + Post-Quantum Cat) ties 1 to 1 and no longer joins quantum; its quantum coin is a stray
+  const q = r.waves.find((w) => w.tag === "quantum");
+  assert.equal(q.entries.some((e) => e.key === "e:264"), false);
+  assert.ok(q.strays.some((x) => x.name === "Post-Quantum Cat"));
   const j = r.waves.find((w) => w.tag === "jewish");
   const names = j.entries.flatMap((e) => (e.card ? e.card.coins : [e.row]).map((x) => x.name));
   for (const n of ["Rabbi", "goy", "GOY", "Goyim", "Hanukkoin", "Hanukkah coin", "Hanukkat", "Kiss The Wall", "Happy Hannukah", "Hanukkah Inu", "Juicy Enormous Waifu"]) assert.ok(names.includes(n), n);

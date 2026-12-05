@@ -1,6 +1,6 @@
 # Wave cards: every coin of one wave on one card (TOPIC_TAGS, WAVE_CARDS)
 
-Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0); Stage 3 is not. Coding is Opus's job; this is the brief.
+Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0), and Stage 3 Part A (3e793a0); Stage 3 Part B is not. Coding is Opus's job; this is the brief.
 
 ## Why
 
@@ -60,6 +60,13 @@ built; `lib/stories.mjs` is not touched), on the 5m build.
    of its coins (copies folded) carry the wave's tag or a sub-tag; a single coin joins when it carries it. A tagged
    coin inside a card that does not join stays where it is and is counted (`strays`). A wave forms only when it joins
    2 or more entries (cards and/or single coins): one card whose coins all share the tag is not wrapped on its own.
+   **Changed Dec 5 (xmas inu on the Quantum wave):** live, a 2-coin card ("Amazon": xmas inu tagged christmas, doge,
+   dog + Post-Quantum Cat tagged quantum) joined at exactly half and brought a Christmas coin in. The rule is now:
+   a card joins when the coins carrying the tag OUTNUMBER the coins tagged with something else; a coin with no stored
+   tags counts for neither side (it is unread, not a no), and at least one coin must carry it. A tie does not join
+   (the quantum coin is then a stray on its own card). And a member kept by the 10-minute hold (rule 6) stays only
+   while a third or more of its tagged coins still carry the tag: a card that keeps its key but changes its coins
+   (the 13-coin "brohowthefuckdobitcoinswork" card on the Post-quantum wave) does not ride on the hold.
 4. **The wave card.** `{ kind: "narrative", key: "v:<tag key>", wave: { tag, subs: [{ tag, coinsN }], coinsN,
    deployers, entries }, keys, parts, coins, ... }`: the member cards' coins as rows (each keeps its own `why`), `keys`
    and `parts` the union of the members' (so the 5-minute attention series still sums them, as for any card of several

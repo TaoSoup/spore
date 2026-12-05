@@ -11,8 +11,9 @@
 //    then (a tag absent from a recorded hour had a share of 0 there; a median of 0 passes).
 // 2. Nesting. A hot tag A whose coins carry hot tag B for NEST_SHARE or more, B having more coins, is a sub-tag of B
 //    (of B's own wave when B is a sub-tag too): one wave under B. A coin goes with its first-listed hot tag's wave.
-// 3. Joining. Whole entries only: a card joins a wave when JOIN_SHARE or more of its coins (copies folded) carry the
-//    wave's tag or a sub-tag of it; a single coin when it carries one. Two waves: the one more of its coins carry, then
+// 3. Joining. Whole entries only: a card joins a wave when its coins (copies folded) carrying the wave's tag or a sub-tag
+//    of it outnumber its coins tagged otherwise (a coin with no stored tags counts for neither side; 1+ must carry it; a
+//    tie does not join, Dec 5); a single coin when it carries one. Two waves: the one more of its coins carry, then
 //    the one more of its coins list first, then the bigger wave. A carrying coin in an entry that did not join stays
 //    where it is and is counted (`strays`). A wave forms only with WAVE_MIN_ENTRIES (2) or more entries.
 // 4. The card: `{ kind: "narrative", key: "v:<tag key>", wave: { tag, subs: [{ tag, coinsN }], coinsN, deployers,
@@ -22,7 +23,8 @@
 // 5. Header (server-written): "<Tag>: <N> coins from <D> deployers: <tags by size>", chip "ai_group"; the post of its
 //    most-bought member card that shows one.
 // 6. Stability (WaveMemory, memory only): a wave is shown once it was hot in two builds SHOW_AFTER_S or more apart, and
-//    kept (as it was last defined) until it was not hot for HOLD_S; a member entry leaves HOLD_S after it last joined.
+//    kept (as it was last defined) until it was not hot for HOLD_S; a member entry leaves HOLD_S after it last joined,
+//    or at once (its hold dropped) when under 1/HOLD_PART of its tagged coins (or none) carry the wave in this build.
 // 7. The wave header (WAVE_HEADER=on, docs/THEME-CARDS-SPEC.md Stage 3 Part A; off: the card as rules 4-5 give it, byte
 //    for byte): the line is "<N> coins from <D> deployers[, <F> launched in the last 6 hours]" (F 2+), the tags leave it
 //    for `wave.also` (what rule 5 named); the card's post is a member's post only when it is about the wave (wavePost:
@@ -38,7 +40,9 @@ import { topicKey } from "./topics.mjs";
 
 export const HOT_COINS = 4, HOT_DEPLOYERS = 3, HOT_FRESH = 2, FRESH_S = 21_600;
 export const STANDING_SHARE = 0.12, LIFT_MIN = 3, HISTORY_DAYS = 7, HISTORY_MIN_DAYS = 3;
-export const NEST_SHARE = 0.8, JOIN_SHARE = 0.5, SHOW_AFTER_S = 60, HOLD_S = 600;
+export const NEST_SHARE = 0.8, SHOW_AFTER_S = 60, HOLD_S = 600;
+/** Rule 6: a member kept by the hold stays while 1/HOLD_PART or more of its tagged coins carry the wave (rule 3 joins on more than half). */
+export const HOLD_PART = 3;
 /** A wave needs this many entries: one card whose coins all share the tag is not wrapped on its own (it would only rename it). */
 export const WAVE_MIN_ENTRIES = 2;
 /** The header names at most LINE_TAGS tags; a tag that is no sub-tag only with LINE_TAG_MIN+ coins. */
@@ -347,10 +351,14 @@ export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) =>
     return s;
   });
   const joined = new Array(pt.entries.length).fill(-1), held = new Array(pt.entries.length).fill(false);
+  // per entry: its coins with stored tags (an untagged coin is unread: it counts for neither side)
+  const taggedN = pt.entries.map(() => 0);
+  for (const x of pt.coins) if (x.keys.length) taggedN[x.e]++;
   pt.entries.forEach((e, ei) => {
     let best = -1, bc = 0, bf = 0;
     for (const [i, c] of carry[ei]) {
-      if (c < JOIN_SHARE * e.n) continue;
+      // the carriers outnumber the coins tagged otherwise (a tie does not join)
+      if (!(c >= 1 && c > taggedN[ei] - c)) continue;
       const f = first[ei].get(i) ?? 0;
       if (c > bc || (c === bc && (f > bf || (f === bf && shown[i].coins > shown[best].coins)))) { best = i; bc = c; bf = f; }
     }
@@ -365,9 +373,15 @@ export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) =>
       if (joined[ei] >= 0) { const k = shown[joined[ei]].key; let m = memory.members.get(k); if (!m) memory.members.set(k, m = new Map()); m.set(e.key, nowS); }
     });
     for (const [wk, m] of memory.members) for (const [ek, at] of m) if (nowS - at >= HOLD_S) m.delete(ek);
+    // a held member stays only while 1/HOLD_PART or more of its tagged coins (at least one) still carry the wave; else it leaves now
     pt.entries.forEach((e, ei) => {
       if (joined[ei] >= 0) return;
-      for (const [wk, m] of memory.members) if (m.has(e.key)) { joined[ei] = idx.get(wk); held[ei] = true; break; }
+      for (const [wk, m] of memory.members) {
+        if (!m.has(e.key)) continue;
+        const i = idx.get(wk), c = carry[ei].get(i) ?? 0;
+        if (c >= 1 && c * HOLD_PART >= taggedN[ei]) { joined[ei] = i; held[ei] = true; break; }
+        m.delete(e.key);
+      }
     });
   }
   const waves = shown.map((w) => ({ ...w, entries: [], strays: [], rowsInfo: [] }));
