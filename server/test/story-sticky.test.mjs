@@ -237,3 +237,30 @@ test("family holds: a family remembered beside its chosen post leaves it once no
   const g3 = run(mem2, NOW_S + 60, own, {}, (m) => m === P);
   assert.deepEqual([g3.cards.length, mints(g3.loose).sort()], [0, ["b", "c"]]);
 });
+
+test("a held coin leaves a card where nobody carries the reason it was remembered for (the Dec 4 'jewdog' on Ni Hao Cat)", () => {
+  // b (frog king, and it names Hanukkah) bridged j (names Hanukkah only, answered none) into the frog king card; j was
+  // remembered there for Hanukkah. Once b is gone nobody else on that card carries Hanukkah: j is let go, not held under
+  // frog king; when another coin carries Hanukkah elsewhere, j goes with it.
+  const HK = { id: 40, name: "Hanukkah", kind: "event", how: "ref" };
+  const run = (mem, nowS, rows, tags, refs) => {
+    const g = groupStories({ rows, postIdOf: () => null, postOf: () => null, nowMs: nowS * 1000, tagOf: (r) => tags[r.mint] ?? null, answeredOf: () => true,
+      sticky: mem.view(nowS), links: { refsOf: (r) => refs[r.mint] ?? [], specific: () => true, startedOf: () => null } });
+    assert.equal(g.stats.noWhy, 0);
+    mem.record(g, nowS);
+    return g;
+  };
+  const mem = new StoryMemory();
+  const tags = { n1: N1, n2: N1, b: N1 };
+  let g = run(mem, NOW_S, [row("n1"), row("n2"), row("b"), row("j")], tags, { b: [HK], j: [HK] });
+  assert.deepEqual(shape(g), [["n:11", ["b", "j", "n1", "n2"], ["n:11", "e:40"]]]);
+  assert.deepEqual(whys(g.cards[0]).find(([m]) => m === "j")[1], { how: "entity", ref: "Hanukkah" });
+  assert.deepEqual([mem.coins.get("j").key, mem.coins.get("j").how, mem.coins.get("j").eid], ["n:11", "entity", 40]);
+  // b leaves: j still names Hanukkah (its own reason stands) but no coin of frog king does
+  g = run(mem, NOW_S + 60, [row("n1"), row("n2"), row("j")], tags, { j: [HK] });
+  assert.deepEqual([shape(g), mints(g.loose)], [[["n:11", ["n1", "n2"], null]], ["j"]]);
+  assert.equal(g.stats.released, 1);
+  // another coin names Hanukkah now: j goes with it, frog king stays as it was
+  g = run(mem, NOW_S + 120, [row("n1"), row("n2"), row("j"), row("k")], tags, { j: [HK], k: [HK] });
+  assert.deepEqual(shape(g), [["e:40", ["j", "k"], null], ["n:11", ["n1", "n2"], null]]);
+});

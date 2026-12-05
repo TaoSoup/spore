@@ -87,7 +87,10 @@
 //    parent; a "narrative" / "subject" coin's tag is still that narrative (or one of the subject's), or it has not been
 //    read again; a "twin" coin (like a burst coin) while another coin with its same-name key is on the page (dust aside,
 //    copies folded). A tag read to another narrative or to none, or another post linked, lets it go (`stats.released`): it
-//    is placed afresh. So a coin stays in its card while it is listed and its reason stands: a new tag, post or wake-up
+//    is placed afresh. Its reason must stand on that card too: while the card's story stands, a coin that does not carry
+//    that story itself is held only while another coin of the card carries the coin's own reason now, else it is let go
+//    the same way (a coin once bridged in by a coin now gone is never held under a story it has nothing to do with).
+//    So a coin stays in its card while it is listed and its reason stands: a new tag, post or wake-up
 //    may ADD coins to a card or MERGE two cards. In the
 //    chaining guard (3) the prior cards are groups of their own, and a coin held in one is a bridge candidate on ANY label
 //    of another key (a post or family too): one coin's new link does not glue its card to another story, and the guard
@@ -1066,6 +1069,36 @@ function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wak
   };
   // the coins of `idx` in runner order: the largest market cap, then the most 5-minute buyers, then the mint
   const byRunner = (idx) => [...idx].sort((x, y) => mcapOf(live[y]) - mcapOf(live[x]) || (live[y].buyers5m ?? 0) - (live[x].buyers5m ?? 0) || byMint(live[x].mint, live[y].mint));
+  // Sticky groups (head of the file, 6): a prior card whose story stands (its key's live label, or a coin of it carries
+  // the remembered story) holds a coin only while that coin's OWN reason stands there too: the coin carries the card's
+  // story itself, or another coin of the card (held in it or under its key's live label) carries the coin's reason now.
+  // Else the hold is let go (`stats.released`): a coin that was bridged in by a coin now gone is placed afresh (its
+  // reason's live label elsewhere, else loose), never held under a story it has nothing to do with.
+  {
+    // whether coin j carries, now, the reason held coin i was remembered for
+    const reasonAt = (i, j) => {
+      const h = hold[i];
+      if (h.how === "subject") {
+        if (!Array.isArray(h.nids)) return false;
+        const t = tags.get(live[j].mint), hj = stk[j] != null ? hold[j] : null;
+        return t ? h.nids.includes(t.id) : !!hj && (hj.how === "narrative" || hj.how === "subject") && h.nids.includes(hj.nid);
+      }
+      const L = holdLabel(i);
+      return !!L && carries(L, j);
+    };
+    for (const [k, set] of held) {
+      const head = priorOf.get(k)?.head, L = labels.get(k) ?? null;
+      const card = [...new Set([...set, ...(L?.idx ?? [])])];
+      if (!L && !card.some((j) => carries(head, j))) continue; // a dropped story: the orphan step below places its coins
+      const off = [];
+      for (const i of set) {
+        if (carries(head, i) || card.some((j) => j !== i && reasonAt(i, j))) continue;
+        off.push(i);
+      }
+      for (const i of off) { set.delete(i); stk[i] = null; hold[i] = null; released++; }
+      if (!set.size) held.delete(k);
+    }
+  }
   // 3. One card per connected component of coins that share a label; a guest joins its label's component.
   const uf = unionFind(live.length);
   for (const L of labels.values()) uf.joinAll(L.idx);
