@@ -459,3 +459,13 @@ test("WAVE_HEADER: off by default, on, anything else refused (as every switch)",
     assert.throws(() => loadConfig({ ...base, WAVE_HEADER: "shadow" }, { here: dir }), /WAVE_HEADER="shadow" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("WAVE_WORDS: off by default, on, anything else refused (as every switch)", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).waveWords, { mode: "off" });
+    for (const mode of ["on", "off"]) assert.deepEqual(loadConfig({ ...base, WAVE_WORDS: mode }, { here: dir }).waveWords, { mode });
+    assert.throws(() => loadConfig({ ...base, WAVE_WORDS: "shadow" }, { here: dir }), /WAVE_WORDS="shadow" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

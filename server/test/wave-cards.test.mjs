@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
-import { waveCards, waveLine, waveLead, namesTag, hotTags, pageTopics, liftOf, topicHourRows, WaveMemory, STANDING, standingSet, SHOW_AFTER_S, HOLD_S, FRESH_S } from "../lib/wave-cards.mjs";
+import { waveCards, waveLine, waveLead, namesTag, hotTags, pageTopics, liftOf, topicHourRows, runsOf, WaveMemory, STANDING, standingSet, SHOW_AFTER_S, HOLD_S, FRESH_S } from "../lib/wave-cards.mjs";
 
 const NOW = 1_796_412_552;
 /** A row: `tags` its stored topic tags, `dep` its deployer, `age` seconds since launch (null: unknown). */
@@ -387,4 +387,113 @@ test("namesTag: words and two words in a row by topicKey, plural folded, punctua
   assert.equal(namesTag("hanukah", k), false, "another spelling: only the first-tag rule covers it");
   assert.equal(namesTag("quantum", k), false);
   assert.equal(namesTag(null, k), false);
+});
+
+// Stage 4 (WAVE_WORDS, rule 8): a tag that contains another ("post quantum" holds "quantum") also counts for it.
+/** The Dec 5 split: `n` coins tagged "quantum" (q*) and `n` tagged "post quantum" (p*), padded to stay under 12%. */
+const quantumPage = (tags, n = 5) => [...looseN("q", n, ["quantum"], tags), ...looseN("p", n, ["post-quantum"], tags), ...pad(80)];
+
+test("wave words off: quantum x5 and post quantum x5 are two hot tags, no nesting, as today; no words in health", () => {
+  const tags = {};
+  const r = run([], quantumPage(tags), tags);
+  assert.deepEqual(r.stats.hot.map((h) => [h.tag, h.coins]), [["post-quantum", 5], ["quantum", 5]]);
+  assert.deepEqual(r.waves.map((w) => [w.tag, w.subs.length]), [["post-quantum", 0], ["quantum", 0]]);
+  assert.equal("words" in r.stats, false);
+  assert.deepEqual(run([], quantumPage(tags), tags, { words: false }), r, "words false: deep-equal to no argument");
+});
+
+test("wave words on: the same page is one quantum wave of 10 coins with post quantum inside; a coin whose first tag implies quantum lists it first (the lead)", () => {
+  const tags = {};
+  const loose = quantumPage(tags).map((r) => (r.mint === "q0" ? { ...r, tf: { buyers: 20 } } : r.mint === "p0" ? { ...r, tf: { buyers: 5 } } : r));
+  for (const m of ["q0", "q1", "q2", "q3", "q4"]) tags[m] = ["cat", "quantum"]; // quantum listed second
+  const r = run([], loose, tags, { words: true, header: "on" });
+  assert.deepEqual(r.stats.hot.map((h) => [h.tag, h.coins]), [["quantum", 10], ["post-quantum", 5]]);
+  assert.deepEqual(r.waves.map((w) => [w.tag, w.subs, w.rows]), [["quantum", [{ tag: "post-quantum", coinsN: 5 }], 10]]);
+  assert.deepEqual(r.stats.words, { mode: "on", implied: 5 });
+  assert.equal(r.waveCards[0].wave.lead.mint, "p0", "p0 lists post quantum first, which implies quantum; q0 is bought more but lists cat first");
+  assert.deepEqual(r.waveCards[0].wave.also.map((a) => a.tag), ["post-quantum"], "shown with its stored spelling; the standing cat left out");
+});
+
+test("wave words on: a quantum computing coin is a carrier, not tagged otherwise (The Quantum Cat)", () => {
+  const go = (words) => {
+    const tags = {};
+    const loose = [...looseN("q", 4, ["quantum"], tags), ...pad(60)];
+    const c = card("qc", [row("a0"), row("a1"), row("a2"), row("o0"), row("o1")]);
+    tags.a0 = ["quantum"]; tags.a1 = ["quantum"]; tags.a2 = ["quantum computing"]; tags.o0 = ["xmas"]; tags.o1 = ["frogs"];
+    return run([c], loose, tags, { words });
+  };
+  assert.equal(go(false).waves[0].entries.some((e) => e.key === "qc"), false, "off: 2 carriers against 3 tagged otherwise");
+  const on = go(true);
+  assert.equal(on.waves[0].entries.some((e) => e.key === "qc"), true, "on: 3 carriers against 2");
+  assert.deepEqual(on.waves[0].strays, []);
+});
+
+test("wave words on: a shorter key is implied only when 2+ page coins store it, never a standing tag, once per key", () => {
+  const pt = (tags, loose) => pageTopics({ cards: [], loose, topicsOf: (m) => tags[m] ?? null, creatorOf: (r) => r.deployer.wallet, nowS: NOW, words: true });
+  // "post" on 1 coin: not implied; on 2: implied by every post quantum coin
+  const t1 = {};
+  const p1 = pt(t1, [...looseN("p", 5, ["post quantum"], t1), ...looseN("s", 1, ["post"], t1)]);
+  assert.equal(p1.counts.get("post").coins, 1); assert.equal(p1.counts.get("quantum"), undefined, "no coin stores quantum");
+  assert.equal(p1.implied, 0);
+  const t2 = {};
+  const p2 = pt(t2, [...looseN("p", 5, ["post quantum"], t2), ...looseN("s", 2, ["post"], t2)]);
+  assert.equal(p2.counts.get("post").coins, 7); assert.equal(p2.counts.get("post").tag, "post");
+  assert.deepEqual(p2.coins[0].keys, ["post quantum"], "stored keys untouched");
+  assert.deepEqual(p2.coins[0].all, ["post quantum", "post"]);
+  // the standing cat is never fed by quantum cat
+  const t3 = {};
+  const p3 = pt(t3, [...looseN("k", 3, ["quantum cat"], t3), ...looseN("c", 2, ["cats"], t3)]);
+  assert.equal(p3.counts.get("cat").coins, 2);
+  // stored ["post quantum", "quantum"]: counted once for quantum
+  const t4 = {};
+  const p4 = pt(t4, [...looseN("b", 2, ["post quantum", "quantum"], t4), ...looseN("q", 1, ["quantum"], t4)]);
+  assert.equal(p4.counts.get("quantum").coins, 3);
+  assert.deepEqual(p4.counts.get("quantum").idx, [0, 1, 2]);
+  assert.deepEqual(p4.coins[0].all, ["post quantum", "quantum"]);
+  assert.equal(p4.implied, 0, "nothing new on any coin");
+  // the hour rows count what the hot test counts
+  assert.deepEqual(topicHourRows(p2), [{ tag: "", coins: 7, deployers: 7 }, { tag: "post quantum", coins: 5, deployers: 5 }, { tag: "post", coins: 7, deployers: 7 }]);
+  // runs of a 3-word key, longest first, each by topicKey
+  assert.deepEqual(runsOf("new york city"), ["new york", "york city", "new", "york", "city"]);
+  assert.deepEqual(runsOf("quantum"), []);
+});
+
+test("wave words on: rows' topics on the applied page hold stored tags only", () => {
+  const tags = {};
+  const r = run([], quantumPage(tags), tags, { words: true, apply: true });
+  const rows = r.cards.find((c) => c.key === "v:quantum").coins;
+  assert.deepEqual(rows.find((x) => x.mint === "p0").topics, ["post-quantum"]);
+  assert.deepEqual(rows.find((x) => x.mint === "q0").topics, ["quantum"]);
+});
+
+test("wave words on: a held post quantum wave gives way in the build where quantum is hot (off: it stays held)", () => {
+  const go = (words) => {
+    const tags = {};
+    const ps = looseN("p", 5, ["post quantum"], tags);
+    const mem = new WaveMemory();
+    const at = (t, loose) => waveCards({ cards: [], loose: [...loose, ...pad(80)], topicsOf: (m) => tags[m] ?? null, nowS: NOW + t, memory: mem, words });
+    at(0, ps);
+    assert.deepEqual(at(SHOW_AFTER_S, ps).waves.map((w) => w.tag), ["post quantum"]);
+    // two post quantum coins leave (not hot: held); five quantum coins arrive (quantum hot, with the three implied)
+    const r = at(SHOW_AFTER_S + 30, [...ps.slice(0, 3), ...looseN("q", 5, ["quantum"], tags)]);
+    return { r, mem };
+  };
+  const off = go(false);
+  assert.deepEqual(off.r.waves.map((w) => [w.tag, !!w.held]), [["post quantum", true]]);
+  const on = go(true);
+  assert.deepEqual(on.r.stats.hot.map((h) => [h.tag, h.coins]), [["quantum", 8]]);
+  assert.deepEqual(on.r.waves, [], "post quantum dropped, quantum not shown yet (hot once)");
+  assert.equal(on.mem.waves.has("post quantum") || on.mem.members.has("post quantum"), false);
+});
+
+test("wave words on: equal counts in an implied pair, the shorter key is the parent", () => {
+  const tags = {};
+  const loose = [...looseN("b", 2, ["post quantum", "quantum"], tags), ...looseN("p", 3, ["post quantum"], tags), ...pad(80)];
+  const r = run([], loose, tags, { words: true });
+  assert.deepEqual(r.stats.hot.map((h) => [h.tag, h.coins]), [["post quantum", 5], ["quantum", 5]]);
+  assert.deepEqual(r.waves.map((w) => [w.tag, w.subs]), [["quantum", [{ tag: "post quantum", coinsN: 5 }]]]);
+  // two unrelated tags with equal coins still do not nest (beta forms no wave: every coin lists alpha first)
+  const t2 = {};
+  const both = [...looseN("x", 5, ["alpha", "beta"], t2), ...pad(80)];
+  assert.deepEqual(run([], both, t2, { words: true }).waves.map((w) => [w.tag, w.subs]), [["alpha", []]]);
 });

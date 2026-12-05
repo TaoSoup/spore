@@ -32,6 +32,15 @@
 //    it), else `post: null` with `wave.lead` (the most-bought coin listing one first, else the most bought) and
 //    `wave.firstAt` / `wave.lastAt` (2+ launch times). Health `header { mode, withPost, withLead }` counts what "on" gives
 //    in both modes.
+// 8. A tag that contains another (WAVE_WORDS=on, docs/THEME-CARDS-SPEC.md Stage 4; off: all as above, byte for byte): a
+//    coin storing a tag key of 2+ words also carries, for counting only, each shorter run of its consecutive words (by
+//    topicKey: "post quantum" → "quantum") that IMPLY_MIN+ page coins store themselves and that is not standing; it sits
+//    right after the stored key it comes from (longest first; pageTopics `all`), a coin counts once per key. It counts
+//    wherever rules 1-3 and 6 count carriers (hot test, 12% share, lift, nesting, joining, hold, strays, topicHourRows);
+//    a coin whose first stored key implies a wave's key lists that wave first (the join's `first`, wavePost, waveLead).
+//    Nesting: at equal counts the shorter key of an implied pair is the parent. A wave not hot now whose key holds the
+//    key (or a sub-tag key) of a wave hot now leaves the memory at once with its members. Rows' `topics`, the header's
+//    tags and topic_hours' spellings stay stored tags. Health `words { mode, implied }` (coins given 1+ implied key), only on.
 //
 // Pure apart from the WaveMemory passed in, and the rows' `topics` with `apply` (WAVE_CARDS=on); a single coin's post is
 // read through the `postIdOf` / `postOf` callbacks given. One pass over the page's coins and their tags (at most 3 a
@@ -51,6 +60,8 @@ export const LINE_TAGS = 3, LINE_TAG_MIN = 2;
 export const HOT_MAX = 20, LAST_MAX = 10, LAST_ENTRIES = 20;
 /** topic_hours keeps a tag of an hour with this many page coins or more (the page itself is the tag ""). */
 export const HOUR_MIN_COINS = 2;
+/** Rule 8 (WAVE_WORDS=on): a shorter key is implied only when this many page coins or more store it themselves. */
+export const IMPLY_MIN = 2;
 /**
  * The seed standing tags (by key): always present, never a wave. The spec's first twenty, then (Dec 4, the first live
  * builds: "memecoin" and "doge" gathered unrelated coins) words that name a kind of coin or the market, not a subject.
@@ -105,12 +116,37 @@ function partKind(c) {
 const partTitle = (c) => c.subject?.title ?? c.narrative?.title ?? (c.post?.handle ? c.post.handle : null) ?? c.family?.symbol ?? null;
 
 /**
- * The page's coins and their tags: `{ coins: [{ e (entry index), row, keys, deployer, fresh }], entries: [{ key, card,
- * row, n }], counts: Map key → { key, tag, coins, deps: Set, fresh, idx: [coin index] }, pageCoins, pageDeployers, tagged }`.
+ * Rule 8: the shorter keys a tag key holds, as runs of its consecutive words (each by topicKey), longest first, then the
+ * leftmost; [] for a one-word key. Cached per key (a key has a few words).
  */
-export function pageTopics({ cards = [], loose = [], topicsOf, creatorOf, nowS }) {
+const runsMemo = new Map();
+export function runsOf(key) {
+  let out = runsMemo.get(key);
+  if (out) return out;
+  const w = String(key).split(" ").filter(Boolean), seen = new Set([key]);
+  out = [];
+  for (let n = w.length - 1; n >= 1; n--) for (let i = 0; i + n <= w.length; i++) { const k = topicKey(w.slice(i, i + n).join(" ")); if (k && !seen.has(k)) { seen.add(k); out.push(k); } }
+  if (runsMemo.size > 50_000) runsMemo.clear();
+  runsMemo.set(key, out);
+  return out;
+}
+/** Rule 8: whether tag key `long` holds `short` as a run of its words (a key holds nothing of its own length or longer). */
+export const holdsKey = (long, short) => long !== short && runsOf(long).includes(short);
+/** The keys a coin is counted under (rule 8: its stored keys with the implied ones; off: its stored keys). */
+const allOf = (x) => x.all ?? x.keys;
+/** Whether a coin lists one of `keys` first: its first stored key, or (rule 8) a key that one implies. */
+const firstIn = (x, keys) => !!x?.keys?.length && (x.first ?? [x.keys[0]]).some((k) => keys.has(k));
+
+/**
+ * The page's coins and their tags: `{ coins: [{ e (entry index), row, keys, tags, deployer, fresh, all?, first? }],
+ * entries: [{ key, card, row, n }], counts: Map key → { key, tag, coins, deps: Set, fresh, idx: [coin index] },
+ * pageCoins, pageDeployers, tagged, implied? }`. `words` (WAVE_WORDS=on, rule 8): each coin also carries `all` (its
+ * stored keys, each followed by the shorter keys it implies; once per key) and `first` (its first stored key and what
+ * that implies), `counts` are by `all`, and `implied` the coins that got 1+ implied key; `standing` the tags in force.
+ */
+export function pageTopics({ cards = [], loose = [], topicsOf, creatorOf, nowS, words = false, standing = STANDING }) {
   const entries = [], coins = [], counts = new Map(), pageDeps = new Set();
-  let tagged = 0;
+  let tagged = 0, implied = 0;
   const tagsOf = (r) => {
     let t = null;
     try { t = topicsOf(r.mint); } catch { t = null; }
@@ -127,17 +163,39 @@ export function pageTopics({ cards = [], loose = [], topicsOf, creatorOf, nowS }
     coins.push({ e, row: r, keys, tags: spell, deployer: typeof dep === "string" && dep ? dep : null, fresh });
     if (coins[i].deployer) pageDeps.add(coins[i].deployer);
     if (keys.length) tagged++;
-    keys.forEach((k, j) => {
-      let c = counts.get(k);
-      if (!c) counts.set(k, c = { key: k, tag: spell[j], coins: 0, deps: new Set(), fresh: 0, idx: [] });
-      c.coins++; c.idx.push(i);
-      if (coins[i].deployer) c.deps.add(coins[i].deployer);
-      if (fresh) c.fresh++;
-    });
   };
   cards.forEach((c) => { const e = entries.length; entries.push({ key: c.key, card: c, row: null, n: 0 }); for (const r of c.coins ?? []) { add(e, r); entries[e].n++; } });
   loose.forEach((r) => { const e = entries.length; entries.push({ key: r.mint, card: null, row: r, n: 1 }); add(e, r); });
-  return { entries, coins, counts, pageCoins: coins.length, pageDeployers: pageDeps.size, tagged };
+  if (words) {
+    // rule 8: a shorter key is implied only when IMPLY_MIN+ page coins store it and it is not standing
+    const stored = new Map();
+    for (const x of coins) for (const k of x.keys) stored.set(k, (stored.get(k) ?? 0) + 1);
+    const ok = (k) => (stored.get(k) ?? 0) >= IMPLY_MIN && !standing.has(k);
+    for (const x of coins) {
+      if (!x.keys.length) continue;
+      const all = [];
+      x.keys.forEach((k, j) => {
+        if (!all.includes(k)) all.push(k);
+        const imp = runsOf(k).filter(ok);
+        for (const r of imp) if (!all.includes(r)) all.push(r);
+        if (j === 0) x.first = [k, ...imp];
+      });
+      x.all = all;
+      if (all.some((k) => !x.keys.includes(k))) implied++;
+    }
+  }
+  coins.forEach((x, i) => {
+    for (const k of allOf(x)) {
+      let c = counts.get(k);
+      if (!c) counts.set(k, c = { key: k, tag: null, coins: 0, deps: new Set(), fresh: 0, idx: [] });
+      // the spelling of the first coin that stores it (an implied key always has IMPLY_MIN+ storing coins)
+      if (c.tag == null) { const j = x.keys.indexOf(k); if (j >= 0) c.tag = x.tags[j]; }
+      c.coins++; c.idx.push(i);
+      if (x.deployer) c.deps.add(x.deployer);
+      if (x.fresh) c.fresh++;
+    }
+  });
+  return { entries, coins, counts, pageCoins: coins.length, pageDeployers: pageDeps.size, tagged, ...(words ? { implied } : null) };
 }
 
 /**
@@ -181,15 +239,16 @@ export function hotTags(pt, history = null, standing = STANDING) {
  * (its tag and its sub-tags), subs: [{ key, tag, coinsN }] }]`, most coins first. `coins`: the page coins (one pass over
  * each hot tag's coins: a coin carries at most 3 tags).
  */
-export function nestTags(hot, coins) {
+export function nestTags(hot, coins, words = false) {
   const hotSet = new Map(hot.map((h, i) => [h.key, i]));
   const parent = new Array(hot.length).fill(-1);
   for (let i = 0; i < hot.length; i++) {
     const A = hot[i], over = new Map();
-    for (const ci of A.idx) for (const k of coins[ci].keys) { const j = hotSet.get(k); if (j != null && j !== i) over.set(j, (over.get(j) ?? 0) + 1); }
+    for (const ci of A.idx) for (const k of allOf(coins[ci])) { const j = hotSet.get(k); if (j != null && j !== i) over.set(j, (over.get(j) ?? 0) + 1); }
     let best = -1, bo = 0;
     for (const [j, o] of over) {
-      if (!(hot[j].coins > A.coins) || o < NEST_SHARE * A.coins) continue;
+      // B must have more coins; rule 8: at equal counts the shorter key of an implied pair is the parent
+      if (!(hot[j].coins > A.coins || (words && hot[j].coins === A.coins && holdsKey(A.key, hot[j].key))) || o < NEST_SHARE * A.coins) continue;
       if (o > bo || (o === bo && (hot[j].coins > hot[best].coins || (hot[j].coins === hot[best].coins && j < best)))) { best = j; bo = o; }
     }
     parent[i] = best;
@@ -203,10 +262,12 @@ export function nestTags(hot, coins) {
 }
 
 /** Rule 6: the waves shown this build, from the waves hot now (`now`, nestTags) and the memory; updates the memory. */
-function stableWaves(now, mem, nowS) {
+function stableWaves(now, mem, nowS, words = false) {
   if (!mem) return now;
-  const subOfNow = new Set();
-  for (const w of now) for (const k of w.keys) if (k !== w.key) subOfNow.add(k);
+  const subOfNow = new Set(), keysNow = new Set(), hotKeys = new Set(now.map((w) => w.key));
+  for (const w of now) for (const k of w.keys) { keysNow.add(k); if (k !== w.key) subOfNow.add(k); }
+  // rule 8: a wave not hot now whose key holds the key (or a sub-tag key) of a wave hot now gives way to it
+  if (words) for (const k of mem.waves.keys()) if (!hotKeys.has(k) && runsOf(k).some((r) => keysNow.has(r))) subOfNow.add(k);
   for (const w of now) {
     let m = mem.waves.get(w.key);
     if (!m) mem.waves.set(w.key, m = { since: nowS, lastHot: nowS, shown: false, def: w });
@@ -217,9 +278,9 @@ function stableWaves(now, mem, nowS) {
     // a tag that is a sub-tag of a wave hot now is part of that wave; a wave not hot for HOLD_S goes
     if (subOfNow.has(k) || nowS - m.lastHot >= HOLD_S) { mem.waves.delete(k); mem.members.delete(k); }
   }
-  const hotNow = new Set(now.map((w) => w.key)), out = [];
+  const out = [];
   for (const w of now) if (mem.waves.get(w.key)?.shown) out.push(w);
-  for (const [k, m] of mem.waves) if (m.shown && !hotNow.has(k)) out.push({ ...m.def, held: true });
+  for (const [k, m] of mem.waves) if (m.shown && !hotKeys.has(k)) out.push({ ...m.def, held: true });
   return out;
 }
 
@@ -270,7 +331,7 @@ const byBought = (a, b) => (Number(b.tf?.buyers) || 0) - (Number(a.tf?.buyers) |
  */
 export function wavePost(w, { postIdOf = null, postOf = null } = {}) {
   const info = new Map(w.rowsInfo.map((x) => [x.row, x]));
-  const firstIn = (r) => { const k = info.get(r)?.keys?.[0]; return !!k && w.keys.has(k); };
+  const lists = (r) => firstIn(info.get(r), w.keys);
   const linkOf = (r) => { if (!postIdOf) return null; for (const m of [r.mint, ...(r.copies ?? []).map((c) => c.mint)]) { let id = null; try { id = postIdOf(m); } catch { id = null; } if (id != null && id !== "") return String(id); } return null; };
   const read = (id) => { if (!postOf) return null; try { return postOf(id) ?? null; } catch { return null; } };
   const cand = [];
@@ -292,7 +353,7 @@ export function wavePost(w, { postIdOf = null, postOf = null } = {}) {
   for (const P of cand) {
     // the member entries hanging on P: its post, a post quoting it, or one with the same quoted post
     const on = cand.filter((E) => E.id === P.id || E.qid === P.id || (P.qid && (E.id === P.qid || E.qid === P.qid)));
-    const ok = on.length >= 2 || namesTag(P.post.text, w.keys) || namesTag(P.qtext, w.keys) || P.rows.some(firstIn);
+    const ok = on.length >= 2 || namesTag(P.post.text, w.keys) || namesTag(P.qtext, w.keys) || P.rows.some(lists);
     if (!ok) continue;
     const s = { P, n: on.length, b: on.reduce((t, E) => t + E.b, 0) };
     const at = (x) => (fin(x.P.post.at) ? x.P.post.at : Infinity);
@@ -307,7 +368,7 @@ export function wavePost(w, { postIdOf = null, postOf = null } = {}) {
  */
 export function waveLead(w) {
   const rows = w.rowsInfo.map((x) => x.row);
-  const first = w.rowsInfo.filter((x) => x.keys.length && w.keys.has(x.keys[0])).map((x) => x.row);
+  const first = w.rowsInfo.filter((x) => firstIn(x, w.keys)).map((x) => x.row);
   const r = [...(first.length ? first : rows)].sort(byBought)[0] ?? null;
   const out = {};
   if (r) {
@@ -326,17 +387,18 @@ export function waveLead(w) {
  * `standing`: the standing tags in force (standingSet; default the seed).
  * `header`: WAVE_HEADER, "on" or else off (rule 7). `postIdOf(mint)`: the post a coin links, or null; `postOf(id)`: that
  * post as wavePost reads it, or null (both optional: without them only member cards' posts are read).
+ * `words`: WAVE_WORDS, true / "on" or else off (rule 8: implied keys counted; stats gain `words`).
  * `apply`: return the page with the wave cards in (their members out, not ranked again: the caller ranks), and every
  * listed row carrying `topics` (its stored tags) when it has some; false: `cards` / `loose` are the ones given, untouched.
  * Returns `{ cards, loose, waves: [{ key, tag, subs, coinsN, deployers, entries: [{ key, card, row, held }], strays: [row] }],
  * wave cards (`waveCards`), stats (health coinRows.waveCards without `mode`), topics (pageTopics, for topic_hours) }`.
  */
-export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) => r?.deployer?.wallet ?? null, nowS, history = null, memory = null, apply = false, standing = STANDING, header = "off", postIdOf = null, postOf = null } = {}) {
-  const H = header === "on";
+export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) => r?.deployer?.wallet ?? null, nowS, history = null, memory = null, apply = false, standing = STANDING, header = "off", postIdOf = null, postOf = null, words = false } = {}) {
+  const H = header === "on", W = words === true || words === "on";
   let withPost = 0, withLead = 0;
-  const pt = pageTopics({ cards, loose, topicsOf, creatorOf, nowS });
+  const pt = pageTopics({ cards, loose, topicsOf, creatorOf, nowS, words: W, standing });
   const hot = hotTags(pt, history, standing);
-  const shown = stableWaves(nestTags(hot, pt.coins), memory, nowS);
+  const shown = stableWaves(nestTags(hot, pt.coins, W), memory, nowS, W);
   // each tag key → its shown wave (the first that lists it: those hot now first, by size, then the held ones)
   const waveOf = new Map();
   shown.forEach((w, i) => { for (const k of w.keys) if (!waveOf.has(k)) waveOf.set(k, i); });
@@ -345,7 +407,7 @@ export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) =>
   const carriesOf = pt.coins.map((x) => {
     const s = new Set();
     let f = -1;
-    for (const k of x.keys) { const i = waveOf.get(k); if (i == null) continue; if (f < 0) f = i; s.add(i); }
+    for (const k of allOf(x)) { const i = waveOf.get(k); if (i == null) continue; if (f < 0) f = i; s.add(i); }
     for (const i of s) carry[x.e].set(i, (carry[x.e].get(i) ?? 0) + 1);
     if (f >= 0) first[x.e].set(f, (first[x.e].get(f) ?? 0) + 1);
     return s;
@@ -450,6 +512,7 @@ export function waveCards({ cards = [], loose = [], topicsOf, creatorOf = (r) =>
     strays: formed.reduce((s, w) => s + w.strays.length, 0),
     last: formed.slice(0, LAST_MAX).map((w) => ({ tag: w.tag, subs: w.subs.map((s) => s.tag), entries: w.entries.slice(0, LAST_ENTRIES).map((e) => e.key) })),
     header: { mode: H ? "on" : "off", withPost, withLead },
+    ...(W ? { words: { mode: "on", implied: pt.implied ?? 0 } } : null),
   };
   const report = formed.map((w, i) => ({ key: w.key, tag: w.tag, subs: w.subs.map((s) => ({ tag: s.tag, coinsN: s.coinsN })), held: !!w.held, coinsN: waveCardsOut[i].coinsN, rows: w.rowsInfo.length, deployers: waveCardsOut[i].wave.deployers, entries: w.entries.map(({ key, card, row, held: h }) => ({ key, card, row, held: h })), strays: w.strays, line: waveCardsOut[i].line }));
   if (!apply) return { cards, loose, waves: report, waveCards: waveCardsOut, stats, topics: pt };

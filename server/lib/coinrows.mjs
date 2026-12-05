@@ -450,6 +450,9 @@ export class CoinRows {
     // WAVE_HEADER (attach({ waveHeader }), Stage 3 Part A, lib/wave-cards.mjs rule 7): "on" or "off"; health
     // coinRows.waveCards.header counts what "on" gives in both modes
     this.waveHeader = "off";
+    // WAVE_WORDS (attach({ waveWords }), Stage 4, lib/wave-cards.mjs rule 8): "on" or "off"; health
+    // coinRows.waveCards.words { mode, implied } only when on (the waves and the topic_hours rows count implied keys)
+    this.waveWords = "off";
     // early offers: mint → { at (unix s, its first counted buy), users: Set of buyers | null once offered }
     this.early = new Map(); this.earlyStats = { triggers: 0, builds: 0, untracked: 0, dropped: 0 };
     this.earlyTimer = null; this.lastStoryTf = "5m"; // the early build's timer; the stories view a visitor last asked for
@@ -467,7 +470,9 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader, waveWords } = {}) {
+    // WAVE_WORDS: "on", else off
+    if (waveWords !== undefined) { this.waveWords = waveWords === "on" ? "on" : "off"; if (this.waveStats) { const { words: _w, ...s } = this.waveStats; this.waveStats = this.waveWords === "on" ? { ...s, words: { mode: "on", implied: 0 } } : s; } }
     // WAVE_STANDING / WAVE_ALLOW (`{ add, allow }`): the standing tags in force (lib/wave-cards.mjs standingSet)
     if (waveStanding !== undefined) this.waveStanding = standingSet(waveStanding ?? {});
     // WAVE_HEADER: "on", else off
@@ -475,7 +480,7 @@ export class CoinRows {
     // WAVE_CARDS: "shadow" or "on", else off (nothing computed, nothing read)
     if (wc !== undefined) {
       this.waveCards = wc === "shadow" || wc === "on" ? wc : "off";
-      this.waveStats = this.waveCards !== "off" ? { mode: this.waveCards, hot: [], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [], header: { mode: this.waveHeader, withPost: 0, withLead: 0 } } : null;
+      this.waveStats = this.waveCards !== "off" ? { mode: this.waveCards, hot: [], waves: 0, entriesWouldJoin: 0, coinsWouldJoin: 0, strays: 0, last: [], header: { mode: this.waveHeader, withPost: 0, withLead: 0 }, ...(this.waveWords === "on" ? { words: { mode: "on", implied: 0 } } : null) } : null;
       this.waveMem = this.waveCards !== "off" ? this.waveMem ?? new WaveMemory() : null;
     }
     // COIN_LINE_FALLBACK (lib/coin-lines.mjs coinServerLine `fallback`): "on", else off
@@ -1381,7 +1386,7 @@ export class CoinRows {
       return v;
     };
     const header = this.waveHeader;
-    const res = waveCards({ cards: g.cards, loose: g.loose, topicsOf: (m) => nt.topicsOf(m), creatorOf, nowS, history: this.#topicHistory(nowS), memory: this.waveMem, apply, standing: this.waveStanding, header, postIdOf: (m) => ids?.get(m) ?? null, postOf });
+    const res = waveCards({ cards: g.cards, loose: g.loose, topicsOf: (m) => nt.topicsOf(m), creatorOf, nowS, history: this.#topicHistory(nowS), memory: this.waveMem, apply, standing: this.waveStanding, header, postIdOf: (m) => ids?.get(m) ?? null, postOf, words: this.waveWords === "on" });
     this.waveStats = { mode: this.waveCards, ...res.stats };
     const hour = Math.floor(nowS / 3600) * 3600;
     if (this.waveHourAt !== hour && typeof model.db?.topicHoursPut === "function") {

@@ -1,6 +1,6 @@
 # Wave cards: every coin of one wave on one card (TOPIC_TAGS, WAVE_CARDS)
 
-Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0), and Stage 3 Part A (3e793a0); Stage 3 Part B is not. Coding is Opus's job; this is the brief.
+Design by Fable, Dec 4 2026. Stages 1 and 2 are built (175465c, b537fe0), and Stage 3 Part A (3e793a0); Stage 4 is built too; Stage 3 Part B is not. Coding is Opus's job; this is the brief.
 
 ## Why
 
@@ -220,3 +220,43 @@ Test F instruction (the Stage 1 section starts from this):
     "christmas", "elon musk", "zcash", "post-quantum", "pokemon", "cats"). A coin named for a word, figure, food or
     slang of a culture or religion gets that culture's tag even when it names no occasion.
     [] only when the name and text say nothing at all.
+
+## Stage 4: a tag that contains another tag (WAVE_WORDS=off|on)
+
+Design by Fable, Dec 5 2026. Built by Opus the same day (switch default off). Replay of the Dec 5 page: off = "Post-quantum" 8 coins and "Quantum" 5 as two waves; on = one "Quantum" wave of 18 coins with sub-tag "post-quantum" 8, the other waves unchanged.
+
+### Why
+
+The live page showed two waves about one thing: "Quantum" and "Post-quantum". Rule 2 (nesting) merges two tags only when 80% of one's coins also carry the other. The tagger never gives both: on the Dec 5 page 10 coins carried "quantum", 8 "post quantum", 2 "quantum safe", 2 "quantum resistant", and no coin carried two of them. The same gap left The Quantum Cat ("quantum computing") counted as "tagged otherwise" on the Quantum wave.
+
+### The rule
+
+1. **Implied tags.** A coin carrying a tag whose key (topicKey) is a phrase of 2+ words also carries, as an implied tag, every shorter key that is a run of consecutive words inside it ("post quantum" implies "quantum"; "quantum safe" implies "quantum"; "new york city" implies "new york" and "york city" and each single word), but only a shorter key that:
+   - IMPLY_MIN (2) or more page coins carry as a stored tag of their own (so "post" is not made up out of "post quantum"), and
+   - is not a standing tag ("quantum cat" does not feed "cat").
+   A key implies nothing longer than itself and nothing of its own length.
+2. **Where it counts.** Everywhere rule 1 to 3 and 6 count carriers: the tag's coins, deployers and fresh launches (hot test, the 12% standing share, lift), nesting, joining ("carriers outnumber coins tagged otherwise"), the hold, strays, and topicHourRows (the hours recorded from now on hold the same counts the hot test uses; older hours hold stored tags only, so a short tag's lift reads a little high for a week: accepted). A coin is counted once per key however it comes by it.
+3. **Order.** An implied key sits right after the stored tag it comes from, shortest phrase last among several, and never moves a stored tag. So "the tag a coin lists first" is unchanged for stored tags, and a coin whose first stored tag implies the wave's tag lists the wave first too (the `first` count of rule 3, wavePost's "its coin lists the tag first", waveLead's pick).
+4. **Nesting follows.** No new nesting rule: every "post quantum" coin now carries "quantum", so when both are hot the longer one nests at 100% (the shorter has at least as many coins; at equal counts the shorter key is the parent, which rule 2 does not do today: add that tie rule for an implied pair only).
+5. **A held wave gives way.** A wave kept only by the hold (not hot now) whose key implies the key (or a sub-tag key) of a wave hot now is dropped from the memory at once, with its members (as a tag that became a sub-tag is today).
+6. **What the reader sees.** Nothing new in the payload shape. The wave is titled by the short tag; the longer tags show as sub-tags when hot, else in `wave.also` (they have 2+ coins) with their stored spelling. A row's `topics` stay its stored tags: an implied tag is never written to a row, to the DB or to the model.
+7. **Off** (the default): byte for byte as today.
+
+### Code
+
+- `lib/wave-cards.mjs`: pageTopics takes `words` (boolean); the coins keep their stored `keys` / `tags` for what rule 6 shows, and carry the implied keys for counting (how is the builder's choice; one pass, still linear: a tag has at most a few words). waveCards takes `words` and passes it on. Health `waveCards.words { mode, implied }` (`implied`: coins that got 1+ implied key this build), filled only when on.
+- `lib/config.mjs` WAVE_WORDS (oneOf off|on, default off), `index.mjs` attach, README row, as WAVE_HEADER was added.
+- `lib/coinrows.mjs`: pass the switch to waveCards and to whatever feeds topic_hours.
+
+### Tests (test/wave-cards.test.mjs, test/config.test.mjs; named files only)
+
+- off: a page with "quantum" x5 and "post quantum" x5 gives two hot tags and no nesting, as today.
+- on: the same page gives one wave "quantum" (10 coins) with sub-tag "post quantum".
+- on: "quantum computing" x1 on a card with two "quantum" coins counts as a carrier (no "tagged otherwise").
+- on: "post quantum" x5 with "post" on 1 coin implies no "post"; with "post" on 2 coins it does.
+- on: "quantum cat" does not raise the standing tag "cat".
+- on: a coin with stored tags ["post quantum", "quantum"] counts once for "quantum".
+- on: rows' `topics` in the applied page hold stored tags only.
+- on: a held "post quantum" wave is dropped in the build where "quantum" is hot.
+- on: equal counts (every "quantum" carrier is implied from "post quantum" plus 2 stored... build a case where both have the same coins): the short key is the parent.
+- the Dec 5 fixture still passes with the switch off.

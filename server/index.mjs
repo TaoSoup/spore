@@ -145,6 +145,9 @@ if (cfg.waveCards.mode !== "off") { model.coinRows?.attach({ waveCards: cfg.wave
 // WAVE_HEADER=on (docs/THEME-CARDS-SPEC.md Stage 3 Part A, lib/wave-cards.mjs rule 7): a wave card's header is built from
 // the wave itself (its counts, a post only when about the wave, else its most-bought coin); off: as before
 if (cfg.waveHeader.mode === "on") { model.coinRows?.attach({ waveHeader: "on" }); log.info(`wave header: on${cfg.waveCards.mode === "on" ? "" : ` (WAVE_CARDS is ${cfg.waveCards.mode}: no wave card is shown)`}`); }
+// WAVE_WORDS=on (docs/THEME-CARDS-SPEC.md Stage 4, lib/wave-cards.mjs rule 8): a tag that contains another ("post quantum")
+// also counts for it ("quantum") when 2+ page coins store that one; counting only, rows keep their stored tags; off: as before
+if (cfg.waveWords.mode === "on") { model.coinRows?.attach({ waveWords: "on" }); log.info(`wave words: on${cfg.waveCards.mode === "off" ? " (WAVE_CARDS is off: nothing is counted)" : ""}`); }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.
