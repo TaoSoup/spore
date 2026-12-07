@@ -33,10 +33,12 @@ export function clientFor(o) {
   return async () => {
     const c = await base();
     return { messages: { create: async (req, opts) => {
+      const t0 = Date.now();
       const res = await c.messages.create(req, opts);
+      const wallMs = Date.now() - t0;
       const user = typeof req.messages[0].content === "string" ? req.messages[0].content : req.messages[0].content.map((b) => b?.text ?? "").join("");
       const ns = [...user.matchAll(/"n":\s*(\d+)/g)].map((m) => Number(m[1]));
-      appendFileSync(o.dump, JSON.stringify({ system: String(Array.isArray(req.system) ? req.system.map((b) => b.text).join("") : req.system ?? "").slice(0, 80), max_tokens: req.max_tokens, ns, stop: res.stop_reason, out: res.usage?.output_tokens, reply: res.content?.[0]?.text ?? "" }) + "\n");
+      appendFileSync(o.dump, JSON.stringify({ system: String(Array.isArray(req.system) ? req.system.map((b) => b.text).join("") : req.system ?? "").slice(0, 80), max_tokens: req.max_tokens, ns, stop: res.stop_reason, in: res.usage?.input_tokens, out: res.usage?.output_tokens, wallMs, serverMs: res.timing?.totalMs ?? null, reply: res.content?.[0]?.text ?? "" }) + "\n");
       return res;
     } } };
   };
