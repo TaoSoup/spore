@@ -1,0 +1,127 @@
+// lib/local-openai.mjs: the tagger's request as an OpenAI chat-completions body (system, pictures, the reply schema as
+// json_schema, thinking off, sampling), the client's answers and failures in the tagger's shapes, the loopback-only host,
+// the probe's --api/--sampling flags and the one-token choice read from top_logprobs. Fakes only: no network.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { toOpenAI, openaiClientFactory, parseSampling, chooseOption, optionLines, QWEN_NOTHINK_SAMPLING, DEFAULT_SAMPLING } from "../lib/local-openai.mjs";
+import { classifyError, buildRequest } from "../lib/narrtags.mjs";
+import { parseArgs } from "../scripts/local-model-probe.mjs";
+
+const coin = (mint) => ({ mint, name: `${mint} coin`, symbol: mint.toUpperCase(), description: "says what it is about", website: null, twitter: null, post: null, parent: null, asks: 0 });
+const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+/** A fetch that answers `reply(body)` (an object = 200 JSON, a number = that status, an Error = thrown) and keeps each call. */
+function fakeFetch(reply) {
+  const calls = [];
+  const f = async (url, init) => {
+    const body = JSON.parse(init.body);
+    calls.push({ url, body });
+    const r = reply(body, calls.length);
+    if (r instanceof Error) throw r;
+    if (typeof r === "number") return { ok: false, status: r, json: async () => ({}) };
+    return { ok: true, status: 200, json: async () => r };
+  };
+  f.calls = calls;
+  return f;
+}
+const chat = (content, extra = {}) => ({ choices: [{ message: { content }, finish_reason: "stop", ...extra }], usage: { prompt_tokens: 900, completion_tokens: 40 }, timings: { prompt_ms: 1500, predicted_ms: 1000, prompt_per_second: 600, predicted_per_second: 40 } });
+
+test("toOpenAI: one system text (cache marks dropped), pictures as data-URL parts after their line, the schema as strict json_schema, thinking off, Claude-only fields left out", () => {
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [{ ...coin("a"), picture: png }, coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true });
+  assert.ok(req.thinking && req.system[0].cache_control);
+  const o = toOpenAI(req, { model: "qwen4" });
+  assert.equal(o.model, "qwen4");
+  assert.deepEqual([o.stream, o.max_tokens, o.temperature], [false, req.max_tokens, 0]);
+  assert.equal(o.messages[0].role, "system");
+  assert.equal(o.messages[0].content, req.system.map((b) => b.text).join(""));
+  const parts = o.messages[1].content;
+  assert.ok(Array.isArray(parts));
+  const img = parts.findIndex((p) => p.type === "image_url");
+  assert.ok(img > 0 && parts[img - 1].type === "text", "the picture follows its text");
+  assert.match(parts[img].image_url.url, /^data:image\/png;base64,/);
+  assert.deepEqual(o.response_format, { type: "json_schema", json_schema: { name: "answer", strict: true, schema: req.output_config.format.schema } });
+  assert.deepEqual(o.chat_template_kwargs, { enable_thinking: false, reasoning_effort: "off" });
+  for (const k of ["thinking", "output_config", "system"]) assert.equal(o[k], undefined, k);
+  assert.ok(!JSON.stringify(o).includes("cache_control"));
+  // text only: one plain string; no schema: json_object; sampling spread into the body
+  const t = toOpenAI({ max_tokens: 50, system: "s", messages: [{ role: "user", content: [{ type: "text", text: "x" }, { type: "text", text: "y" }] }] }, { model: "m", sampling: QWEN_NOTHINK_SAMPLING });
+  assert.equal(t.messages[1].content, "xy");
+  assert.deepEqual(t.response_format, { type: "json_object" });
+  assert.deepEqual([t.temperature, t.top_p, t.top_k, t.min_p, t.presence_penalty], [0.7, 0.8, 20, 0, 1.5]);
+});
+
+test("openaiClientFactory: posts to /v1/chat/completions, answers in the SDK's shape with timings; length -> max_tokens; thinking-only replies are empty and counted", async () => {
+  const stats = {};
+  const f = fakeFetch((b, n) => (n === 1 ? chat('{"coins":[]}') : n === 2 ? chat("{", { finish_reason: "length" }) : { choices: [{ message: { content: "", reasoning_content: "let me think" } }] }));
+  const client = await openaiClientFactory({ host: "http://127.0.0.1:8090/", model: "qwen4", fetchFn: f, stats })();
+  const req = { max_tokens: 64, system: "s", messages: [{ role: "user", content: "hi" }] };
+  const a = await client.messages.create(req);
+  assert.equal(f.calls[0].url, "http://127.0.0.1:8090/v1/chat/completions");
+  assert.deepEqual([a.model, a.local, a.stop_reason, a.content[0].text], ["qwen4", true, "end_turn", '{"coins":[]}']);
+  assert.deepEqual(a.usage, { input_tokens: 900, output_tokens: 40 });
+  assert.deepEqual([a.timing.promptMs, a.timing.genMs, a.timing.promptPerS, a.timing.genPerS], [1500, 1000, 600, 40]);
+  assert.equal((await client.messages.create(req)).stop_reason, "max_tokens");
+  const c = await client.messages.create(req);
+  assert.equal(c.content[0].text, "");
+  assert.equal(stats.thinkingLeaks, 1);
+});
+
+test("openaiClientFactory: failures in classifyError's classes, never the server's words; a host off this machine is refused", async () => {
+  const req = { max_tokens: 8, system: "", messages: [{ role: "user", content: "x" }] };
+  const cls = async (reply) => { const c = await openaiClientFactory({ host: "http://localhost:8090", model: "m", fetchFn: fakeFetch(reply) })(); try { await c.messages.create(req); } catch (e) { return [classifyError(e).cls, e.message]; } return null; };
+  assert.equal((await cls(() => 404))[0], "model_not_found");
+  assert.equal((await cls(() => 503))[0], "server_error");
+  assert.equal((await cls(() => 400))[0], "bad_request");
+  assert.equal((await cls(() => new TypeError("fetch failed: secret detail")))[0], "network");
+  assert.ok(!(await cls(() => new TypeError("fetch failed: secret detail")))[1].includes("secret"));
+  const te = new Error("t"); te.name = "TimeoutError";
+  assert.equal((await cls(() => te))[0], "timeout");
+  for (const h of ["http://10.0.0.5:8090", "https://example.com", "http://127.0.0.1:8090/v1", "ftp://127.0.0.1"]) assert.throws(() => openaiClientFactory({ host: h, model: "m" }), /on this machine/, h);
+});
+
+test("parseSampling: default temperature 0, 'qwen' the card's non-thinking set, key=value pairs checked by key and range", () => {
+  assert.deepEqual(parseSampling(""), DEFAULT_SAMPLING);
+  assert.deepEqual(parseSampling(undefined), { temperature: 0 });
+  assert.deepEqual(parseSampling("Qwen"), QWEN_NOTHINK_SAMPLING);
+  assert.deepEqual(parseSampling("temperature=0.2, top_k=20,presence_penalty=0"), { temperature: 0.2, top_k: 20, presence_penalty: 0 });
+  for (const bad of ["temp=0.2", "temperature", "temperature=", "temperature=3", "top_k=2.5", "top_p=x", "seed=-1", "a=b=c"]) assert.throws(() => parseSampling(bad), /sampling/, bad);
+});
+
+test("local-model-probe flags: --api ollama by default, openai accepted, anything else and bad sampling refused", () => {
+  const base = ["--db", "d", "--ref", "r", "--out", "o"];
+  assert.deepEqual([parseArgs(base).api, parseArgs(base).sampling], ["ollama", ""]);
+  const o = parseArgs([...base, "--api", "openai", "--host", "http://127.0.0.1:8090", "--model", "qwen4", "--sampling", "qwen"]);
+  assert.deepEqual([o.api, o.host, o.model, o.sampling], ["openai", "http://127.0.0.1:8090", "qwen4", "qwen"]);
+  const d = parseArgs([...base, "--api", "openai"]);
+  assert.deepEqual([d.host, d.model], ["http://127.0.0.1:8090", "qwen4-35b-a3b"], "openai never falls back to Ollama's port");
+  assert.throws(() => parseArgs([...base, "--api", "vllm"]), /--api/);
+  assert.throws(() => parseArgs([...base, "--sampling", "temp=1"]), /sampling/);
+});
+
+const lp = (pairs) => ({ choices: [{ message: { content: pairs[0][0] }, finish_reason: "length", logprobs: { content: [{ token: pairs[0][0], logprob: Math.log(pairs[0][1]), top_logprobs: pairs.map(([token, p]) => ({ token, logprob: Math.log(p) })) }] } }] });
+
+test("chooseOption: one token with top_logprobs; the pick and per-option probabilities from the letters (spellings added, the chosen token once)", async () => {
+  const f = fakeFetch(() => lp([["B", 0.6], [" B", 0.1], ["A", 0.2], ["b", 0.05], ["The", 0.05]]));
+  const r = await chooseOption({ host: "http://127.0.0.1:8090", model: "q", system: "sys", question: "Same subject?", options: ["yes", "no", "unsure"], fetchFn: f });
+  const body = f.calls[0].body;
+  assert.deepEqual([body.max_tokens, body.logprobs, body.top_logprobs, body.temperature], [1, true, 20, 0]);
+  assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false, reasoning_effort: "off" });
+  assert.equal(body.messages[0].content, "sys");
+  assert.match(body.messages[1].content, /A\. yes\nB\. no\nC\. unsure/);
+  assert.match(body.messages[1].content, /\(A-C\)/);
+  assert.deepEqual([r.pick, r.letter], [1, "B"]);
+  assert.ok(Math.abs(r.mass - 0.95) < 1e-9, String(r.mass));
+  assert.ok(Math.abs(r.probs[1] - 0.75 / 0.95) < 1e-9 && Math.abs(r.probs[0] - 0.2 / 0.95) < 1e-9 && r.probs[2] === 0);
+});
+
+test("chooseOption: low letter mass is unusable; no logprobs falls back to the plain letter with no confidence; option count checked", async () => {
+  const low = await chooseOption({ host: "http://127.0.0.1:8090", model: "q", question: "q", options: ["x", "y"], fetchFn: fakeFetch(() => lp([["I", 0.7], ["A", 0.2], ["B", 0.1]])) });
+  assert.deepEqual([low.pick, low.why], [null, "low_mass"]);
+  const plain = await chooseOption({ host: "http://127.0.0.1:8090", model: "q", question: "q", options: ["x", "y"], fetchFn: fakeFetch(() => chat("B")) });
+  assert.deepEqual([plain.pick, plain.letter, plain.probs, plain.why], [1, "B", null, "no_logprobs"]);
+  const junk = await chooseOption({ host: "http://127.0.0.1:8090", model: "q", question: "q", options: ["x", "y"], fetchFn: fakeFetch(() => chat("Sure")) });
+  assert.equal(junk.pick, null);
+  await assert.rejects(chooseOption({ model: "q", question: "q", options: ["only"] }), /2 to 26/);
+  await assert.rejects(chooseOption({ model: "q", question: "q", options: Array.from({ length: 27 }, (_, i) => `o${i}`) }), /2 to 26/);
+  await assert.rejects(chooseOption({ host: "http://8.8.8.8", model: "q", question: "q", options: ["a", "b"] }), /on this machine/);
+  assert.equal(optionLines(["a\n b", "c".repeat(300)]).split("\n")[1].length, 3 + 200);
+});

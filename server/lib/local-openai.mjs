@@ -1,0 +1,188 @@
+// A local model behind an OpenAI-compatible server (llama.cpp llama-server, Strata, LM Studio...) for the tagger's local
+// route, beside lib/local-model.mjs's Ollama client. Built for running a mixture-of-experts model larger than the GPU
+// (Qwen4-35B-A3B on a 12 GB card: llama-server keeps the experts in RAM, `--n-cpu-moe`), which Ollama cannot place
+// per expert. NOT wired into the server: lib/narrtags.mjs still makes the Ollama client; only the probes use this
+// (scripts/local-model-probe.mjs --api openai); chooseOption has no caller yet. docs/LOCAL-OPENAI-RUNTIME.md.
+//
+// 1. openaiClientFactory: the same Anthropic-SDK-shaped client as ollamaClientFactory (messages.create, failures in
+//    classifyError's shapes, the answer marked `local: true`), asking POST {host}/v1/chat/completions. The reply schema
+//    goes as response_format json_schema (llama-server turns it into a grammar, so the reply is valid JSON of that
+//    shape); thinking is switched off in the chat template (Qwen thinks by default and would spend the whole answer
+//    allowance on it). A reply whose text is empty but whose reasoning is not is an empty answer (malformed), counted
+//    in `thinkingLeaks`.
+// 2. chooseOption ("openjev-style" choice): for a question with a fixed set of answers, the model is asked for ONE
+//    token, the option's letter, and the answer is read from that token's probabilities (top_logprobs), not from
+//    generated JSON: one forward pass over the prompt and a single decoded token instead of ~100. Returns the pick, the
+//    probability of every option (renormalised over the options) and `mass` (how much of the token's probability fell
+//    on option letters; under MIN_MASS the reply is unusable: the model wanted to say something else).
+//
+// Sampling (parseSampling): the tagger's requests to Ollama use temperature 0; the same here unless the probe passes
+// another set (Qwen's own non-thinking card values: temperature=0.7,top_p=0.8,top_k=20,min_p=0,presence_penalty=1.5).
+// Coin text sent here never leaves the machine: `host` must be a loopback origin (loopbackOrigin), checked at make.
+import { loopbackOrigin, DEFAULT_LOCAL_CTX, DEFAULT_LOCAL_TIMEOUT_MS } from "./local-model.mjs";
+
+export const DEFAULT_OPENAI_URL = "http://127.0.0.1:8090";
+/** Sampling keys the probes may set (anything else is refused, so a typo is never sent silently). */
+export const SAMPLING_KEYS = Object.freeze({ temperature: [0, 2], top_p: [0, 1], top_k: [0, 1000], min_p: [0, 1], presence_penalty: [-2, 2], frequency_penalty: [-2, 2], repeat_penalty: [0, 3], seed: [0, 2 ** 31 - 1] });
+export const DEFAULT_SAMPLING = Object.freeze({ temperature: 0 });
+/** Qwen's model-card values for non-thinking mode (Qwen4-35B-A3B card, Dec 2026). */
+export const QWEN_NOTHINK_SAMPLING = Object.freeze({ temperature: 0.7, top_p: 0.8, top_k: 20, min_p: 0, presence_penalty: 1.5 });
+/** chooseOption: at most this many options (single-token letters A-Z). */
+export const CHOICE_MAX = 26;
+/** chooseOption: the letters' share of the answer token's probability under this is an unusable reply. */
+export const MIN_MASS = 0.5;
+/** top_logprobs asked for (OpenAI's cap is 20; llama-server accepts it). */
+export const TOP_LOGPROBS = 20;
+
+/** "temperature=0.7,top_p=0.8" (or "qwen" for QWEN_NOTHINK_SAMPLING, "" for DEFAULT_SAMPLING) as an object; throws on an unknown key or a value out of range. */
+export function parseSampling(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return { ...DEFAULT_SAMPLING };
+  if (s.toLowerCase() === "qwen") return { ...QWEN_NOTHINK_SAMPLING };
+  const out = {};
+  for (const part of s.split(",")) {
+    const [k, v, extra] = part.split("=").map((x) => x.trim());
+    const range = Object.hasOwn(SAMPLING_KEYS, k) ? SAMPLING_KEYS[k] : null;
+    if (!range || extra !== undefined || v === undefined || v === "") throw new Error(`sampling: "${part.slice(0, 40)}" is not key=value with a known key (${Object.keys(SAMPLING_KEYS).join(", ")})`);
+    const n = Number(v);
+    if (!Number.isFinite(n) || n < range[0] || n > range[1]) throw new Error(`sampling: ${k} must be a number from ${range[0]} to ${range[1]}`);
+    if ((k === "top_k" || k === "seed") && !Number.isInteger(n)) throw new Error(`sampling: ${k} must be a whole number`);
+    out[k] = n;
+  }
+  return out;
+}
+
+/** The chat-template switches that turn thinking off (Qwen's `enable_thinking`; Qwen4's card also names `reasoning_effort`). */
+const NO_THINKING = Object.freeze({ enable_thinking: false, reasoning_effort: "off" });
+
+/**
+ * The Anthropic request as an OpenAI /v1/chat/completions body: the system text (cache marks dropped), the user text,
+ * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
+ * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
+ */
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING }) {
+  const system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
+  const c = req.messages[0].content;
+  let user;
+  if (typeof c === "string") user = c;
+  else if (!c.some((b) => b?.type === "image")) user = c.map((b) => b?.text ?? "").join("");
+  else {
+    user = [];
+    let text = "";
+    for (const b of c) {
+      if (b?.type === "image") {
+        if (text) { user.push({ type: "text", text }); text = ""; }
+        user.push({ type: "image_url", image_url: { url: `data:${b.source?.media_type ?? "image/png"};base64,${b.source?.data ?? ""}` } });
+      } else text += b?.text ?? "";
+    }
+    if (text) user.push({ type: "text", text });
+  }
+  const schema = req.output_config?.format?.schema;
+  return {
+    model, stream: false, max_tokens: req.max_tokens,
+    messages: [{ role: "system", content: system }, { role: "user", content: user }],
+    response_format: schema ? { type: "json_schema", json_schema: { name: "answer", strict: true, schema } } : { type: "json_object" },
+    chat_template_kwargs: { ...NO_THINKING },
+    ...sampling,
+  };
+}
+
+/** Failures in lib/narrtags.mjs classifyError's shapes, never with the server's own words (as ollamaClientFactory). */
+async function post(fetchFn, url, body, { timeoutMs, signal }) {
+  const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+  let res;
+  try { res = await fetchFn(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: sig }); }
+  catch (e) { throw Object.assign(new Error("local server unreachable"), { name: e?.name === "TimeoutError" ? "TimeoutError" : "NetworkError" }); }
+  if (!res.ok) throw Object.assign(new Error(`local server ${res.status}`), { status: res.status === 404 ? 404 : res.status >= 500 ? 500 : 400 });
+  try { return await res.json(); } catch { return null; }
+}
+
+function originOf(host) {
+  const o = loopbackOrigin(host);
+  if (!o) throw new Error("the local server must be an http(s) URL on this machine (127.0.0.1, localhost or [::1], no path)");
+  return o;
+}
+
+/**
+ * A client in the Anthropic SDK's shape (messages.create) that asks the OpenAI-compatible server at `host`. The answer
+ * carries `model`, `local: true`, `usage` and `timing` ({ totalMs, promptMs, genMs, promptPerS, genPerS } from
+ * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
+ * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
+ */
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, fetchFn = fetch, stats = null }) => {
+  const base = originOf(host);
+  void numCtx;
+  return async () => ({
+    messages: {
+      create: async (req, opts = {}) => {
+        const t0 = Date.now();
+        const j = await post(fetchFn, `${base}/v1/chat/completions`, toOpenAI(req, { model, sampling }), { timeoutMs, signal: opts.signal });
+        const ch = j?.choices?.[0], msg = ch?.message ?? {};
+        let text = typeof msg.content === "string" ? msg.content : "";
+        if (!text.trim() && typeof msg.reasoning_content === "string" && msg.reasoning_content.trim()) { text = ""; if (stats) stats.thinkingLeaks = (stats.thinkingLeaks ?? 0) + 1; }
+        const t = j?.timings ?? {};
+        return {
+          model, local: true,
+          stop_reason: ch?.finish_reason === "length" ? "max_tokens" : "end_turn",
+          usage: { input_tokens: Number(j?.usage?.prompt_tokens) || 0, output_tokens: Number(j?.usage?.completion_tokens) || 0 },
+          content: [{ type: "text", text }],
+          timing: { totalMs: Date.now() - t0, promptMs: Number(t.prompt_ms) || null, genMs: Number(t.predicted_ms) || null, promptPerS: Number(t.prompt_per_second) || null, genPerS: Number(t.predicted_per_second) || null },
+        };
+      },
+    },
+  });
+};
+
+const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+/** The option list as the model reads it: "A. first\nB. second". Options are cut to 200 characters, one line each. */
+export function optionLines(options) {
+  return options.map((o, i) => `${LETTERS[i]}. ${String(o ?? "").replace(/\s+/g, " ").trim().slice(0, 200)}`).join("\n");
+}
+
+/**
+ * The openjev-style choice: `options` (2..CHOICE_MAX strings) answered by one token. Resolves `{ pick (index) | null,
+ * letter, probs: [per option, summing to 1], mass, ms, why? }`; `pick` null when the reply is unusable (`why`:
+ * "no_logprobs" — the server sent none —, "low_mass", "empty"). Fails as openaiClientFactory does (classifyError shapes).
+ */
+export async function chooseOption({ host = DEFAULT_OPENAI_URL, model, system = "", question, options, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, fetchFn = fetch, signal = null, minMass = MIN_MASS, sampling = DEFAULT_SAMPLING }) {
+  if (!Array.isArray(options) || options.length < 2 || options.length > CHOICE_MAX) throw new Error(`chooseOption needs 2 to ${CHOICE_MAX} options`);
+  const base = originOf(host);
+  const letters = LETTERS.slice(0, options.length);
+  const user = `${String(question ?? "").trim()}\n\n${optionLines(options)}\n\nAnswer with the letter of one option (${letters[0]}-${letters.at(-1)}) and nothing else.`;
+  const body = {
+    model, stream: false, max_tokens: 1, logprobs: true, top_logprobs: TOP_LOGPROBS,
+    messages: [...(system ? [{ role: "system", content: system }] : []), { role: "user", content: user }],
+    chat_template_kwargs: { ...NO_THINKING },
+    ...sampling,
+  };
+  const t0 = Date.now();
+  const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal });
+  const ms = Date.now() - t0;
+  const ch = j?.choices?.[0];
+  const first = ch?.logprobs?.content?.[0];
+  const said = String(ch?.message?.content ?? "").trim().toUpperCase();
+  if (!first || !Array.isArray(first.top_logprobs)) {
+    // no probabilities: the plain letter, if it is one, with no confidence
+    const i = said.length === 1 ? letters.indexOf(said) : -1;
+    return { pick: i >= 0 ? i : null, letter: i >= 0 ? said : null, probs: null, mass: null, ms, why: "no_logprobs" };
+  }
+  // each distinct token once (the chosen one is also listed in top_logprobs); " A", "A" and "a" are different tokens
+  // naming the same option, so their probabilities add
+  const p = new Array(options.length).fill(0), seen = new Set();
+  for (const t of [...first.top_logprobs, first]) {
+    const raw = String(t?.token ?? "");
+    if (seen.has(raw) || !Number.isFinite(t?.logprob)) continue;
+    seen.add(raw);
+    const tok = raw.trim().toUpperCase();
+    const i = tok.length === 1 ? letters.indexOf(tok) : -1;
+    if (i >= 0) p[i] += Math.exp(t.logprob);
+  }
+  const mass = Math.min(1, p.reduce((s, x) => s + x, 0));
+  if (mass <= 0) return { pick: null, letter: null, probs: null, mass: 0, ms, why: "empty" };
+  const probs = p.map((x) => x / mass);
+  if (mass < minMass) return { pick: null, letter: null, probs, mass, ms, why: "low_mass" };
+  let best = 0;
+  for (let i = 1; i < probs.length; i++) if (probs[i] > probs[best]) best = i;
+  return { pick: best, letter: letters[best], probs, mass, ms };
+}

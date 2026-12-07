@@ -19,10 +19,17 @@ import { runProbe } from "./quorum-probe.mjs";
 import { titleKey } from "../lib/narrtags.mjs";
 // the Ollama client is the tagger's own (lib/local-model.mjs, NARRATIVE_LOCAL)
 import { ollamaClientFactory } from "../lib/local-model.mjs";
+import { openaiClientFactory, parseSampling, DEFAULT_OPENAI_URL } from "../lib/local-openai.mjs";
 
-const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx" };
+// --api openai: the model behind an OpenAI-compatible server (llama-server, lib/local-openai.mjs) instead of Ollama;
+// --sampling: its sampling (parseSampling: "qwen" or key=value,...; default temperature 0, as the Ollama client)
+const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling" };
+export function clientFor(o) {
+  if (o.api === "openai") return openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling) });
+  return ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" });
+}
 export function parseArgs(argv) {
-  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384 };
+  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "" };
   for (let i = 0; i < argv.length; i++) {
     const k = FLAGS[argv[i]];
     if (!k) throw new Error(`unknown option ${String(argv[i]).slice(0, 40)}`);
@@ -31,6 +38,14 @@ export function parseArgs(argv) {
     o[k] = k === "numCtx" ? Number(v) : v;
   }
   for (const k of ["db", "ref", "out"]) if (!o[k]) throw new Error(`--${k} is required`);
+  if (!["ollama", "openai"].includes(o.api)) throw new Error("--api must be ollama or openai");
+  // the OpenAI-compatible server's own defaults when not given (never Ollama's port: Ollama answers /v1 too and would
+  // be measured instead, silently)
+  if (o.api === "openai") {
+    if (!argv.some((a) => a === "--host" || a.startsWith("--host="))) o.host = DEFAULT_OPENAI_URL;
+    if (!argv.some((a) => a === "--model" || a.startsWith("--model="))) o.model = "qwen4-35b-a3b";
+  }
+  parseSampling(o.sampling);
   return o;
 }
 
@@ -66,7 +81,7 @@ async function main() {
   const started = Date.now();
   const report = await runProbe(
     { db: o.db, out: o.out, mints, until: ref.windowEnd, sinceHours: ref.sinceHours, seed: ref.seed, imgDir: o.imgDir, bAngle: "isolated", maxUsd: 1e6, perMin: 1e6, quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5" },
-    { clientFactory: ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" }) },
+    { clientFactory: clientFor(o) },
   );
   // fairness: a reference answer naming a narrative this run did not offer cannot be matched; such coins are left out
   const offered = new Set(report.offeredIds ?? []);
@@ -75,7 +90,7 @@ async function main() {
   cmp.leftOutNotOffered = ref.rows.length - fair.length;
   const pct = (s) => (s.n ? `${((s.agree / s.n) * 100).toFixed(1)} % (${s.agree}/${s.n})` : "-");
   const lines = [
-    `# Local model probe: ${o.model}`,
+    `# Local model probe: ${o.model}${o.api === "openai" ? ` (OpenAI-compatible server, sampling ${JSON.stringify(parseSampling(o.sampling))})` : ""}`,
     "",
     `- coins: ${cmp.coins} of the earlier run's ${ref.rows.length} (${cmp.leftOutNotOffered} left out: the reference named a narrative this run did not offer); reference: that run's careful Claude read (${ref.reads?.C?.model ?? "C"})`,
     `- run time: ${Math.round((Date.now() - started) / 60000)} min; stopped: ${report.stopped ?? "no"}; requests A ${report.reads.A.requests}, B ${report.reads.B.requests}, C ${report.reads.C.requests}; unusable replies A ${report.reads.A.malformed}, B ${report.reads.B.malformed}, C ${report.reads.C.malformed}; coins without an answer A ${report.reads.A.missed}, C ${report.reads.C.missed}`,
