@@ -12,7 +12,7 @@
 // reference) by the same sameness the quorum uses. Nothing leaves the machine and nothing is paid: the local answers
 // are marked local, so the engines charge them $0.
 // The database is read only.
-import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, appendFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { runProbe } from "./quorum-probe.mjs";
@@ -23,10 +23,23 @@ import { openaiClientFactory, parseSampling, DEFAULT_OPENAI_URL } from "../lib/l
 
 // --api openai: the model behind an OpenAI-compatible server (llama-server, lib/local-openai.mjs) instead of Ollama;
 // --sampling: its sampling (parseSampling: "qwen" or key=value,...; default temperature 0, as the Ollama client)
-const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling" };
+// --dump <file>: every request's coin numbers and the model's raw reply, one JSON line each (to see why coins go unanswered)
+const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump" };
 export function clientFor(o) {
-  if (o.api === "openai") return openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling) });
-  return ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" });
+  const base = o.api === "openai"
+    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling) })
+    : ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" });
+  if (!o.dump) return base;
+  return async () => {
+    const c = await base();
+    return { messages: { create: async (req, opts) => {
+      const res = await c.messages.create(req, opts);
+      const user = typeof req.messages[0].content === "string" ? req.messages[0].content : req.messages[0].content.map((b) => b?.text ?? "").join("");
+      const ns = [...user.matchAll(/"n":\s*(\d+)/g)].map((m) => Number(m[1]));
+      appendFileSync(o.dump, JSON.stringify({ system: String(Array.isArray(req.system) ? req.system.map((b) => b.text).join("") : req.system ?? "").slice(0, 80), max_tokens: req.max_tokens, ns, stop: res.stop_reason, out: res.usage?.output_tokens, reply: res.content?.[0]?.text ?? "" }) + "\n");
+      return res;
+    } } };
+  };
 }
 export function parseArgs(argv) {
   const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "" };

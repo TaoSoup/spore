@@ -77,7 +77,7 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING }) {
     }
     if (text) user.push({ type: "text", text });
   }
-  const schema = req.output_config?.format?.schema;
+  const schema = exactCoins(req.output_config?.format?.schema, typeof user === "string" ? user : user.map((p) => p.text ?? "").join(""));
   return {
     model, stream: false, max_tokens: req.max_tokens,
     messages: [{ role: "system", content: system }, { role: "user", content: user }],
@@ -85,6 +85,32 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING }) {
     chat_template_kwargs: { ...NO_THINKING },
     ...sampling,
   };
+}
+
+/** The coin numbers of a request's `<coins>` block (`"n": 1` ...), or null when there is no such block. */
+export function coinNumbers(text) {
+  const a = text.indexOf("<coins>"), b = text.indexOf("</coins>", a + 1);
+  if (a < 0 || b < 0) return null;
+  const ns = [...text.slice(a, b).matchAll(/"n"\s*:\s*(\d+)/g)].map((m) => Number(m[1]));
+  return ns.length ? ns : null;
+}
+
+/**
+ * The tagger's reply schema with one entry per coin, in order (Dec 7: Qwen4 sometimes answered coin 1 of a careful
+ * batch and closed the list, leaving the other 7 coins unanswered; 49 of 450 coins). When the request's coins are
+ * numbered exactly 1..k, `coins` becomes a k-tuple (prefixItems, each entry's `n` const to its number; minItems = maxItems = k, no more, no
+ * fewer), which llama-server turns into its grammar, so the reply cannot stop early or skip or repeat a coin. Any
+ * other schema or numbering is returned unchanged.
+ */
+export function exactCoins(schema, text) {
+  const arr = schema?.properties?.coins;
+  const item = arr?.type === "array" ? arr.items : null;
+  if (!item || item.type !== "object" || !item.properties?.n) return schema;
+  const ns = coinNumbers(String(text ?? ""));
+  if (!ns || ns.some((n, i) => n !== i + 1)) return schema;
+  const k = ns.length;
+  const prefixItems = ns.map((n) => ({ ...item, properties: { ...item.properties, n: { type: "integer", const: n } } }));
+  return { ...schema, properties: { ...schema.properties, coins: { type: "array", prefixItems, minItems: k, maxItems: k } } };
 }
 
 /** Failures in lib/narrtags.mjs classifyError's shapes, never with the server's own words (as ollamaClientFactory). */

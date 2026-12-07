@@ -38,7 +38,14 @@ test("toOpenAI: one system text (cache marks dropped), pictures as data-URL part
   const img = parts.findIndex((p) => p.type === "image_url");
   assert.ok(img > 0 && parts[img - 1].type === "text", "the picture follows its text");
   assert.match(parts[img].image_url.url, /^data:image\/png;base64,/);
-  assert.deepEqual(o.response_format, { type: "json_schema", json_schema: { name: "answer", strict: true, schema: req.output_config.format.schema } });
+  const sent = o.response_format.json_schema.schema, orig = req.output_config.format.schema;
+  assert.deepEqual([o.response_format.type, o.response_format.json_schema.name, o.response_format.json_schema.strict], ["json_schema", "answer", true]);
+  // two coins: exactly two entries, numbered 1 and 2 in order, each otherwise the original entry
+  const c = sent.properties.coins;
+  assert.deepEqual([c.type, c.items, c.minItems, c.maxItems, c.prefixItems.length], ["array", undefined, 2, 2, 2], "no items: false (llama-server refuses a false schema)");
+  assert.deepEqual(c.prefixItems.map((p) => p.properties.n), [{ type: "integer", const: 1 }, { type: "integer", const: 2 }]);
+  assert.deepEqual({ ...c.prefixItems[1], properties: { ...c.prefixItems[1].properties, n: orig.properties.coins.items.properties.n } }, orig.properties.coins.items);
+  assert.equal(orig.properties.coins.items.properties.n.const, undefined, "the frozen original is untouched");
   assert.deepEqual(o.chat_template_kwargs, { enable_thinking: false, reasoning_effort: "off" });
   for (const k of ["thinking", "output_config", "system"]) assert.equal(o[k], undefined, k);
   assert.ok(!JSON.stringify(o).includes("cache_control"));
@@ -124,4 +131,18 @@ test("chooseOption: low letter mass is unusable; no logprobs falls back to the p
   await assert.rejects(chooseOption({ model: "q", question: "q", options: Array.from({ length: 27 }, (_, i) => `o${i}`) }), /2 to 26/);
   await assert.rejects(chooseOption({ host: "http://8.8.8.8", model: "q", question: "q", options: ["a", "b"] }), /on this machine/);
   assert.equal(optionLines(["a\n b", "c".repeat(300)]).split("\n")[1].length, 3 + 200);
+});
+
+test("exactCoins: a k-tuple only for coins numbered 1..k in the <coins> block; anything else unchanged", async () => {
+  const { exactCoins, coinNumbers } = await import("../lib/local-openai.mjs");
+  const schema = { type: "object", properties: { coins: { type: "array", items: { type: "object", properties: { n: { type: "integer" }, kind: { type: "string" } }, required: ["n", "kind"] } } }, required: ["coins"] };
+  const t = (ns) => `<narratives>[{"n": 9}]</narratives>\n<coins>\n[${ns.map((n) => `{"n": ${n}, "name": "x"}`).join(",")}]\n</coins>`;
+  assert.deepEqual(coinNumbers(t([1, 2, 3])), [1, 2, 3], "numbers outside <coins> are not read");
+  assert.equal(coinNumbers("no block"), null);
+  assert.equal(exactCoins(schema, t([1, 2, 3])).properties.coins.maxItems, 3);
+  for (const ns of [[2, 3], [1, 3], [1, 1]]) assert.equal(exactCoins(schema, t(ns)), schema, String(ns));
+  assert.equal(exactCoins(schema, "no coins"), schema);
+  const other = { type: "object", properties: { tags: { type: "array", items: { type: "string" } } } };
+  assert.equal(exactCoins(other, t([1])), other);
+  assert.equal(exactCoins(undefined, t([1])), undefined);
 });

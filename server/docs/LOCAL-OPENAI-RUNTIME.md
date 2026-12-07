@@ -86,3 +86,21 @@ were scored; the rest named a story the probe did not offer.
 
 Qwen4 files coins into the right story far more often. But it skips more coins in a batch: 42 of 150 went
 unanswered in the careful read. The samples are small, so differences under ~10 points are within noise.
+
+### Skipped coins fixed (Dec 7, second test)
+
+Cause: in 7 careful-read requests of 8 coins, Qwen4 answered coin 1 in full and then closed the `coins` list
+(`end_turn`, nothing cut off). The schema allowed a list of any length, so the grammar let it stop. Fix
+(`exactCoins` in lib/local-openai.mjs): when a request's coins are numbered 1..k, the schema sent has exactly k
+entries (`prefixItems`, each `n` const to its number, minItems = maxItems = k). llama-server refuses `items: false`,
+so it is left out; maxItems caps the list.
+
+| Read | Gemma 4 12B | Qwen4 before | Qwen4 with the fix |
+|---|---|---|---|
+| Quick read | 64.1% (41/64) | 72.9% (43/59) | **78.1% (57/73)** |
+| Plain first read | 77.8% (49/63) | 80.8% (59/73) | **80.8% (59/73)** |
+| Careful read | 72.9% (43/59) | 74.1% (40/54) | **76.7% (56/73)** |
+| Coins unanswered (quick / careful) | 12 / 17 | 18 / 42 | **0 / 1** |
+
+With the fix every coin is scored. A note on repeat runs: two runs at temperature 0 differed by about 5 points on the
+quick read (72.9% and 78.1%), because llama-server's batching is not bit-for-bit repeatable. Treat about ±5 as noise.
