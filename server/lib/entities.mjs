@@ -52,6 +52,8 @@ export const DF_WINDOW = 7, DF_DAYS = 4, DF_DAY_COINS = 3, DF_SHARE = 0.02, DF_M
 export const STANDING_ASSETS = Object.freeze(["bitcoin", "btc", "ethereum", "eth"]);
 /** Alias modes (ALIAS_STRICT, lib/alias-rule.mjs); loose-join samples kept for health. */
 export const ALIAS_MODES = Object.freeze(["off", "shadow", "on"]), ALIAS_SAMPLES = 50;
+/** The alias rule's stage 2 acceptance reasons (lib/alias-rule.mjs widenedVerdict), counted apart in health. */
+const WIDENED_WHY = new Set(["ticker", "own_name", "spelling", "blend", "site"]);
 /** How long specific() remembers an answer (ms); coins whose refs stay in memory; how long rows are kept (days). */
 export const DF_MEMO_MS = 600_000, REFS_LRU = 50_000, KEEP_DAYS = 14;
 /** The entity id under which entity_days counts every coin read with refs that day (and the coin_refs marker row of a read). */
@@ -218,7 +220,8 @@ export class EntityStore {
   constructor({ db = null, now = Date.now, aliasMode = "off", common = null } = {}) {
     this.db = db ?? new MemoryEntityDb(); this.now = now;
     this.aliasMode = ALIAS_MODES.includes(aliasMode) ? aliasMode : "off"; this.common = typeof common === "function" ? common : null;
-    this.astats = { aliasLoose: 0, aliasNotWritten: 0, offerLoose: 0, last: [] };
+    this.astats = { aliasLoose: 0, aliasNotWritten: 0, offerLoose: 0, last: [], looseBy: {}, widened: {}, lastWidened: [] };
+    this.lastWhy = null; // the reason of the last alias verdict (#aliasOk), for #loose
     this.cache = new Map(); // mint -> [{ id, name, kind, how, span }]; least recently used first
     this.names = new Map(); // id -> { id, name, kind, key }
     this.memo = new Map(); // id -> { at, df }
@@ -256,15 +259,33 @@ export class EntityStore {
     // ALIAS_STRICT: an alias only when distinctive; the words only when every strong word of the ref is the entity's
     const strict = [key, sk].some((k) => k && (k === e.key || (this.db.entByAlias(k) === id && this.#aliasOk(k, e)) || wordsAgree(k, e))) || byIni;
     const was = old();
-    if (was && !strict) this.#loose("offerLoose", key, e);
+    if (was && !strict) {
+      // the reason recorded is the name's own (its alias verdict when it is a stored alias of this id), not the span's
+      this.lastWhy = key && this.db.entByAlias(key) === id ? aliasDistinctive(key, e, { common: this.common }).why : "words";
+      this.#loose("offerLoose", key, e);
+    }
     return this.aliasMode === "on" ? strict : was;
   }
   /** Whether alias `k` may stand for entity `e` as a join key (lib/alias-rule.mjs aliasDistinctive with the baseline). */
-  #aliasOk(k, e) { return !!e && aliasDistinctive(k, e, { common: this.common }).ok; }
+  #aliasOk(k, e) {
+    if (!e) { this.lastWhy = "empty"; return false; }
+    const v = aliasDistinctive(k, e, { common: this.common });
+    this.lastWhy = v.why;
+    // stage 2 acceptances (Dec 6 widening) counted by reason, the last ALIAS_SAMPLES kept, so shadow shows what they let through
+    if (v.ok && WIDENED_WHY.has(v.why)) {
+      this.astats.widened[v.why] = (this.astats.widened[v.why] ?? 0) + 1;
+      this.astats.lastWidened.push({ alias: k, entity: e.id ?? null, key: e.key, why: v.why });
+      if (this.astats.lastWidened.length > ALIAS_SAMPLES) this.astats.lastWidened.shift();
+    }
+    return v.ok;
+  }
   /** A loose join that ALIAS_STRICT=on refuses (shadow: would refuse): counted, the last ALIAS_SAMPLES kept for health. */
   #loose(what, alias, e) {
     this.astats[what]++;
-    this.astats.last.push({ what, alias, entity: e?.id ?? null, key: e?.key ?? null });
+    // by reason: the last alias verdict's ("words" when an offered id failed on its words alone, no alias verdict)
+    const why = this.lastWhy ?? "words";
+    this.astats.looseBy[why] = (this.astats.looseBy[why] ?? 0) + 1;
+    this.astats.last.push({ what, alias, entity: e?.id ?? null, key: e?.key ?? null, why });
     if (this.astats.last.length > ALIAS_SAMPLES) this.astats.last.shift();
   }
   /**
@@ -374,7 +395,7 @@ export class EntityStore {
     try { entities = this.db.entCount(); aliases = this.db.aliasCount(); days = this.db.entDaysOf(ALL, dayOf(nowS - (DF_WINDOW - 1) * 86_400)).length; } catch { /* unknown */ }
     const out = { entities, aliases, days, created: this.stats.created, aliased: this.stats.aliased, aliasRefused: this.stats.aliasRefused, offerRefused: this.stats.offerRefused, specificAsked: this.stats.specificAsked, umbrella: this.stats.umbrella };
     // ALIAS_STRICT shadow / on: loose alias hits, aliases not written, loose offered ids (refused under on), the last samples
-    if (this.aliasMode !== "off") out.aliasStrict = { mode: this.aliasMode, aliasLoose: this.astats.aliasLoose, aliasNotWritten: this.astats.aliasNotWritten, offerLoose: this.astats.offerLoose, last: this.astats.last.slice(-10) };
+    if (this.aliasMode !== "off") out.aliasStrict = { mode: this.aliasMode, aliasLoose: this.astats.aliasLoose, aliasNotWritten: this.astats.aliasNotWritten, offerLoose: this.astats.offerLoose, last: this.astats.last.slice(-10), looseBy: { ...this.astats.looseBy }, widened: { ...this.astats.widened }, lastWidened: this.astats.lastWidened.slice(-10) };
     return out;
   }
 }

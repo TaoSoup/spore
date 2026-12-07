@@ -149,3 +149,10 @@ test("one-word names join by name only into a story whose subject they name: Buf
   assert.equal(nameNamesSubject("Wrapped INU", "spotify wrapped", "product_company"), false);
   assert.equal(nameNamesSubject("BuffettCoin", W, "person", { common: (w) => w === "buffett" }), false, "a common surname");
 });
+
+test("subject keys after the alias rule's Dec 6 widening: the Dec 3 wrong joins still keep their own key", () => {
+  const as = (key, kind) => () => ({ key, kind });
+  assert.equal(subjectKeyOf("Fortnite Inu", { aliasOf: as("fortnite 2", "product") }).key, "fortnite inu");
+  assert.equal(subjectKeyOf("Post Quantum Inu", { aliasOf: as("post quantum crypto narrative", "product") }).key, "post quantum inu");
+  assert.equal(subjectKeyOf("Warren Buffet", { aliasOf: as("warren buffett", "person") }).key, "warren buffett");
+});

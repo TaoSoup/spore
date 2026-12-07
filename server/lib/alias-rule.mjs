@@ -28,6 +28,32 @@ export const NEUTRAL = new Set([...FUNCTION_WORDS, ...MEMORIAL_WORDS, "a", "an",
   "sol", "solana", "real", "og", "classic", "game", "games", "ai", "bot", "meme", "memes", "stock", "episode", "app", "year"]);
 /** Web address endings: as an alias's last word they are the thing's own site ("axiom trade" for axiom.trade, "j7tracker io"). */
 const SITE_ENDINGS = new Set(["io", "com", "net", "org", "xyz", "fun", "app", "trade", "gg", "tv", "co", "so", "me", "ai"]);
+/**
+ * Endings an alias's last word may have to be read as the thing's own web address in stage 2 (siteOf). Wider than
+ * SITE_ENDINGS on purpose: those also let a 2+ word alias drop its last word in stage 1, where "market" or "club" would
+ * hide a real added word ("bitcoin market").
+ */
+const SITE_ADDRESS_ENDINGS = new Set([...SITE_ENDINGS, "business", "market", "gov", "site", "wtf", "lol", "dev", "info", "club"]);
+/**
+ * Of those, the endings that are also plain words in launch names ("bitcoin market", "pepe club"): read as an address
+ * only when the label carries a digit, is a ticker or is a 2+ word key glued ("4chan business", "pqc market").
+ */
+const WORD_ENDINGS = new Set(["business", "market", "site", "wtf", "lol", "dev", "info", "club"]);
+/** Market tickers the letters of the entity key cannot give (alias -> entity key); the owner extends it. */
+export const MARKET_TICKERS = Object.freeze({ zec: "zcash", xbt: "bitcoin", eth: "ethereum" });
+/** Tickers in the WEAK lists that may still stand for their own entity as a ticker ("btc" for Bitcoin). */
+export const TICKER_WEAK_OK = Object.freeze(new Set(["btc", "eth", "usdc"]));
+/**
+ * Entities (full keys, never the word alone) whose first word is the name people use: "satoshi" stands for Satoshi
+ * Nakamoto, not for Satoshi Kon; "poppy" for Poppy the opossum. A listed name needs no baseline check. Only listed keys:
+ * "jonathan" for Jonathan the oldest tortoise or "niger" for Niger the cat would take a person's name or a country
+ * (review, Dec 7). The owner extends it (the measured "X the Y" entities with 8+ coins, Dec 7).
+ */
+export const MONONYM_KEYS = Object.freeze(new Set(["satoshi nakamoto", "jensen huang", "pepe the frog", "poppy the opossum", "fiona the hippo",
+  "duval the white bull", "krusty the clown", "bitnut the squirrel", "puppe the orangutan", "bobo the bear", "ollie the oracle octopus",
+  "xiaobai the raccoon", "peanut the squirrel", "luca the sea lion", "winnie the pooh"]));
+/** Endings glued to a name in launch names that add no other thing ("dogemas", "hanukkoin", "grokbot", "satoshicoin"). */
+export const GLUE_TAILS = Object.freeze(["mas", "coin", "koin", "coins", "token", "bot"]);
 const STANDING_NAMES = new Set(NEVER.standing);
 const letters = (w) => (String(w).match(/\p{L}/gu) ?? []).length;
 /** The strong words of a key (an entityKey: lower case, words split by single spaces): 3+ letters, not WEAK. */
@@ -107,8 +133,121 @@ function acronymForm(ws, ks) {
  *   ("given_name" for the given name alone, else "no_key_word": "buffet", "oracle", "melania" for Donald Trump), when it
  *   is exactly such a key word and `common(word)` says launch names use it commonly ("common"), or when it is exactly
  *   one word of a multi-word key of something that is not a person ("energy" or "bloom" for Bloom Energy: "part_of_name").
+ * A refusal other than "empty" or "common" then goes through stage 2 (widenedVerdict), which can only accept: the
+ * entity's ticker ("btc", "usdc", "nvdax": "ticker"), its own one-word name ("satoshi", "fiona": "own_name"), a
+ * spelling ("hannukah", "zatoshi": "spelling"), a seasonal or coin ending glued to its name ("dogemas": "blend") or its
+ * own web address ("zcash com": "site").
  */
 export function aliasDistinctive(alias, e, { common = null } = {}) {
+  const v = strictVerdict(alias, e, common);
+  // a listed own name needs no baseline check ("fiona" for Fiona the Hippo is common in launch names because of her)
+  if (v.why === "common" && MONONYM_KEYS.has(e.key) && alias === e.key.split(" ")[0]) return { ok: true, why: "own_name" };
+  if (v.ok || v.why === "empty" || v.why === "common") return v;
+  return widenedVerdict(alias, e, common) ?? v;
+}
+
+/**
+ * Whether `x` has a ticker's shape: at most one vowel, and that only as its first or last letter ("btc", "spcx", "usdc",
+ * "nvda", "gta", "wlfi"); a vowel inside makes a word ("hank" for hanukkah, "tea", "gol") (re-check, Dec 7: the launch-
+ * name baseline cannot tell them apart, a popular ticker is common because it is that thing's).
+ */
+const tickerShape = (x) => { const v = [...x].map((c, i) => ("aeiou".includes(c) ? i : -1)).filter((i) => i >= 0); return v.length === 0 || (v.length === 1 && (v[0] === 0 || v[0] === x.length - 1)); };
+/** Whether the letters of `a` appear in `g` in order. */
+const subseq = (a, g) => { let i = 0; for (const c of g) if (c === a[i]) i++; return i === a.length; };
+/**
+ * Whether `x` is a market-ticker abbreviation of the key words `ks` (never a person's): 3-5 letters, not WEAK (unless
+ * TICKER_WEAK_OK), starting with the key's first letter, shorter than the glued key, its letters in the glued key in
+ * order, not itself a key word, and with a 2+ word key not drawn from the first word alone ("usdc" of usd coin, "gta",
+ * "pqc"; never "bloom" of bloom energy, "pve" of pve runner).
+ */
+function abbreviates(x, ks, kind) {
+  if (kind === "person" || !/^\p{L}{3,5}$/u.test(x) || (WEAK.has(x) && !TICKER_WEAK_OK.has(x))) return false;
+  const g = ks.join("");
+  // not a run of letters inside one key word ("space" of spacex, "fort", "stark", "honey" of honeytokens: plain words) and at
+  // most one vowel ("tea" for tesla): tickers are consonant strings ("btc", "nvda", "spcx", "tsla", "pqc")
+  return x[0] === g[0] && x.length < g.length && subseq(x, g) && !ks.includes(x) && (ks.length === 1 || !subseq(x, ks[0]))
+    && !ks.some((k) => k.includes(x)) && tickerShape(x);
+}
+/**
+ * Whether one-word alias `a` is entity `e`'s ticker: a MARKET_TICKERS row, an abbreviation, or a tokenised stock's "x"
+ * form ("nvdax"). No baseline check: a popular ticker ("spcx", "gta", "pqc") is common in launch names because it is
+ * that thing's (re-check, Dec 7).
+ */
+const tickerOf = (a, e, ks) => MARKET_TICKERS[a] === e.key || abbreviates(a, ks, e.kind) || (a.length >= 5 && a.endsWith("x") && abbreviates(a.slice(0, -1), ks, e.kind));
+/**
+ * Whether `x` is a spelling of name word `k`: 5+ letters both, the same first letter or length, and at most 1 edit, or 2
+ * when both have 7+ letters and the two use the same letters (a doubled or moved letter: "hannukah" for hanukkah). Two
+ * edits that bring in other letters glue another word on ("starkcat" for starknet, "anthropad", "clownflare", "fortnify";
+ * "gooby" for gubby, "nascat" for nasdaq); nor is the key cut or lengthened ("space" for spacex) (review, Dec 7).
+ */
+const letterSet = (w) => [...new Set(w)].sort().join("");
+const spells = (x, k) => {
+  const n = Math.min(letters(x), letters(k));
+  // a cut or a lengthened key is not a spelling: "space" for spacex is a word of its own, "satoshis" the sats unit
+  if (n < 5 || !(x[0] === k[0] || x.length === k.length) || x.startsWith(k) || k.startsWith(x)) return false;
+  // one edit; in a word under 7 letters only a letter added or dropped ("nvdia"): one letter swapped makes another
+  // word there ("bitman", "batmen" for batman) (re-check, Dec 7)
+  if (x === k || (dist(x, k, 1) <= 1 && (n >= 7 || x.length !== k.length))) return true;
+  return n >= 7 && letterSet(x) === letterSet(k) && dist(x, k, 2) <= 2;
+};
+/** The entity's own one-word name, or null: the first word of a MONONYM_KEYS key ("satoshi", "fiona", "poppy"). */
+const ownNameOf = (e, ks) => (ks.length >= 2 && MONONYM_KEYS.has(e.key) ? ks[0] : null);
+/**
+ * Stage 2 for a 2+ word alias: the entity's own web address ("site"). The last word is an address ending; the label
+ * (the host's last word, a leading "www" dropped) is the glued key, the glued key without its number words (4+
+ * letters: "portals fortnite com" for fortnite 2), a 2+ word person's glued key of 8+ letters it starts with
+ * ("trevorbrightonart com"), or, for a one-word host, the entity's ticker ("pqc market").
+ */
+function siteOf(words, e, ks) {
+  if (!SITE_ADDRESS_ENDINGS.has(words.at(-1))) return false;
+  const host = words.slice(0, -1);
+  if (host[0] === "www") host.shift();
+  if (!host.length) return false;
+  const label = host.at(-1), g = ks.join(""), g0 = ks.filter((k) => !numberWord(k)).join("");
+  // a word ending ("market", "club") reads as an address only for a label that is no plain name ("bitcoin market" is not
+  // bitcoin.market's: it adds a word)
+  if (WORD_ENDINGS.has(words.at(-1)) && !/\d/.test(label) && ks.length < 2 && !(host.length === 1 && tickerOf(label, e, ks))) return false;
+  return label === g || (letters(g0) >= 4 && label === g0) || (e.kind === "person" && ks.length >= 2 && letters(g) >= 8 && label.startsWith(g))
+    || (host.length === 1 && tickerOf(label, e, ks));
+}
+
+/**
+ * Stage 2 (Dec 6 widening, docs: the alias fix plan): turns a stage-1 refusal into an acceptance when the alias plainly
+ * names the entity; null keeps the refusal. Never applied to "empty" or "common". 2+ words: only the entity's own web
+ * address ("site"). One word, in order: its ticker ("ticker"); WEAK words stop here; the entity's own name
+ * ("own_name": MONONYM_KEYS) or a spelling of it ("spelling"); a
+ * spelling of a one-word key, not when stage 1 found the whole key word with letters added ("spelling": "hannukah",
+ * "nvdia"; "bitcoin2x" stays refused); a name glued to a GLUE_TAILS ending ("blend": "dogemas", "jensenmas",
+ * "hanukkoin"; a person's given name that is no mononym never: "warrenmas", "elonmas").
+ */
+function widenedVerdict(alias, e, common) {
+  const words = alias.split(" ").filter(Boolean), ks = e.key.split(" ").filter(Boolean), g = ks.join("");
+  if (words.length >= 2) return siteOf(words, e, ks) ? { ok: true, why: "site" } : null;
+  const a = alias, v1 = strictVerdict(alias, e, common).why;
+  if (tickerOf(a, e, ks)) return { ok: true, why: "ticker" };
+  if (WEAK.has(a)) return null;
+  const own = ownNameOf(e, ks);
+  if (own && a === own) return { ok: true, why: "own_name" };
+  if (own && spells(a, own)) return { ok: true, why: "spelling" };
+  if (ks.length === 1 && v1 !== "added_letters" && spells(a, g)) return { ok: true, why: "spelling" };
+  const given = e.kind === "person" && ks.length >= 2 ? ks[0] : null;
+  for (const t of GLUE_TAILS) {
+    if (!a.endsWith(t) || a.length < t.length + 4) continue;
+    const stem = a.slice(0, -t.length);
+    if (stem === own) return { ok: true, why: "blend" };
+    // a key word, not the given name, of 5+ letters or the whole key ("huangmas", "cheemsmas", "grokcoin"; not
+    // "doomcoin" for Doctor Doom, as stage 1 refuses "doom" alone); or most of a one-word key whose rest is no web word
+    // ("dogemas", "hanukkoin", "ansemas"; not "pumpbot" for pumpfun). No baseline check: "doge" and "grok" are common
+    // because they are those things (review and re-check, Dec 7)
+    if (ks.includes(stem) && stem !== given && !WEAK.has(stem) && (letters(stem) >= 5 || ks.length === 1)) return { ok: true, why: "blend" };
+    const rest = g.slice(stem.length);
+    if (ks.length === 1 && stem.length >= Math.max(4, Math.ceil(g.length / 2)) && g.startsWith(stem) && !SITE_ADDRESS_ENDINGS.has(rest)) return { ok: true, why: "blend" };
+  }
+  return null;
+}
+
+/** Stage 1: the Dec 4 structural rule (see aliasDistinctive). */
+function strictVerdict(alias, e, common) {
   if (!alias || typeof alias !== "string" || !e?.key) return { ok: false, why: "empty" };
   if (alias === e.key) return { ok: true, why: "key" };
   const words = alias.split(" ").filter(Boolean);

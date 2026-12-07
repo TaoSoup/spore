@@ -111,9 +111,121 @@ test("an alias or ref name that adds a word of its own names something else (rev
 
 test("one glued word adds nothing besides its key word: the Dec 3 wrong joins written as one word stay refused (review, Dec 4)", () => {
   const FN2 = { key: "fortnite 2", kind: "product" }, BTC = { key: "bitcoin", kind: "asset" };
-  for (const [a, e] of [["fortniteinu", FN2], ["postquantuminu", { key: "post quantum crypto narrative", kind: "product" }], ["schrodingerscat", { key: "erwin schrodinger", kind: "person" }], ["qbitcoin", BTC], ["huangmas", { key: "jensen huang", kind: "person" }], ["buffettworld", BUFFETT], ["bitcoinsat", BTC], ["isabitcoin", BTC], ["fortnite3", FN2]])
+  for (const [a, e] of [["fortniteinu", FN2], ["postquantuminu", { key: "post quantum crypto narrative", kind: "product" }], ["schrodingerscat", { key: "erwin schrodinger", kind: "person" }], ["qbitcoin", BTC], ["buffettworld", BUFFETT], ["bitcoinsat", BTC], ["isabitcoin", BTC], ["fortnite3", FN2]])
     assert.deepEqual(aliasDistinctive(a, e), { ok: false, why: "added_letters" }, a);
   for (const [a, e] of [["buffettcoin", BUFFETT], ["thebuffett", BUFFETT], ["bitcoins", BTC], ["bitcoin2026", BTC], ["anthropicai", { key: "anthropic", kind: "org" }], ["postquantum", { key: "post quantum crypto narrative", kind: "product" }]])
     assert.equal(aliasDistinctive(a, e).ok, true, a);
   assert.equal(aliasDistinctive("space x", { key: "spacex", kind: "org" }).why, "glued");
+});
+
+// Dec 6 widening (stage 2): measured on the coin_refs linked through stored aliases Dec 4-6, most refusals were right
+// links (tickers, a mononym, spellings, seasonal endings, own sites); the wrong links of that list stay refused.
+test("stage 2: tickers, own names, spellings, glued endings and own web addresses name the entity", () => {
+  const E = (key, kind) => ({ key, kind });
+  const ok = [
+    ["btc", E("bitcoin", "asset"), "ticker"], ["xbt", E("bitcoin", "asset"), "ticker"], ["usdc", E("usd coin", "asset"), "ticker"],
+    ["zec", E("zcash", "asset"), "ticker"], ["pqc", E("post quantum crypto narrative", "product"), "ticker"],
+    ["nvda", E("nvidia", "org"), "ticker"], ["nvdax", E("nvidia", "org"), "ticker"], ["spcx", E("spacex", "org"), "ticker"],
+    ["tsla", E("tesla", "org"), "ticker"], ["tslax", E("tesla", "org"), null], ["gta", E("grand theft auto", "product"), "ticker"],
+    ["wlfi", E("world liberty financial", "org"), "ticker"],
+    ["satoshi", E("satoshi nakamoto", "person"), "own_name"], ["zatoshi", E("satoshi nakamoto", "person"), "spelling"],
+    ["satoshicoin", E("satoshi nakamoto", "person"), "blend"], ["fiona", E("fiona the hippo", "person"), "own_name"],
+    ["duval", E("duval the white bull", "product"), "own_name"], ["peanutcoin", E("peanut the squirrel", "person"), "blend"],
+    ["hannukah", E("hanukkah", "event"), "spelling"], ["hanukah", E("hanukkah", "event"), "spelling"],
+    ["hannukkah", E("hanukkah", "event"), "spelling"], ["hanukkat", E("hanukkah", "event"), "spelling"],
+    ["hanukkoin", E("hanukkah", "event"), "blend"], ["nvdia", E("nvidia", "org"), null], ["bitcorn", E("bitcoin", "asset"), "spelling"],
+    ["dogemas", E("dogecoin", "asset"), "blend"], ["cheemsmas", E("cheems", "org"), "blend"],
+    ["jensenmas", E("jensen huang", "person"), "blend"], ["huangmas", E("jensen huang", "person"), "blend"],
+    ["grokcoin", E("grok", "product"), "blend"], ["grokbot", E("grok", "product"), "blend"], ["catecoin", E("cate", "person"), "blend"],
+    ["trevorbrightonart com", E("trevor brighton", "person"), "site"], ["zcash com", E("zcash", "asset"), "site"],
+    ["peta org", E("peta", "org"), "site"], ["tiktok com", E("tiktok", "org"), "site"],
+    ["portals fortnite com", E("fortnite 2", "product"), "site"], ["4chan business", E("4chan", "org"), "site"],
+    ["pqc market", E("post quantum crypto narrative", "product"), "site"],
+  ];
+  for (const [a, e, why] of ok) {
+    const v = aliasDistinctive(a, e);
+    assert.equal(v.ok, true, `${a} -> ${e.key}`);
+    if (why) assert.equal(v.why, why, `${a} -> ${e.key}`);
+  }
+});
+
+test("stage 2 keeps the wrong links of the Dec 4-6 list refused", () => {
+  const E = (key, kind) => ({ key, kind });
+  const PQC = E("post quantum crypto narrative", "product"), BTC = E("bitcoin", "asset");
+  const refused = [
+    ...["barron trump", "barron", "donald"].map((a) => [a, E("donald trump", "person")]),
+    ...["alon", "marvin", "elonmas"].map((a) => [a, E("elon musk", "person")]),
+    ...["usdt", "dollar"].map((a) => [a, E("usd coin", "asset")]),
+    ...["cryptocurrency", "btcs", "sats", "bitcoin2x", "bitcoinup", "qbitcoin"].map((a) => [a, BTC]),
+    ...["burger", "fries", "mcjob"].map((a) => [a, E("mcdonald", "org")]),
+    ["bottom", E("generational bottom", "asset")],
+    ...["ant", "jensen"].map((a) => [a, E("nvidia", "org")]),
+    ...["ml kem 768", "claude", "claude code"].map((a) => [a, E("anthropic", "org")]),
+    ["codex", E("openai", "org")],
+    ...["charizard", "pokemon cards"].map((a) => [a, E("pokemon", "product")]),
+    ["grok build", E("grok", "product")], ["buttcoin", E("vaguepost", "product")],
+    ["black swan event", E("dog in pain", "product")], ["purple bull", E("duval the white bull", "product")],
+    ...["abtcsol", "tribeonsol site", "sol"].map((a) => [a, E("solana", "asset")]),
+    ...["fortnite inu", "fortniteinu", "fortniteinu com"].map((a) => [a, E("fortnite 2", "product")]),
+    ["fortniteinu com", E("fortnite", "product")],
+    ...["post quantum inu", "postquantuminu"].map((a) => [a, PQC]),
+    ...["warren", "warrenmas", "warrencoin", "buffet", "buffetpad"].map((a) => [a, BUFFETT]),
+    ["peter", E("peter griffin", "person")], ["eric", E("eric trump", "person")],
+    ["satoshi", E("satoshi kon", "person")], ["jensen", E("jensen ackles", "person")],
+    ...["bloom", "energy"].map((a) => [a, E("bloom energy", "org")]),
+    ["pve", E("pve runner", "product")], ["npc", E("wojak", "event")], ["mstr", E("michael saylor", "person")],
+    ["4plebs org", E("4chan", "org")], ["microsoft com", E("clippy", "product")], ["hannukat", E("ni hao cat", "org")],
+    ["cat", E("caterpillar", "org")], ["pizza", E("pizza hut cofounder dan carney", "person")],
+    // two edits in a short word make another word (re-measure, Dec 7)
+    ["gooby", E("gubby", "product")], ["nascat", E("nasdaq", "org")], ["ginnan", E("ginchan the japanese cat", "animal")],
+  ];
+  for (const [a, e] of refused) assert.equal(aliasDistinctive(a, e).ok, false, `${a} -> ${e.key}`);
+});
+
+test("stage 2 and the baseline: a listed own name needs no baseline; tickers, key-word blends and prefix blends do", () => {
+  const PEANUT = { key: "peanut the squirrel", kind: "person" }, SATOSHI = { key: "satoshi nakamoto", kind: "person" };
+  assert.deepEqual(aliasDistinctive("peanut", PEANUT, { common: () => true }), { ok: true, why: "own_name" });
+  assert.deepEqual(aliasDistinctive("satoshi", SATOSHI, { common: () => true }), { ok: true, why: "own_name" });
+  // with a baseline that calls every word common (the live one counts popular names: spcx, gta, pqc, doge, grok, fiona),
+  // tickers, blends and listed own names still pass (re-check, Dec 7)
+  const all = { common: () => true };
+  for (const [a, e] of [["spcx", { key: "spacex", kind: "org" }], ["gta", { key: "grand theft auto vi", kind: "product" }], ["wlfi", { key: "world liberty financial", kind: "org" }],
+    ["pqc", { key: "post quantum cryptography", kind: "product" }], ["pqc market", { key: "post quantum cryptography", kind: "product" }], ["btc", { key: "bitcoin", kind: "asset" }],
+    ["dogemas", { key: "dogecoin", kind: "asset" }], ["grokcoin", { key: "grok", kind: "product" }], ["fiona", { key: "fiona the hippo", kind: "person" }],
+    ["peanut", PEANUT]])
+    assert.equal(aliasDistinctive(a, e, all).ok, true, a);
+  for (const a of ["doomcoin", "doommas"]) assert.equal(aliasDistinctive(a, { key: "doctor doom", kind: "person" }).ok, false, a);
+});
+
+test("review of the widening (Dec 7): plain words, glued words, word endings, unlisted 'X the Y' names and word stems stay refused", () => {
+  const E = (key, kind) => ({ key, kind });
+  const refused = [
+    // plain words read as tickers
+    ["space", E("spacex", "org")], ["honey", E("honeytokens", "product")], ["stark", E("starknet", "product")], ["fort", E("fortnite", "product")],
+    ["chris", E("christmas", "event")], ["tea", E("tesla", "org")], ["vamp", E("vamps", "product")], ["gol", E("gold", "asset")],
+    // another word glued on, read as a spelling
+    ["starkcat", E("starknet", "product")], ["anthropad", E("anthropic", "org")], ["clownflare", E("cloudflare", "org")], ["fortnify", E("fortnite", "product")],
+    // a word ending that adds a word
+    ["bitcoin market", E("bitcoin", "asset")], ["pepe club", E("pepe", "asset")], ["solana market", E("solana", "asset")], ["trump market", E("trump", "person")],
+    // an unlisted "X the Y": a person's name or a country
+    ["jonathan", E("jonathan the oldest tortoise", "person")], ["niger", E("niger the cat", "person")], ["frankie", E("frankie the capuchin monkey", "person")],
+    // a word stem of a one-word key
+    ["pumpbot", E("pumpfun", "product")], ["pumpcoin", E("pumpfun", "product")], ["pumptoken", E("pumpfun", "product")],
+    // re-check: a vowel inside a ticker makes a word; one letter swapped in a short word makes another
+    ["hank", E("hanukkah", "event")], ["bitman", E("batman", "person")], ["batmen", E("batman", "person")],
+  ];
+  for (const [a, e] of refused) assert.equal(aliasDistinctive(a, e).ok, false, `${a} -> ${e.key}`);
+  const ok = [["usdc", E("usd coin", "asset")], ["4chan business", E("4chan", "org")], ["pqc market", E("post quantum crypto narrative", "product")],
+    ["nasa gov", E("nasa", "org")], ["federalreserve gov", E("federal reserve", "org")], ["lattice2 site", E("lattice2", "product")],
+    ["poppy", E("poppy the opossum", "person")], ["hannukah", E("hanukkah", "event")], ["ansemas", E("ansem", "person")],
+    ["x com", E("x", "org")], ["nvdia", E("nvidia", "org")]];
+  for (const [a, e] of ok) assert.equal(aliasDistinctive(a, e).ok, true, `${a} -> ${e.key}`);
+});
+
+test("stage 2 never widens a 2+ word alias except its own web address", () => {
+  const cases = [["elizabeth warren", BUFFETT], ["warren currency", BUFFETT], ["warren buffmas", BUFFETT], ["hal finney", { key: "peanut the squirrel", kind: "animal" }],
+    ["black friday", { key: "cyber monday", kind: "event" }], ["tesla cat", { key: "tesla", kind: "org" }], ["girl wojak", { key: "wojak", kind: "event" }],
+    ["post quantum money", { key: "post quantum crypto narrative", kind: "product" }], ["fortnite 3", { key: "fortnite 2", kind: "product" }],
+    ["bitcoin cat", { key: "bitcoin", kind: "asset" }], ["pokemon inu", { key: "pokemon", kind: "product" }]];
+  for (const [a, e] of cases) assert.equal(aliasDistinctive(a, e).ok, false, `${a} -> ${e.key}`);
 });

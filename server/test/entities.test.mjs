@@ -211,3 +211,23 @@ test("ALIAS_STRICT: a stored loose alias (warren -> Warren Buffett) is used unde
   assert.deepEqual([...a.db.aliases], [...b.db.aliases]);
   assert.equal(b.snapshot().aliasStrict, undefined);
 });
+
+test("ALIAS_STRICT health: refusals counted by reason, stage 2 acceptances (ticker, blend, ...) counted and sampled apart", () => {
+  const ents = new EntityStore({ aliasMode: "shadow" });
+  const btc = ents.resolve("Bitcoin", "asset", { nowS: T0 });
+  const wb = ents.resolve("Warren Buffett", "person", { nowS: T0 });
+  ents.db.aliasAdd("btc", btc.id); ents.db.aliasAdd("warren", wb.id);
+  assert.equal(ents.resolve("BTC", "asset", { nowS: T0 + 1 }).id, btc.id);
+  ents.resolve("Warren", "person", { nowS: T0 + 2 });
+  const a = ents.snapshot().aliasStrict;
+  assert.equal(a.aliasLoose, 1);
+  assert.deepEqual(a.looseBy, { given_name: 1 });
+  assert.equal(a.last.at(-1).why, "given_name");
+  assert.deepEqual(a.widened, { ticker: 1 });
+  assert.deepEqual(a.lastWidened.map((x) => [x.alias, x.why]), [["btc", "ticker"]]);
+  // under on the ticker is the same entity too
+  const on = new EntityStore({ aliasMode: "on" });
+  const b2 = on.resolve("Bitcoin", "asset", { nowS: T0 });
+  on.db.aliasAdd("btc", b2.id);
+  assert.equal(on.resolve("BTC", "asset", { nowS: T0 + 1 }).id, b2.id);
+});
