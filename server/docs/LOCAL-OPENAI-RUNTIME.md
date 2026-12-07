@@ -64,3 +64,25 @@ node scripts/local-model-probe.mjs ... --api openai ... --sampling qwen
 
 Pass mark to integrate: agreement with the Claude careful read at least Gemma's (61.5% quick read), with time per
 request no worse than 1.5× Gemma's. Otherwise Qwen4 stays off.
+
+## Results (Dec 7, RTX 4080 Laptop 12 GB, llama.cpp b13054)
+
+Placement: `--n-cpu-moe 24` is the fastest setting that fits (11.6 GB VRAM). At 20 the model overflows VRAM and runs
+10× slower. With all 40 layers' experts in RAM it reads 426 prompt tokens/s and writes 23 tokens/s. At 24: 830-860
+prompt tokens/s and 37-40 tokens/s generated. `-t 16` was slower than `-t 8`.
+
+Probe: the same 150 coins (Sonnet careful reads, Nov 30-Dec 1), text only for both models, temperature 0. 73 coins
+were scored; the rest named a story the probe did not offer.
+
+| Read | Gemma 4 12B (Ollama) | Qwen4-35B-A3B IQ4_XS |
+|---|---|---|
+| Quick read (production) | 64.1% (41/64) | **72.9%** (43/59) |
+| Quick, coins Sonnet filed | 40.7% (11/27) | **75.0%** (18/24) |
+| Quick, coins Sonnet left out | **81.1%** (30/37) | 71.4% (25/35) |
+| Plain first read | 77.8% (49/63) | **80.8%** (59/73) |
+| Careful read | 72.9% (43/59) | 74.1% (40/54) |
+| Coins left unanswered (quick / careful) | 12 / 17 | 18 / **42** |
+| Run time | 11 min (GPU shared with the live tagger) | 11 min (GPU to itself) |
+
+Qwen4 files coins into the right story far more often. But it skips more coins in a batch: 42 of 150 went
+unanswered in the careful read. The samples are small, so differences under ~10 points are within noise.
