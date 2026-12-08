@@ -33,4 +33,4 @@ await Promise.all(Array.from({ length: conc }, worker));
 const wall = (Date.now() - t0) / 1000, sent = items.reduce((s, x) => s + x.ns.length, 0);
 const r = { label, compact, conc, pick, requests: items.length, coins: sent, wallS: +wall.toFixed(1), sPerCoin: +(wall / sent).toFixed(3), outTok: out, genTokPerS: genMs ? +(out / (genMs / 1000)).toFixed(1) : null, sameAsBaseline: `${same}/${coins}`, unparsable: bad, thinkingLeaks: stats.thinkingLeaks ?? 0 };
 console.log(JSON.stringify(r));
-appendFileSync(new URL("./bench-results.jsonl", import.meta.url), JSON.stringify(r) + "\n");
+if (typeof flag("--log", null) === "string") appendFileSync(flag("--log"), JSON.stringify(r) + "\n");
