@@ -116,8 +116,15 @@ export const ollamaClientFactory = ({ host = DEFAULT_LOCAL_URL, model = DEFAULT_
  * what is left. It is thrown marked `tooLarge`, and the engine answers "too_large" (the caller splits the batch).
  */
 export class LocalRoute {
-  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, api = null, now = Date.now, log = console }) {
+  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, api = null, serial = api === "openai", now = Date.now, log = console }) {
     this.mode = mode === "on" ? "on" : "fallback"; this.model = model; this.numCtx = numCtx; this.recheckMs = recheckMs; this.now = now; this.log = log;
+    // serial (Dec 8, Qwen4 load): llama-server runs one slot (-np 1) and its own queue counted against each request's
+    // timeout: a request behind a burst could time out (and pause its engine) without being slow itself. With serial
+    // the local model gets one request at a time, in arrival order, from here; the client's timeout starts when the
+    // request is really sent. Queued requests count in inFlight (the topics and themes idle gates wait for them too).
+    // Ollama's route keeps sending at once (its own scheduling, unchanged).
+    this.serial = !!serial; this.queue = []; this.busy = false;
+    this.wait = { queued: 0, lastMs: null, maxMs: 0 };
     // NARRATIVE_LOCAL_API (health only); null: not shown (tests, callers without it)
     this.api = api;
     let hp = null;
@@ -170,9 +177,10 @@ export class LocalRoute {
       this.stats.requests++; this.stats.failed++; this.stats.lastError = "too_large";
       throw Object.assign(new Error("too large for the local model's context"), { local: true, tooLarge: true });
     }
-    const t0 = this.now();
     this.stats.requests++; this.inFlight++;
+    let t0 = this.now(), held = false;
     try {
+      if (this.serial) { await this.#turn(opts?.signal); held = true; t0 = this.now(); }
       if (!this.local) this.local = await this.localFactory();
       const res = await this.local.messages.create(req, opts);
       this.stats.ok++; this.#took(this.now() - t0);
@@ -180,7 +188,33 @@ export class LocalRoute {
     } catch (e) {
       this.stats.failed++; this.stats.lastError = classifyError(e).cls; this.#took(this.now() - t0);
       throw Object.assign(e instanceof Error ? e : new Error("local model failed"), { local: true });
-    } finally { this.inFlight--; }
+    } finally { this.inFlight--; if (held) this.#release(); }
+  }
+  /**
+   * Serial only: wait until no other request is with the local model (arrival order). Resolves holding the turn;
+   * rejects (marked `aborted`) when `signal` aborts while waiting, leaving the line. The wait is in `wait` (health).
+   */
+  #turn(signal) {
+    const t0 = this.now();
+    const took = () => { const ms = this.now() - t0; this.wait.lastMs = ms; if (ms > this.wait.maxMs) this.wait.maxMs = ms; };
+    if (!this.busy) { this.busy = true; took(); return Promise.resolve(); }
+    if (signal?.aborted) return Promise.reject(Object.assign(new Error("aborted while waiting for the local model"), { name: "AbortError", aborted: true }));
+    return new Promise((resolve, reject) => {
+      const entry = { go: () => { signal?.removeEventListener?.("abort", onAbort); this.wait.queued--; took(); resolve(); } };
+      const onAbort = () => {
+        const i = this.queue.indexOf(entry);
+        if (i < 0) return;
+        this.queue.splice(i, 1); this.wait.queued--;
+        reject(Object.assign(new Error("aborted while waiting for the local model"), { name: "AbortError", aborted: true }));
+      };
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      this.queue.push(entry); this.wait.queued++;
+    });
+  }
+  /** Serial only: hand the turn to the next waiting request (or free it). */
+  #release() {
+    const next = this.queue.shift();
+    if (next) next.go(); else this.busy = false;
   }
   #took(ms) { this.stats.lastMs = ms; this.times.push(ms); if (this.times.length > LOCAL_TIMES) this.times.shift(); }
   /** Claude refused the account (`cls`): the next `recheckMs` go to the local model. */
@@ -220,6 +254,7 @@ export class LocalRoute {
     return { mode: this.mode, model: this.model, url: this.hostPort, ...(this.api ? { api: this.api, vision: this.vision() } : null), ...(this.mode === "fallback" ? { routing: this.routing } : null),
       requests: this.stats.requests, ok: this.stats.ok, failed: this.stats.failed, lastError: this.stats.lastError, lastMs: this.stats.lastMs,
       p50Ms: s.length ? s[Math.floor((s.length - 1) / 2)] : null, ...(this.api ? { p95Ms: s.length ? s[Math.ceil(0.95 * s.length) - 1] : null } : null),
+      ...(this.serial ? { queue: { waiting: this.wait.queued, lastWaitMs: this.wait.lastMs, maxWaitMs: this.wait.maxMs } } : null),
       sinceFallbackAt: this.since == null ? null : Math.floor(this.since / 1000) };
   }
 }

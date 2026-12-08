@@ -6,6 +6,7 @@
 //   node scripts/local-small-replay.mjs --db <spore.sqlite> --out <dir> --job topics|pick|pair|load
 //        [--api ollama|openai] [--host <loopback url>] [--model <name>] [--n 36] [--seed 1] [--until <unix s>]
 //        [--log <theme-links.log>] [--mix topics=2,pick=6,pair=2] [--dump <a coin probe --dump file>] [--coin-reqs 3]
+//        [--route on|off]  (load: on = through a serial LocalRoute as the live server sends to llama-server; rows gain waitMs/serviceMs)
 //        [--same-as <an earlier topics-*.json>]  (topics: exactly that run's coins, in its order: coins re-read since
 //        move out of a time window, so the seeded draw alone does not repeat once the live tagger has run)
 //
@@ -29,7 +30,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { performance } from "node:perf_hooks";
-import { ollamaClientFactory, loopbackOrigin } from "../lib/local-model.mjs";
+import { ollamaClientFactory, loopbackOrigin, LocalRoute } from "../lib/local-model.mjs";
 import { openaiClientFactory, DEFAULT_OPENAI_URL } from "../lib/local-openai.mjs";
 import { buildTopicsRequest, readTopicsReply, TOPICS_REASK_BATCH, descText } from "../lib/narrtags.mjs";
 import { buildPickRequest, readPickReply, buildPairRequest, readPairReply, PICK_LIST_MAX } from "../lib/themes.mjs";
@@ -37,8 +38,8 @@ import { cleanTopics, topicKey } from "../lib/topics.mjs";
 
 export const JOBS = Object.freeze(["topics", "pick", "pair", "load"]);
 export const LOAD_BAR_MS = 60_000;
-const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, pairLines: "on", pairNote: "default", timeoutMs: 10 * 60_000 });
-const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs", "--pair-lines": "pairLines", "--pair-note": "pairNote" };
+const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, pairLines: "on", pairNote: "default", route: "off", timeoutMs: 10 * 60_000 });
+const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs", "--pair-lines": "pairLines", "--pair-note": "pairNote", "--route": "route" };
 const NUMERIC = new Set(["n", "seed", "until", "coinReqs"]);
 
 export function parseArgs(argv) {
@@ -62,6 +63,8 @@ export function parseArgs(argv) {
   o.model ??= o.api === "openai" ? "qwen4-35b-a3b" : "gemma4:12b";
   if (!loopbackOrigin(o.host)) throw new Error("--host must be an http(s) address on this machine (127.0.0.1, localhost, [::1])");
   if (!["on", "off"].includes(o.pairLines)) throw new Error("--pair-lines must be on or off");
+  if (!["on", "off"].includes(o.route)) throw new Error("--route must be on or off");
+  if (o.route === "on" && o.job !== "load") throw new Error("--route applies to --job load only");
   // --pair-note (openai only): "default" = PAIR_NOTE, "off" = none, else a text file whose text is the note (its
   // leading blank lines are kept as written; none given: two newlines are put before it)
   if (o.pairNote !== "default" && o.api !== "openai") throw new Error("--pair-note applies to --api openai only");
@@ -286,13 +289,34 @@ export function dumpRequests(file, n) {
   return readFileSync(file, "utf8").split(/\r?\n/).map(parseJson).filter((x) => x?.req).slice(0, n).map((x) => x.req);
 }
 
-/** The load run: every request sent at once; each one's wall time, kind and outcome. */
-export async function runLoad(client, reqs, clock = () => performance.now()) {
+/**
+ * --route on: the load run's requests through a LocalRoute as the live server sends them (serial: one at a time from
+ * the client, the timeout starting when a request is really sent). `starts` keeps when each request reached the model.
+ */
+export function routedClient(baseFactory, api, clock = () => performance.now()) {
+  const starts = new Map();
+  const route = new LocalRoute({ mode: "on", api, serial: true, numCtx: Number.MAX_SAFE_INTEGER, log: { info() {}, warn() {} },
+    localFactory: async () => { const c = await baseFactory(); return { ...c, messages: { create: (req, opts) => { starts.set(req, clock()); return c.messages.create(req, opts); } } }; } });
+  return { client: route.client, starts, route };
+}
+
+/**
+ * The load run: every request sent at once; each one's wall time, kind and outcome. With `starts` (--route on) each
+ * row also has waitMs (in the client's line) and serviceMs (sent to answered: what the client's timeout measures), and
+ * the report the slowest service time and whether every service time is within the bar.
+ */
+export async function runLoad(client, reqs, clock = () => performance.now(), starts = null) {
   const t0 = clock();
-  const res = await Promise.all(reqs.map(async ({ kind, req }) => ({ kind, ...(await timed(client, req, clock)) })));
-  const rows = res.map(({ kind, ms, stop, in: i, out, error }) => ({ kind, ms, stop, in: i, out, error }));
+  const res = await Promise.all(reqs.map(async ({ kind, req }) => ({ kind, req, ...(await timed(client, req, clock)) })));
+  const rows = res.map(({ kind, req, ms, stop, in: i, out, error }) => {
+    const row = { kind, ms, stop, in: i, out, error };
+    if (starts) { const s0 = starts.get(req); row.waitMs = s0 == null ? null : Math.round(s0 - t0); row.serviceMs = s0 == null ? null : ms - row.waitMs; }
+    return row;
+  });
   const all = spread(rows.map((r) => r.ms));
-  return { requests: rows.length, wallMs: Math.round(clock() - t0), ...all, failed: rows.filter((r) => r.error).length, withinBar: rows.every((r) => !r.error && r.ms <= LOAD_BAR_MS), byKind: Object.fromEntries([...new Set(rows.map((r) => r.kind))].map((k) => [k, spread(rows.filter((r) => r.kind === k).map((r) => r.ms))])), rows };
+  let svc = null;
+  if (starts) { const ok = rows.filter((r) => r.serviceMs != null); svc = { serviceMaxMs: ok.length ? Math.max(...ok.map((r) => r.serviceMs)) : null, serviceWithinBar: rows.every((r) => !r.error && r.serviceMs != null && r.serviceMs <= LOAD_BAR_MS) }; }
+  return { requests: rows.length, wallMs: Math.round(clock() - t0), ...all, failed: rows.filter((r) => r.error).length, withinBar: rows.every((r) => !r.error && r.ms <= LOAD_BAR_MS), ...svc, byKind: Object.fromEntries([...new Set(rows.map((r) => r.kind))].map((k) => [k, spread(rows.filter((r) => r.kind === k).map((r) => r.ms))])), rows };
 }
 
 async function main() {
@@ -301,7 +325,8 @@ async function main() {
   if (outDir === dbFile) throw new Error("--out must be a directory of its own");
   const db = new DatabaseSync(dbFile, { readOnly: true });
   db.exec("PRAGMA query_only = ON");
-  const client = await clientOf(o)();
+  const routed = o.route === "on" ? routedClient(clientOf(o), o.api) : null;
+  const client = routed ? routed.client : await clientOf(o)();
   let report;
   try {
     if (o.job === "topics") report = await runTopics(client, topicItems(db, { ...o, mints: o.sameAs ? JSON.parse(readFileSync(o.sameAs, "utf8")).rows.map((r) => r.mint) : null }));
@@ -314,10 +339,10 @@ async function main() {
       for (const it of pickItems(db, o.log, { n: m.pick, seed: o.seed })) reqs.push({ kind: "pick", req: buildPickRequest({ tag: it.tag, list: it.list }) });
       for (const it of pairItems(o.log, { n: m.pair, db })) reqs.push({ kind: "pair", req: buildPairRequest(it.args) });
       for (const req of dumpRequests(o.dump, o.coinReqs)) reqs.push({ kind: "coins", req });
-      report = await runLoad(client, reqs);
+      report = await runLoad(client, reqs, undefined, routed?.starts ?? null);
     }
   } finally { db.close(); }
-  const head = { at: new Date().toISOString(), job: o.job, api: o.api, model: o.model, host: o.host, n: o.n, seed: o.seed, ...(o.api === "openai" && o.job !== "topics" ? { pairNote: o.pairNote } : null), ...(o.job === "load" ? { mix: o.mixCounts, coinReqs: o.dump ? o.coinReqs : 0, barMs: LOAD_BAR_MS } : null) };
+  const head = { at: new Date().toISOString(), job: o.job, api: o.api, model: o.model, host: o.host, n: o.n, seed: o.seed, ...(o.api === "openai" && o.job !== "topics" ? { pairNote: o.pairNote } : null), ...(o.job === "load" ? { mix: o.mixCounts, coinReqs: o.dump ? o.coinReqs : 0, barMs: LOAD_BAR_MS, route: o.route } : null) };
   mkdirSync(outDir, { recursive: true });
   const file = join(outDir, `${o.job}-${o.api}.json`);
   writeFileSync(file, JSON.stringify({ ...head, ...report }, null, 1));

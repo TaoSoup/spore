@@ -172,3 +172,27 @@ test("--pair-note: default, off, or a file's text (set apart with two newlines);
   assert.throws(() => parseArgs([...base, "--pair-note", join(dir, "none.txt")]), /no such file/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--job", "pair", "--pair-note", "off"]), /openai only/);
 });
+
+test("load --route on: through a serial LocalRoute; rows carry waitMs and serviceMs; the bar is read on service time too", async () => {
+  const { routedClient } = await import("../scripts/local-small-replay.mjs");
+  assert.equal(parseArgs(["--db", "d", "--out", "o", "--job", "load", "--route", "on"]).route, "on");
+  assert.equal(parseArgs(["--db", "d", "--out", "o", "--job", "load"]).route, "off");
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--job", "pick", "--route", "on"]), /--route applies to --job load only/);
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--job", "load", "--route", "maybe"]), /--route must be on or off/);
+  // a fake model that takes 10 "ms" of clock per request; the clock moves only when a request is answered
+  let t = 0, open = 0, maxOpen = 0;
+  const base = async () => ({ messages: { create: async () => { open++; maxOpen = Math.max(maxOpen, open); await new Promise((r) => setImmediate(r)); t += 10; open--; return { content: [{ type: "text", text: "{}" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }; } } });
+  const clock = () => t;
+  const routed = routedClient(base, "openai", clock);
+  const reqs = ["a", "b", "c"].map((k) => ({ kind: "coins", req: { model: "x", max_tokens: 5, system: "s", messages: [{ role: "user", content: k }] } }));
+  const r = await runLoad(routed.client, reqs, clock, routed.starts);
+  assert.equal(maxOpen, 1, "one at a time");
+  assert.deepEqual(r.rows.map((x) => [x.ms, x.waitMs, x.serviceMs]), [[10, 0, 10], [20, 10, 10], [30, 20, 10]]);
+  assert.equal(r.serviceMaxMs, 10);
+  assert.equal(r.serviceWithinBar, true);
+  assert.equal(r.maxMs, 30);
+  // without starts: as before, no service fields
+  const plain = await runLoad(await base(), reqs, clock);
+  assert.equal("serviceMaxMs" in plain, false);
+  assert.equal("waitMs" in plain.rows[0], false);
+});

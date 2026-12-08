@@ -249,6 +249,49 @@ dropped before the run. Ollama was stopped 09:20-09:26 and restarted in a new ta
 **Verdict after window 4:** post lines pass. Left before a switch: the load mark (67 s vs 60 s), and the owner's call on
 Pair's wrong "no".
 
+### Stage 2, window 5 (Dec 8, 10:37-10:44 UTC; load only)
+
+Before the window, three read-only investigations found:
+- Live, the load test's 9-at-once burst never happens. Topics and theme asks wait for an idle route, and the tagger is
+  serial. Over 13.4 h on Gemma, at most 5 requests were open at once (2 or fewer 99 % of the time). 68 % of first reads
+  carry one coin.
+- Gemma's own live 16-coin reads took up to 78 s when they overlapped other work.
+- The client had no queue. With `-np 1`, every request waited in llama-server's queue, and that wait counted against its
+  120 s timeout (a timeout pauses the job with backoff).
+
+Fix: LocalRoute `serial` (on for NARRATIVE_LOCAL_API=openai; Ollama unchanged). The client sends llama-server one
+request at a time, in arrival order, so the timeout starts when a request is really sent. Queued requests count in
+inFlight, so the topics and theme idle gates wait for them too. A request aborted while waiting leaves the line. Health
+shows `queue` (waiting, lastWaitMs, maxWaitMs). `scripts/local-small-replay.mjs --route on` sends the burst through it.
+
+The same burst as window 2 (2 topics, 1 Pick, 1 Pair, 5 coin reads incl. one of 16 coins; ~50k tokens in, ~3.5k out):
+
+| Run | Whole burst | Slowest request (to answer) | Slowest model time (what the timeout measures) |
+|---|---|---|---|
+| Gemma, Ollama shared with live traffic | 61.8 s | 61.8 s | not separable |
+| Qwen pinned, all at once (cold cache) | 108.7 s | 108.7 s (timeout 120 s) | same: the queue counts |
+| Qwen pinned, through the serial route | 74.7 s * | 74.7 s | **20.3 s** |
+| Qwen `-np 2 -c 33792`, all at once (cold) | 105.7 s | 105.7 s | same |
+
+\* The route run repeated the identical burst, so 6 of 9 prompts were already cached (4-token prefills). On a fresh
+burst it would take about as long as the first run.
+
+- **Window 2's 67 s was flattered.** It ran right after the coin probe sent the same requests, so their prompts were
+  cached. A cold burst costs Qwen about 45 s of prefill (~1,000 tok/s with the experts on the CPU) plus 63 s of writing
+  (48-78 tok/s).
+- **On a cold mixed burst, Qwen is slower than Gemma: about 108 s against 62 s.** The coin reads' instructions differ by
+  engine (first, second, careful read) by design, and llama-server already restores a matching prefix from its RAM
+  cache. Changing the prompts would save little.
+- **Two slots: no.** Each slot wrote at 12-20 tok/s while the other worked, the burst took 105.7 s, and VRAM peaked at
+  11.85 GB of 12.
+- **The serial route is required for a switch.** Without it, a burst this size comes within 12 s of the 120 s timeout.
+  With it, no request's own time exceeded 20.3 s, and a burst only drains, with no failures and no backoff.
+
+**Verdict after window 5:** with the serial route, no request comes near the timeout (slowest 20.3 s of its own time).
+But a large mixed burst drains more slowly on Qwen than on Gemma (about 108 s against 62 s), so after a backlog Qwen
+catches up slower. Live traffic is far lighter than this burst. Owner's call: accept "each request's own time < 60 s,
+0 failures" as the load mark, or ask for a live-shaped trial to measure backlog catch-up first.
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.
