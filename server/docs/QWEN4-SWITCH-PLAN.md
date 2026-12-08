@@ -162,6 +162,35 @@ no faster than Gemma, it keeps fewer post lines, and it is too cautious on Pair;
 3. Cut the live-shape reply: shorter refs or topics keys under tune.
 4. A second window to re-measure.
 
+### Stage 2, window 2 (Dec 8, 06:41-06:59 UTC; after the prompt fixes in 047bc4c)
+
+Fixes tried: the topics note (no "meme" / "memecoin" / "crypto" / "token" / "coin"), the post-lines voice-word note,
+more room for topics-only replies, and leaner none entries (parody_of, refs, about, nk optional). Same inputs as
+window 1 (topics `--same-as`, Pair from the cut theme log, with coin story lines this time). Ollama was stopped
+06:41-06:59; it was restarted in tab "Gemma Ollama :11435" (c184). VRAM peaked at 11.62 GB, MTP acceptance 0.71.
+
+| Job | Gemma | Qwen4 window 1 | Qwen4 window 2 |
+|---|---|---|---|
+| Coin reads: quick / plain / careful | 57.1 / 69.4 / 71.8 % | 65.3 / 69.9 / 65.8 % | 65.8 / 67.1 / 65.8 % |
+| Coins unanswered | 21 | 1 | **0** |
+| s/coin (live shape) | 1.99 | 2.23 | **1.70** (51 tok/s; partly a quieter GPU) |
+| Post lines kept (60) | 55 | 43 | 46 (attribution refusals 38 -> 26; Gemma 20) |
+| Story headers | 9/10 | 9/10 | 8/9 (one fewer in the sample) |
+| Topics: shares a stored tag | 16/23 | 15/22 | **17/23** |
+| Topics: generic tag (meme etc.) | 3 | 25 | **0** |
+| Pair: agrees with live (36) | 30 with lines, 31 without | 26 | 26 (yes 29, was 21; live 31) |
+| Load: slowest request | not measured | 104 s | 67 s (pass < 60 s) |
+
+- **Fixed:** topics (no generic tags, best match of the three) and speed (now faster than Gemma per coin).
+- **Better, still short:** post lines (46 vs 55); load (67 s vs the 60 s mark, 0 failed).
+- **Still failing:** Pair. With story lines Qwen says yes more often, but it still disagrees with Gemma on 6 of 36
+  (all Gemma yes / Qwen no: twitter/x, $WASTED/Take-Two, Dogecoin/ginchan, pikku/trading cards, SpaceX/tiktok,
+  4chan/bull) and with live on 10.
+- Coin-read agreement is within noise of window 1 and of Gemma.
+
+**Verdict after window 2:** closer, still do not switch. Left: Pair caution (a Qwen-only Pair note, or keep Pair on
+Gemma/Claude), post-line attribution (9 more refusals than Gemma), and load just over 60 s.
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.
