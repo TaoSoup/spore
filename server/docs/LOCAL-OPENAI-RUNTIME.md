@@ -126,3 +126,33 @@ The last two rows ran after other programs began using the GPU (a game client an
 cannot be compared with the rows above. Short keys cut the output by only 15% (9,000 to 7,600 tokens), not the hoped
 ~40%: values and JSON syntax tokenise more densely than the character count suggested. Short keys and parallel
 requests still need a clean test, and so does accuracy with MTP 3.
+
+### Clean round (Dec 8, PC idle, Ollama stopped)
+
+Same replay (12 requests, 144 coins), nothing else on the GPU. `--lean` sends one schema branch per kind (`anyOf`), so a
+"none" coin no longer writes empty id/title/theme/retitle fields; `--compact` sends short JSON keys. Both are mapped back
+to the normal reply shape before parsing.
+
+| Setting | s/coin | Same answers | Output tokens |
+|---|---|---|---|
+| MTP 3 | 1.21 | 119/144 | 8,999 |
+| MTP 3 + lean | 1.02 | 106/144 | 7,559 |
+| MTP 3 + compact | 1.11 | 109/144 | 7,616 |
+| **MTP 3 + lean + compact** | **1.04** | **117/144** | **6,664** |
+| MTP 3 + lean, two requests at once (`-np 2 -c 32768`, `--conc 2`) | 0.95 | 101/144 | 7,250 |
+
+Two at once gains only ~7% (generation drops from ~60 to 35 tok/s per request, VRAM 11.4 GB), so one slot stays.
+About 75% of MTP drafts are accepted.
+
+Full accuracy probe (ref3, 73 scorable coins, same scoring as above):
+
+| Run | Quick | Plain | Careful | Unanswered (quick / careful) | Model time | s/coin |
+|---|---|---|---|---|---|---|
+| Gemma 4 12B (Ollama) | 56.2% | 72.6% | 58.9% | - | 339 s | 0.75 |
+| Qwen4 base | 78.1% | 80.8% | 76.7% | 0 / 1 | - | 1.40 |
+| Qwen4 MTP 3 + lean | 76.7% | 80.8% | 74.0% | 3 / 1 | 449 s | 1.00 |
+| **Qwen4 MTP 3 + lean + compact** | **75.3%** | **80.8%** | **76.7%** | **0 / 1** | **413 s** | **0.92** |
+
+The fast settings stay within the ±5 point noise of the base run and well ahead of Gemma. Recommended setting:
+`--n-cpu-moe 25 -c 16384 -np 1 --spec-type draft-mtp --spec-draft-n-max 3` on the server, lean + compact on the client:
+about 34% faster than base, about 1.2x Gemma's time per coin.

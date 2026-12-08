@@ -60,7 +60,7 @@ const NO_THINKING = Object.freeze({ enable_thinking: false, reasoning_effort: "o
  * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
  * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false }) {
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false, lean = false }) {
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
   let user;
@@ -78,6 +78,7 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = fa
     if (text) user.push({ type: "text", text });
   }
   let schema = exactCoins(req.output_config?.format?.schema, typeof user === "string" ? user : user.map((p) => p.text ?? "").join(""));
+  if (lean && schema) schema = leanSchema(schema);
   if (compact && schema) {
     const s = shortKeys(schema);
     if (s) { schema = s.schema; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; }
@@ -135,6 +136,36 @@ export function longKeys(text) {
   return JSON.stringify(walk(v));
 }
 
+/**
+ * Lean answers (Dec 8): every entry used to carry every field, so a "none" wrote `"id":0,"title":"","theme":"other",
+ * "retitle":""` for nothing (40% of coins). The entry becomes one of three shapes by its kind, each without the fields
+ * lib/narrtags.mjs readReply never reads for that kind: none (no id, title, theme, retitle), existing (no title,
+ * theme), new (no id, retitle). The line and every other field stay in all three (a "none" keeps its story line).
+ * Returns the schema unchanged when its entries have no kind enum of exactly existing/new/none.
+ */
+const LEAN_DROP = Object.freeze({ none: ["id", "title", "theme", "retitle"], existing: ["title", "theme"], new: ["id", "retitle"] });
+export function leanItem(item) {
+  const kinds = item?.properties?.kind?.enum;
+  if (!Array.isArray(kinds) || kinds.length !== 3 || !kinds.every((k) => Object.hasOwn(LEAN_DROP, k))) return null;
+  return {
+    anyOf: kinds.map((k) => {
+      const drop = new Set(LEAN_DROP[k]);
+      const properties = Object.fromEntries(Object.entries(item.properties).filter(([p]) => !drop.has(p)).map(([p, s]) => [p, p === "kind" ? { type: "string", const: k } : s]));
+      return { ...item, properties, required: (item.required ?? []).filter((p) => !drop.has(p)) };
+    }),
+  };
+}
+export function leanSchema(schema) {
+  const arr = schema?.properties?.coins;
+  if (arr?.type !== "array") return schema;
+  if (Array.isArray(arr.prefixItems)) {
+    const items = arr.prefixItems.map(leanItem);
+    return items.every(Boolean) ? { ...schema, properties: { ...schema.properties, coins: { ...arr, prefixItems: items } } } : schema;
+  }
+  const it = leanItem(arr.items);
+  return it ? { ...schema, properties: { ...schema.properties, coins: { ...arr, items: it } } } : schema;
+}
+
 /** The coin numbers of a request's `<coins>` block (`"n": 1` ...), or null when there is no such block. */
 export function coinNumbers(text) {
   const a = text.indexOf("<coins>"), b = text.indexOf("</coins>", a + 1);
@@ -183,14 +214,14 @@ function originOf(host) {
  * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
  */
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, fetchFn = fetch, stats = null }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, lean = false, fetchFn = fetch, stats = null }) => {
   const base = originOf(host);
   void numCtx;
   return async () => ({
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, compact });
+        const body = toOpenAI(req, { model, sampling, compact, lean });
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";

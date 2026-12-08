@@ -170,3 +170,30 @@ test("compact mode: short keys in the schema (required too) with a legend in the
   const a = await client.messages.create(req);
   assert.equal(JSON.parse(a.content[0].text).coins[0].kind, "none");
 });
+
+test("lean answers: one shape per kind without the fields that kind never uses; the line and n kept; readReply reads them", async () => {
+  const { leanSchema } = await import("../lib/local-openai.mjs");
+  const { readReply } = await import("../lib/narrtags.mjs");
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const o = toOpenAI(req, { model: "q", lean: true });
+  const e = o.response_format.json_schema.schema.properties.coins.prefixItems[1];
+  const shape = Object.fromEntries(e.anyOf.map((b) => [b.properties.kind.const, Object.keys(b.properties)]));
+  assert.deepEqual(shape, { existing: ["n", "kind", "id", "retitle", "line"], new: ["n", "kind", "title", "theme", "line"], none: ["n", "kind", "line"] });
+  for (const b of e.anyOf) { assert.equal(b.properties.n.const, 2); assert.deepEqual(b.required, Object.keys(b.properties)); }
+  // with short keys too
+  const both = toOpenAI(req, { model: "q", lean: true, compact: true }).response_format.json_schema.schema.properties.c.prefixItems[0].anyOf;
+  assert.deepEqual(both.map((b) => b.properties.k.const), ["existing", "new", "none"]);
+  // the tagger reads lean entries as before
+  const r = readReply(JSON.stringify({ coins: [
+    { n: 1, kind: "existing", id: 7, retitle: "", line: { subject: "x", happened: "y", keys: ["x"] } },
+    { n: 2, kind: "new", title: "dog meme", theme: "animals", line: { subject: "", happened: "", keys: [] } },
+    { n: 3, kind: "none", line: { subject: "Dug", happened: "New character introduced", keys: ["Dug"] } },
+  ] }), { count: 3, offered: new Set([7]) });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.answers.map((a) => a.kind), ["existing", "new", "none"]);
+  assert.equal(r.answers[0].id, 7);
+  assert.equal(r.answers[1].title, "dog meme");
+  assert.ok(r.answers[2].line, "a none keeps its line");
+  const plain = { type: "object", properties: { tags: { type: "array", items: { type: "string" } } } };
+  assert.equal(leanSchema(plain), plain);
+});
