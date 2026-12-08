@@ -123,3 +123,36 @@ test("topic items --same-as: exactly the given coins, in their order, whatever t
   assert.deepEqual(items.map((x) => x.mint), ["m4", "m1"]);
   assert.deepEqual(items[0].stored, ["rabbi", "hanukkah"]);
 });
+
+test("pair items with the coins' stored story lines: by symbol and name prefix, the last one tagged before the verdict", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE mints (mint TEXT, name TEXT, symbol TEXT, uri TEXT); CREATE TABLE coin_tags (mint TEXT, tagged_at INTEGER, line TEXT)");
+  const m = db.prepare("INSERT INTO mints VALUES (?, ?, ?, NULL)"), t = db.prepare("INSERT INTO coin_tags VALUES (?, ?, ?)");
+  const line = (h) => JSON.stringify({ subject: "x", happened: h, keys: [] });
+  m.run("q1", "Quantum X Money Extra Long Name That Goes On And On", "QX"); t.run("q1", 1000, line("Old line"));
+  m.run("q2", "Quantum X Money Extra Long Name That Goes On And On", "QX"); t.run("q2", 1200, line("Newest line before the verdict"));
+  m.run("q3", "Quantum X Money Extra Long Name That Goes On And On", "QX"); t.run("q3", 9000, line("After the verdict: not used"));
+  m.run("p1", "PQ", "PQ"); t.run("p1", 1000, line("No story yet"));
+  const dir = mkdtempSync(join(tmpdir(), "lsr-"));
+  const log = join(dir, "theme-links.log");
+  const shownName = "Quantum X Money Extra Long Name That Goes On And On".slice(0, 36);
+  writeFileSync(log, JSON.stringify({ at: 1500, kind: "bridge", a: "x", b: "y", verdict: "no", carry: 2, deployers: 2, coins: [], shown: { a: [`${shownName} ($QX)`], b: ["PQ ($PQ)", "Nobody ($NB)"] } }) + "\n");
+  const [it] = pairItems(log, { n: 1, db });
+  assert.equal(it.args.a.shown[0].line, "Newest line before the verdict");
+  assert.deepEqual(it.args.b.shown.map((c) => c.line ?? null), [null, null], "no story yet and not found: no line");
+  assert.equal(it.lines, 1);
+  assert.equal(pairItems(log, { n: 1 })[0].args.a.shown[0].line, null, "without the database: as before");
+});
+
+test("pair lines: a whole logged name matches only that name, not a longer one with the same symbol; --pair-lines is checked", () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("CREATE TABLE mints (mint TEXT, name TEXT, symbol TEXT, uri TEXT); CREATE TABLE coin_tags (mint TEXT, tagged_at INTEGER, line TEXT)");
+  const m = db.prepare("INSERT INTO mints VALUES (?, ?, ?, NULL)"), t = db.prepare("INSERT INTO coin_tags VALUES (?, ?, ?)");
+  m.run("a", "Pepe", "PEPE"); t.run("a", 100, JSON.stringify({ subject: "Pepe", happened: "The real Pepe line", keys: [] }));
+  m.run("b", "Pepe Inu", "PEPE"); t.run("b", 200, JSON.stringify({ subject: "Pepe", happened: "A copycat line", keys: [] }));
+  const dir = mkdtempSync(join(tmpdir(), "lsr-"));
+  const log = join(dir, "theme-links.log");
+  writeFileSync(log, JSON.stringify({ at: 500, kind: "bridge", a: "x", b: "y", verdict: "yes", carry: 2, deployers: 2, coins: [], shown: { a: ["Pepe ($PEPE)"], b: [] } }) + "\n");
+  assert.equal(pairItems(log, { n: 1, db })[0].args.a.shown[0].line, "The real Pepe line");
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--job", "pair", "--pair-lines", "of"]), /--pair-lines must be on or off/);
+});

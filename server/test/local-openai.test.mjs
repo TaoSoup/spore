@@ -278,7 +278,7 @@ test("ids off: lean keeps the schema's id; sameNew adds its note only when asked
 });
 
 test("tune: only the tagger's coin reads change shape; post lines, story headers, the topics-only re-ask and the theme questions go out as they are", async () => {
-  const { isTaggerSchema, TUNE } = await import("../lib/local-openai.mjs");
+  const { isTaggerSchema, TUNE, TOPICS_NOTE, POST_LINES_NOTE } = await import("../lib/local-openai.mjs");
   const { buildTopicsRequest, REPLY_SCHEMA_REFS_KIND } = await import("../lib/narrtags.mjs");
   const pl = await import("../lib/post-lines.mjs"), sh = await import("../lib/story-headers.mjs"), th = await import("../lib/themes.mjs");
   const others = [
@@ -292,7 +292,10 @@ test("tune: only the tagger's coin reads change shape; post lines, story headers
     const o = toOpenAI(r, { model: "q", tune: true });
     assert.deepEqual(o.response_format.json_schema.schema, r.output_config.format.schema, "schema unchanged");
     const sys = Array.isArray(r.system) ? r.system.map((b) => b.text).join("") : r.system;
-    assert.equal(o.messages[0].content, sys, "system text unchanged");
+    // the Qwen-only notes (stage 2): topics-only asks get TOPICS_NOTE, post lines POST_LINES_NOTE; nothing else changes
+    const note = r === others[0] ? TOPICS_NOTE : r === others[2] ? POST_LINES_NOTE : "";
+    assert.equal(o.messages[0].content, sys + note, "system text unchanged but for its note");
+    assert.equal(toOpenAI(r, { model: "q" }).messages[0].content, sys, "untuned: no note");
   }
   // the tagger's request with topics, refs and kind: tuned (tuple, one shape per kind, short keys, notes) and read back
   assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true });
@@ -359,4 +362,32 @@ test("vision(): read from GET /props (modalities.vision), again after VISION_TTL
   props = { status: 200, body: { model: "x" } }; t += VISION_TTL_MS;
   const c2 = await openaiClientFactory({ model: "q", fetchFn, now: () => t })();
   assert.equal(c2.vision(), "unknown");
+});
+
+test("stage 2 fixes (tune only): topics note on tagger reads with topics, topics-only room, empty fields optional and read back as empty", async () => {
+  const { TOPICS_NOTE, TOPICS_ONLY_BASE, TOPICS_ONLY_OUT, trimFieldsNote } = await import("../lib/local-openai.mjs");
+  const { buildTopicsRequest, readReply } = await import("../lib/narrtags.mjs");
+  // the tagger's read with topics: the note; without topics: none
+  const withT = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true, topics: true });
+  const noT = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true });
+  assert.ok(toOpenAI(withT, { model: "q", tune: true }).messages[0].content.includes(TOPICS_NOTE));
+  assert.ok(!toOpenAI(noT, { model: "q", tune: true }).messages[0].content.includes(TOPICS_NOTE));
+  assert.ok(!toOpenAI(withT, { model: "q" }).messages[0].content.includes(TOPICS_NOTE), "untuned: no note");
+  // topics-only: at least BASE + OUT a coin, never less than the request gave
+  const t3 = buildTopicsRequest({ coins: [coin("a"), coin("b"), coin("c")] });
+  assert.equal(toOpenAI(t3, { model: "q", tune: true }).max_tokens, Math.max(t3.max_tokens, TOPICS_ONLY_BASE + TOPICS_ONLY_OUT * 3));
+  assert.equal(toOpenAI({ ...t3, max_tokens: 5000 }, { model: "q", tune: true }).max_tokens, 5000);
+  assert.equal(toOpenAI(t3, { model: "q" }).max_tokens, t3.max_tokens);
+  // trimmed: a none entry needs only n, kind and topics; parody_of is optional everywhere
+  const o = toOpenAI(withT, { model: "q", tune: true });
+  const shapes = o.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf;
+  const req = Object.fromEntries(shapes.map((b) => [b.properties.k.const, b.required]));
+  assert.deepEqual(req.none, ["n", "k", "tp"]);
+  assert.ok(!req.new.includes("p") && req.new.includes("rf") && !req.existing.includes("p"));
+  assert.match(o.messages[0].content, /leave out "parody_of" when it names no coin, and for a none coin leave out "refs", "about", "nk" when empty/);
+  assert.equal(trimFieldsNote({}), "");
+  // a none entry without them reads as empty: refs [], parody, nk and about null; topics kept
+  const r = readReply(JSON.stringify({ coins: [{ n: 1, kind: "none", topics: ["opium", "bird"] }, { n: 2, kind: "none", topics: [] }] }), { count: 2, offered: new Set(), refs: true, kind: true, topics: true });
+  assert.equal(r.ok, true);
+  assert.deepEqual([r.answers[0].refs, r.answers[0].parody, r.answers[0].nk, r.answers[0].about, r.answers[0].topics], [[], null, null, null, ["opium", "bird"]]);
 });

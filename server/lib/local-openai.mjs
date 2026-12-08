@@ -69,6 +69,30 @@ export function isTaggerSchema(schema) {
 /** NARRATIVE_LOCAL_TUNE=on: the measured fast shape for the tagger's coin reads (docs/LOCAL-OPENAI-RUNTIME.md, Dec 8). */
 export const TUNE = Object.freeze({ exact: true, lean: true, compact: true, trim: "fields", sameNew: true });
 
+/** The topics-only re-ask's schema (lib/narrtags.mjs TOPICS_ONLY_SCHEMA): `coins` entries of exactly n and topics. */
+export function isTopicsOnlySchema(schema) {
+  const p = schema?.properties?.coins?.items?.properties;
+  return !!p && Object.keys(p).length === 2 && !!p.n && !!p.topics;
+}
+/** A post-lines reply schema (lib/post-lines.mjs REPLY_SCHEMA): `posts` entries with happened and kind. */
+export function isPostLinesSchema(schema) {
+  const p = schema?.properties?.posts?.items?.properties;
+  return !!p?.happened && !!p?.kind;
+}
+/**
+ * Stage 2 window (Dec 8), Qwen4 only (with tune; the shared instructions Gemma reads are unchanged):
+ * - TOPICS_NOTE: Qwen fell back to "meme" / "memecoin" where Gemma named the coin's own subject (LIBRA, Opium Bird),
+ *   on every request that asks for topics (the tagger's reads with TOPIC_TAGS, the topics-only re-ask).
+ * - POST_LINES_NOTE: 38 of Qwen's post-line tries were refused as "attribution" (Gemma 20): it voiced claims with
+ *   "Called ...", "Calls it the ...", "Described as", "Promoted as", which lib/post-lines.mjs hasVoice does not count
+ *   (a "call" counts only as "calls X a ..."), and repeated them when asked again.
+ * - Topics-only replies get TOPICS_ONLY_OUT a coin (with TOPICS_ONLY_BASE) when the request gave less: one Qwen reply
+ *   of 12 coins was cut at max_tokens under load.
+ */
+export const TOPICS_NOTE = "\n\nTopics: never \"meme\", \"memecoin\", \"meme coin\", \"crypto\", \"token\" or \"coin\": every coin here is one, so they tell a reader nothing. Name the coin's own subject instead, from its name and text (\"Opium Bird\": \"opium\", \"bird\"; \"LIBRA\": \"libra\").";
+export const POST_LINES_NOTE = "\n\nThe voice of a claim or pitch is checked by its words. Words that count for a claim: says, said, claims, claimed, argues, thinks, believes, alleges, reportedly, apparently, according to. For a pitch: asks, proposes, suggests, wants, should, could, what if, or a question ending in \"?\". These do NOT count: \"called ...\", \"calls it the ...\", \"described as\", \"promoted as\", \"equated to\", \"features\". So write \"Says social trading hurts memecoins\", never \"Called harmful to memecoins\".";
+export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
+
 /**
  * The Anthropic request as an OpenAI /v1/chat/completions body: the system text (cache marks dropped), the user text,
  * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
@@ -96,7 +120,13 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
   }
   const userText = typeof user === "string" ? user : user.map((p) => p.text ?? "").join("");
   let schema = req.output_config?.format?.schema ?? null;
-  if (!isTaggerSchema(schema)) exact = lean = compact = trim = sameNew = ids = false;
+  const tagger = isTaggerSchema(schema), topicsOnly = isTopicsOnlySchema(schema), postLines = isPostLinesSchema(schema);
+  const withTopics = topicsOnly || (tagger && !!(schema.properties.coins.items.properties.topics));
+  if (!tagger) exact = lean = compact = trim = sameNew = ids = false;
+  if (tune && withTopics) system += TOPICS_NOTE;
+  if (tune && postLines) system += POST_LINES_NOTE;
+  let maxTokens = req.max_tokens;
+  if (tune && topicsOnly) { const k = coinNumbers(userText)?.length ?? 0; maxTokens = Math.max(maxTokens ?? 0, TOPICS_ONLY_BASE + TOPICS_ONLY_OUT * k); }
   if (exact && schema) schema = exactCoins(schema, userText);
   if (lean && schema) schema = leanSchema(schema, ids ? offeredIds(userText) : null);
   if (sameNew && schema) system += SAME_NEW_NOTE;
@@ -104,7 +134,7 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
   if (trim && schema) {
     const dropN = trim !== "fields";
     const t = trimSchema(schema, { dropN });
-    if (t) { schema = t; trimmed = dropN; system += (dropN ? TRIM_N_NOTE : "") + TRIM_NOTE; }
+    if (t) { schema = t; trimmed = dropN; system += (dropN ? TRIM_N_NOTE : "") + TRIM_NOTE + trimFieldsNote(t); }
   }
   let shortened = false;
   if (compact && schema) {
@@ -112,7 +142,7 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
     if (s) { schema = s.schema; shortened = true; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; }
   }
   const body = {
-    model, stream: false, max_tokens: req.max_tokens,
+    model, stream: false, max_tokens: maxTokens,
     messages: [{ role: "system", content: system }, { role: "user", content: user }],
     response_format: schema ? { type: "json_schema", json_schema: { name: "answer", strict: true, schema } } : { type: "json_object" },
     chat_template_kwargs: { ...NO_THINKING },
@@ -235,6 +265,20 @@ export function offeredIds(text) {
  * `dropN: false` (trim "fields") keeps `n`: dropping it cost 1-8 points on the Dec 8 probe (n anchors each answer to its coin).
  */
 export const TRIM_N_NOTE = "\n\nLeave out \"n\": the entries are in coin order, one per coin.";
+/**
+ * Stage 2 (Dec 8): the live reads ask for refs, parody_of, nk and about too, and Qwen's reply per coin grew from 43 to 97
+ * tokens, mostly empty fields. With trim these become optional: parody_of on every entry, and refs, about and nk on a
+ * "none" entry. Missing they read as empty (lib/narrtags.mjs readReply: refs [], parody null, nk and about null).
+ */
+export const TRIM_OPTIONAL_ALL = Object.freeze(["parody_of"]), TRIM_OPTIONAL_NONE = Object.freeze(["refs", "about", "nk"]);
+/** The note for the fields trimSchema made optional in `schema` (only those it has). */
+export function trimFieldsNote(schema) {
+  const it = schema?.properties?.coins?.prefixItems?.[0];
+  const props = new Set((Array.isArray(it?.anyOf) ? it.anyOf : [it]).flatMap((x) => Object.keys(x?.properties ?? {})));
+  const all = TRIM_OPTIONAL_ALL.filter((f) => props.has(f)), none = TRIM_OPTIONAL_NONE.filter((f) => props.has(f));
+  const parts = [...(all.length ? [`leave out \"parody_of\" when it names no coin`] : []), ...(none.length ? [`for a none coin leave out ${none.map((f) => `\"${f}\"`).join(", ")} when empty`] : [])];
+  return parts.length ? `\n\nAlso ${parts.join(", and ")}.` : "";
+}
 export const TRIM_NOTE = "\n\nLeave out \"retitle\" when it would be empty, and leave out \"line\" for a none coin that has no story line.";
 export function trimSchema(schema, { dropN = true } = {}) {
   const arr = schema?.properties?.coins;
@@ -245,7 +289,7 @@ export function trimSchema(schema, { dropN = true } = {}) {
     const { n, ...rest } = it.properties;
     const properties = dropN ? rest : { n, ...rest };
     const k = it.properties.kind?.const;
-    const optional = new Set([...(dropN ? ["n"] : []), ...(k === "none" ? ["line"] : k === "existing" ? ["retitle"] : [])]);
+    const optional = new Set([...(dropN ? ["n"] : []), ...TRIM_OPTIONAL_ALL, ...(k === "none" ? ["line", ...TRIM_OPTIONAL_NONE] : k === "existing" ? ["retitle"] : [])]);
     return { ...it, properties, required: (it.required ?? []).filter((p) => !optional.has(p)) };
   };
   return { ...schema, properties: { ...schema.properties, coins: { ...arr, prefixItems: arr.prefixItems.map(strip) } } };

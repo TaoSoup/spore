@@ -16,7 +16,8 @@
 // - pick: the theme log's link verdicts (kind "link", one per asked tag, newest first). The live list is not logged, so
 //   it is REBUILT: the tags of coins tagged in the 6 h before the verdict, most coins first, at most PICK_LIST_MAX, with
 //   the tags the live model picked added when missing. The answer is compared with the live picks (same set; recall).
-// - pair: the theme log's bridge verdicts, rebuilt from the logged coin names (no story lines: they are not logged).
+// - pair: the theme log's bridge verdicts, rebuilt from the logged coin names, each coin with its stored story line
+//   (looked up by symbol and name in the database, as the live question shows it; --pair-lines off: none).
 //   Compared with the live verdict.
 // - load: --mix requests of each kind (rebuilt as above) plus --coin-reqs tagger requests taken from a coin probe dump
 //   (scripts/local-model-probe.mjs --dump: its `req`), all sent at once. The report gives each request's wall time and
@@ -36,8 +37,8 @@ import { cleanTopics, topicKey } from "../lib/topics.mjs";
 
 export const JOBS = Object.freeze(["topics", "pick", "pair", "load"]);
 export const LOAD_BAR_MS = 60_000;
-const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, timeoutMs: 10 * 60_000 });
-const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs" };
+const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, pairLines: "on", timeoutMs: 10 * 60_000 });
+const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs", "--pair-lines": "pairLines" };
 const NUMERIC = new Set(["n", "seed", "until", "coinReqs"]);
 
 export function parseArgs(argv) {
@@ -60,6 +61,7 @@ export function parseArgs(argv) {
   o.host ??= o.api === "openai" ? DEFAULT_OPENAI_URL : "http://127.0.0.1:11435";
   o.model ??= o.api === "openai" ? "qwen4-35b-a3b" : "gemma4:12b";
   if (!loopbackOrigin(o.host)) throw new Error("--host must be an http(s) address on this machine (127.0.0.1, localhost, [::1])");
+  if (!["on", "off"].includes(o.pairLines)) throw new Error("--pair-lines must be on or off");
   o.mixCounts = mixOf(o.mix);
   return o;
 }
@@ -154,16 +156,56 @@ export function coinOfLabel(s) {
 }
 
 /** Pair items from the bridge verdicts: `{ req args, live (true/false) }`. */
-export function pairItems(logFile, { n }) {
+export function pairItems(logFile, { n, db = null }) {
   const out = [];
   for (const l of logLines(logFile, "bridge")) {
     if (out.length >= n) break;
     if (!l.shown || !["yes", "no"].includes(l.verdict)) continue;
     const parents = new Map((l.coins ?? []).map((c) => { const x = coinOfLabel(c); return [`${x.name}|${x.symbol}`, x.parent]; }));
     const side = (tag, labels) => ({ tag, coins: l.carry ?? labels.length, shown: labels.map(coinOfLabel).map((c) => ({ ...c, parent: c.parent ?? parents.get(`${c.name}|${c.symbol}`) ?? null })) });
-    out.push({ args: { a: side(l.a, l.shown.a ?? []), b: side(l.b, l.shown.b ?? []), together: { coins: l.carry ?? 0, deployers: l.deployers ?? 0 } }, live: l.verdict === "yes" });
+    out.push({ at: l.at, args: { a: side(l.a, l.shown.a ?? []), b: side(l.b, l.shown.b ?? []), together: { coins: l.carry ?? 0, deployers: l.deployers ?? 0 } }, live: l.verdict === "yes" });
   }
+  if (db) addPairLines(db, out);
   return out;
+}
+
+/** The story line text of a stored coin_tags.line (its "happened", as lib/themes.mjs lineOf shows it), or null. */
+export function lineText(v) {
+  const o = parseJson(v);
+  const h = o?.happened;
+  return typeof h === "string" && /[\p{L}\p{N}]/u.test(h) && !/^(No story yet|Not read yet)/i.test(h) ? h.replace(/\s+/g, " ").trim().slice(0, 110) : null;
+}
+
+/**
+ * The coins' story lines for the Pair items (the live question shows them; the theme log keeps only name and symbol):
+ * one pass over mints for the logged symbols, a coin matching when its symbol is the logged one and its name is the
+ * logged name (the log cuts names at 36 characters: a cut one matches the first 36 characters); of several matches the one tagged last before the
+ * verdict with a line. A coin found with no line, or not found, stays without one. Counts on the items: `lines`.
+ */
+export function addPairLines(db, items) {
+  const want = new Map(); // symbol -> [coin objects]
+  for (const it of items) for (const s of [it.args.a, it.args.b]) for (const c of s.shown) if (c.symbol) { const a = want.get(c.symbol) ?? []; a.push({ c, at: it.at ?? Infinity }); want.set(c.symbol, a); }
+  if (!want.size) return items;
+  const lineQ = db.prepare("SELECT line, tagged_at FROM coin_tags WHERE mint = ?");
+  const best = new Map(); // coin object -> { at, line }
+  for (const r of db.prepare("SELECT mint, name, symbol FROM mints").iterate()) {
+    const sym = typeof r.symbol === "string" ? r.symbol.replace(/\s+/g, " ").trim().slice(0, 10) : "";
+    const list = want.get(sym);
+    if (!list) continue;
+    // cut as the theme log cuts it (lib/themes.mjs cut: 36 characters); a whole name must match whole, a cut one by prefix
+    const name = typeof r.name === "string" ? r.name.replace(/\s+/g, " ").trim() : "", shortName = name.slice(0, 36);
+    for (const { c, at } of list) {
+      if (c.name.length >= 36 ? shortName !== c.name : name !== c.name) continue;
+      const t = lineQ.get(r.mint);
+      const line = t ? lineText(t.line) : null;
+      if (!line || Number(t.tagged_at) > at) continue;
+      const had = best.get(c);
+      if (!had || Number(t.tagged_at) > had.at) best.set(c, { at: Number(t.tagged_at), line });
+    }
+  }
+  for (const [c, { line }] of best) c.line = line;
+  for (const it of items) it.lines = [it.args.a, it.args.b].reduce((s, x) => s + x.shown.filter((c) => c.line).length, 0);
+  return items;
 }
 
 // ---------------------------------------------------------------- asking
@@ -254,13 +296,13 @@ async function main() {
   try {
     if (o.job === "topics") report = await runTopics(client, topicItems(db, { ...o, mints: o.sameAs ? JSON.parse(readFileSync(o.sameAs, "utf8")).rows.map((r) => r.mint) : null }));
     else if (o.job === "pick") report = await runPick(client, pickItems(db, o.log, o));
-    else if (o.job === "pair") report = await runPair(client, pairItems(o.log, o));
+    else if (o.job === "pair") report = await runPair(client, pairItems(o.log, { ...o, db: o.pairLines === "off" ? null : db }));
     else {
       const m = o.mixCounts, reqs = [];
       const tItems = topicItems(db, { n: m.topics * TOPICS_REASK_BATCH, until: o.until, seed: o.seed });
       for (let i = 0; i < tItems.length; i += TOPICS_REASK_BATCH) reqs.push({ kind: "topics", req: buildTopicsRequest({ coins: tItems.slice(i, i + TOPICS_REASK_BATCH).map((x) => x.d) }) });
       for (const it of pickItems(db, o.log, { n: m.pick, seed: o.seed })) reqs.push({ kind: "pick", req: buildPickRequest({ tag: it.tag, list: it.list }) });
-      for (const it of pairItems(o.log, { n: m.pair })) reqs.push({ kind: "pair", req: buildPairRequest(it.args) });
+      for (const it of pairItems(o.log, { n: m.pair, db })) reqs.push({ kind: "pair", req: buildPairRequest(it.args) });
       for (const req of dumpRequests(o.dump, o.coinReqs)) reqs.push({ kind: "coins", req });
       report = await runLoad(client, reqs);
     }
