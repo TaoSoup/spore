@@ -244,3 +244,35 @@ test("trim 'fields' keeps n and the reply as written; only the empty-field parts
   assert.deepEqual(by.existing.required, ["n", "kind", "id", "line"]);
   assert.deepEqual(by.new.required, ["n", "kind", "title", "theme", "line"]);
 });
+
+test("lean: an existing entry may only name an offered story id; no stories offered = no existing shape", async () => {
+  const { offeredIds, leanSchema } = await import("../lib/local-openai.mjs");
+  const narratives = [{ id: 7, title: "ai bubble", theme: "ai" }, { id: 3, title: "dog meme", theme: "animals" }];
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives, fresh: [{ id: 12, title: "new one", theme: "other" }], pictures: false });
+  const text = (c) => (typeof c === "string" ? c : c.map((p) => p.text ?? "").join(""));
+  assert.deepEqual(offeredIds(text(req.messages[0].content)), [3, 7, 12]);
+  const o = toOpenAI(req, { model: "q", lean: true, compact: true, ids: true });
+  const ex = o.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf.find((b) => b.properties.k.const === "existing");
+  assert.deepEqual(ex.properties.i, { type: "integer", enum: [3, 7, 12] });
+  // none offered
+  const empty = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a")], narratives: [], fresh: [], pictures: false });
+  assert.deepEqual(offeredIds(text(empty.messages[0].content)), []);
+  const kinds = toOpenAI(empty, { model: "q", lean: true, ids: true }).response_format.json_schema.schema.properties.coins.prefixItems[0].anyOf.map((b) => b.properties.kind.const);
+  assert.deepEqual(kinds, ["new", "none"]);
+  // no narratives block: nothing limited
+  assert.equal(offeredIds("<coins>[]</coins>"), null);
+  const plain = toOpenAI(req, { model: "q", lean: false }).response_format.json_schema.schema.properties.coins.prefixItems[0];
+  assert.ok(!plain.properties.id.enum);
+  const s = { type: "object", properties: { coins: { type: "array", items: { type: "object", properties: { kind: { type: "string", enum: ["existing", "new", "none"] }, id: { type: "integer" } } } } } };
+  assert.equal(leanSchema(s).properties.coins.items.anyOf[0].properties.id.enum, undefined);
+});
+
+test("ids off: lean keeps the schema's id; sameNew adds its note only when asked", async () => {
+  const { SAME_NEW_NOTE } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const o = toOpenAI(req, { model: "q", lean: true });
+  const ex = o.response_format.json_schema.schema.properties.coins.prefixItems[0].anyOf.find((b) => b.properties.kind.const === "existing");
+  assert.equal(ex.properties.id.enum, undefined);
+  assert.ok(!o.messages[0].content.includes(SAME_NEW_NOTE));
+  assert.ok(toOpenAI(req, { model: "q", lean: true, sameNew: true }).messages[0].content.endsWith(SAME_NEW_NOTE));
+});

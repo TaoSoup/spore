@@ -60,7 +60,7 @@ const NO_THINKING = Object.freeze({ enable_thinking: false, reasoning_effort: "o
  * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
  * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false }) {
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false, ids = false, sameNew = false }) {
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
   let user;
@@ -77,8 +77,10 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = fa
     }
     if (text) user.push({ type: "text", text });
   }
-  let schema = exactCoins(req.output_config?.format?.schema, typeof user === "string" ? user : user.map((p) => p.text ?? "").join(""));
-  if (lean && schema) schema = leanSchema(schema);
+  const userText = typeof user === "string" ? user : user.map((p) => p.text ?? "").join("");
+  let schema = exactCoins(req.output_config?.format?.schema, userText);
+  if (lean && schema) schema = leanSchema(schema, ids ? offeredIds(userText) : null);
+  if (sameNew && schema) system += SAME_NEW_NOTE;
   let trimmed = false;
   if (trim && schema) {
     const dropN = trim !== "fields";
@@ -154,26 +156,50 @@ export function longKeys(text) {
  * Returns the schema unchanged when its entries have no kind enum of exactly existing/new/none.
  */
 const LEAN_DROP = Object.freeze({ none: ["id", "title", "theme", "retitle"], existing: ["title", "theme"], new: ["id", "retitle"] });
-export function leanItem(item) {
+/**
+ * `ids` (offered story ids, from offeredIds): an "existing" entry's id may only be one of them (Dec 8: for repeated
+ * copies in a batch Qwen4 answered "existing" with id 0, no story, so readReply dropped the coin; 9 of 73 quick coins in
+ * one run). With no story offered the "existing" shape is left out. null: ids as the schema has them.
+ */
+export function leanItem(item, ids = null) {
   const kinds = item?.properties?.kind?.enum;
   if (!Array.isArray(kinds) || kinds.length !== 3 || !kinds.every((k) => Object.hasOwn(LEAN_DROP, k))) return null;
+  const keep = ids && !ids.length ? kinds.filter((k) => k !== "existing") : kinds;
   return {
-    anyOf: kinds.map((k) => {
+    anyOf: keep.map((k) => {
       const drop = new Set(LEAN_DROP[k]);
-      const properties = Object.fromEntries(Object.entries(item.properties).filter(([p]) => !drop.has(p)).map(([p, s]) => [p, p === "kind" ? { type: "string", const: k } : s]));
+      const properties = Object.fromEntries(Object.entries(item.properties).filter(([p]) => !drop.has(p)).map(([p, s]) => [p, p === "kind" ? { type: "string", const: k } : p === "id" && ids ? { type: "integer", enum: ids } : s]));
       return { ...item, properties, required: (item.required ?? []).filter((p) => !drop.has(p)) };
     }),
   };
 }
-export function leanSchema(schema) {
+export function leanSchema(schema, ids = null) {
   const arr = schema?.properties?.coins;
   if (arr?.type !== "array") return schema;
   if (Array.isArray(arr.prefixItems)) {
-    const items = arr.prefixItems.map(leanItem);
+    const items = arr.prefixItems.map((it) => leanItem(it, ids));
     return items.every(Boolean) ? { ...schema, properties: { ...schema.properties, coins: { ...arr, prefixItems: items } } } : schema;
   }
-  const it = leanItem(arr.items);
+  const it = leanItem(arr.items, ids);
   return it ? { ...schema, properties: { ...schema.properties, coins: { ...arr, items: it } } } : schema;
+}
+
+/**
+ * The story ids a tagger request offers: the `<id> | ...` lines of its `<narratives>` block (lib/narrtags.mjs
+ * buildRequest; the same stories readReply accepts as `offered`), sorted, without repeats; [] for "(none yet)"; null
+ * when the text has no such block (then nothing is limited).
+ */
+/**
+ * Dec 8: for copies of a coin whose story it had just made "new" in the same reply, Qwen4 wrote "existing" with id 0
+ * (that story has no id yet). With the offered-id enum (`ids`) it picked an unrelated real story instead (2991 for
+ * Trumpmas, Longcat, MOG copies): a silent wrong filing, worse than an unanswered coin that is asked again. This note
+ * says it in so many words (the main prompt already asks for "the same title, letter for letter").
+ */
+export const SAME_NEW_NOTE = "\n\nA story you make as \"new\" in this reply has no id yet: every other coin of that same story is also \"new\" with the same title, letter for letter, never \"existing\". \"existing\" only ever names an id listed in <narratives>.";
+export function offeredIds(text) {
+  const a = text.indexOf("<narratives>"), b = text.indexOf("</narratives>", a + 1);
+  if (a < 0 || b < 0) return null;
+  return [...new Set([...text.slice(a, b).matchAll(/^(\d+) \|/gm)].map((m) => Number(m[1])))].sort((x, y) => x - y);
 }
 
 /**
@@ -258,14 +284,14 @@ function originOf(host) {
  * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
  */
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false, fetchFn = fetch, stats = null }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false, ids = false, sameNew = false, fetchFn = fetch, stats = null }) => {
   const base = originOf(host);
   void numCtx;
   return async () => ({
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, compact, lean, trim });
+        const body = toOpenAI(req, { model, sampling, compact, lean, trim, ids, sameNew });
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";

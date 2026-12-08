@@ -186,3 +186,21 @@ answer tied to its coin. Keeping `n` holds accuracy within noise for 7% less tim
 from one batch of repeated copies (Trumpmas, Longcat, MOG), where the model answered the copies as "existing" with id 0
 (not a real story): the same id-0 answers appear in earlier untrimmed captures, so this is a model habit, not the trim.
 A schema that only allows the offered story ids for "existing" would stop it (not built).
+
+### Copies of a new story (Dec 8, id-0 fix)
+
+In a batch with several copies of one coin (Trumpmas, Longcat, MOG), Qwen4 made the first copy "new" and answered the
+others "existing" with id 0: that story has no id yet, so readReply dropped them (9 unanswered quick coins in one run).
+
+| Fix (all with MTP 3 + lean + compact + trim fields) | Quick | Plain | Careful | Unanswered (quick / careful) | Invalid ids | s/coin |
+|---|---|---|---|---|---|---|
+| None | 78.1% | 79.5% | 74.0% | 9 / 1 | 10 | 0.86 |
+| `--ids on` (existing id = enum of offered ids) | 78.1% | 79.5% | 74.0% | 0 / 0 | 0 | 0.84 |
+| `--same-new on` (a note: copies of a new story are "new", same title) | 75.3% | 78.1% | 75.3% | 0 / 4 | 4 | 0.83 |
+| `--same-new on --ids on` | 75.3% | 75.3% | 75.3% | 0 / 0 | 0 | 0.79 |
+
+The id enum alone turned the copies into a wrong story (2991 for every copy): a silent wrong filing, worse than an
+unanswered coin, which is asked again. With the note every copy is "new" with its first copy's title. With the note and
+the enum, 3 of the 4 leftover invalid ids became the right "new" answer and 1 (Sake, a coin with no text) was forced
+into an unrelated story ("singularity dot com"). Recommended: `--same-new on`, enum off (an invalid id stays unanswered
+and is asked again). Accuracy is within the ±5 noise in every row.
