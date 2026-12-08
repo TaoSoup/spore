@@ -6,7 +6,8 @@
 //
 //   node scripts/local-text-probe.mjs --db <spore.sqlite> --out <dir> [--model gemma4:12b] [--host http://127.0.0.1:11435]
 //        [--num-ctx 16384] [--lines 60] [--headers 40] [--seed 1] [--variant local|standard] [--line-batch 6]
-//        [--checks on|off] [--thin on|off] [--keep on|off]
+//        [--checks on|off] [--thin on|off] [--keep on|off] [--api ollama|openai] [--voice on|off]
+//        (--voice: with --api openai, the post-lines voice grammar of lib/local-openai.mjs voiceSchema; on by default)
 //
 // The settings measure exactly what production would do with them: --variant the instructions (local: the local
 // texts with few-shot examples, lib/post-lines.mjs and lib/story-headers.mjs LOCAL_SYSTEM_TEXT; standard: Claude's
@@ -59,11 +60,11 @@ import { ollamaClientFactory, loopbackOrigin } from "../lib/local-model.mjs";
 import { openaiClientFactory, DEFAULT_OPENAI_URL } from "../lib/local-openai.mjs";
 import { RunStore, postSources, offerOf, driveLines } from "./post-lines-replay.mjs";
 
-export const DEFAULTS = Object.freeze({ model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16_384, lines: 60, headers: 40, seed: 1, variant: "local", lineBatch: BATCH, checks: "on", thin: "on", keep: "on", api: "ollama" });
-const FLAGS = { "--db": "db", "--out": "out", "--model": "model", "--host": "host", "--num-ctx": "numCtx", "--lines": "lines", "--headers": "headers", "--seed": "seed", "--variant": "variant", "--line-batch": "lineBatch", "--checks": "checks", "--thin": "thin", "--keep": "keep", "--items": "items", "--api": "api" };
+export const DEFAULTS = Object.freeze({ model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16_384, lines: 60, headers: 40, seed: 1, variant: "local", lineBatch: BATCH, checks: "on", thin: "on", keep: "on", api: "ollama", voice: "on" });
+const FLAGS = { "--db": "db", "--out": "out", "--model": "model", "--host": "host", "--num-ctx": "numCtx", "--lines": "lines", "--headers": "headers", "--seed": "seed", "--variant": "variant", "--line-batch": "lineBatch", "--checks": "checks", "--thin": "thin", "--keep": "keep", "--items": "items", "--api": "api", "--voice": "voice" };
 const NUMERIC = new Set(["numCtx", "lines", "headers", "seed", "lineBatch"]);
 /** The options that take one of a few words. */
-const CHOICES = { variant: ["local", "standard"], checks: ["on", "off"], thin: ["on", "off"], keep: ["on", "off"], api: ["ollama", "openai"] };
+const CHOICES = { variant: ["local", "standard"], checks: ["on", "off"], thin: ["on", "off"], keep: ["on", "off"], api: ["ollama", "openai"], voice: ["on", "off"] };
 /** The production settings a run measures (report.settings): the instructions' variant, the post-lines batch and the three switches. */
 export const settingsOf = (o) => ({ variant: o.variant, lineBatch: o.lineBatch, checks: o.checks === "on", thin: o.thin === "on", keep: o.keep === "on" });
 /** The sample is drawn from the POOL x n most recent candidates (one per slice of them). */
@@ -335,7 +336,7 @@ export async function runProbe(opts, { fetchFn = globalThis.fetch, clientFactory
   if (!loopbackOrigin(o.host)) throw new Error("--host must be an http(s) address on this machine");
   const t0 = clock();
   const base = clientFactory ?? (o.api === "openai"
-    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: TIMEOUT_MS, tune: true, fetchFn })
+    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: TIMEOUT_MS, tune: true, voice: o.voice !== "off", fetchFn })
     : ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: TIMEOUT_MS, keepAlive: "30m", fetchFn }));
   const db = new DatabaseSync(dbFile, { readOnly: true });
   const settings = settingsOf(o);
@@ -367,7 +368,7 @@ export async function runProbe(opts, { fetchFn = globalThis.fetch, clientFactory
     const askedAs = Object.entries(models).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "claude-sonnet-5-5";
     report.askedAs = askedAs;
     const cfg = { on: true, keyFile: null, model: askedAs, dailyUsd: Infinity, inUsdPerM: 0, outUsdPerM: 0 };
-    print(`local text probe: ${lineRows.length} post lines and ${headRows.length} story headers, local model ${o.model} at ${loopbackOrigin(o.host)} (requests built as for ${askedAs}; ${settings.variant} instructions, batches of ${settings.lineBatch}, checks ${o.checks}, thin ${o.thin}, keep ${o.keep})`);
+    print(`local text probe: ${lineRows.length} post lines and ${headRows.length} story headers, local model ${o.model} at ${loopbackOrigin(o.host)} (requests built as for ${askedAs}; ${settings.variant} instructions, batches of ${settings.lineBatch}, checks ${o.checks}, thin ${o.thin}, keep ${o.keep}${o.api === "openai" ? `, voice grammar ${o.voice}` : ""})`);
 
     // ---- post lines
     const calls = [];

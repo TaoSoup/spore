@@ -102,6 +102,37 @@ export const POST_LINES_NOTE = "\n\nThe voice of a claim or pitch is checked by 
  * so none is sent. toOpenAI's `pairNote` sets one for the probes (scripts/local-small-replay.mjs --pair-note).
  */
 export const PAIR_NOTE = "";
+/**
+ * Voice grammar (Dec 8, after window 2), Qwen4 only (with tune): Qwen kept 46 post lines against Gemma's 55, and 26 of
+ * its tries were still refused as "attribution" ("Described as ...", "Features ...", "Calls it the ...") although
+ * POST_LINES_NOTE names those forms, and the re-ask repeated them. So under tune the post-lines reply schema asks for
+ * `kind` before `happened`, and a claim's or a pitch's `happened` must open with its voice (VOICE_CLAIM, VOICE_PITCH:
+ * llama.cpp grammar regex, ASCII, no "." so no raw quote can end the string). The opening words come from a closed
+ * list only: window 4's first grammar also allowed "up to four words, then a voice verb" ("Elon Musk says"), and Qwen
+ * began "Features a detail " on that branch, found no way out and wrote one unspaced word until max_tokens. Every line
+ * they allow passes lib/post-lines.mjs hasVoice (the tests check it); about 90 % of the stored voiced claim and pitch
+ * lines (Gemma and Sonnet) already open one of these ways. The other kinds keep a free `happened`.
+ */
+const REST = '[^"\\\\]+';
+export const VOICE_CLAIM = `^((Poster|Quoted post) (says|said|argues|argued|claims|claimed|thinks|believes|announces|announced) |(Says|Said|Claims|Claimed|Argues|Argued|Thinks|Believes|Alleges|Alleged|Allegedly|Reportedly|Apparently|Supposedly|Rumored|According to) )${REST}$`;
+export const VOICE_PITCH = `^((Poster|Quoted post) (asks|asked|proposes|proposed|suggests|suggested|wants|says|said|argues) |(Asks|Asked|Proposes|Proposed|Proposal|Suggests|Suggested|Pitches|Pitched|Wants|Urges|Urged|Could|Should|Would|Might|What if|Why not|How about|Let's|Calls for|Called for) |(Run|Make|Launch|Create|Build|Start|Try|Imagine|Give|Bring|Tokenize|Send|Deploy|Put|Join|Vote|Pick|Name|Support) (back |up |out )?(a|an|the|this|that|these|some|one|every|another|your|our|their|its|it|them) )${REST}$`;
+/**
+ * The post-lines reply schema with the voice grammar: each entry is one of three shapes (anyOf), with `kind` moved to
+ * just before `happened` (llama.cpp writes properties in their order): a claim with VOICE_CLAIM, a pitch with
+ * VOICE_PITCH, any other kind with the free `happened`. Null when the schema is not one it knows. Pure.
+ */
+export function voiceSchema(schema) {
+  const items = schema?.properties?.posts?.items, p = items?.properties;
+  if (!p?.happened || !Array.isArray(p?.kind?.enum)) return null;
+  const order = Object.keys(p).filter((k) => k !== "happened").flatMap((k) => (k === "kind" ? ["kind", "happened"] : [k]));
+  const shape = (kinds, happened) => ({ ...items, properties: Object.fromEntries(order.map((k) => [k, k === "kind" ? { ...p.kind, enum: kinds } : k === "happened" ? happened : p[k]])), required: order.filter((k) => (items.required ?? []).includes(k)) });
+  const kinds = p.kind.enum, other = kinds.filter((k) => k !== "claim" && k !== "pitch");
+  const anyOf = [];
+  if (kinds.includes("claim")) anyOf.push(shape(["claim"], { type: "string", pattern: VOICE_CLAIM }));
+  if (kinds.includes("pitch")) anyOf.push(shape(["pitch"], { type: "string", pattern: VOICE_PITCH }));
+  if (other.length) anyOf.push(shape(other, p.happened));
+  return { ...schema, properties: { ...schema.properties, posts: { ...schema.properties.posts, items: { anyOf } } } };
+}
 export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
 
 /**
@@ -111,7 +142,7 @@ export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
  * The schema changes (`exact`: exactCoins, `lean`, `ids`, `sameNew`, `trim`, `compact`; `tune` = TUNE) apply only to a
  * tagger schema (isTaggerSchema, read before any change): every other request keeps its schema and system text.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE }) {
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE, voice = true }) {
   if (tune) ({ exact, lean, compact, trim, sameNew } = TUNE);
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
@@ -136,6 +167,7 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
   if (!tagger) exact = lean = compact = trim = sameNew = ids = false;
   if (tune && withTopics) system += TOPICS_NOTE;
   if (tune && postLines) system += POST_LINES_NOTE;
+  if (tune && voice && postLines && schema) schema = voiceSchema(schema) ?? schema;
   if (tune && pairNote && isPairSchema(schema)) system += pairNote;
   let maxTokens = req.max_tokens;
   if (tune && topicsOnly) { const k = coinNumbers(userText)?.length ?? 0; maxTokens = Math.max(maxTokens ?? 0, TOPICS_ONLY_BASE + TOPICS_ONLY_OUT * k); }
@@ -372,7 +404,7 @@ function originOf(host) {
 export const VISION_TTL_MS = 5 * 60_000;
 /** After a failed /props read, the next one waits this long (ms). */
 export const VISION_RETRY_MS = 15_000;
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE, fetchFn = fetch, stats = null, now = Date.now }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE, voice = true, fetchFn = fetch, stats = null, now = Date.now }) => {
   const base = originOf(host);
   void numCtx;
   // retryAt: after a failed read (server down, or 503 while it loads the model) the value is not kept, but the next read
@@ -399,7 +431,7 @@ export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx =
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, tune, compact, lean, trim, ids, sameNew, pairNote });
+        const body = toOpenAI(req, { model, sampling, tune, compact, lean, trim, ids, sameNew, pairNote, voice });
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";

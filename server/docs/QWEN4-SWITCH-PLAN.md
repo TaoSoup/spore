@@ -218,6 +218,37 @@ another name for the other counts) and note B (A plus "priced in the same coin i
 **Verdict after window 3:** Pair no longer blocks. Left before a switch: post lines (46 kept vs Gemma 55) and the load
 mark (67 s vs 60 s); owner decides whether a wrong "no" on Pair (two story cards where one would do) is acceptable.
 
+### Stage 2, window 4 (Dec 8, 09:20-09:26 UTC; post lines only)
+
+Fix tried: the voice grammar (lib/local-openai.mjs voiceSchema, VOICE_CLAIM / VOICE_PITCH, Qwen only under tune):
+`kind` before `happened`, and a claim's or a pitch's `happened` must open with a voice from a closed list ("Poster
+says", "Claimed", "Reportedly", "Argues", "Could", "Run a ..."). On 1,985 stored lines no line the grammar allows fails
+hasVoice; it covers 91 % of good stored claims and 94 % of pitches. The same 60 posts as Gemma and window 2
+(`--items`); grammar on and off in the same window. The first grammar also allowed "up to four words, then a voice
+verb": its preflight trapped Qwen ("Features a detail " then one unspaced word until max_tokens), so that branch was
+dropped before the run. Ollama was stopped 09:20-09:26 and restarted in a new tab, "Gemma Ollama :11435" (c186).
+
+| Post lines (60) | Gemma | Qwen, grammar off | **Qwen, grammar on** |
+|---|---|---|---|
+| Kept | 55 | 46 (window 2: 46) | **51** (thin 9) |
+| Attribution refusals (tries) | 20 | 29 | **0** |
+| Per post, median / p90 | 6.1 / 14.8 s | 3.8 / 4.8 s | **3.3 / 5.0 s** (46 requests, not 53) |
+| Three blind judges: picked best (of 180) | 30 | 18 | **59** |
+| Grades good / ok / bad | 78 / 74 / 13 | 79 / 50 / 9 | **104** / 37 / 12 |
+| Usable by majority (line good or ok, or no line rightly) | 51 | 44 | 50 |
+
+- **Post lines no longer block.** The grammar ends the attribution refusals. Its lines are judged best most often, and
+  it is the fastest per post.
+- Lost against Gemma: 5 posts Qwen now calls thin (one-line opinions such as "ben is here. memes have lost their
+  meaning", a giveaway). The judges say Gemma and Qwen-off missed other posts the same way.
+- Judged bad (2 of 3 judges): a quoted claim given to the wrong subject, and "Anthropic: Says new algorithm ..."
+  (a bare "Says" after a subject reads as the subject speaking; about 18 of the 51 lines open that way, and the judges
+  objected only once).
+- "Said to ..." (8 lines) reads a little passive but was not marked down.
+
+**Verdict after window 4:** post lines pass. Left before a switch: the load mark (67 s vs 60 s), and the owner's call on
+Pair's wrong "no".
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.

@@ -277,7 +277,7 @@ test("ids off: lean keeps the schema's id; sameNew adds its note only when asked
   assert.ok(toOpenAI(req, { model: "q", lean: true, sameNew: true }).messages[0].content.endsWith(SAME_NEW_NOTE));
 });
 
-test("tune: only the tagger's coin reads change shape; post lines, story headers, the topics-only re-ask and the theme questions go out as they are", async () => {
+test("tune: only the tagger's coin reads change shape (and post lines take the voice grammar); story headers, the topics-only re-ask and the theme questions go out as they are", async () => {
   const { isTaggerSchema, TUNE, TOPICS_NOTE, POST_LINES_NOTE, PAIR_NOTE } = await import("../lib/local-openai.mjs");
   const { buildTopicsRequest, REPLY_SCHEMA_REFS_KIND } = await import("../lib/narrtags.mjs");
   const pl = await import("../lib/post-lines.mjs"), sh = await import("../lib/story-headers.mjs"), th = await import("../lib/themes.mjs");
@@ -291,7 +291,7 @@ test("tune: only the tagger's coin reads change shape; post lines, story headers
   for (const r of others) {
     assert.equal(isTaggerSchema(r.output_config.format.schema), false);
     const o = toOpenAI(r, { model: "q", tune: true });
-    assert.deepEqual(o.response_format.json_schema.schema, r.output_config.format.schema, "schema unchanged");
+    assert.deepEqual(toOpenAI(r, { model: "q", tune: true, voice: false }).response_format.json_schema.schema, r.output_config.format.schema, "schema unchanged (the voice grammar aside)");
     const sys = Array.isArray(r.system) ? r.system.map((b) => b.text).join("") : r.system;
     // the Qwen-only notes (stage 2): topics-only asks get TOPICS_NOTE, post lines POST_LINES_NOTE, Pair PAIR_NOTE;
     // nothing else changes
@@ -345,6 +345,37 @@ test("Pair note (tune only): isPairSchema knows the Pair schema only; none by de
   const fetchFn = async (u, init) => { if (init?.body) { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"same":true}' } }] }) }; } return { ok: false, status: 404, json: async () => ({}) }; };
   await (await openaiClientFactory({ model: "q", tune: true, pairNote: "\n\nOTHER", fetchFn })()).messages.create(req);
   assert.equal(body.messages[0].content, sys + "\n\nOTHER");
+});
+
+test("voice grammar (tune only): kind before happened, claim/pitch happened must open with a voice hasVoice accepts; other kinds free", async () => {
+  const { voiceSchema, VOICE_CLAIM, VOICE_PITCH } = await import("../lib/local-openai.mjs");
+  const pl = await import("../lib/post-lines.mjs");
+  const req = pl.buildRequest({ posts: [{ handle: "a", text: "GTA 6 has dogs that wait by their owners", at: 1 }], nowS: 2, variant: "local" });
+  const tuned = toOpenAI(req, { model: "q", tune: true }).response_format.json_schema.schema;
+  const shapes = tuned.properties.posts.items.anyOf;
+  assert.deepEqual(shapes.map((s) => s.properties.kind.enum), [["claim"], ["pitch"], pl.KINDS.filter((k) => k !== "claim" && k !== "pitch")]);
+  for (const s of shapes) {
+    assert.deepEqual(Object.keys(s.properties), ["n", "subject", "kind", "happened", "keys", "from"]);
+    assert.deepEqual(s.required, ["n", "subject", "kind", "happened", "keys", "from"]);
+    assert.equal(s.additionalProperties, false);
+  }
+  assert.equal(shapes[0].properties.happened.pattern, VOICE_CLAIM);
+  assert.equal(shapes[1].properties.happened.pattern, VOICE_PITCH);
+  assert.deepEqual(shapes[2].properties.happened, { type: "string" });
+  assert.deepEqual(toOpenAI(req, { model: "q", tune: true, voice: false }).response_format.json_schema.schema, pl.REPLY_SCHEMA);
+  assert.deepEqual(toOpenAI(req, { model: "q" }).response_format.json_schema.schema, pl.REPLY_SCHEMA, "untuned: the schema as asked");
+  assert.equal(voiceSchema({ type: "object", properties: { same: { type: "boolean" } } }), null);
+  // every line the grammar allows passes the attribution check; the forms Qwen was refused for are not allowed
+  const claim = new RegExp(VOICE_CLAIM), pitch = new RegExp(VOICE_PITCH);
+  const claims = ["Poster says GTA 6 dogs wait by their owners", "Claimed to feature dogs staying by owners", "Reportedly pulled from Cash App", "Argues pork should be paired to pepe", "According to the post, a trend took off", "Quoted post claimed 46 million posts"];
+  const pitches = ["Could start a new meme meta", "Run a gold coin because everyone loves gold", "Poster asks for a coin about Pongpong", "Proposal for a hamster coin", "What if dogs ran the chain", "Bring back the OG monke", "Let's launch the wall"];
+  for (const h of claims) { assert.ok(claim.test(h), h); assert.ok(pl.hasVoice("claim", h), h); }
+  for (const h of pitches) { assert.ok(pitch.test(h), h); assert.ok(pl.hasVoice("pitch", h), h); }
+  for (const h of ["Features dogs that wait and howl", "Equated to Israel and pumpfun", "Described as an internet meme", "Calls it the symbol of natural intelligence", "Called the final brainrot", "Introduced as the happiest tortoise", "Says", "Says \"hi\" to all", "Saysomething big happened", "Cashapp says", "Features a detail wheredogsstay", "Elon Musk says the wall is coming"]) {
+    assert.equal(claim.test(h), false, h);
+  }
+  for (const h of ["Running a coin", "Run wild", "Meet Pongpong", "Could"]) assert.equal(pitch.test(h), false, h);
+  for (const h of ["the quick brown fox jumps says nothing new", "Say what you will", "one two three four says yes"]) if (claim.test(h)) assert.ok(pl.hasVoice("claim", h), h);
 });
 
 test("vision(): read from GET /props (modalities.vision), again after VISION_TTL_MS; a failed read is not kept; a 404 or no field is unknown", async () => {
