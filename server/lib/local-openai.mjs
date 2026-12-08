@@ -60,8 +60,8 @@ const NO_THINKING = Object.freeze({ enable_thinking: false, reasoning_effort: "o
  * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
  * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING }) {
-  const system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false }) {
+  let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
   let user;
   if (typeof c === "string") user = c;
@@ -77,7 +77,11 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING }) {
     }
     if (text) user.push({ type: "text", text });
   }
-  const schema = exactCoins(req.output_config?.format?.schema, typeof user === "string" ? user : user.map((p) => p.text ?? "").join(""));
+  let schema = exactCoins(req.output_config?.format?.schema, typeof user === "string" ? user : user.map((p) => p.text ?? "").join(""));
+  if (compact && schema) {
+    const s = shortKeys(schema);
+    if (s) { schema = s.schema; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; }
+  }
   return {
     model, stream: false, max_tokens: req.max_tokens,
     messages: [{ role: "system", content: system }, { role: "user", content: user }],
@@ -85,6 +89,50 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING }) {
     chat_template_kwargs: { ...NO_THINKING },
     ...sampling,
   };
+}
+
+/**
+ * Short reply keys (compact mode, Dec 7): 57% of what Qwen4 wrote per coin was key names ("retitle": "", "happened":
+ * ...), and writing is 91% of its time. The schema's property names are swapped for SHORT (the model is told the
+ * legend in the system text); longKeys turns the reply back, so the tagger reads the usual reply. One table for every
+ * schema, so the swap back is a plain lookup.
+ */
+export const SHORT = Object.freeze({ coins: "c", kind: "k", id: "i", title: "t", theme: "th", retitle: "r", line: "l", subject: "s", happened: "h", keys: "ks", refs: "rf", parody_of: "p", topics: "tp", about: "a", group: "g", nk: "nk" });
+const LONG = Object.freeze(Object.fromEntries(Object.entries(SHORT).map(([l, s]) => [s, l])));
+
+/** `schema` with SHORT property names (and its `required` lists), plus the legend of the names it used; null when a property name of the schema is itself a short name of another (the swap back would be unsure). */
+export function shortKeys(schema) {
+  const used = new Map();
+  let clash = false;
+  const walk = (s) => {
+    if (!s || typeof s !== "object") return s;
+    if (Array.isArray(s)) return s.map(walk);
+    const o = {};
+    for (const [k, v] of Object.entries(s)) {
+      if (k === "properties" && v && typeof v === "object") {
+        o.properties = {};
+        for (const [p, ps] of Object.entries(v)) {
+          if (Object.hasOwn(LONG, p) && LONG[p] !== p) clash = true;
+          const sp = Object.hasOwn(SHORT, p) ? SHORT[p] : p;
+          if (sp !== p) used.set(p, sp);
+          o.properties[sp] = walk(ps);
+        }
+      } else if (k === "required" && Array.isArray(v)) o.required = v.map((p) => (Object.hasOwn(SHORT, p) ? SHORT[p] : p));
+      else o[k] = walk(v);
+    }
+    return o;
+  };
+  const out = walk(schema);
+  if (clash || !used.size) return null;
+  return { schema: out, legend: [...used].map(([l, s]) => `${s}=${l}`).join(", ") };
+}
+
+/** A compact reply's text with the long keys back (unparsable text is returned as it is: the tagger counts it malformed). */
+export function longKeys(text) {
+  let v;
+  try { v = JSON.parse(text); } catch { return text; }
+  const walk = (x) => (Array.isArray(x) ? x.map(walk) : x && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, y]) => [Object.hasOwn(LONG, k) ? LONG[k] : k, walk(y)])) : x);
+  return JSON.stringify(walk(v));
 }
 
 /** The coin numbers of a request's `<coins>` block (`"n": 1` ...), or null when there is no such block. */
@@ -135,16 +183,18 @@ function originOf(host) {
  * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
  */
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, fetchFn = fetch, stats = null }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, fetchFn = fetch, stats = null }) => {
   const base = originOf(host);
   void numCtx;
   return async () => ({
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const j = await post(fetchFn, `${base}/v1/chat/completions`, toOpenAI(req, { model, sampling }), { timeoutMs, signal: opts.signal });
+        const body = toOpenAI(req, { model, sampling, compact });
+        const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";
+        if (compact && text && body.messages[0].content.includes("Reply with short JSON keys:")) text = longKeys(text);
         if (!text.trim() && typeof msg.reasoning_content === "string" && msg.reasoning_content.trim()) { text = ""; if (stats) stats.thinkingLeaks = (stats.thinkingLeaks ?? 0) + 1; }
         const t = j?.timings ?? {};
         return {

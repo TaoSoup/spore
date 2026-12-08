@@ -104,3 +104,25 @@ so it is left out; maxItems caps the list.
 
 With the fix every coin is scored. A note on repeat runs: two runs at temperature 0 differed by about 5 points on the
 quick read (72.9% and 78.1%), because llama-server's batching is not bit-for-bit repeatable. Treat about ±5 as noise.
+
+## Speed-ups tested (Dec 7-8)
+
+Method: the 12 quick and careful requests (144 coins) of a probe run, captured with `--dump`, are replayed with
+`scripts/local-replay-bench.mjs`. Results are seconds per coin and the share of coin answers equal to the captured run.
+Two baseline runs agree on about 88% (127/144), so that is the noise level.
+
+| Setting | s/coin | vs base | Same answers | Notes |
+|---|---|---|---|---|
+| Base (`--n-cpu-moe 24`) | 1.54 | - | 127/144 | 45 tok/s generated |
+| MTP, 2 draft tokens (`--spec-type draft-mtp --spec-draft-n-max 2`, `--n-cpu-moe 25`) | 1.31 | -15% | 116/144 | 86-88% of drafts accepted |
+| **MTP, 3 draft tokens** | **1.25** | **-19%** | 119/144 | 84% accepted, 62 tok/s |
+| MTP, 4 draft tokens | 1.43 | -7% | 121/144 | 78% accepted |
+| n-gram (`ngram-mod`) | 2.95 | +92% | 117/144 | 11% accepted: slower |
+| MTP 3 + n-gram | 5.90 | +283% | 119/144 | VRAM full (11.96 GB) |
+| Short keys (`--compact`) + MTP 3 | 1.69 | not comparable | 109/144 | GPU shared, see below |
+| MTP 3, run again | 2.23 | not comparable | 119/144 | GPU shared |
+
+The last two rows ran after other programs began using the GPU (a game client and browsers had started), so they
+cannot be compared with the rows above. Short keys cut the output by only 15% (9,000 to 7,600 tokens), not the hoped
+~40%: values and JSON syntax tokenise more densely than the character count suggested. Short keys and parallel
+requests still need a clean test, and so does accuracy with MTP 3.

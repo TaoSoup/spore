@@ -146,3 +146,27 @@ test("exactCoins: a k-tuple only for coins numbered 1..k in the <coins> block; a
   assert.equal(exactCoins(other, t([1])), other);
   assert.equal(exactCoins(undefined, t([1])), undefined);
 });
+
+test("compact mode: short keys in the schema (required too) with a legend in the system text; the reply comes back with the long keys", async () => {
+  const { shortKeys, longKeys } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const o = toOpenAI(req, { model: "q", compact: true });
+  const c = o.response_format.json_schema.schema.properties.c;
+  assert.ok(c && !o.response_format.json_schema.schema.properties.coins);
+  const item = c.prefixItems[0];
+  assert.deepEqual(Object.keys(item.properties), ["n", "k", "i", "t", "th", "r", "l"]);
+  assert.deepEqual(item.required, ["n", "k", "i", "t", "th", "r", "l"]);
+  assert.deepEqual(Object.keys(item.properties.l.properties), ["s", "h", "ks"]);
+  assert.equal(item.properties.n.const, 1);
+  assert.match(o.messages[0].content, /Reply with short JSON keys: c=coins, k=kind, i=id, t=title, th=theme, r=retitle, l=line, s=subject, h=happened, ks=keys\./);
+  assert.equal(toOpenAI(req, { model: "q" }).messages[0].content.includes("short JSON keys"), false, "off by default");
+  const back = JSON.parse(longKeys('{"c":[{"n":1,"k":"existing","i":1,"t":"","th":"ai","r":"","l":{"s":"x","h":"y","ks":["z"]}}]}'));
+  assert.deepEqual(back, { coins: [{ n: 1, kind: "existing", id: 1, title: "", theme: "ai", retitle: "", line: { subject: "x", happened: "y", keys: ["z"] } }] });
+  assert.equal(longKeys("not json"), "not json");
+  assert.equal(shortKeys({ type: "object", properties: { k: { type: "string" }, kind: { type: "string" } } }), null, "a schema already using a short name is left alone");
+  // through the client: the compact reply is read as the long one
+  const f = fakeFetch(() => chat('{"c":[{"n":1,"k":"none","i":0,"t":"","th":"other","r":"","l":{"s":"","h":"","ks":[]}}]}'));
+  const client = await openaiClientFactory({ host: "http://127.0.0.1:8090", model: "q", compact: true, fetchFn: f })();
+  const a = await client.messages.create(req);
+  assert.equal(JSON.parse(a.content[0].text).coins[0].kind, "none");
+});
