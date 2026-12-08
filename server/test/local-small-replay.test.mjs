@@ -117,3 +117,9 @@ test("pick items: a live pick at the cap's edge is kept when another live pick i
   assert.ok(it.list.includes(edge) && it.list.includes("brand new"));
   assert.equal(new Set(it.list).size, 400);
 });
+
+test("topic items --same-as: exactly the given coins, in their order, whatever their tag time", () => {
+  const items = topicItems(fakeDb(), { n: 1, until: 5, seed: 9, mints: ["m4", "m1", "gone"] });
+  assert.deepEqual(items.map((x) => x.mint), ["m4", "m1"]);
+  assert.deepEqual(items[0].stored, ["rabbi", "hanukkah"]);
+});

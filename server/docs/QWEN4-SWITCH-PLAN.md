@@ -105,6 +105,63 @@ hand (it is the owner's call whether to spend Claude credit on judging when they
 VRAM check with the final flags (`-c 16896`, MTP 3, mmproj if chosen): `nvidia-smi` must show room (target <= 11.6 GB).
 If the mmproj does not fit, raise `--n-cpu-moe` by 1-2 and re-measure s/coin, or take decision 1a.
 
+### Stage 2 results (Dec 8, one window 05:50-06:16 UTC; text only, pictures not tested)
+
+The window: Ollama was stopped at 05:50 and Qwen4 started with serve-live.sh. It was stopped at 06:15 and Ollama restarted
+at 06:16 (tab "Gemma Ollama :11435"). Live coin reads paused for ~26 min, then the backlog (159 pending) drained in ~5 min,
+with 0 dropped. Gemma baselines were run on the live Ollama just before the window. Every comparison below uses
+identical inputs on both models.
+
+- **Server by hand:** /props said vision false, n_ctx 16896, total_slots 1. An image request without the mmproj gets
+  **HTTP 500** ("image input is not supported"), so the vision gate is needed. VRAM peaked at 11.68 GB (target 11.6;
+  desktop apps held 1.7 GB). MTP draft acceptance was 0.65.
+- **Live-shaped coin reads (ref3, topics + refs + kind; 73 fair coins of 150, because the live shape offers the
+  narratives as of the window start):**
+
+  | | Gemma | Qwen4 (tune on) |
+  |---|---|---|
+  | Quick read | 57.1 % | 65.3 % |
+  | Plain read | 69.4 % | 69.9 % |
+  | Careful read | 71.8 % | 65.8 % |
+  | Coins unanswered | 21 | 1 |
+  | Unparsable replies | 0 | 0 |
+  | s/coin | 1.99 (sharing Ollama with live traffic) | **2.23** |
+
+  Every coin had topics and refs in both runs. Noise at 73 coins is about ±11 points. **The live shape more than doubles
+  the reply per coin** (Qwen 43 to 97 tokens, Gemma 65 to 128) and adds 60 % input. Qwen's s/coin went from 0.82 to 2.23,
+  so on the real work it is no faster than Gemma.
+- **Post lines (60): fail.** Kept: Gemma 55, Qwen 43 (14 rejected, 3 thin). The attribution check refused Qwen 38 times
+  against Gemma's 20. Qwen is faster: median 1.9 s against 3.2 s a request.
+- **Story headers (10): pass.** Both wrote 9 of 10. Qwen is faster: median 1.6 s against 2.7 s.
+- **Topics re-ask (the same 36 coins): pass with a caveat.**
+  - Against the stored live tags, Qwen shares a tag on 16/22 and Gemma on 15/22. Qwen against Gemma: 25/35.
+  - Qwen left 1 coin empty, Gemma 6.
+  - Caveat: Qwen falls back to the generic "meme" / "memecoin" where Gemma gives a specific word (LIBRA, Opium Bird,
+    Muse Charm). That needs a rule line before a switch.
+  - Under load one Qwen topics reply hit max_tokens (cut, so malformed in live).
+- **Theme Pick (36 tags, identical rebuilt lists): a different trade-off, no pass.**
+  - Same set as the live verdict: Qwen 13/36, Gemma 9/36. Recall of the live picks: Qwen 0.33, Gemma 0.64. Picks: Qwen 37,
+    Gemma 61.
+  - By hand, Qwen refuses loose links Gemma makes (virus/viral, reddit/4chan, prediction/conjecture), but also misses
+    real ones (Palantir/Alex Karp, Take-Two/GTA 6, grinch/christmas). The 80 % mark is not reachable: Gemma repeats
+    itself on only 9/36 rebuilt questions.
+- **Theme Pair (36 bridges): fail.**
+  - Agrees with the live verdict: Qwen 26/36, Gemma 31/36. Yes answers: Qwen 21, Gemma 34, live 31.
+  - Qwen says no to clear same-story pairs (Collector Crypt/pokemon, Zcash/sapling, 4chan/biz, $WASTED/Take-Two).
+  - The replay has no coin story lines (they are not logged), so this may understate Qwen.
+- **Load (all at once: a 16-coin read, two 3-coin, two 6-coin, 2 topics, 1 Pick, 1 Pair): fail.**
+  - The slowest took 104 s (pass < 60 s, timeout 120 s). With one slot the requests queue, and the coin reads alone add
+    up to ~100 s. Gemma's load was not measured.
+
+**Verdict:** do not switch as it stands. Qwen answers more coins and reads quick reads better. But on live-shaped work it is
+no faster than Gemma, it keeps fewer post lines, and it is too cautious on Pair; load also fails. What could change that:
+
+1. Prompt lines for Qwen: no generic "meme" / "memecoin" topic, and the post-line attribution rule. Then re-run post
+   lines and topics.
+2. A Pair replay with story lines.
+3. Cut the live-shape reply: shorter refs or topics keys under tune.
+4. A second window to re-measure.
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.

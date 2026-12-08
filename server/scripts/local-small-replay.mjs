@@ -6,6 +6,8 @@
 //   node scripts/local-small-replay.mjs --db <spore.sqlite> --out <dir> --job topics|pick|pair|load
 //        [--api ollama|openai] [--host <loopback url>] [--model <name>] [--n 36] [--seed 1] [--until <unix s>]
 //        [--log <theme-links.log>] [--mix topics=2,pick=6,pair=2] [--dump <a coin probe --dump file>] [--coin-reqs 3]
+//        [--same-as <an earlier topics-*.json>]  (topics: exactly that run's coins, in its order: coins re-read since
+//        move out of a time window, so the seeded draw alone does not repeat once the live tagger has run)
 //
 // - topics: coins whose topics the live model stored (coin_tags.topics_v 1), tagged in the 24 h before --until (default:
 //   the newest tag), rebuilt from the database as quorum-probe rebuilds a coin (name, symbol, description, site, x; no
@@ -34,8 +36,8 @@ import { cleanTopics, topicKey } from "../lib/topics.mjs";
 
 export const JOBS = Object.freeze(["topics", "pick", "pair", "load"]);
 export const LOAD_BAR_MS = 60_000;
-const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, timeoutMs: 10 * 60_000 });
-const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs" };
+const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, timeoutMs: 10 * 60_000 });
+const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs" };
 const NUMERIC = new Set(["n", "seed", "until", "coinReqs"]);
 
 export function parseArgs(argv) {
@@ -101,11 +103,11 @@ export function pickAgreement(ours, live) {
 const newestTag = (db) => Number(db.prepare("SELECT MAX(tagged_at) AS t FROM coin_tags").get()?.t ?? 0);
 
 /** Topics items: `{ mint, d, stored }` for `n` coins with live-stored topics in the 24 h before `until`. */
-export function topicItems(db, { n, until, seed }) {
+export function topicItems(db, { n, until, seed, mints = null }) {
   const end = until ?? newestTag(db);
-  const rows = db.prepare("SELECT t.mint AS mint, t.topics AS topics, m.name AS name, m.symbol AS symbol, m.uri AS uri FROM coin_tags t JOIN mints m ON m.mint = t.mint WHERE t.topics_v = 1 AND t.topics IS NOT NULL AND t.tagged_at > ? AND t.tagged_at <= ?").all(end - 86_400, end);
+  const rows = mints ? mints.map((m) => db.prepare("SELECT t.mint AS mint, t.topics AS topics, m.name AS name, m.symbol AS symbol, m.uri AS uri FROM coin_tags t JOIN mints m ON m.mint = t.mint WHERE t.mint = ?").get(m)).filter(Boolean) : db.prepare("SELECT t.mint AS mint, t.topics AS topics, m.name AS name, m.symbol AS symbol, m.uri AS uri FROM coin_tags t JOIN mints m ON m.mint = t.mint WHERE t.topics_v = 1 AND t.topics IS NOT NULL AND t.tagged_at > ? AND t.tagged_at <= ?").all(end - 86_400, end);
   const metaQ = db.prepare("SELECT description, twitter, website FROM meta WHERE uri = ?");
-  return shuffled(rows, rng(seed)).slice(0, n).map((r) => {
+  return (mints ? rows : shuffled(rows, rng(seed)).slice(0, n)).map((r) => {
     const meta = r.uri ? metaQ.get(r.uri) : null;
     return { mint: r.mint, stored: cleanTopics(parseJson(r.topics) ?? []), d: { mint: r.mint, name: r.name, symbol: r.symbol, description: descText(meta?.description) || null, website: meta?.website ?? null, twitter: meta?.twitter ?? null } };
   });
@@ -250,7 +252,7 @@ async function main() {
   const client = await clientOf(o)();
   let report;
   try {
-    if (o.job === "topics") report = await runTopics(client, topicItems(db, o));
+    if (o.job === "topics") report = await runTopics(client, topicItems(db, { ...o, mints: o.sameAs ? JSON.parse(readFileSync(o.sameAs, "utf8")).rows.map((r) => r.mint) : null }));
     else if (o.job === "pick") report = await runPick(client, pickItems(db, o.log, o));
     else if (o.job === "pair") report = await runPair(client, pairItems(o.log, o));
     else {
