@@ -24,10 +24,10 @@ import { openaiClientFactory, parseSampling, DEFAULT_OPENAI_URL } from "../lib/l
 // --api openai: the model behind an OpenAI-compatible server (llama-server, lib/local-openai.mjs) instead of Ollama;
 // --sampling: its sampling (parseSampling: "qwen" or key=value,...; default temperature 0, as the Ollama client)
 // --dump <file>: every request's coin numbers and the model's raw reply, one JSON line each (to see why coins go unanswered)
-const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean" };
+const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim" };
 export function clientFor(o) {
   const base = o.api === "openai"
-    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), compact: o.compact === "on", lean: o.lean === "on" })
+    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), compact: o.compact === "on", lean: o.lean === "on", trim: o.trim === "on" ? true : o.trim === "fields" ? "fields" : false })
     : ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" });
   if (!o.dump) return base;
   return async () => {
@@ -44,7 +44,7 @@ export function clientFor(o) {
   };
 }
 export function parseArgs(argv) {
-  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "", compact: "off", lean: "off" };
+  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "", compact: "off", lean: "off", trim: "off" };
   for (let i = 0; i < argv.length; i++) {
     const k = FLAGS[argv[i]];
     if (!k) throw new Error(`unknown option ${String(argv[i]).slice(0, 40)}`);

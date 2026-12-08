@@ -60,7 +60,7 @@ const NO_THINKING = Object.freeze({ enable_thinking: false, reasoning_effort: "o
  * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
  * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false, lean = false }) {
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false }) {
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
   let user;
@@ -79,18 +79,28 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = fa
   }
   let schema = exactCoins(req.output_config?.format?.schema, typeof user === "string" ? user : user.map((p) => p.text ?? "").join(""));
   if (lean && schema) schema = leanSchema(schema);
+  let trimmed = false;
+  if (trim && schema) {
+    const dropN = trim !== "fields";
+    const t = trimSchema(schema, { dropN });
+    if (t) { schema = t; trimmed = dropN; system += (dropN ? TRIM_N_NOTE : "") + TRIM_NOTE; }
+  }
   if (compact && schema) {
     const s = shortKeys(schema);
     if (s) { schema = s.schema; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; }
   }
-  return {
+  const body = {
     model, stream: false, max_tokens: req.max_tokens,
     messages: [{ role: "system", content: system }, { role: "user", content: user }],
     response_format: schema ? { type: "json_schema", json_schema: { name: "answer", strict: true, schema } } : { type: "json_object" },
     chat_template_kwargs: { ...NO_THINKING },
     ...sampling,
   };
+  if (trimmed) TRIMMED.add(body);
+  return body;
 }
+/** Whether toOpenAI trimmed this body's reply schema (its reply needs numberCoins). */
+export const isTrimmed = (body) => TRIMMED.has(body);
 
 /**
  * Short reply keys (compact mode, Dec 7): 57% of what Qwen4 wrote per coin was key names ("retitle": "", "happened":
@@ -166,6 +176,40 @@ export function leanSchema(schema) {
   return it ? { ...schema, properties: { ...schema.properties, coins: { ...arr, items: it } } } : schema;
 }
 
+/**
+ * Trimmed answers (Dec 8): writing is ~80% of Qwen4's time, and 11% of what it wrote was filler: `"n":3` on every
+ * entry (the tuple's position already says it), an empty line on "none" coins and an empty retitle on "existing" ones.
+ * Only for the exact-coins tuple: `n` leaves the schema (numberCoins puts it back by position), a lean "none" entry's
+ * line and a lean "existing" entry's retitle become optional. A missing line reads as an empty one (lib/narrtags.mjs
+ * readReply via readCoinLine: null either way); a missing retitle as "". Returns null when the schema is not a tuple.
+ * `dropN: false` (trim "fields") keeps `n`: dropping it cost 1-8 points on the Dec 8 probe (n anchors each answer to its coin).
+ */
+export const TRIM_N_NOTE = "\n\nLeave out \"n\": the entries are in coin order, one per coin.";
+export const TRIM_NOTE = "\n\nLeave out \"retitle\" when it would be empty, and leave out \"line\" for a none coin that has no story line.";
+export function trimSchema(schema, { dropN = true } = {}) {
+  const arr = schema?.properties?.coins;
+  if (!Array.isArray(arr?.prefixItems)) return null;
+  const strip = (it) => {
+    if (Array.isArray(it?.anyOf)) return { ...it, anyOf: it.anyOf.map(strip) };
+    if (!it?.properties?.n) return it;
+    const { n, ...rest } = it.properties;
+    const properties = dropN ? rest : { n, ...rest };
+    const k = it.properties.kind?.const;
+    const optional = new Set([...(dropN ? ["n"] : []), ...(k === "none" ? ["line"] : k === "existing" ? ["retitle"] : [])]);
+    return { ...it, properties, required: (it.required ?? []).filter((p) => !optional.has(p)) };
+  };
+  return { ...schema, properties: { ...schema.properties, coins: { ...arr, prefixItems: arr.prefixItems.map(strip) } } };
+}
+/** A trimmed reply's text with each entry's `n` put back from its position (1-based, first key); unparsable text is returned as it is. */
+export function numberCoins(text) {
+  let v;
+  try { v = JSON.parse(text); } catch { return text; }
+  if (!v || !Array.isArray(v.coins)) return text;
+  v.coins = v.coins.map((e, i) => (e && typeof e === "object" ? { n: i + 1, ...Object.fromEntries(Object.entries(e).filter(([k]) => k !== "n")) } : e));
+  return JSON.stringify(v);
+}
+const TRIMMED = new WeakSet();
+
 /** The coin numbers of a request's `<coins>` block (`"n": 1` ...), or null when there is no such block. */
 export function coinNumbers(text) {
   const a = text.indexOf("<coins>"), b = text.indexOf("</coins>", a + 1);
@@ -214,18 +258,19 @@ function originOf(host) {
  * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
  */
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, lean = false, fetchFn = fetch, stats = null }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false, fetchFn = fetch, stats = null }) => {
   const base = originOf(host);
   void numCtx;
   return async () => ({
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, compact, lean });
+        const body = toOpenAI(req, { model, sampling, compact, lean, trim });
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";
         if (compact && text && body.messages[0].content.includes("Reply with short JSON keys:")) text = longKeys(text);
+        if (text && isTrimmed(body)) text = numberCoins(text);
         if (!text.trim() && typeof msg.reasoning_content === "string" && msg.reasoning_content.trim()) { text = ""; if (stats) stats.thinkingLeaks = (stats.thinkingLeaks ?? 0) + 1; }
         const t = j?.timings ?? {};
         return {

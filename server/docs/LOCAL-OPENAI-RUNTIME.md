@@ -156,3 +156,33 @@ Full accuracy probe (ref3, 73 scorable coins, same scoring as above):
 The fast settings stay within the ±5 point noise of the base run and well ahead of Gemma. Recommended setting:
 `--n-cpu-moe 25 -c 16384 -np 1 --spec-type draft-mtp --spec-draft-n-max 3` on the server, lean + compact on the client:
 about 34% faster than base, about 1.2x Gemma's time per coin.
+
+### Trimmed replies and CPU threads (Dec 8, round 3)
+
+`--trim` drops the empty filler Qwen4 wrote: `n` on every entry (the tuple position says it; the client puts it back),
+the empty line on "none" coins and the empty retitle on "existing" coins (both made optional). `--trim fields` (bench:
+`--trim-fields`) keeps `n` and only makes the two empty parts optional.
+
+Replay (12 requests, 144 coins, MTP 3 + lean + compact):
+
+| Setting | s/coin | Output tokens | Same answers | Lines written |
+|---|---|---|---|---|
+| Lean + compact, 8 threads | 0.99 | 6,664 | 117/144 | 103 |
+| + trim, 8 threads | 0.83 | 5,392 | 96/144 | 93 |
+| + trim, 12 / 16 / 24 threads | 0.87 / 0.84 / 0.81 | 5,392 | 96/144 | 93 |
+
+Threads make no real difference (CPU memory bandwidth, not cores, limits the experts on the CPU): keep `-t 8`.
+
+Full accuracy probe (ref3, 73 scorable coins):
+
+| Run | Quick | Plain | Careful | Unanswered (quick / careful) | s/coin | Lines |
+|---|---|---|---|---|---|---|
+| Lean + compact | 75.3% | 80.8% | 76.7% | 0 / 1 | 0.92 | 321 |
+| + trim (no `n`) | 74.0% | 72.6% | 74.0% | 1 / 3 | 0.80 | 309 |
+| + trim fields (keeps `n`) | 78.1% | 79.5% | 74.0% | 9 / 1 | 0.86 | 314 |
+
+Dropping `n` costs accuracy on all three reads (plain -8 points, beyond the noise): writing the number keeps each
+answer tied to its coin. Keeping `n` holds accuracy within noise for 7% less time. Its 9 unanswered quick coins all came
+from one batch of repeated copies (Trumpmas, Longcat, MOG), where the model answered the copies as "existing" with id 0
+(not a real story): the same id-0 answers appear in earlier untrimmed captures, so this is a model habit, not the trim.
+A schema that only allows the offered story ids for "existing" would stop it (not built).

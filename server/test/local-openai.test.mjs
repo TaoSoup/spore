@@ -197,3 +197,50 @@ test("lean answers: one shape per kind without the fields that kind never uses; 
   const plain = { type: "object", properties: { tags: { type: "array", items: { type: "string" } } } };
   assert.equal(leanSchema(plain), plain);
 });
+
+test("trimmed answers: no n (put back by position), none's line and existing's retitle optional; readReply reads them", async () => {
+  const { trimSchema, numberCoins, openaiClientFactory } = await import("../lib/local-openai.mjs");
+  const { readReply } = await import("../lib/narrtags.mjs");
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const o = toOpenAI(req, { model: "q", lean: true, trim: true });
+  assert.match(o.messages[0].content, /Leave out "n"/);
+  const e = o.response_format.json_schema.schema.properties.coins.prefixItems[0];
+  const req2 = Object.fromEntries(e.anyOf.map((b) => [b.properties.kind.const, { props: Object.keys(b.properties), required: b.required }]));
+  assert.deepEqual(req2.none, { props: ["kind", "line"], required: ["kind"] });
+  assert.deepEqual(req2.existing, { props: ["kind", "id", "retitle", "line"], required: ["kind", "id", "line"] });
+  assert.deepEqual(req2.new, { props: ["kind", "title", "theme", "line"], required: ["kind", "title", "theme", "line"] });
+  // not a tuple: nothing to trim
+  assert.equal(trimSchema({ type: "object", properties: { coins: { type: "array", items: {} } } }), null);
+  assert.equal(numberCoins("not json"), "not json");
+  // the client puts n back (also with short keys) and the tagger reads the reply
+  const reply = { c: [{ k: "existing", i: 7, l: { s: "x", h: "y", ks: ["x"] } }, { k: "none" }, { k: "new", t: "dog meme", th: "animals", l: { s: "", h: "", ks: [] } }] };
+  let sent;
+  const fetchFn = async (_u, init) => { sent = JSON.parse(init.body); return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(reply) }, finish_reason: "stop" }] }) }; };
+  const client = await openaiClientFactory({ model: "q", lean: true, trim: true, compact: true, fetchFn })();
+  const a = await client.messages.create(req);
+  assert.ok(!("n" in sent.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf[0].properties));
+  const body = JSON.parse(a.content[0].text);
+  assert.deepEqual(body.coins.map((c) => c.n), [1, 2, 3]);
+  const r = readReply(a.content[0].text, { count: 3, offered: new Set([7]) });
+  assert.deepEqual(r.answers.map((x) => x.kind), ["existing", "none", "new"]);
+  assert.equal(r.answers[0].id, 7);
+  assert.equal(r.answers[1].line, undefined);
+  // without trim the reply is left alone
+  const plainClient = await openaiClientFactory({ model: "q", fetchFn: async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: '{"coins":[{"kind":"none"}]}' } }] }) }) })();
+  assert.equal((await plainClient.messages.create(req)).content[0].text, '{"coins":[{"kind":"none"}]}');
+});
+
+test("trim 'fields' keeps n and the reply as written; only the empty-field parts become optional", async () => {
+  const { isTrimmed } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const o = toOpenAI(req, { model: "q", lean: true, trim: "fields" });
+  assert.doesNotMatch(o.messages[0].content, /Leave out "n"/);
+  assert.match(o.messages[0].content, /Leave out "retitle"/);
+  assert.equal(isTrimmed(o), false);
+  const e = o.response_format.json_schema.schema.properties.coins.prefixItems[1];
+  const by = Object.fromEntries(e.anyOf.map((b) => [b.properties.kind.const, b]));
+  assert.equal(by.none.properties.n.const, 2);
+  assert.deepEqual(by.none.required, ["n", "kind"]);
+  assert.deepEqual(by.existing.required, ["n", "kind", "id", "line"]);
+  assert.deepEqual(by.new.required, ["n", "kind", "title", "theme", "line"]);
+});
