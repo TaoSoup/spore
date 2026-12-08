@@ -7,7 +7,8 @@ import { PublicKey } from "./sdk.mjs";
 import { parseSplitBps, DEFAULT_SPLIT_BPS, DEFAULT_LAUNCH_FEE_SOL, launchFeeOf } from "./pricing.mjs";
 import { deriveWsUrl } from "./rpc.mjs";
 import { DEFAULT_PAGES_DOMAIN, DEFAULT_PAGES_PROJECT, DEFAULT_META_DIR, DEFAULT_QUOTA } from "./metahost.mjs";
-import { LOCAL_MODES, DEFAULT_LOCAL_URL, DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_CTX, DEFAULT_LOCAL_TIMEOUT_MS, loopbackOrigin } from "./local-model.mjs";
+import { DEFAULT_OPENAI_URL, DEFAULT_OPENAI_MODEL } from "./local-openai.mjs";
+import { LOCAL_MODES, LOCAL_APIS, DEFAULT_LOCAL_URL, DEFAULT_LOCAL_MODEL, DEFAULT_LOCAL_CTX, DEFAULT_LOCAL_TIMEOUT_MS, loopbackOrigin } from "./local-model.mjs";
 
 export const DEFAULT_PLATFORM_WALLET = "FcbEAMqBvJVsfcFWDbED7geyBLR88ypcY88BoUSgmeT5";
 export const DEFAULT_RPC_URL = "https://api.mainnet-beta.solana.com";
@@ -150,15 +151,24 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // answers again, tried every 10 min). Local answers cost $0 and stay out of the day's cap. NARRATIVE_LOCAL_URL must be
   // an http(s) URL on a loopback host, so coin text never leaves the machine this way; NARRATIVE_LOCAL_TIMEOUT_MS is its
   // own (requests queue on one GPU). It needs NARRATIVES=on. Off: every request, stored row and health field as without it.
+  // NARRATIVE_LOCAL_API=ollama|openai (default ollama): how the local model is asked. openai: an OpenAI-compatible
+  // server on this machine (llama.cpp llama-server, lib/local-openai.mjs; default URL http://127.0.0.1:8090), with
+  // NARRATIVE_LOCAL_TUNE=on|off (default on): the tagger's coin reads go out in the measured fast shape (one entry per
+  // coin, one shape per kind, short keys, no empty fields, the same-new note; docs/LOCAL-OPENAI-RUNTIME.md); every other
+  // request (post lines, story headers, topics, themes) as it is. With ollama NARRATIVE_LOCAL_TUNE is not read.
   const narrLocalRaw = oneOf("NARRATIVE_LOCAL", "off", LOCAL_MODES);
+  const narrLocalApi = oneOf("NARRATIVE_LOCAL_API", "ollama", LOCAL_APIS);
+  const narrLocalTune = oneOf("NARRATIVE_LOCAL_TUNE", "on", ["on", "off"]);
   if (narrLocalRaw !== "off" && !narrTags.on) errors.push(`NARRATIVE_LOCAL=${narrLocalRaw} needs NARRATIVES=on (the local model reads coins for the narrative tagger)`);
-  const narrLocalUrlRaw = get("NARRATIVE_LOCAL_URL", DEFAULT_LOCAL_URL), narrLocalUrl = loopbackOrigin(narrLocalUrlRaw);
+  const narrLocalUrlRaw = get("NARRATIVE_LOCAL_URL", narrLocalApi === "openai" ? DEFAULT_OPENAI_URL : DEFAULT_LOCAL_URL), narrLocalUrl = loopbackOrigin(narrLocalUrlRaw);
   if (!narrLocalUrl) errors.push(`NARRATIVE_LOCAL_URL must be an http(s) URL on this machine (host 127.0.0.1, localhost or [::1], no path), so coin text never leaves it`);
-  const narrLocalModel = get("NARRATIVE_LOCAL_MODEL", DEFAULT_LOCAL_MODEL);
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(narrLocalModel)) errors.push("NARRATIVE_LOCAL_MODEL must be an Ollama model name (letters, digits and . _ : / -)");
+  const narrLocalModel = get("NARRATIVE_LOCAL_MODEL", narrLocalApi === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_LOCAL_MODEL);
+  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(narrLocalModel)) errors.push("NARRATIVE_LOCAL_MODEL must be a local model name (letters, digits and . _ : / -)");
   narrTags.local = {
     mode: narrTags.on ? narrLocalRaw : "off",
-    url: narrLocalUrl ?? DEFAULT_LOCAL_URL,
+    api: narrLocalApi,
+    tune: narrLocalApi === "openai" && narrLocalTune === "on",
+    url: narrLocalUrl ?? (narrLocalApi === "openai" ? DEFAULT_OPENAI_URL : DEFAULT_LOCAL_URL),
     model: narrLocalModel,
     numCtx: num("NARRATIVE_LOCAL_CTX", DEFAULT_LOCAL_CTX, { min: 2_048, max: 131_072, integer: true }),
     timeoutMs: num("NARRATIVE_LOCAL_TIMEOUT_MS", DEFAULT_LOCAL_TIMEOUT_MS, { min: 5_000, max: 1_800_000, integer: true }),

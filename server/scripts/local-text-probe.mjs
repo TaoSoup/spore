@@ -56,13 +56,14 @@ import { XPosts } from "../lib/xposts.mjs";
 import { LATEST_SLACK_S } from "../lib/story-updates.mjs";
 // the Ollama client is the tagger's own (NARRATIVE_LOCAL); the replay's readers and loop are shared, not copied
 import { ollamaClientFactory, loopbackOrigin } from "../lib/local-model.mjs";
+import { openaiClientFactory, DEFAULT_OPENAI_URL } from "../lib/local-openai.mjs";
 import { RunStore, postSources, offerOf, driveLines } from "./post-lines-replay.mjs";
 
-export const DEFAULTS = Object.freeze({ model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16_384, lines: 60, headers: 40, seed: 1, variant: "local", lineBatch: BATCH, checks: "on", thin: "on", keep: "on" });
-const FLAGS = { "--db": "db", "--out": "out", "--model": "model", "--host": "host", "--num-ctx": "numCtx", "--lines": "lines", "--headers": "headers", "--seed": "seed", "--variant": "variant", "--line-batch": "lineBatch", "--checks": "checks", "--thin": "thin", "--keep": "keep", "--items": "items" };
+export const DEFAULTS = Object.freeze({ model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16_384, lines: 60, headers: 40, seed: 1, variant: "local", lineBatch: BATCH, checks: "on", thin: "on", keep: "on", api: "ollama" });
+const FLAGS = { "--db": "db", "--out": "out", "--model": "model", "--host": "host", "--num-ctx": "numCtx", "--lines": "lines", "--headers": "headers", "--seed": "seed", "--variant": "variant", "--line-batch": "lineBatch", "--checks": "checks", "--thin": "thin", "--keep": "keep", "--items": "items", "--api": "api" };
 const NUMERIC = new Set(["numCtx", "lines", "headers", "seed", "lineBatch"]);
 /** The options that take one of a few words. */
-const CHOICES = { variant: ["local", "standard"], checks: ["on", "off"], thin: ["on", "off"], keep: ["on", "off"] };
+const CHOICES = { variant: ["local", "standard"], checks: ["on", "off"], thin: ["on", "off"], keep: ["on", "off"], api: ["ollama", "openai"] };
 /** The production settings a run measures (report.settings): the instructions' variant, the post-lines batch and the three switches. */
 export const settingsOf = (o) => ({ variant: o.variant, lineBatch: o.lineBatch, checks: o.checks === "on", thin: o.thin === "on", keep: o.keep === "on" });
 /** The sample is drawn from the POOL x n most recent candidates (one per slice of them). */
@@ -115,6 +116,10 @@ export function parseArgs(argv) {
   if (o.lineBatch < 1) throw new Error("--line-batch must be 1 or more");
   if (!o.db) throw new Error("--db <path to the server's sqlite file> is required");
   if (!o.out) throw new Error("--out <directory> is required");
+  // --api openai: llama-server (lib/local-openai.mjs) as NARRATIVE_LOCAL_API=openai runs it, with its own port and model
+  // name unless given (never Ollama's port: Ollama answers /v1 too and would be measured instead)
+  const given = (f) => argv.some((x) => x === f || x.startsWith(f + "="));
+  if (o.api === "openai") { if (!given("--host")) o.host = DEFAULT_OPENAI_URL; if (!given("--model")) o.model = "qwen4-35b-a3b"; }
   // coin and post text goes to this host: this machine only, as lib/config.mjs holds NARRATIVE_LOCAL_URL to
   if (!loopbackOrigin(o.host)) throw new Error("--host must be an http(s) address on this machine (127.0.0.1, localhost, [::1])");
   return o;
@@ -329,11 +334,13 @@ export async function runProbe(opts, { fetchFn = globalThis.fetch, clientFactory
   if (outDir === dbFile) throw new Error("--out must be a directory of its own, never the database");
   if (!loopbackOrigin(o.host)) throw new Error("--host must be an http(s) address on this machine");
   const t0 = clock();
-  const base = clientFactory ?? ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: TIMEOUT_MS, keepAlive: "30m", fetchFn });
+  const base = clientFactory ?? (o.api === "openai"
+    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: TIMEOUT_MS, tune: true, fetchFn })
+    : ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: TIMEOUT_MS, keepAlive: "30m", fetchFn }));
   const db = new DatabaseSync(dbFile, { readOnly: true });
   const settings = settingsOf(o);
   if (!CHOICES.variant.includes(settings.variant) || !Number.isInteger(settings.lineBatch) || settings.lineBatch < 1) throw new Error("--variant must be local or standard and --line-batch a whole number of 1 or more");
-  const report = { at: new Date(now()).toISOString(), db: dbFile, local: { model: o.model, host: loopbackOrigin(o.host), numCtx: o.numCtx }, settings, askedAs: null, seed: o.seed, runMs: null, stopped: { lines: null, headers: null }, totals: null, lines: [], headers: [], notes: [] };
+  const report = { at: new Date(now()).toISOString(), db: dbFile, local: { api: o.api, model: o.model, host: loopbackOrigin(o.host), numCtx: o.numCtx }, settings, askedAs: null, seed: o.seed, runMs: null, stopped: { lines: null, headers: null }, totals: null, lines: [], headers: [], notes: [] };
   const xFetches = [];
   try {
     db.exec("PRAGMA query_only = ON");

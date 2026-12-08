@@ -146,6 +146,7 @@ import { StoryUpdates, foldOf, planUpdates, updateKey } from "./story-updates.mj
 import { SubjectJoin, NAME_JOIN_WINDOW_S } from "./subject-join.mjs";
 import { TagTiming } from "./tag-timing.mjs";
 import { LocalRoute, ollamaClientFactory } from "./local-model.mjs";
+import { openaiClientFactory } from "./local-openai.mjs";
 import { cleanTopics, TOPICS_VERSION, TOPICS_ASKED } from "./topics.mjs";
 
 /**
@@ -1286,7 +1287,7 @@ export class TagEngine {
     this.pauseSince = null; // when the current run of pauses began (ms; null: no run, see RUN_GAP_MS), see pauseInfo
     this.badRun = 0; // unusable replies in a row
     this.ac = new AbortController();
-    this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, relineKept: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastMs: null,
+    this.stats = { requests: 0, ok: 0, failed: 0, malformed: 0, refusals: 0, cutOff: 0, refusedCap: 0, coinsTagged: 0, coinsNone: 0, coinsMissed: 0, newNarratives: 0, merged: 0, forcedNone: 0, retitled: 0, retitleRefused: 0, imagesSent: 0, imagesNoVision: 0, linesKept: 0, linesEmpty: 0, linesDropped: 0, lastLineDrop: null, relined: 0, relineKept: 0, refsKept: 0, refsDropped: 0, lastRefDrop: null, parodies: 0, parodiesDropped: 0, lastParodyDrop: null, entitiesNew: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastMs: null,
       careful: 0, changedOnCareful: 0, carefulLineKept: 0, shareStopped: 0, voted: 0, pended: 0, quorumTagged: 0, groupLinesKept: 0, groupLinesDropped: 0, groupLinesNone: 0, lastGroupDrop: null,
       aboutKept: 0, aboutDropped: 0, lastAboutDrop: null, kindsSet: 0, topicsStored: 0, topicsEmpty: 0 };
   }
@@ -1316,6 +1317,8 @@ export class TagEngine {
    * paid nothing, so neither the day's cap nor a share refuses it. Claude's own client (no routesLocal) never does.
    */
   routesLocal() { return this.client?.routesLocal?.() === true; }
+  /** The local model answers the next request and its server reads no pictures (LocalRoute vision() "no"). */
+  noVision() { return this.routesLocal() && this.client?.vision?.() === "no"; }
   pausedMs() { return Math.max(0, this.pausedUntil - this.now()); }
   /**
    * `{ reason, since }` while sending is paused for a setting's fault (billing, auth, a missing model or client: the
@@ -1453,9 +1456,14 @@ export class TagEngine {
     const batch = this.quick ? { hint: ctx?.hint ?? null, page: ctx?.page ?? [] } : null;
     // topic tags (TOPIC_TAGS): passed only when on, so the call is the one without them otherwise
     const tp = this.topics ? { topics: true } : null;
+    // Pictures only when the model that will answer can read them: the local model's server says it cannot (LocalRoute
+    // vision() "no", lib/local-openai.mjs /props) while it answers: the request is the one without pictures (the plain
+    // instructions, no picture parts), so no coin is stored as read with its picture (hadImg), its line is checked as
+    // text only, no picture is counted as sent, and the coin can be asked with its picture later (NarrTags #picAsk).
+    const picsOn = this.pictures && !this.noVision();
     const req = this.recall
-      ? buildRequest({ model: this.model, coins, narratives, fresh, recalled, pictures: this.pictures, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful), kind: this.kind, cont: true, ...tp })
-      : buildRequest({ model: this.model, coins, narratives, fresh, pictures: this.pictures, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful), kind: this.kind, ...tp });
+      ? buildRequest({ model: this.model, coins, narratives, fresh, recalled, pictures: picsOn, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful), kind: this.kind, cont: true, ...tp })
+      : buildRequest({ model: this.model, coins, narratives, fresh, pictures: picsOn, refs: !!this.entities, things, batch, careful: !batch && coins.some((c) => c?.careful), kind: this.kind, ...tp });
     const estIn = estimateInputTokens(req);
     if (estIn > MAX_INPUT_TOKENS) return { ok: false, why: "too_large" };
     // A request the local model will answer (NARRATIVE_LOCAL, lib/local-model.mjs LocalRoute.routesLocal) costs nothing:
@@ -1488,8 +1496,10 @@ export class TagEngine {
     // `ctx.onSend(t0)` (NarrTags with NARRATIVE_TIMING or NARRATIVE_QUORUM_FAST): told the moment the request goes out
     if (typeof ctx?.onSend === "function") { try { ctx.onSend(t0); } catch { /* a measurement only */ } }
     if (recalled?.length) { const cs = this.cstats; cs.requestsWithRecall++; cs.recalledLines += recalled.length; cs.recalledBytes += this.lastOffer.recalledBytes; cs.coinsWithRecall += recalledFor.size; }
-    const pics = this.pictures ? coins.filter(hasPicture).length : 0;
+    const pics = picsOn ? coins.filter(hasPicture).length : 0;
     this.stats.imagesSent += pics;
+    // counted here, when the request goes out (not before a cap, rate or size return, so a split batch counts once)
+    if (this.pictures && !picsOn) this.stats.imagesNoVision += coins.filter(hasPicture).length;
     let res;
     try { res = await this.client.messages.create(req, { signal: this.ac.signal }); }
     catch (e) {
@@ -1615,7 +1625,7 @@ export class TagEngine {
       coins.forEach((c, i) => {
         const a = reply.answers[i];
         if (!a) { missed.push(c.mint); return; }
-        const pic = this.pictures && hasPicture(c);
+        const pic = picsOn && hasPicture(c);
         // A second read (the quorum's vote): only the coin's outcome, through the same checks; nothing is stored.
         // (SUBJECT_JOIN: an answer for a narrative whose subject's one story is another counts as that story; the second
         // read carries no about and no refs, so no subject is found here from a new title: NarrTags #sameVote matches a
@@ -1772,7 +1782,9 @@ export class TagEngine {
     if (lineCount.last) this.stats.lastLineDrop = lineCount.last;
     this.stats.coinsMissed += missed.length; this.stats.merged += count.merged; this.stats.newNarratives += count.added;
     this.stats.forcedNone += count.forced; this.stats.retitled += count.retitled; this.stats.retitleRefused += count.refused;
-    const out = batch ? { ok: true, done, lines, refsRead, missed, retitled, relineKept, group } : { ok: true, done, lines, refsRead, missed, retitled, relineKept };
+    // `picsOn`: whether the request carried the coins' pictures (false under vision "no"): NarrTags' cache must not say a
+    // picture was read that was never sent, or #picAsk would never ask it again with its picture
+    const out = batch ? { ok: true, done, lines, refsRead, missed, retitled, relineKept, group, picsOn } : { ok: true, done, lines, refsRead, missed, retitled, relineKept, picsOn };
     // narratives whose kind this reply set (NarrTags reads them again); absent with the kind off
     // (the cached snapshot of the list is not renewed for it: a stale " [kind ?]" only asks again, and the set stays once)
     if (this.kind) out.kinded = [...kinded];
@@ -1923,9 +1935,15 @@ export class NarrTags {
     // Named things (cfg.refs: STORY_LINKS shadow or on): asked for in the same requests, stored beside the tags.
     this.entities = cfg.refs ? new EntityStore({ db, now, ...(cfg.aliasStrict && cfg.aliasStrict !== "off" ? { aliasMode: cfg.aliasStrict, common: cfg.aliasCommon ?? null } : null) }) : null;
     const claudeFactory = clientFactory ?? (localOn ? null : anthropicClientFactory(cfg.keyFile));
-    // `localFactory` (tests pass a fake Ollama client): the local client; one LocalRoute for every engine, so they switch together
+    // `localFactory` (tests pass a fake local client): the local client; one LocalRoute for every engine, so they switch
+    // together. NARRATIVE_LOCAL_API=openai: an OpenAI-compatible server (lib/local-openai.mjs; cfg.local.tune: the tagger's
+    // coin reads in the measured fast shape, every other request as it is), else Ollama's own API.
+    const localApi = cfg.local?.api === "openai" ? "openai" : "ollama";
+    const makeLocal = () => (localApi === "openai"
+      ? openaiClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs, tune: !!cfg.local.tune })
+      : ollamaClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs }));
     this.localRoute = localMode === "off" ? null : new LocalRoute({ mode: localMode, model: cfg.local.model, url: cfg.local.url, numCtx: cfg.local.numCtx, claudeFactory,
-      localFactory: localFactory ?? ollamaClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs }), now, log });
+      localFactory: localFactory ?? makeLocal(), api: localApi, now, log });
     const factory = this.localRoute ? this.localRoute.factory : claudeFactory;
     // "on": the engines' price is $0 (an owner's price given for none; a model PRICES does not list runs too)
     const priceFor = (p) => (localOn ? LOCAL_PRICE : p);
@@ -2259,7 +2277,9 @@ export class NarrTags {
    * Never for a coin off the page (the callers ask only for page coins), and it never changes answered(): the page
    * goes on placing such a coin as read.
    */
-  #picAsk(r, mint) { return this.pics.on && !this.quick && !!r && r.model !== GAVE_UP && r.id == null && !r.hadImg && !this.noPic.has(mint); }
+  #picAsk(r, mint) { return this.pics.on && !this.quick && !!r && r.model !== GAVE_UP && r.id == null && !r.hadImg && !this.noPic.has(mint) && !this.#noVision(); }
+  /** The local model answers now and reads no pictures: asking a coin again "with its picture" would send none. */
+  #noVision() { const r = this.localRoute; return !!r && r.routesLocal() && r.vision() === "no"; }
   /** The coin's picture url (the upstream url the image cache keys its files by, not the /api/img path), or null. */
   #imageUrl(mint) {
     try { const u = typeof this.model.imageOfMint === "function" ? this.model.imageOfMint(mint) : null; return typeof u === "string" && u ? u : null; } catch { return null; }
@@ -2364,7 +2384,7 @@ export class NarrTags {
     let narratives = null;
     try { narratives = this.db.narrCount(); } catch { /* unknown */ }
     return { on: true, model: this.modelId, tagged: this.counts.tagged, none: this.counts.none, narratives, pending: this.pending(), requestsToday: s.requests, usdToday: Math.round(s.usd * 1e6) / 1e6, dailyUsd: this.engine.dailyUsd, capped: this.#first.capped(), pausedMs: this.#first.pausedMs(), lastError: e.lastError, requests: e.requests, failed: e.failed, malformed: e.malformed, refusals: e.refusals, cutOff: e.cutOff, forcedNone: e.forcedNone, retitled: e.retitled, retitleRefused: e.retitleRefused, lastMs: e.lastMs, ...this.stats,
-      images: { on: this.pics.on, px: this.pics.px, sent: e.imagesSent, missing: this.imgStats.missing, waitedMs: this.imgStats.waitedMs, reasked: this.imgStats.reasked, refused: this.imgStats.refused },
+      images: { on: this.pics.on, px: this.pics.px, sent: e.imagesSent, missing: this.imgStats.missing, waitedMs: this.imgStats.waitedMs, reasked: this.imgStats.reasked, refused: this.imgStats.refused, ...(e.imagesNoVision ? { noVision: e.imagesNoVision } : null) },
       // story lines: kept / nothing stated / failed the checks (since start; `lastDrop` a check's reason), coins with a
       // line stored (sqlite, at start then counted), page coins waiting to be read for their line, and those read so
       lines: { version: COIN_LINE_VERSION, stored: this.counts.lined ?? 0, kept: e.linesKept, empty: e.linesEmpty, dropped: e.linesDropped, lastDrop: e.lastLineDrop, rereadWaiting: [...this.relines.values()].filter((x) => x.line !== false).length, reread: e.relined, rereadOffered: this.stats.relineOffered, rereadGaveUp: this.stats.relineGaveUp, rereadKept: this.stats.relineKept },
@@ -2757,7 +2777,7 @@ export class NarrTags {
         if (line && !line.dropped && !(had?.line && !had.line.dropped)) this.counts.lined = (this.counts.lined ?? 0) + 1;
         if (!had) continue;
         had.quick = false; had.line = line; had.lineV = COIN_LINE_VERSION;
-        if (this.pics.on && hasPicture(c)) had.hadImg = true;
+        if (res.picsOn !== false && this.pics.on && hasPicture(c)) had.hadImg = true;
         if (res.refsRead?.has(c.mint)) { if ((had.refsV ?? 0) < REFS_VERSION) this.counts.refs = (this.counts.refs ?? 0) + 1; had.refsV = REFS_VERSION; }
         if (c.prevId == null) {
           had.model = this.modelId; had.asks = c.asks + 1; had.hadPost = postSays(c.post?.text);
@@ -3188,7 +3208,8 @@ export class NarrTags {
       if (job) jobs.push(job);
     }
     if (!cold.length) return;
-    if (jobs.length && this.imgWaitMs > 0) {
+    // under vision "no" the pictures are not sent: the thumbnails are still started (ready for a later ask), not waited for
+    if (jobs.length && this.imgWaitMs > 0 && !this.#noVision()) {
       const t0 = Date.now();
       await Promise.race([Promise.allSettled(jobs), sleep(this.imgWaitMs)]);
       this.imgStats.waitedMs = Math.max(this.imgStats.waitedMs, Date.now() - t0);
@@ -3352,7 +3373,7 @@ export class NarrTags {
               if (c.relineLine !== false) {
                 if (r.relineKept?.has(c.mint)) this.stats.relineKept++;
                 if (line && !line.dropped && !(had?.line && !had.line.dropped)) this.counts.lined = (this.counts.lined ?? 0) + 1;
-                if (had) { had.line = line; had.lineV = COIN_LINE_VERSION; if (this.pics.on && hasPicture(c)) had.hadImg = true; } // the picture was read with it: the page must not say it was not
+                if (had) { had.line = line; had.lineV = COIN_LINE_VERSION; if (r.picsOn !== false && this.pics.on && hasPicture(c)) had.hadImg = true; } // the picture was read with it: the page must not say it was not
               }
               if (readRefs) { if ((had?.refsV ?? 0) < REFS_VERSION) this.counts.refs = (this.counts.refs ?? 0) + 1; if (had) had.refsV = REFS_VERSION; }
               if (c.reask && hasPicture(c)) this.imgStats.reasked++;
@@ -3363,7 +3384,7 @@ export class NarrTags {
             if (readRefs && (had?.refsV ?? 0) < REFS_VERSION) this.counts.refs = (this.counts.refs ?? 0) + 1;
             if (!had) { if (id != null) this.counts.tagged++; else this.counts.none++; } else if (id != null && had.id == null) { this.counts.tagged++; this.counts.none = Math.max(0, this.counts.none - 1); }
             const pend = r.pended?.get(c.mint) ?? null; // the quorum: the first read's answer, waiting for its second
-            this.#remember(c.mint, { id, asks: c.asks + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !c.description, hadImg: !this.quick && this.pics.on && hasPicture(c), model: this.quick ? this.batch.model : this.modelId, at: Math.floor(this.now() / 1000), chk: this.now(), line, lineV: COIN_LINE_VERSION, refsV: readRefs ? REFS_VERSION : 0, ...(this.quick ? { quick: true } : null), ...(pend ? { qs: Q.PENDING, pend } : null) });
+            this.#remember(c.mint, { id, asks: c.asks + 1, hadPost: postSays(c.post?.text), bare: !postSays(c.post?.text) && !c.description, hadImg: !this.quick && r.picsOn !== false && this.pics.on && hasPicture(c), model: this.quick ? this.batch.model : this.modelId, at: Math.floor(this.now() / 1000), chk: this.now(), line, lineV: COIN_LINE_VERSION, refsV: readRefs ? REFS_VERSION : 0, ...(this.quick ? { quick: true } : null), ...(pend ? { qs: Q.PENDING, pend } : null) });
             if (pend) this.#bQueue(c.mint, pend, had, aReq);
             // the timing log: answered; without the quorum this one read files it (or says none)
             if (tm) { const d = this.now(); tm.note(c.mint, pend ? { first_done: d } : id != null ? { first_done: d, outcome: "single", filed_at: d } : { first_done: d, outcome: "none" }); }

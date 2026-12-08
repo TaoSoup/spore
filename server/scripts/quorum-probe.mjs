@@ -8,7 +8,7 @@
 //        [--img-dir <the image cache directory>] [--image-px 256] [--b-angle both|isolated|no-post]
 //        [--quick-model claude-haiku-5-5] [--careful-model claude-sonnet-5-5]
 //        [--careful-in-usd-per-m N --careful-out-usd-per-m N (a model lib/narrtags.mjs PRICES does not list)] [--companions 5] [--per-min 20]
-//        [--until <unix seconds>] [--live] [--continue] [--quorum-fast [--fast-size 8]] [--dry-run]
+//        [--until <unix seconds>] [--live] [--continue] [--topics] [--refs] [--quorum-fast [--fast-size 8]] [--dry-run]
 //
 // It reads the server's sqlite file READ-ONLY (never written), picks recent coins the tagger read (coin_tags), active
 // (--min-buyers distinct $1+ buyers), half tagged to a narrative and half "none" (--tagged-share), reproducibly
@@ -70,6 +70,7 @@ import { SOL_MINT } from "../lib/jupiter.mjs";
 import { readThumb } from "../lib/thumbs.mjs";
 import { burstStems, stemOk } from "../lib/burst-links.mjs";
 import { NarrRecall } from "../lib/narr-recall.mjs";
+import { EntityStore, MemoryEntityDb } from "../lib/entities.mjs";
 // What "the same answer" is, the B make-up and the seeded shuffle live in lib/quorum.mjs: the tagger's quorum
 // (NARRATIVE_QUORUM) uses the same functions, so the probe measures exactly what production compares.
 import { rng, shuffle, sameOutcome, dealB, QUICK_SIZE } from "../lib/quorum.mjs";
@@ -79,7 +80,7 @@ export { rng, shuffle, sameOutcome, dealB, QUICK_SIZE };
 export const BURST_SPAN_S = 1_800;
 /** --fast-size's default: production's fast lane takes at most half a full request of one first-read request (pickB). */
 export const FAST_SIZE = Math.ceil(QUICK_SIZE / 2);
-const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, live: false, cont: false, quorumFast: false, fastSize: FAST_SIZE, dryRun: false };
+const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, live: false, cont: false, topics: false, refs: false, quorumFast: false, fastSize: FAST_SIZE, dryRun: false };
 const FLAGS = { "--db": "db", "--key-file": "keyFile", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--max-usd": "maxUsd", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--careful-in-usd-per-m": "carefulInUsdPerM", "--careful-out-usd-per-m": "carefulOutUsdPerM", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until", "--fast-size": "fastSize" };
 const NUMERIC = new Set(["sample", "sinceHours", "maxUsd", "seed", "minBuyers", "taggedShare", "imagePx", "carefulInUsdPerM", "carefulOutUsdPerM", "companions", "perMin", "round", "until", "fastSize"]);
 
@@ -91,6 +92,8 @@ export function parseArgs(argv) {
     if (a === "--dry-run") { o.dryRun = true; continue; }
     if (a === "--live") { o.live = true; continue; }
     if (a === "--continue") { o.cont = true; continue; }
+    if (a === "--topics") { o.topics = true; continue; }
+    if (a === "--refs") { o.refs = true; continue; }
     if (a === "--quorum-fast") { o.quorumFast = true; continue; }
     const eq = a.indexOf("=");
     if (eq > 0) { v = a.slice(eq + 1); a = a.slice(0, eq); }
@@ -358,6 +361,15 @@ export function readAt(from, coins) {
 
 // ---------------------------------------------------------------- the run
 /** A tag store whose offered narratives are frozen (every read is offered the same list) and whose spend is one ledger shared by the three reads. */
+/** An in-memory entity list holding the database's entities known at `end` (unix s), the most recently seen `limit`. */
+export function seededEntities(db, end, limit = 500) {
+  const mem = new MemoryEntityDb();
+  const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entities'").get();
+  const rows = has ? db.prepare("SELECT name, kind, key, MIN(last_seen_at, ?) AS at FROM entities WHERE created_at <= ? ORDER BY at DESC, id DESC LIMIT ?").all(end, end, limit) : [];
+  for (const r of rows.reverse()) mem.entAdd({ name: r.name, kind: r.kind, key: r.key, at: Number(r.at) });
+  return new EntityStore({ db: mem, now: () => end * 1000 });
+}
+
 class ProbeStore extends MemoryTagStore {
   constructor(seed, ledger, all = null) {
     // a seed row with a kind (--continue) is offered and read with it; without, exactly as before. `all` (--continue):
@@ -473,7 +485,12 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     // many hours into it. Filings inside the window by coins outside the sample are not in the index (it is frozen at the
     // start, like the offered list), so a story only they kept going counts as older than it was; the reads' own filings
     // are (the engines touch the index), and they stand at the real clock, so a story a read filed is never old again.
-    const opt = (k) => (o.live || o.cont ? { live: o.live, ...(o.cont ? { recall: new NarrRecall({ at: from }).load(asOf), kind: k === "A" || k === "C" } : null) } : null);
+    // --topics / --refs: the topic tags and the named things (TOPIC_TAGS, NARRATIVE_REFS) in every read, as production
+    // asks them; each read its own in-memory entity list, seeded from the entities known at the window START (most recently
+    // seen first; frozen at the start like the offered narratives, so things first named by sampled coins inside the
+    // window are not handed to the reads), and no read's new things reach another
+    const shape = (k) => ({ ...(o.topics ? { topics: true } : null), ...(o.refs ? { entities: seededEntities(db, from) } : null) });
+    const opt = (k) => ({ ...shape(k), ...(o.live || o.cont ? { live: o.live, ...(o.cont ? { recall: new NarrRecall({ at: from }).load(asOf), kind: k === "A" || k === "C" } : null) } : null) });
     const quickEngine = (k, quick) => new TagEngine({ store: stores[k], model: o.quickModel, clientFactory: factory, dailyUsd: cap, perMin, quick, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt(k) });
     const engines = {
       A: quickEngine("A", true), B: quickEngine("B", false), ...(two ? { B2: quickEngine("B2", false) } : {}),

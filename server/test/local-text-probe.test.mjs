@@ -120,10 +120,15 @@ async function run(dir, extra = STANDARD, { laterS = 0, fx = {} } = {}) {
 }
 
 test("probe arguments: the documented options and defaults; the local host must be this machine", () => {
-  const NEW = { variant: "local", lineBatch: 6, checks: "on", thin: "on", keep: "on" };
+  const NEW = { variant: "local", lineBatch: 6, checks: "on", thin: "on", keep: "on", api: "ollama" };
   assert.deepEqual(parseArgs(["--db", "d.sqlite", "--out", "o"]), { model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16384, lines: 60, headers: 40, seed: 1, ...NEW, db: "d.sqlite", out: "o" });
   assert.deepEqual(parseArgs(["--db=d", "--out=o", "--model", "qwen3.5:9b", "--host=http://localhost:11434", "--num-ctx", "8192", "--lines", "5", "--headers=0", "--seed", "9"]), { model: "qwen3.5:9b", host: "http://localhost:11434", numCtx: 8192, lines: 5, headers: 0, seed: 9, ...NEW, db: "d", out: "o" });
-  assert.deepEqual(parseArgs(["--db", "d", "--out", "o", "--variant", "standard", "--line-batch=2", "--checks", "off", "--thin=off", "--keep", "off"]), { model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16384, lines: 60, headers: 40, seed: 1, variant: "standard", lineBatch: 2, checks: "off", thin: "off", keep: "off", db: "d", out: "o" });
+  assert.deepEqual(parseArgs(["--db", "d", "--out", "o", "--variant", "standard", "--line-batch=2", "--checks", "off", "--thin=off", "--keep", "off"]), { model: "gemma4:12b", host: "http://127.0.0.1:11435", numCtx: 16384, lines: 60, headers: 40, seed: 1, variant: "standard", lineBatch: 2, checks: "off", thin: "off", keep: "off", api: "ollama", db: "d", out: "o" });
+  // --api openai: llama-server's own port and model name unless given; a bad choice is refused
+  const oa = parseArgs(["--db", "d", "--out", "o", "--api", "openai"]);
+  assert.deepEqual([oa.api, oa.host, oa.model], ["openai", "http://127.0.0.1:8090", "qwen4-35b-a3b"]);
+  assert.equal(parseArgs(["--db", "d", "--out", "o", "--api=openai", "--host", "http://127.0.0.1:9000", "--model=m"]).host, "http://127.0.0.1:9000");
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--api", "vllm"]), /--api must be one of ollama, openai/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--variant", "big"]), /one of local, standard/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--keep", "yes"]), /one of on, off/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--line-batch", "0"]), /1 or more/);

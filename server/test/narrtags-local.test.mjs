@@ -275,7 +275,7 @@ test("NarrTags off: every engine gets Claude's own factory, no route, no health 
   assert.ok(on.localRoute);
   assert.deepEqual([on.engine.clientFactory, on.quick.clientFactory, on.qb.clientFactory], [on.localRoute.factory, on.localRoute.factory, on.localRoute.factory]);
   for (const eng of [on.engine, on.quick, on.qb]) assert.deepEqual([eng.price.inUsdPerM, eng.price.outUsdPerM], [LOCAL_PRICE.inUsdPerM, LOCAL_PRICE.outUsdPerM]);
-  assert.deepEqual(on.snapshot().local, { mode: "on", model: LOCAL, url: "127.0.0.1:11434", requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null, p50Ms: null, sinceFallbackAt: null });
+  assert.deepEqual(on.snapshot().local, { mode: "on", model: LOCAL, url: "127.0.0.1:11434", api: "ollama", vision: "unknown", requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null, p50Ms: null, p95Ms: null, sinceFallbackAt: null });
   // fallback keeps the key rules: no key file and no Claude factory -> off, as today
   const fb = new NarrTags({ model: fakeModel(), db: new Db(":memory:"), cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, keyFile: null, local: LOCAL_CFG("fallback") }, localFactory: fake(() => null), log: quiet });
   assert.equal(fb.on, false);

@@ -12,6 +12,8 @@
 import { classifyError, estimateInputTokens } from "./narrtags.mjs";
 
 export const LOCAL_MODES = Object.freeze(["off", "fallback", "on"]);
+/** NARRATIVE_LOCAL_API: Ollama's own API (ollamaClientFactory) or an OpenAI-compatible server (lib/local-openai.mjs). */
+export const LOCAL_APIS = Object.freeze(["ollama", "openai"]);
 export const DEFAULT_LOCAL_URL = "http://127.0.0.1:11434", DEFAULT_LOCAL_MODEL = "gemma4:12b", DEFAULT_LOCAL_CTX = 16_384;
 /**
  * Requests queue on one GPU (the quorum's fast lane sends three at once, each 3-13 s), so a local request gets its own
@@ -114,8 +116,10 @@ export const ollamaClientFactory = ({ host = DEFAULT_LOCAL_URL, model = DEFAULT_
  * what is left. It is thrown marked `tooLarge`, and the engine answers "too_large" (the caller splits the batch).
  */
 export class LocalRoute {
-  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, now = Date.now, log = console }) {
+  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, api = null, now = Date.now, log = console }) {
     this.mode = mode === "on" ? "on" : "fallback"; this.model = model; this.numCtx = numCtx; this.recheckMs = recheckMs; this.now = now; this.log = log;
+    // NARRATIVE_LOCAL_API (health only); null: not shown (tests, callers without it)
+    this.api = api;
     let hp = null;
     try { hp = new URL(url).host; } catch { /* shown as null */ }
     this.hostPort = hp;
@@ -130,7 +134,7 @@ export class LocalRoute {
     // requests to the local model under way now (any caller; TOPIC_TAGS' tags-only ask waits for 0). Not in health.
     this.inFlight = 0;
     this.times = [];
-    this.client = { messages: { create: (req, opts) => this.#create(req, opts) }, routesLocal: () => this.routesLocal() };
+    this.client = { messages: { create: (req, opts) => this.#create(req, opts) }, routesLocal: () => this.routesLocal(), vision: () => this.vision() };
     this.factory = () => this.#make();
   }
   async #make() {
@@ -143,6 +147,11 @@ export class LocalRoute {
    * routing "claude" at start-up is a default, not proof (story headers ask a local header again only on this).
    */
   claudeAnswers() { return this.mode === "fallback" && this.routing === "claude" && this.claudeOk; }
+  /**
+   * Whether the local model reads pictures: "yes", "no" or "unknown" (its client's vision(); Ollama's client has none:
+   * "unknown", pictures go as always). lib/narrtags.mjs TagEngine leaves pictures out while routesLocal() and "no".
+   */
+  vision() { const v = this.local?.vision?.(); return v === "yes" || v === "no" ? v : "unknown"; }
   routesLocal() {
     if (this.mode === "on") return true;
     return this.routing === "local" && (this.probing || this.now() < this.until);
@@ -208,8 +217,9 @@ export class LocalRoute {
   /** Health (`/api/health` narrTags.local): class names only, never a provider's words; `url` host:port only. */
   snapshot() {
     const s = [...this.times].sort((a, b) => a - b);
-    return { mode: this.mode, model: this.model, url: this.hostPort, ...(this.mode === "fallback" ? { routing: this.routing } : null),
+    return { mode: this.mode, model: this.model, url: this.hostPort, ...(this.api ? { api: this.api, vision: this.vision() } : null), ...(this.mode === "fallback" ? { routing: this.routing } : null),
       requests: this.stats.requests, ok: this.stats.ok, failed: this.stats.failed, lastError: this.stats.lastError, lastMs: this.stats.lastMs,
-      p50Ms: s.length ? s[Math.floor((s.length - 1) / 2)] : null, sinceFallbackAt: this.since == null ? null : Math.floor(this.since / 1000) };
+      p50Ms: s.length ? s[Math.floor((s.length - 1) / 2)] : null, ...(this.api ? { p95Ms: s.length ? s[Math.ceil(0.95 * s.length) - 1] : null } : null),
+      sinceFallbackAt: this.since == null ? null : Math.floor(this.since / 1000) };
   }
 }

@@ -276,3 +276,87 @@ test("ids off: lean keeps the schema's id; sameNew adds its note only when asked
   assert.ok(!o.messages[0].content.includes(SAME_NEW_NOTE));
   assert.ok(toOpenAI(req, { model: "q", lean: true, sameNew: true }).messages[0].content.endsWith(SAME_NEW_NOTE));
 });
+
+test("tune: only the tagger's coin reads change shape; post lines, story headers, the topics-only re-ask and the theme questions go out as they are", async () => {
+  const { isTaggerSchema, TUNE } = await import("../lib/local-openai.mjs");
+  const { buildTopicsRequest, REPLY_SCHEMA_REFS_KIND } = await import("../lib/narrtags.mjs");
+  const pl = await import("../lib/post-lines.mjs"), sh = await import("../lib/story-headers.mjs"), th = await import("../lib/themes.mjs");
+  const others = [
+    buildTopicsRequest({ coins: [coin("a"), coin("b")] }),
+    th.buildPickRequest({ tag: "dog", list: ["a", "b"] }),
+    { model: "x", max_tokens: 100, system: "s", messages: [{ role: "user", content: "<coins>\n[\n{\"n\":1}\n]\n</coins>" }], output_config: { format: { type: "json_schema", schema: pl.REPLY_SCHEMA } } },
+    { model: "x", max_tokens: 100, system: "s", messages: [{ role: "user", content: "u" }], output_config: { format: { type: "json_schema", schema: sh.REPLY_SCHEMA } } },
+  ];
+  for (const r of others) {
+    assert.equal(isTaggerSchema(r.output_config.format.schema), false);
+    const o = toOpenAI(r, { model: "q", tune: true });
+    assert.deepEqual(o.response_format.json_schema.schema, r.output_config.format.schema, "schema unchanged");
+    const sys = Array.isArray(r.system) ? r.system.map((b) => b.text).join("") : r.system;
+    assert.equal(o.messages[0].content, sys, "system text unchanged");
+  }
+  // the tagger's request with topics, refs and kind: tuned (tuple, one shape per kind, short keys, notes) and read back
+  assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true });
+  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
+  assert.equal(isTaggerSchema(req.output_config.format.schema), true);
+  assert.equal(isTaggerSchema(REPLY_SCHEMA_REFS_KIND), true);
+  const o = toOpenAI(req, { model: "q", tune: true });
+  const s = o.response_format.json_schema.schema;
+  assert.equal(s.properties.c.prefixItems.length, 2);
+  const shapes = s.properties.c.prefixItems[0].anyOf;
+  assert.deepEqual(shapes.map((b) => b.properties.k.const), ["existing", "new", "none"]);
+  for (const b of shapes) for (const k of ["tp", "rf"]) assert.ok(k in b.properties, `${k} kept in ${b.properties.k.const}`);
+  assert.match(o.messages[0].content, /Reply with short JSON keys:/);
+  assert.match(o.messages[0].content, /no id yet/);
+  // the reply in short keys comes back in long keys with n
+  const reply = { c: [{ n: 1, k: "existing", i: 7, l: { s: "x", h: "y", ks: ["x"] }, tp: ["ai"], rf: [], p: null, nk: "event", a: "x" }, { n: 2, k: "none", tp: [], rf: [], p: null, nk: "other", a: "" }] };
+  const fetchFn = async (url, init) => (init?.body ? { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify(reply) }, finish_reason: "stop" }] }) } : { ok: false, status: 404, json: async () => ({}) });
+  const client = await openaiClientFactory({ model: "q", tune: true, fetchFn })();
+  const back = JSON.parse((await client.messages.create(req)).content[0].text);
+  assert.deepEqual(back.coins.map((c) => [c.n, c.kind, c.id ?? null]), [[1, "existing", 7], [2, "none", null]]);
+  assert.deepEqual(back.coins[0].topics, ["ai"]);
+  assert.equal(back.coins[0].line.subject, "x");
+  // a topics-only request through the same tuned client: the reply as written (no key swap)
+  const tReq = buildTopicsRequest({ coins: [coin("a")] });
+  const tClient = await openaiClientFactory({ model: "q", tune: true, fetchFn: async (u, init) => (init?.body ? { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"coins":[{"n":1,"topics":["ai"]}]}' } }] }) } : { ok: false, status: 404, json: async () => ({}) }) })();
+  assert.equal((await tClient.messages.create(tReq)).content[0].text, '{"coins":[{"n":1,"topics":["ai"]}]}');
+});
+
+test("vision(): read from GET /props (modalities.vision), again after VISION_TTL_MS; a failed read is not kept; a 404 or no field is unknown", async () => {
+  const { VISION_TTL_MS, VISION_RETRY_MS } = await import("../lib/local-openai.mjs");
+  let t = 1_000_000, props = { status: 200, body: { modalities: { vision: false } } }, reads = 0;
+  const fetchFn = async (url, init) => {
+    if (String(url).endsWith("/props")) {
+      reads++;
+      if (props instanceof Error) throw props;
+      return { ok: props.status === 200, status: props.status, json: async () => props.body };
+    }
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: "{}" } }] }) };
+  };
+  const make = openaiClientFactory({ model: "q", fetchFn, now: () => t });
+  const c = await make();
+  assert.equal(c.vision(), "no");
+  assert.equal(reads, 1);
+  // within the TTL no new read; after it a read starts and its answer shows on the next call
+  props = { status: 200, body: { modalities: { vision: true } } };
+  t += VISION_TTL_MS - 1; assert.equal(c.vision(), "no"); assert.equal(reads, 1);
+  t += 1; assert.equal(c.vision(), "no"); await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  assert.equal(c.vision(), "yes"); assert.equal(reads, 2);
+  // a failed read keeps the last answer and is tried again only after VISION_RETRY_MS (no stream of reads to a dead server)
+  props = new Error("down"); t += VISION_TTL_MS;
+  c.vision(); await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  assert.equal(reads, 3);
+  assert.equal(c.vision(), "yes"); await new Promise((r) => setImmediate(r));
+  assert.equal(reads, 3, "not again within the retry wait");
+  props = { status: 503, body: {} }; t += VISION_RETRY_MS;
+  c.vision(); await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  assert.equal(reads, 4, "read again after the wait");
+  assert.equal(c.vision(), "yes", "a 503 (loading) is a failed read: the last answer stays"); assert.equal(reads, 4);
+  t += VISION_RETRY_MS;
+  // a 404 (a server without /props) or no modalities field: unknown
+  props = { status: 404, body: {} }; t += VISION_TTL_MS;
+  c.vision(); await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
+  assert.equal(c.vision(), "unknown");
+  props = { status: 200, body: { model: "x" } }; t += VISION_TTL_MS;
+  const c2 = await openaiClientFactory({ model: "q", fetchFn, now: () => t })();
+  assert.equal(c2.vision(), "unknown");
+});

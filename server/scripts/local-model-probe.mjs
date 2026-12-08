@@ -24,10 +24,10 @@ import { openaiClientFactory, parseSampling, DEFAULT_OPENAI_URL } from "../lib/l
 // --api openai: the model behind an OpenAI-compatible server (llama-server, lib/local-openai.mjs) instead of Ollama;
 // --sampling: its sampling (parseSampling: "qwen" or key=value,...; default temperature 0, as the Ollama client)
 // --dump <file>: every request's coin numbers and the model's raw reply, one JSON line each (to see why coins go unanswered)
-const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim", "--ids": "ids", "--same-new": "sameNew" };
+const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim", "--ids": "ids", "--same-new": "sameNew", "--tune": "tune", "--shape": "shape" };
 export function clientFor(o) {
   const base = o.api === "openai"
-    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), compact: o.compact === "on", lean: o.lean === "on", trim: o.trim === "on" ? true : o.trim === "fields" ? "fields" : false, ids: o.ids === "on", sameNew: o.sameNew === "on" })
+    ? openaiClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), tune: o.tune === "on", compact: o.compact === "on", lean: o.lean === "on", trim: o.trim === "on" ? true : o.trim === "fields" ? "fields" : false, ids: o.ids === "on", sameNew: o.sameNew === "on" })
     : ollamaClientFactory({ host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, keepAlive: "30m" });
   if (!o.dump) return base;
   return async () => {
@@ -44,7 +44,7 @@ export function clientFor(o) {
   };
 }
 export function parseArgs(argv) {
-  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "", compact: "off", lean: "off", trim: "off", ids: "off", sameNew: "off" };
+  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "", compact: "off", lean: "off", trim: "off", ids: "off", sameNew: "off", tune: "off", shape: "plain" };
   for (let i = 0; i < argv.length; i++) {
     const k = FLAGS[argv[i]];
     if (!k) throw new Error(`unknown option ${String(argv[i]).slice(0, 40)}`);
@@ -54,6 +54,11 @@ export function parseArgs(argv) {
   }
   for (const k of ["db", "ref", "out"]) if (!o[k]) throw new Error(`--${k} is required`);
   if (!["ollama", "openai"].includes(o.api)) throw new Error("--api must be ollama or openai");
+  // --tune on: the switch's client settings (lib/local-openai.mjs TUNE, NARRATIVE_LOCAL_TUNE=on), over the single ones
+  if (!["on", "off"].includes(o.tune)) throw new Error("--tune must be on or off");
+  if (o.tune === "on" && o.api !== "openai") throw new Error("--tune on needs --api openai");
+  // --shape live: the requests as the live tagger sends them (recall + kind, topic tags, named things); plain: as before
+  if (!["plain", "live"].includes(o.shape)) throw new Error("--shape must be plain or live");
   // the OpenAI-compatible server's own defaults when not given (never Ollama's port: Ollama answers /v1 too and would
   // be measured instead, silently)
   if (o.api === "openai") {
@@ -95,7 +100,7 @@ async function main() {
   const mints = ref.rows.map((r) => r.mint);
   const started = Date.now();
   const report = await runProbe(
-    { db: o.db, out: o.out, mints, until: ref.windowEnd, sinceHours: ref.sinceHours, seed: ref.seed, imgDir: o.imgDir, bAngle: "isolated", maxUsd: 1e6, perMin: 1e6, quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5" },
+    { db: o.db, out: o.out, mints, until: ref.windowEnd, sinceHours: ref.sinceHours, seed: ref.seed, imgDir: o.imgDir, bAngle: "isolated", maxUsd: 1e6, perMin: 1e6, ...(o.shape === "live" ? { live: true, cont: true, topics: true, refs: true } : null), quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5" },
     { clientFactory: clientFor(o) },
   );
   // fairness: a reference answer naming a narrative this run did not offer cannot be matched; such coins are left out

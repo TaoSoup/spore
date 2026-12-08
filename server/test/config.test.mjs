@@ -9,7 +9,7 @@ import { loadConfig, DEFAULT_PLATFORM_WALLET, DEFAULT_RATES } from "../lib/confi
 const tmp = () => mkdtempSync(join(tmpdir(), "spore-cfg-"));
 /** The batched first reads' settings by default (NARRATIVE_BATCH off). */
 const BATCH_OFF = Object.freeze({ on: false, model: "claude-haiku-5-5", size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 });
-const LOCAL_OFF = Object.freeze({ mode: "off", url: "http://127.0.0.1:11434", model: "gemma4:12b", numCtx: 16384, timeoutMs: 120000 });
+const LOCAL_OFF = Object.freeze({ mode: "off", api: "ollama", tune: false, url: "http://127.0.0.1:11434", model: "gemma4:12b", numCtx: 16384, timeoutMs: 120000 });
 
 test("defaults: public RPC at 4 rps, ours mode, no launch fee, loopback trust, rate table", () => {
   const dir = tmp();
@@ -355,7 +355,19 @@ test("local model config: NARRATIVE_LOCAL off by default; fallback or on beside 
     // on needs no key file: the tagger may run with no Anthropic key at all (lib/narrtags.mjs checks the rest)
     assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: "on" }, { here: dir }).narrTags.keyFile, null);
     const c = loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_URL: "http://localhost:11500/", NARRATIVE_LOCAL_MODEL: "qwen3.5:9b", NARRATIVE_LOCAL_CTX: "8192", NARRATIVE_LOCAL_TIMEOUT_MS: "60000" }, { here: dir }).narrTags.local;
-    assert.deepEqual(c, { mode: "on", url: "http://localhost:11500", model: "qwen3.5:9b", numCtx: 8192, timeoutMs: 60000 });
+    assert.deepEqual(c, { mode: "on", api: "ollama", tune: false, url: "http://localhost:11500", model: "qwen3.5:9b", numCtx: 8192, timeoutMs: 60000 });
+    // NARRATIVE_LOCAL_API=openai: llama-server's default URL, tuning on unless NARRATIVE_LOCAL_TUNE=off; ollama never tunes
+    const o = loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_MODEL: "qwen4-35b-a3b" }, { here: dir }).narrTags.local;
+    assert.deepEqual(o, { mode: "on", api: "openai", tune: true, url: "http://127.0.0.1:8090", model: "qwen4-35b-a3b", numCtx: 16384, timeoutMs: 120000 });
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_TUNE: "off" }, { here: dir }).narrTags.local.tune, false);
+    // the model name defaults to the pinned server's alias with openai (the coin rows name the model that answered)
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_API: "openai" }, { here: dir }).narrTags.local.model, "qwen4-35b-a3b");
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: "on" }, { here: dir }).narrTags.local.model, "gemma4:12b");
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_API: "ollama", NARRATIVE_LOCAL_TUNE: "on" }, { here: dir }).narrTags.local.tune, false);
+    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_URL: "http://127.0.0.1:9000" }, { here: dir }).narrTags.local.url, "http://127.0.0.1:9000");
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_API: "vllm" }, { here: dir }), /NARRATIVE_LOCAL_API="vllm" must be one of ollama, openai/);
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_TUNE: "yes" }, { here: dir }), /NARRATIVE_LOCAL_TUNE="yes" must be one of on, off/);
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_URL: "http://192.168.1.5:8090" }, { here: dir }), /NARRATIVE_LOCAL_URL must be an http\(s\) URL on this machine/);
     assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_URL: "http://[::1]:11434" }, { here: dir }).narrTags.local.url, "http://[::1]:11434");
     assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL: "yes" }, { here: dir }), /NARRATIVE_LOCAL="yes" must be one of off, fallback, on/);
     assert.throws(() => loadConfig({ ...base, NARRATIVE_LOCAL: "fallback" }, { here: dir }), /NARRATIVE_LOCAL=fallback needs NARRATIVES=on/);

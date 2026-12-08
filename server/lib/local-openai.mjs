@@ -22,6 +22,8 @@
 import { loopbackOrigin, DEFAULT_LOCAL_CTX, DEFAULT_LOCAL_TIMEOUT_MS } from "./local-model.mjs";
 
 export const DEFAULT_OPENAI_URL = "http://127.0.0.1:8090";
+/** The model name the pinned llama-server answers to (its --alias, C:\models\qwen4\serve-live.sh): the default NARRATIVE_LOCAL_MODEL with NARRATIVE_LOCAL_API=openai, so the coin rows name the model that answered. */
+export const DEFAULT_OPENAI_MODEL = "qwen4-35b-a3b";
 /** Sampling keys the probes may set (anything else is refused, so a typo is never sent silently). */
 export const SAMPLING_KEYS = Object.freeze({ temperature: [0, 2], top_p: [0, 1], top_k: [0, 1000], min_p: [0, 1], presence_penalty: [-2, 2], frequency_penalty: [-2, 2], repeat_penalty: [0, 3], seed: [0, 2 ** 31 - 1] });
 export const DEFAULT_SAMPLING = Object.freeze({ temperature: 0 });
@@ -56,11 +58,26 @@ export function parseSampling(raw) {
 const NO_THINKING = Object.freeze({ enable_thinking: false, reasoning_effort: "off" });
 
 /**
+ * Whether a reply schema is the tagger's coin reads' (lib/narrtags.mjs REPLY_SCHEMA and its refs, batch, kind and
+ * topics variants): `coins` entries with a `kind` enum of exactly existing, new and none. Post lines, story headers,
+ * the topics-only re-ask and the theme questions have other schemas; the nested refs[].kind enum is not looked at.
+ */
+export function isTaggerSchema(schema) {
+  const k = schema?.properties?.coins?.items?.properties?.kind?.enum;
+  return Array.isArray(k) && k.length === 3 && ["existing", "new", "none"].every((x) => k.includes(x));
+}
+/** NARRATIVE_LOCAL_TUNE=on: the measured fast shape for the tagger's coin reads (docs/LOCAL-OPENAI-RUNTIME.md, Dec 8). */
+export const TUNE = Object.freeze({ exact: true, lean: true, compact: true, trim: "fields", sameNew: true });
+
+/**
  * The Anthropic request as an OpenAI /v1/chat/completions body: the system text (cache marks dropped), the user text,
  * each picture as an image_url part (data URL) after its line; the reply schema as response_format json_schema (else
  * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
+ * The schema changes (`exact`: exactCoins, `lean`, `ids`, `sameNew`, `trim`, `compact`; `tune` = TUNE) apply only to a
+ * tagger schema (isTaggerSchema, read before any change): every other request keeps its schema and system text.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false, ids = false, sameNew = false }) {
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false }) {
+  if (tune) ({ exact, lean, compact, trim, sameNew } = TUNE);
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
   let user;
@@ -78,7 +95,9 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = fa
     if (text) user.push({ type: "text", text });
   }
   const userText = typeof user === "string" ? user : user.map((p) => p.text ?? "").join("");
-  let schema = exactCoins(req.output_config?.format?.schema, userText);
+  let schema = req.output_config?.format?.schema ?? null;
+  if (!isTaggerSchema(schema)) exact = lean = compact = trim = sameNew = ids = false;
+  if (exact && schema) schema = exactCoins(schema, userText);
   if (lean && schema) schema = leanSchema(schema, ids ? offeredIds(userText) : null);
   if (sameNew && schema) system += SAME_NEW_NOTE;
   let trimmed = false;
@@ -87,9 +106,10 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = fa
     const t = trimSchema(schema, { dropN });
     if (t) { schema = t; trimmed = dropN; system += (dropN ? TRIM_N_NOTE : "") + TRIM_NOTE; }
   }
+  let shortened = false;
   if (compact && schema) {
     const s = shortKeys(schema);
-    if (s) { schema = s.schema; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; }
+    if (s) { schema = s.schema; shortened = true; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; }
   }
   const body = {
     model, stream: false, max_tokens: req.max_tokens,
@@ -99,8 +119,12 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, compact = fa
     ...sampling,
   };
   if (trimmed) TRIMMED.add(body);
+  if (shortened) SHORTENED.add(body);
   return body;
 }
+const SHORTENED = new WeakSet();
+/** Whether toOpenAI gave this body's schema short keys (its reply needs longKeys). */
+export const isShortened = (body) => SHORTENED.has(body);
 /** Whether toOpenAI trimmed this body's reply schema (its reply needs numberCoins). */
 export const isTrimmed = (body) => TRIMMED.has(body);
 
@@ -283,19 +307,47 @@ function originOf(host) {
  * carries `model`, `local: true`, `usage` and `timing` ({ totalMs, promptMs, genMs, promptPerS, genPerS } from
  * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
+ * `tune` (NARRATIVE_LOCAL_TUNE): the tagger's coin reads in the TUNE shape (toOpenAI); the single switches are the probes'.
+ * `vision()`: whether the server reads pictures ("yes", "no", "unknown"), from llama-server's GET /props
+ * (`modalities.vision`), read again after VISION_TTL_MS; a failed read is never kept (the last answer stays and the
+ * next call tries again); a 404 or no such field is "unknown". The tagger leaves pictures out on "no"
+ * (lib/narrtags.mjs TagEngine), so a text-only read is never stored as a picture read.
  */
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, compact = false, lean = false, trim = false, ids = false, sameNew = false, fetchFn = fetch, stats = null }) => {
+export const VISION_TTL_MS = 5 * 60_000;
+/** After a failed /props read, the next one waits this long (ms). */
+export const VISION_RETRY_MS = 15_000;
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, compact = false, lean = false, trim = false, ids = false, sameNew = false, fetchFn = fetch, stats = null, now = Date.now }) => {
   const base = originOf(host);
   void numCtx;
-  return async () => ({
+  // retryAt: after a failed read (server down, or 503 while it loads the model) the value is not kept, but the next read
+  // waits VISION_RETRY_MS, so vision() (asked per coin offer) does not keep a stream of /props connections open
+  let vis = "unknown", visAt = -Infinity, visBusy = null, retryAt = -Infinity;
+  const readProps = () => {
+    if (visBusy) return visBusy;
+    visBusy = (async () => {
+      try {
+        const r = await fetchFn(`${base}/props`, { method: "GET", signal: AbortSignal.timeout(5_000) });
+        if (r.ok) { const j = await r.json().catch(() => null); const v = j?.modalities?.vision; vis = v === true ? "yes" : v === false ? "no" : "unknown"; visAt = now(); }
+        else if (r.status === 404) { vis = "unknown"; visAt = now(); }
+        else retryAt = now() + VISION_RETRY_MS;
+      } catch { retryAt = now() + VISION_RETRY_MS; /* not kept: read again after the retry wait */ }
+      finally { visBusy = null; }
+    })();
+    return visBusy;
+  };
+  const vision = () => { const t = now(); if (t - visAt >= VISION_TTL_MS && t >= retryAt) void readProps(); return vis; };
+  return async () => {
+    await readProps();
+    return {
+    vision,
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, compact, lean, trim, ids, sameNew });
+        const body = toOpenAI(req, { model, sampling, tune, compact, lean, trim, ids, sameNew });
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";
-        if (compact && text && body.messages[0].content.includes("Reply with short JSON keys:")) text = longKeys(text);
+        if (text && isShortened(body)) text = longKeys(text);
         if (text && isTrimmed(body)) text = numberCoins(text);
         if (!text.trim() && typeof msg.reasoning_content === "string" && msg.reasoning_content.trim()) { text = ""; if (stats) stats.thinkingLeaks = (stats.thinkingLeaks ?? 0) + 1; }
         const t = j?.timings ?? {};
@@ -308,7 +360,8 @@ export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx =
         };
       },
     },
-  });
+    };
+  };
 };
 
 const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";

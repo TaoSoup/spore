@@ -392,3 +392,28 @@ test("a line-only re-read sent with the picture stores had_img with the line, so
   assert.equal(l.happened, "No story yet", "read with its picture, nothing stated: the picture is never described");
   t.stop(); db.close();
 });
+
+test("local server without vision (NARRATIVE_LOCAL_API=openai, vision no): read without the picture, not remembered as read with it; asked with it once the server reads pictures", async () => {
+  const clock = fakeClock(T0 * 1000), db = new Db(":memory:"), model = fakeModel(), images = fakeImages();
+  model.add("duck", { description: null });
+  images.put("https://img.example/duck.png");
+  let vis = "no";
+  const calls = [];
+  const local = async () => ({ vision: () => vis, messages: { create: async (req) => { calls.push(req); return { local: true, ...reply(sentCoins(req).map((c) => none(c.n))) }; } } });
+  const t = new NarrTags({ model, db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, minBuyers: 10, keyFile: null, images: true, imagePx: 256, local: { mode: "on", api: "openai", url: "http://127.0.0.1:8090", model: "qwen4-35b-a3b", numCtx: 16384, timeoutMs: 120000 } }, posts: null, images, localFactory: local, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, imgWaitMs: 200, log: keeper() });
+  t.offer("duck", 15, { hot: true });
+  await t.pump();
+  assert.equal(calls.length, 1);
+  assert.equal(pictureBlocks(calls[0]).length, 0, "no picture sent");
+  assert.equal(db.tagGet("duck").hadImg, false);
+  assert.equal(t.snapshot().images.noVision, 1);
+  // the server now reads pictures: the coin is asked again, with its picture (the cache did not mark it as read with it)
+  vis = "yes";
+  clock.t += RECHECK_MS;
+  t.offer("duck", 15, { hot: true });
+  clock.t += 200_000;
+  await t.pump();
+  assert.equal(calls.length, 2, "asked again with its picture");
+  assert.equal(pictureBlocks(calls[1]).length, 1);
+  assert.equal(db.tagGet("duck").hadImg, true);
+});
