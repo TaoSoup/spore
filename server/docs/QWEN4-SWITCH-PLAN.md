@@ -1,0 +1,197 @@
+# Switching the live local model from Gemma 4 12B to Qwen4-35B-A3B
+
+Written Dec 8 by Opus (a one-off exception to "Fable plans": the owner asked for it while Fable was out of credits).
+Built on [QWEN4-SWITCH-AUDIT.md](QWEN4-SWITCH-AUDIT.md) (code audit with file:line evidence) and the measurements in
+[LOCAL-OPENAI-RUNTIME.md](LOCAL-OPENAI-RUNTIME.md). Nothing here has been done yet; every live step waits for the owner.
+
+## Where things stand
+
+- Live: `NARRATIVE_LOCAL=fallback`, Gemma (`gemma4:12b`, Ollama on 127.0.0.1:11435). Claude has refused the account
+  (billing) since the pause, so the route is in a local spell: **Gemma does all the tagger's reads** (health
+  `narrTags.local.routing = "local"`; 3,334 requests, 176 failed, last error `too_large`, p50 1.3 s a request).
+  Every 10 min one request tries Claude again; an answer would switch back to Claude.
+- The same LocalRoute serves the tagger (first, careful with pictures, second/quorum reads), post lines
+  (`POST_LINES_LOCAL=on`), story headers (`STORY_HEADERS_LOCAL=on`), the topics re-ask (`TOPIC_TAGS=on`) and the
+  theme Pick/Pair questions (`WAVE_THEMES=shadow`, coinrows askLocal). **They all move to Qwen4 together**; the GPU
+  (12 GB) cannot hold Gemma and Qwen4 at once, so there is no side-by-side mode.
+- Qwen4 is measured only on the tagger's coin reads, text only: ~0.83 s/coin (Gemma 0.75) and about 75-80% agreement
+  with Claude careful reads (Gemma 56-73%). Its client (`lib/local-openai.mjs`) is on the local branch
+  `local-openai-runtime` (worktree spore-qwen4) and is not wired into the server.
+
+## Owner decisions (needed before stage 3)
+
+1. **Pictures.** Qwen4 runs without its vision part. Either (a) `NARRATIVE_IMAGES=off` at the switch (careful reads
+   lose the picture, which Gemma reads today), or (b) download `mmproj-F16.gguf` (0.9 GB, huggingface.co/unsloth/
+   Qwen4-35B-A3B-GGUF; C: has ~39 GB free) and test VRAM and picture reads first (stage 2). Recommended: (b), and
+   fall back to (a) if it does not fit in VRAM or reads worse.
+2. **Go/no-go on the other text jobs** after their stage-2 results (post lines, headers, topics, themes). If one is
+   worse than Gemma, its `*_LOCAL` setting can go off (then it waits for Claude, which is refusing today: those texts
+   stop being written until credits return).
+3. **Trial length, rollback triggers and mode** (proposed in stage 5: 24 h, roll back on any trigger listed there;
+   keep `NARRATIVE_LOCAL=fallback`, so Claude takes over again if credits return, or run the trial with `on`).
+4. **Merging into main and committing** (stage 3): the live checkout has another session's uncommitted WAVE_THEMES
+   work; the Qwen4 commits go in without touching those files.
+5. **Each live step** (stopping Ollama, starting llama-server for good, editing server.env, restarting the server).
+
+## Stage 1 - code (Opus, on the branch; ~4-5 h; nothing live)
+
+1. **Runtime setting.** `NARRATIVE_LOCAL_API=ollama|openai` (default `ollama`, so nothing changes until set) in
+   lib/config.mjs; narrtags builds `openaiClientFactory` for `openai`, `ollamaClientFactory` otherwise. Fix the model
+   name error text ("Ollama model name" -> "local model name"). Tests: config accepts/refuses; the factory chosen.
+2. **Tuning only for tagger coin reads.** `exactCoins` (today applied to every request), `lean`, `compact`,
+   `trim: "fields"` and `sameNew` change a reply schema's keys and shape. Today `compact` would also rename the keys of
+   post lines, headers and topics schemas, and `exactCoins`/`trim` act on the topics-only schema (it has `coins[].n`).
+   Apply all five only when the ORIGINAL schema (checked before exactCoins) is the tagger's: `coins[].items.properties
+   .kind.enum` is exactly existing/new/none (true for REPLY_SCHEMA and its refs/batch/kind/topics variants; the nested
+   refs[].kind enum does not match). Every other request goes out with its plain schema. `ids` stays off (it forced
+   wrong filings). Setting: `NARRATIVE_LOCAL_TUNE=on|off` (default on with `openai`). Tests: post-lines, header,
+   topics-only and themes requests leave toOpenAI with their schema unchanged; a tagger request with topics/refs/kind
+   fields is tuned and its reply reads back (short keys `tp`, `rf`, `nk`, `a`; trim on entries carrying topics).
+3. **Pictures without vision: the engine must know, not the client.** Dropping image parts inside the client would
+   store a text-only read as a picture read (hadImg=1, so it is never asked again with the picture; checkCoinLine's
+   picture leniency; the no_text guard skipped; the pictures system text still sent; images.sent counted; #picAsk
+   re-asks wasted). Instead: LocalRoute exposes `vision()` ("yes", "no" or "unknown"), read from llama-server
+   `GET /props` (`modalities.vision`) on a 5-min TTL, never caching a failed read; a missing field or a 404 is
+   "unknown". TagEngine builds the request with `pictures: false` whenever `routesLocal() && vision() === "no"`, so the
+   text variant, hadImg, the line checks, images.sent and #picAsk all follow. "unknown" sends pictures as today (the
+   existing picture_refused path handles a 400). Health: `narrTags.local.vision`. Tests: a no-vision answer is stored
+   hadImg=false and its line checked as text-only; a TTL re-read after the server gains vision; a failed /props is not
+   cached.
+4. **Context margin.** toOpenAI adds notes (short-key legend, trim and same-new notes; ~150 tokens) after
+   LocalRoute's size check. Start llama-server with `-c 16896` while `NARRATIVE_LOCAL_CTX` stays 16384, so the notes
+   always fit (KV cost of 512 more tokens is small: check VRAM in stage 2). Test: a request at the limit fits.
+5. **Probe tools on the openai API and live-shaped requests.** `scripts/local-text-probe.mjs` (post lines + headers)
+   gets `--api openai` like the coin probe; the coin probe gets flags for the live request options (topics on, and
+   refs/kind as live has them), since live first/careful/second reads ask for per-coin topics and the Dec 8 numbers did
+   not; a small topics replay and a themes Pick/Pair replay (read-only, from stored requests or rebuilt from the DB) for
+   both runtimes; a load replay that fires the live mix at once (below).
+6. **Health and a trial log.** `narrTags.local` gains `api`, `vision` and `p95Ms` (from the same last-200 times as
+   p50Ms), and `timeout` stays its own lastError class. A read-only script `scripts/health-log.mjs` appends a health
+   snapshot (local, images, quorum, post lines, headers, pending/dropped) to a file every 10 min, so per-hour rates can
+   be computed (all counters reset when the server restarts). README/doc lines for the new settings.
+7. **One pinned llama-server command.** A script in C:\models\qwen4 (e.g. `serve-live.sh`) holding the full final
+   command, so a restart can never drift: start.sh base flags plus `-c 16896 -np 1 --n-cpu-moe 25 --spec-type
+   draft-mtp --spec-draft-n-max 3` (+ `--mmproj C:/models/qwen4/mmproj-F16.gguf` if decision 1b). Without `-np 1`
+   recent builds pick several slots and split or share the context.
+
+Review: one independent code review of the diff, then the owner decides on committing (stage 3).
+
+## Stage 2 - test everything Qwen4 would do (~3-4 h in short windows; Gemma stopped meanwhile, owner OK each time)
+
+Run on a quiet GPU (no game or browser video: shared VRAM slowed Qwen4 2-10x on Dec 8). Ollama is stopped (the process
+killed, not just unloaded: a running Ollama reloads Gemma on the server's next request, beside Qwen4). **While it is
+stopped, all tagging, post lines and headers stop** (Claude refuses too): coins wait in the queues and some can be
+given up. So stage 2 runs in short windows the owner accepts (e.g. 45-60 min each); before and after each window note
+health narrTags pending and dropped, and after Ollama is back confirm local `ok` is rising within ~15 min. Each test
+also runs on Gemma for the baseline (existing Gemma baselines are reused).
+
+First, by hand on the pinned command: `curl :8090/props` (confirm `modalities.vision`,
+`default_generation_settings.n_ctx` = 16896, `total_slots` = 1), and send one image request to a server without the
+mmproj to see the real status code (400 or 5xx).
+
+| Job | Tool | Pass mark |
+|---|---|---|
+| Coin reads, live-shaped (topics on, refs/kind as live, tune on) | local-model-probe, ref3 | 0 unparsable (topics too); agreement within noise of 75-80%; unanswered <= 2%; s/coin noted (Dec 8 runs had no topics: not "done" until this passes) |
+| Careful reads with pictures (if decision 1b) | local-model-probe with `--img-dir` | as above, and no worse than Qwen text-only careful |
+| Post lines | local-text-probe `--api openai` | check pass rate and kept lines >= Gemma's; 0 unparsable |
+| Story headers | local-text-probe `--api openai` | check pass rate >= Gemma's; 0 unparsable |
+| Topics re-ask | topics replay | 0 unparsable; topics agree with Gemma's on >= ~80% (spot check the rest by hand) |
+| Themes Pick/Pair | themes replay | 0 unparsable; same picks as Gemma on >= ~80%, by-hand look at the rest |
+| Load, the live mix at once | load replay: a 20-coin first read, 3 second reads, a 5-coin careful read (pictures if 1b), a post-lines batch of 6, a header and a themes ask | the slowest request well under the 120 s timeout (pass < 60 s; the timeout counts queue time, and a timeout pauses the engine with backoff from 30 s up to 15 min) |
+
+The text probe's judge pairs need Claude; while the account refuses, compare check pass rates and read a sample by
+hand (it is the owner's call whether to spend Claude credit on judging when they return).
+
+VRAM check with the final flags (`-c 16896`, MTP 3, mmproj if chosen): `nvidia-smi` must show room (target <= 11.6 GB).
+If the mmproj does not fit, raise `--n-cpu-moe` by 1-2 and re-measure s/coin, or take decision 1a.
+
+## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
+
+- Never check out the branch in the live tree or run the server from the worktree.
+- Cherry-pick the branch commits onto main in C:\Dev\sporepad\spore, after `git status`: the uncommitted WAVE_THEMES
+  files (index.mjs, lib/coinrows.mjs, lib/themes.mjs, README, tests) stay as they are and stay uncommitted; resolve any
+  overlap by hand. Run the full test suite (the three timing tests that also fail on main are known).
+- Commit with the usual trailer; push only when the owner says.
+
+## Stage 4 - cut-over runbook (~20 min with the server's boot; owner approves the whole runbook first)
+
+1. Baseline as rates: run `scripts/health-log.mjs` for at least an hour before the switch (Gemma), so failed share,
+   coins filed, quorum agreeRate/escalated/carefulGaveUp, post lines kept/dropped and headers written are per hour
+   (running totals since the last restart cannot be compared with the new process). Keep it running through the trial.
+2. Back up `local/server.env` (copy, dated). Edit only these lines:
+   `NARRATIVE_LOCAL_API=openai`, `NARRATIVE_LOCAL_URL=http://127.0.0.1:8090`, `NARRATIVE_LOCAL_MODEL=qwen4-35b-a3b`,
+   plus `NARRATIVE_IMAGES=off` if decision 1a. `NARRATIVE_LOCAL` stays `fallback` (Claude first when it answers).
+3. Stop Ollama (`taskkill /IM ollama.exe /F`), confirm VRAM is free.
+4. Start llama-server in its own named terminal tab with the pinned script (stage 1 item 7); wait for `/health` ok;
+   check `/props` (n_ctx 16896, total_slots 1, vision as decided) and VRAM.
+5. Restart the server (the usual recipe: Ctrl-C its tab, never close it; check 8793 is free; start
+   `node --env-file=local/server.env ... spore/server/index.mjs` from C:\Dev\sporepad with the usual env files; boot
+   ~1.5-2.5 min). Nothing else may call :11435 from now on (probes default to it: pass `--api openai`).
+6. First 15 min: health `narrTags.local.api = openai`, `routing = local`, `ok` rising, `failed` flat, no `too_large`
+   or `timeout` burst, `vision` as decided, quorum and post lines moving.
+
+## Stage 5 - trial (24 h) and what to watch
+
+**Claude may come back mid-trial.** With `NARRATIVE_LOCAL=fallback` one request tries Claude every 10 min; if credits
+return, every job switches to Claude without notice and the trial would measure the wrong model. Watch
+`narrTags.local.routing` and `sinceFallbackAt` in every check: if routing turns `claude`, the trial pauses (count only
+filings stored under model `qwen4-35b-a3b`) and the owner decides whether to continue. Alternative (owner decision):
+run the trial with `NARRATIVE_LOCAL=on` (Qwen4 only, Claude never tried, even if credits return).
+
+From the health log, every few hours and at 24 h, against the Gemma rates:
+- local failed share per hour (Gemma ~5%), lastError (watch `timeout`), p50/p95 request time, queue backlog (pending);
+- quorum agreeRate / escalated / carefulGaveUp; unanswered and gave-up counts;
+- answerChecks drops; post lines kept vs dropped; headers written vs refused;
+- a by-hand look at 50 new Qwen4 filings (same story as their siblings? any coin filed under an unrelated story?).
+
+**Roll back** on any of: failed share > 10% for an hour; timeouts in more than 2% of requests for an hour; a backlog
+growing for 2 h; more than 2 of the 50 filings
+plainly wrong (a wrong filing is worse than an unanswered coin); post lines or headers kept rate clearly below Gemma's;
+any llama-server crash loop. Success at 24 h: the owner decides to keep it; then delete nothing yet (keep Gemma for a
+week as the rollback).
+
+## Rollback (~10 min)
+
+1. Restore the backed-up `server.env` (or set `NARRATIVE_LOCAL_API=ollama`, URL :11435, model `gemma4:12b`,
+   `NARRATIVE_IMAGES` as before).
+2. Stop llama-server (`taskkill /IM llama-server.exe /F`); start Ollama with the usual command
+   (OLLAMA_MODELS, OLLAMA_HOST=127.0.0.1:11435). Gemma's first request carries num_ctx 16384, as always.
+3. Restart the server. Rows Qwen4 filed stay stored under model `qwen4-35b-a3b` (narrtags stores the model): the owner
+   decides whether to keep them or have them read again.
+
+## If llama-server dies during the trial
+
+Its tab can vanish when the app restarts (as Ollama's did). Requests then fail as network errors, the engines pause
+and retry; nothing is filed wrongly, but all local work stops. Check `curl 127.0.0.1:8090/health` at the start of any
+turn that touches the stack; if it is down, **report it and ask the owner** before restarting it (with the pinned
+script only, so the flags cannot drift). Do not start Ollama while llama-server runs.
+
+## Top risks
+
+1. **Untested text jobs.** Post lines, headers, topics and themes have never run on Qwen4; one bad job can degrade
+   reader-facing text. Stage 2 gates each, and decision 2 can keep a weak one off.
+2. **Pictures.** Without vision careful reads lose the picture; with the mmproj VRAM is tighter (s/coin may rise).
+3. **One GPU, one model.** Anything else on the GPU (a game, video) slows every job 2-10x; llama-server holds ~11.2 GB
+   for as long as it runs, and a stray call to Ollama would load Gemma beside it.
+4. **Small accuracy sample.** 73 scored coins, ±5 points between identical runs; the trial's by-hand check and
+   rollback triggers cover what the probe cannot.
+
+## Time
+
+Stage 1 ~4-5 h, stage 2 ~3-4 h in short windows, stage 3 ~30 min, stage 4 ~20 min, stage 5 24 h. About one working day plus the trial.
+
+## Review (Dec 8)
+
+Two independent reviewers (code claims; operational safety) checked the first draft against the code, each finding
+verified by a separate skeptic. Ten held and are folded in above: pictures handled by the engine, not dropped in the
+client (hadImg, line checks, #picAsk); exactCoins behind the tagger check (topics schema untouched); /props read with a
+TTL and "unknown" handling, the real no-mmproj status code checked by hand; one pinned llama-server command with
+`-np 1`; coin reads re-measured with live-shaped requests (topics, refs, kind); the Claude re-try that could switch the
+trial to Claude unnoticed; the load test with the live mix and a < 60 s pass mark; baselines as rates from a health log
+(counters reset on restart; p95 added); stage 2 in short windows (all tagging stops while Ollama is down); a dead
+llama-server reported to the owner, not restarted unasked.
+
+Not taken (refuted by the verifiers): image tokens breaking the context margin (thumbnails are 42-108 tokens and the
+estimate is deliberately high); health counters living in the client (the triggers use LocalRoute's own counters);
+unanswered coins escaping the trial check (stage 5 already counts unanswered and gave-up); a second Ollama install
+being killed by taskkill (none exists on this machine).
