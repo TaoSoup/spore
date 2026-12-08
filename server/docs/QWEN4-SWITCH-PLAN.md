@@ -191,6 +191,33 @@ window 1 (topics `--same-as`, Pair from the cut theme log, with coin story lines
 **Verdict after window 2:** closer, still do not switch. Left: Pair caution (a Qwen-only Pair note, or keep Pair on
 Gemma/Claude), post-line attribution (9 more refusals than Gemma), and load just over 60 s.
 
+### Stage 2, window 3 (Dec 8, 07:21-07:32 UTC; Pair only)
+
+Window 2 scored Pair against the live verdict, which is Gemma's own answer, and Gemma says yes to almost everything
+(153 of 159 when asked again). So all 150 distinct Pair questions of the cut theme log (with the coins' story lines)
+were labelled by three blind judges: 117 same, 123 of 150 unanimous, judges agreeing 85-91 % pairwise. The first 36
+were the dev set (notes written from them); the other 114 were held out. Qwen ran with no note, note A (one tag being
+another name for the other counts) and note B (A plus "priced in the same coin is never a link").
+
+| Against the judges | Dev (36) | Held-out (114) | Held-out, unanimous only (95) |
+|---|---|---|---|
+| Gemma, live verdict | 29 | 93 (82 %; wrong yes 13, wrong no 8) | 80 |
+| Gemma, asked again | 27 | 96 (84 %; wrong yes 18, wrong no 0) | 80 |
+| Qwen, no note | 29 | 91 (80 %; wrong yes 4, wrong no 19) | 82 |
+| Qwen, note A | 28 | 92 (81 %) | 84 |
+| Qwen, note B | 28 | 85 (75 %; wrong no 28) | 78 |
+
+- **Pair is near parity, not a fail.** Qwen is right more often on the clear pairs, Gemma on the split ones (it says
+  yes, and the judges' majority mostly said yes).
+- Qwen's wrong "no"s: a place or detail tag drawn from the same coins' story (a hippo and its country, a bull coin and
+  its family), and a company and its other names. Gemma's wrong "yes"s: links through the priced-in coin.
+- **No note is sent** (PAIR_NOTE empty): A is within noise, B is worse. `--pair-note` stays for probes.
+- Speed: median 1.3 s a question, slowest 4.0 s.
+- After the window the live tagger again held off for a few minutes (backoff from the network errors), nothing dropped.
+
+**Verdict after window 3:** Pair no longer blocks. Left before a switch: post lines (46 kept vs Gemma 55) and the load
+mark (67 s vs 60 s); owner decides whether a wrong "no" on Pair (two story cards where one would do) is acceptable.
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.

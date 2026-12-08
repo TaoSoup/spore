@@ -37,8 +37,8 @@ import { cleanTopics, topicKey } from "../lib/topics.mjs";
 
 export const JOBS = Object.freeze(["topics", "pick", "pair", "load"]);
 export const LOAD_BAR_MS = 60_000;
-const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, pairLines: "on", timeoutMs: 10 * 60_000 });
-const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs", "--pair-lines": "pairLines" };
+const DEFAULTS = Object.freeze({ api: "ollama", host: null, model: null, n: 36, seed: 1, until: null, log: null, mix: "topics=2,pick=6,pair=2", dump: null, coinReqs: 3, sameAs: null, pairLines: "on", pairNote: "default", timeoutMs: 10 * 60_000 });
+const FLAGS = { "--db": "db", "--out": "out", "--job": "job", "--api": "api", "--host": "host", "--model": "model", "--n": "n", "--seed": "seed", "--until": "until", "--log": "log", "--mix": "mix", "--dump": "dump", "--coin-reqs": "coinReqs", "--same-as": "sameAs", "--pair-lines": "pairLines", "--pair-note": "pairNote" };
 const NUMERIC = new Set(["n", "seed", "until", "coinReqs"]);
 
 export function parseArgs(argv) {
@@ -62,6 +62,16 @@ export function parseArgs(argv) {
   o.model ??= o.api === "openai" ? "qwen4-35b-a3b" : "gemma4:12b";
   if (!loopbackOrigin(o.host)) throw new Error("--host must be an http(s) address on this machine (127.0.0.1, localhost, [::1])");
   if (!["on", "off"].includes(o.pairLines)) throw new Error("--pair-lines must be on or off");
+  // --pair-note (openai only): "default" = PAIR_NOTE, "off" = none, else a text file whose text is the note (its
+  // leading blank lines are kept as written; none given: two newlines are put before it)
+  if (o.pairNote !== "default" && o.api !== "openai") throw new Error("--pair-note applies to --api openai only");
+  if (o.pairNote === "off") o.pairNoteText = "";
+  else if (o.pairNote !== "default") {
+    if (!existsSync(o.pairNote)) throw new Error("--pair-note: no such file");
+    const t = readFileSync(o.pairNote, "utf8").replace(/\s+$/, "");
+    if (!t.trim()) throw new Error("--pair-note: the file is empty");
+    o.pairNoteText = /^\n/.test(t) ? t : `\n\n${t}`;
+  }
   o.mixCounts = mixOf(o.mix);
   return o;
 }
@@ -211,7 +221,7 @@ export function addPairLines(db, items) {
 // ---------------------------------------------------------------- asking
 function clientOf(o) {
   return o.api === "openai"
-    ? openaiClientFactory({ host: o.host, model: o.model, timeoutMs: o.timeoutMs, tune: true })
+    ? openaiClientFactory({ host: o.host, model: o.model, timeoutMs: o.timeoutMs, tune: true, ...(o.pairNoteText != null ? { pairNote: o.pairNoteText } : null) })
     : ollamaClientFactory({ host: o.host, model: o.model, timeoutMs: o.timeoutMs, keepAlive: "30m" });
 }
 const textOf = (res) => res?.content?.find?.((b) => b?.type === "text")?.text ?? null;
@@ -307,7 +317,7 @@ async function main() {
       report = await runLoad(client, reqs);
     }
   } finally { db.close(); }
-  const head = { at: new Date().toISOString(), job: o.job, api: o.api, model: o.model, host: o.host, n: o.n, seed: o.seed, ...(o.job === "load" ? { mix: o.mixCounts, coinReqs: o.dump ? o.coinReqs : 0, barMs: LOAD_BAR_MS } : null) };
+  const head = { at: new Date().toISOString(), job: o.job, api: o.api, model: o.model, host: o.host, n: o.n, seed: o.seed, ...(o.api === "openai" && o.job !== "topics" ? { pairNote: o.pairNote } : null), ...(o.job === "load" ? { mix: o.mixCounts, coinReqs: o.dump ? o.coinReqs : 0, barMs: LOAD_BAR_MS } : null) };
   mkdirSync(outDir, { recursive: true });
   const file = join(outDir, `${o.job}-${o.api}.json`);
   writeFileSync(file, JSON.stringify({ ...head, ...report }, null, 1));

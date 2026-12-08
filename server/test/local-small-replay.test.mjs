@@ -156,3 +156,19 @@ test("pair lines: a whole logged name matches only that name, not a longer one w
   assert.equal(pairItems(log, { n: 1, db })[0].args.a.shown[0].line, "The real Pepe line");
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--job", "pair", "--pair-lines", "of"]), /--pair-lines must be on or off/);
 });
+
+test("--pair-note: default, off, or a file's text (set apart with two newlines); openai only; a missing or empty file refused", () => {
+  const base = ["--db", "d", "--out", "o", "--job", "pair", "--api", "openai"];
+  assert.equal(parseArgs(base).pairNote, "default");
+  assert.equal(parseArgs(base).pairNoteText, undefined);
+  assert.equal(parseArgs([...base, "--pair-note", "off"]).pairNoteText, "");
+  const dir = mkdtempSync(join(tmpdir(), "lsr-note-"));
+  writeFileSync(join(dir, "a.txt"), "Say yes when X.\n");
+  writeFileSync(join(dir, "b.txt"), "\n\nKept as written.");
+  writeFileSync(join(dir, "e.txt"), "  \n");
+  assert.equal(parseArgs([...base, "--pair-note", join(dir, "a.txt")]).pairNoteText, "\n\nSay yes when X.");
+  assert.equal(parseArgs([...base, "--pair-note", join(dir, "b.txt")]).pairNoteText, "\n\nKept as written.");
+  assert.throws(() => parseArgs([...base, "--pair-note", join(dir, "e.txt")]), /the file is empty/);
+  assert.throws(() => parseArgs([...base, "--pair-note", join(dir, "none.txt")]), /no such file/);
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--job", "pair", "--pair-note", "off"]), /openai only/);
+});

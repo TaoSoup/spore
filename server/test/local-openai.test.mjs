@@ -278,7 +278,7 @@ test("ids off: lean keeps the schema's id; sameNew adds its note only when asked
 });
 
 test("tune: only the tagger's coin reads change shape; post lines, story headers, the topics-only re-ask and the theme questions go out as they are", async () => {
-  const { isTaggerSchema, TUNE, TOPICS_NOTE, POST_LINES_NOTE } = await import("../lib/local-openai.mjs");
+  const { isTaggerSchema, TUNE, TOPICS_NOTE, POST_LINES_NOTE, PAIR_NOTE } = await import("../lib/local-openai.mjs");
   const { buildTopicsRequest, REPLY_SCHEMA_REFS_KIND } = await import("../lib/narrtags.mjs");
   const pl = await import("../lib/post-lines.mjs"), sh = await import("../lib/story-headers.mjs"), th = await import("../lib/themes.mjs");
   const others = [
@@ -286,14 +286,16 @@ test("tune: only the tagger's coin reads change shape; post lines, story headers
     th.buildPickRequest({ tag: "dog", list: ["a", "b"] }),
     { model: "x", max_tokens: 100, system: "s", messages: [{ role: "user", content: "<coins>\n[\n{\"n\":1}\n]\n</coins>" }], output_config: { format: { type: "json_schema", schema: pl.REPLY_SCHEMA } } },
     { model: "x", max_tokens: 100, system: "s", messages: [{ role: "user", content: "u" }], output_config: { format: { type: "json_schema", schema: sh.REPLY_SCHEMA } } },
+    th.buildPairRequest({ a: { tag: "x", coins: 2, shown: [{ name: "X", symbol: "X" }] }, b: { tag: "twitter", coins: 2, shown: [{ name: "T", symbol: "T" }] }, together: { coins: 1, deployers: 1 } }),
   ];
   for (const r of others) {
     assert.equal(isTaggerSchema(r.output_config.format.schema), false);
     const o = toOpenAI(r, { model: "q", tune: true });
     assert.deepEqual(o.response_format.json_schema.schema, r.output_config.format.schema, "schema unchanged");
     const sys = Array.isArray(r.system) ? r.system.map((b) => b.text).join("") : r.system;
-    // the Qwen-only notes (stage 2): topics-only asks get TOPICS_NOTE, post lines POST_LINES_NOTE; nothing else changes
-    const note = r === others[0] ? TOPICS_NOTE : r === others[2] ? POST_LINES_NOTE : "";
+    // the Qwen-only notes (stage 2): topics-only asks get TOPICS_NOTE, post lines POST_LINES_NOTE, Pair PAIR_NOTE;
+    // nothing else changes
+    const note = r === others[0] ? TOPICS_NOTE : r === others[2] ? POST_LINES_NOTE : r === others[4] ? PAIR_NOTE : "";
     assert.equal(o.messages[0].content, sys + note, "system text unchanged but for its note");
     assert.equal(toOpenAI(r, { model: "q" }).messages[0].content, sys, "untuned: no note");
   }
@@ -322,6 +324,27 @@ test("tune: only the tagger's coin reads change shape; post lines, story headers
   const tReq = buildTopicsRequest({ coins: [coin("a")] });
   const tClient = await openaiClientFactory({ model: "q", tune: true, fetchFn: async (u, init) => (init?.body ? { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"coins":[{"n":1,"topics":["ai"]}]}' } }] }) } : { ok: false, status: 404, json: async () => ({}) }) })();
   assert.equal((await tClient.messages.create(tReq)).content[0].text, '{"coins":[{"n":1,"topics":["ai"]}]}');
+});
+
+test("Pair note (tune only): isPairSchema knows the Pair schema only; none by default (window 3), pairNote sets one for the probes", async () => {
+  const { isPairSchema, PAIR_NOTE } = await import("../lib/local-openai.mjs");
+  const th = await import("../lib/themes.mjs");
+  assert.equal(isPairSchema(th.PAIR_SCHEMA), true);
+  assert.equal(isPairSchema(th.PICK_SCHEMA), false);
+  assert.equal(isPairSchema({ type: "object", properties: { same: { type: "string" }, story: {}, why: {} } }), false);
+  assert.equal(isPairSchema({ type: "object", properties: { same: { type: "boolean" }, story: {}, why: {}, extra: {} } }), false);
+  assert.equal(PAIR_NOTE, "", "no note measured better than none");
+  const req = th.buildPairRequest({ a: { tag: "a", coins: 2, shown: [] }, b: { tag: "b", coins: 2, shown: [] }, together: { coins: 2, deployers: 2 } });
+  const sys = req.system.map((b) => b.text).join("");
+  assert.equal(toOpenAI(req, { model: "q", tune: true }).messages[0].content, sys + PAIR_NOTE);
+  assert.equal(toOpenAI(req, { model: "q", tune: true, pairNote: "\n\nNOTE" }).messages[0].content, sys + "\n\nNOTE");
+  assert.equal(toOpenAI(req, { model: "q", tune: true, pairNote: "" }).messages[0].content, sys);
+  assert.equal(toOpenAI(req, { model: "q" }).messages[0].content, sys, "untuned: no note");
+  // through the client: the posted body carries the replacement
+  let body = null;
+  const fetchFn = async (u, init) => { if (init?.body) { body = JSON.parse(init.body); return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '{"same":true}' } }] }) }; } return { ok: false, status: 404, json: async () => ({}) }; };
+  await (await openaiClientFactory({ model: "q", tune: true, pairNote: "\n\nOTHER", fetchFn })()).messages.create(req);
+  assert.equal(body.messages[0].content, sys + "\n\nOTHER");
 });
 
 test("vision(): read from GET /props (modalities.vision), again after VISION_TTL_MS; a failed read is not kept; a 404 or no field is unknown", async () => {

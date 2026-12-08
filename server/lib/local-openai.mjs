@@ -79,6 +79,11 @@ export function isPostLinesSchema(schema) {
   const p = schema?.properties?.posts?.items?.properties;
   return !!p?.happened && !!p?.kind;
 }
+/** The theme Pair reply schema (lib/themes.mjs PAIR_SCHEMA): exactly same (boolean), story and why. */
+export function isPairSchema(schema) {
+  const p = schema?.properties;
+  return !!p && Object.keys(p).length === 3 && p.same?.type === "boolean" && !!p.story && !!p.why;
+}
 /**
  * Stage 2 window (Dec 8), Qwen4 only (with tune; the shared instructions Gemma reads are unchanged):
  * - TOPICS_NOTE: Qwen fell back to "meme" / "memecoin" where Gemma named the coin's own subject (LIBRA, Opium Bird),
@@ -91,6 +96,12 @@ export function isPostLinesSchema(schema) {
  */
 export const TOPICS_NOTE = "\n\nTopics: never \"meme\", \"memecoin\", \"meme coin\", \"crypto\", \"token\" or \"coin\": every coin here is one, so they tell a reader nothing. Name the coin's own subject instead, from its name and text (\"Opium Bird\": \"opium\", \"bird\"; \"LIBRA\": \"libra\").";
 export const POST_LINES_NOTE = "\n\nThe voice of a claim or pitch is checked by its words. Words that count for a claim: says, said, claims, claimed, argues, thinks, believes, alleges, reportedly, apparently, according to. For a pitch: asks, proposes, suggests, wants, should, could, what if, or a question ending in \"?\". These do NOT count: \"called ...\", \"calls it the ...\", \"described as\", \"promoted as\", \"equated to\", \"features\". So write \"Says social trading hurts memecoins\", never \"Called harmful to memecoins\".";
+/**
+ * PAIR_NOTE: a Qwen-only note for the theme Pair question, appended under tune (empty: none). Window 3 (Dec 8) tried
+ * two notes on 159 questions against three blind judges: neither beat no note (held-out 81 % and 75 % against 80 %),
+ * so none is sent. toOpenAI's `pairNote` sets one for the probes (scripts/local-small-replay.mjs --pair-note).
+ */
+export const PAIR_NOTE = "";
 export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
 
 /**
@@ -100,7 +111,7 @@ export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
  * The schema changes (`exact`: exactCoins, `lean`, `ids`, `sameNew`, `trim`, `compact`; `tune` = TUNE) apply only to a
  * tagger schema (isTaggerSchema, read before any change): every other request keeps its schema and system text.
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false }) {
+export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE }) {
   if (tune) ({ exact, lean, compact, trim, sameNew } = TUNE);
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
@@ -125,6 +136,7 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
   if (!tagger) exact = lean = compact = trim = sameNew = ids = false;
   if (tune && withTopics) system += TOPICS_NOTE;
   if (tune && postLines) system += POST_LINES_NOTE;
+  if (tune && pairNote && isPairSchema(schema)) system += pairNote;
   let maxTokens = req.max_tokens;
   if (tune && topicsOnly) { const k = coinNumbers(userText)?.length ?? 0; maxTokens = Math.max(maxTokens ?? 0, TOPICS_ONLY_BASE + TOPICS_ONLY_OUT * k); }
   if (exact && schema) schema = exactCoins(schema, userText);
@@ -360,7 +372,7 @@ function originOf(host) {
 export const VISION_TTL_MS = 5 * 60_000;
 /** After a failed /props read, the next one waits this long (ms). */
 export const VISION_RETRY_MS = 15_000;
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, compact = false, lean = false, trim = false, ids = false, sameNew = false, fetchFn = fetch, stats = null, now = Date.now }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE, fetchFn = fetch, stats = null, now = Date.now }) => {
   const base = originOf(host);
   void numCtx;
   // retryAt: after a failed read (server down, or 503 while it loads the model) the value is not kept, but the next read
@@ -387,7 +399,7 @@ export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx =
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, tune, compact, lean, trim, ids, sameNew });
+        const body = toOpenAI(req, { model, sampling, tune, compact, lean, trim, ids, sameNew, pairNote });
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";
