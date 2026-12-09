@@ -66,8 +66,12 @@ export function isTaggerSchema(schema) {
   const k = schema?.properties?.coins?.items?.properties?.kind?.enum;
   return Array.isArray(k) && k.length === 3 && ["existing", "new", "none"].every((x) => k.includes(x));
 }
-/** NARRATIVE_LOCAL_TUNE=on: the measured fast shape for the tagger's coin reads (docs/LOCAL-OPENAI-RUNTIME.md, Dec 8). */
-export const TUNE = Object.freeze({ exact: true, lean: true, compact: true, trim: "fields", sameNew: true });
+/**
+ * NARRATIVE_LOCAL_TUNE=on: the measured shape for the tagger's coin reads (docs/LOCAL-OPENAI-RUNTIME.md, Dec 8), plus
+ * since Dec 9 the Qwen text and the evidence order (docs/QWEN4-SWITCH-PLAN.md window 7: on the frozen w2 requests they
+ * halved wrong filings against blind judges, 15-17 to 7-9, and every coin keeps its line).
+ */
+export const TUNE = Object.freeze({ exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence" });
 
 /** The topics-only re-ask's schema (lib/narrtags.mjs TOPICS_ONLY_SCHEMA): `coins` entries of exactly n and topics. */
 export function isTopicsOnlySchema(schema) {
@@ -143,7 +147,8 @@ export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
  * tagger schema (isTaggerSchema, read before any change): every other request keeps its schema and system text.
  * With `tune`, TUNE gives the defaults of exact, lean, compact, trim and sameNew; one of them passed (not undefined)
  * wins, so a probe can run tune with compact off. Without tune they default as before (exact on, the rest off).
- * Dec 9 variants, Qwen only, all off by default (tune does not turn them on), tagger schemas only:
+ * Dec 9 variants, Qwen only, tagger schemas only; off without tune, and TUNE turns on qwenText and the evidence order
+ * (window 7), with the same rule (one passed explicitly wins):
  * - `qwenText`: qwenSystemText's rewrite of the instructions (OUTPUT as the grammar sent, a coin that only promotes
  *   its own product is "none", topics and about never decide kind), with QWEN_TOPICS_NOTE for TOPICS_NOTE and without
  *   the trim notes (OUTPUT says it). An anchor not found: the text goes out unmodified and the body is marked
@@ -156,7 +161,7 @@ export function toOpenAI(req, opts) {
   const { model, sampling = DEFAULT_SAMPLING, tune = false, pairNote = PAIR_NOTE, voice = true } = opts;
   const pick = (k, d) => (opts[k] !== undefined ? opts[k] : tune ? TUNE[k] : d);
   let exact = pick("exact", true), lean = pick("lean", false), compact = pick("compact", false), trim = pick("trim", false), sameNew = pick("sameNew", false), ids = opts.ids ?? false;
-  let qwenText = !!opts.qwenText, order = opts.order ?? "answer", keepNoneLine = !!opts.keepNoneLine;
+  let qwenText = !!pick("qwenText", false), order = pick("order", "answer"), keepNoneLine = !!pick("keepNoneLine", false);
   if (!ORDERS.includes(order)) throw new Error(`order must be one of ${ORDERS.join(", ")}`);
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
@@ -540,7 +545,7 @@ function originOf(host) {
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
  * `tune` (NARRATIVE_LOCAL_TUNE): the tagger's coin reads in the TUNE shape (toOpenAI); the single switches are the probes'
  * (exact, compact, lean, trim, sameNew: left undefined they follow tune; qwenText, order, keepNoneLine: toOpenAI's Dec 9
- * variants, off by default). `stats.qwenTextMisses` counts requests whose Qwen text fell back to the unmodified text.
+ * variants, left undefined they follow tune too). `stats.qwenTextMisses` counts requests whose Qwen text fell back to the unmodified text.
  * `vision()`: whether the server reads pictures ("yes", "no", "unknown"), from llama-server's GET /props
  * (`modalities.vision`), read again after VISION_TTL_MS; a failed read is never kept (the last answer stays and the
  * next call tries again); a 404 or no such field is "unknown". The tagger leaves pictures out on "no"
@@ -549,7 +554,7 @@ function originOf(host) {
 export const VISION_TTL_MS = 5 * 60_000;
 /** After a failed /props read, the next one waits this long (ms). */
 export const VISION_RETRY_MS = 15_000;
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, exact, compact, lean, trim, ids = false, sameNew, qwenText = false, order = "answer", keepNoneLine = false, pairNote = PAIR_NOTE, voice = true, fetchFn = fetch, stats = null, now = Date.now }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, exact, compact, lean, trim, ids = false, sameNew, qwenText, order, keepNoneLine, pairNote = PAIR_NOTE, voice = true, fetchFn = fetch, stats = null, now = Date.now }) => {
   const base = originOf(host);
   void numCtx;
   // retryAt: after a failed read (server down, or 503 while it loads the model) the value is not kept, but the next read

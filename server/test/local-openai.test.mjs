@@ -25,6 +25,9 @@ function fakeFetch(reply) {
 }
 const chat = (content, extra = {}) => ({ choices: [{ message: { content }, finish_reason: "stop", ...extra }], usage: { prompt_tokens: 900, completion_tokens: 40 }, timings: { prompt_ms: 1500, predicted_ms: 1000, prompt_per_second: 600, predicted_per_second: 40 } });
 
+// TUNE before Dec 9 (window 7 added the Qwen text and the evidence order): the tests of the older behaviour pin it
+const PRE_DEC9 = Object.freeze({ qwenText: false, order: "answer" });
+
 test("toOpenAI: one system text (cache marks dropped), pictures as data-URL parts after their line, the schema as strict json_schema, thinking off, Claude-only fields left out", () => {
   const req = buildRequest({ model: "claude-haiku-5-5", coins: [{ ...coin("a"), picture: png }, coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true });
   assert.ok(req.thinking && req.system[0].cache_control);
@@ -300,7 +303,7 @@ test("tune: only the tagger's coin reads change shape (and post lines take the v
     assert.equal(toOpenAI(r, { model: "q" }).messages[0].content, sys, "untuned: no note");
   }
   // the tagger's request with topics, refs and kind: tuned (tuple, one shape per kind, short keys, notes) and read back
-  assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true });
+  assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence" });
   const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
   assert.equal(isTaggerSchema(req.output_config.format.schema), true);
   assert.equal(isTaggerSchema(REPLY_SCHEMA_REFS_KIND), true);
@@ -424,8 +427,8 @@ test("stage 2 fixes (tune only): topics note on tagger reads with topics, topics
   // the tagger's read with topics: the note; without topics: none
   const withT = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true, topics: true });
   const noT = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true });
-  assert.ok(toOpenAI(withT, { model: "q", tune: true }).messages[0].content.includes(TOPICS_NOTE));
-  assert.ok(!toOpenAI(noT, { model: "q", tune: true }).messages[0].content.includes(TOPICS_NOTE));
+  assert.ok(toOpenAI(withT, { model: "q", tune: true, ...PRE_DEC9 }).messages[0].content.includes(TOPICS_NOTE));
+  assert.ok(!toOpenAI(noT, { model: "q", tune: true, ...PRE_DEC9 }).messages[0].content.includes(TOPICS_NOTE));
   assert.ok(!toOpenAI(withT, { model: "q" }).messages[0].content.includes(TOPICS_NOTE), "untuned: no note");
   // topics-only: at least BASE + OUT a coin, never less than the request gave
   const t3 = buildTopicsRequest({ coins: [coin("a"), coin("b"), coin("c")] });
@@ -433,7 +436,7 @@ test("stage 2 fixes (tune only): topics note on tagger reads with topics, topics
   assert.equal(toOpenAI({ ...t3, max_tokens: 5000 }, { model: "q", tune: true }).max_tokens, 5000);
   assert.equal(toOpenAI(t3, { model: "q" }).max_tokens, t3.max_tokens);
   // trimmed: a none entry needs only n, kind and topics; parody_of is optional everywhere
-  const o = toOpenAI(withT, { model: "q", tune: true });
+  const o = toOpenAI(withT, { model: "q", tune: true, ...PRE_DEC9 });
   const shapes = o.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf;
   const req = Object.fromEntries(shapes.map((b) => [b.properties.k.const, b.required]));
   assert.deepEqual(req.none, ["n", "k", "tp"]);
@@ -498,11 +501,13 @@ test("new options off: every body as before (the pre-Dec 9 pipeline restated fro
   const reqs = [...taggerVariants().map((v) => v.req), ...(await nonTaggerRequests())];
   let n = 0;
   for (const r of reqs) for (const c of SHAPES) {
-    const o = toOpenAI(r, { model: "q", ...c }), want = before(r, c);
+    const o = toOpenAI(r, { model: "q", ...PRE_DEC9, ...c }), want = before(r, c);
     assert.equal(o.messages[0].content, want.system, JSON.stringify(c));
     assert.deepEqual(sentSchema(o) ?? null, want.schema, JSON.stringify(c));
     // the new options at their defaults change nothing either
     assert.deepEqual(toOpenAI(r, { model: "q", ...c, qwenText: false, order: "answer", keepNoneLine: false }), o);
+    // without tune the new options are off by default: the body is the pre-Dec 9 one with nothing passed
+    if (!c.tune) assert.deepEqual(toOpenAI(r, { model: "q", ...c }), o);
     n++;
   }
   assert.equal(n, reqs.length * SHAPES.length);
@@ -610,19 +615,22 @@ test("keepNoneLine: with trim a none entry's line stays required (answer order k
   const { TRIM_NOTE, TRIM_NOTE_KEEP_LINE } = await import("../lib/local-openai.mjs");
   const req = buildRequest({ model: "local", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
   const none = (c) => entryShapes(sentSchema(toOpenAI(req, { model: "q", ...c }))).find((b) => kindOf(b) === "none");
-  assert.deepEqual(none({ tune: true }).required, ["n", "k", "tp"], "today: line optional, written after topics");
-  assert.deepEqual(none({ tune: true, keepNoneLine: true }).required, ["n", "k", "l", "tp"]);
-  assert.deepEqual(Object.keys(none({ tune: true, keepNoneLine: true }).properties).slice(0, 3), ["n", "k", "l"], "answer order kept");
+  assert.deepEqual(none({ tune: true, ...PRE_DEC9 }).required, ["n", "k", "tp"], "before Dec 9: line optional, written after topics");
+  assert.deepEqual(none({ tune: true, ...PRE_DEC9, keepNoneLine: true }).required, ["n", "k", "l", "tp"]);
+  assert.deepEqual(Object.keys(none({ tune: true, ...PRE_DEC9, keepNoneLine: true }).properties).slice(0, 3), ["n", "k", "l"], "answer order kept");
+  assert.deepEqual(none({ tune: true }).required, ["n", "l", "k", "tp"], "tune (window 7): evidence order, line required");
   assert.deepEqual(none({ tune: true, order: "evidence" }).required, ["n", "l", "k", "tp"]);
   assert.deepEqual(none({ tune: true, order: "evidence", keepNoneLine: false }).required, ["n", "l", "k", "tp"], "evidence implies it");
   assert.deepEqual(none({ lean: true, trim: true, keepNoneLine: true }).required, ["kind", "line", "topics"]);
   const sys = (c) => toOpenAI(req, { model: "q", ...c }).messages[0].content;
-  assert.ok(sys({ tune: true }).includes(TRIM_NOTE));
-  assert.ok(sys({ tune: true, keepNoneLine: true }).includes(TRIM_NOTE_KEEP_LINE) && !sys({ tune: true, keepNoneLine: true }).includes(TRIM_NOTE));
+  assert.ok(sys({ tune: true, ...PRE_DEC9 }).includes(TRIM_NOTE));
+  assert.ok(sys({ tune: true, ...PRE_DEC9, keepNoneLine: true }).includes(TRIM_NOTE_KEEP_LINE) && !sys({ tune: true, ...PRE_DEC9, keepNoneLine: true }).includes(TRIM_NOTE));
+  assert.ok(!sys({ tune: true }).includes(TRIM_NOTE), "tune (window 7): the Qwen text says it in OUTPUT");
   assert.ok(!sys({ tune: true, order: "evidence" }).includes(TRIM_NOTE));
   // with the Qwen text the OUTPUT says the line is written for every coin
   assert.match(sys({ tune: true, keepNoneLine: true, qwenText: true }), /line is written for every coin, "none" too/);
-  assert.match(sys({ tune: true, qwenText: true }), /a "none" coin then leaves it out/);
+  assert.match(sys({ tune: true }), /line is written for every coin, "none" too/, "tune (window 7)");
+  assert.match(sys({ tune: true, qwenText: true, order: "answer" }), /a "none" coin then leaves it out/);
   // without trim nothing to keep: the line was required already
   assert.deepEqual(toOpenAI(req, { model: "q", lean: true, keepNoneLine: true }), toOpenAI(req, { model: "q", lean: true }));
 });
