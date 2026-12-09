@@ -414,6 +414,53 @@ For comparison, Gemma live on the same judged coins made 26 / 10 / 20 wrong fili
   candidate for TUNE.**
 - Not run: arm 1 (keep-none-line alone), 5 (compact off), 6a/6b (card sampling), 0 (drift check).
 
+### Stage 2, window 8 (Dec 9, 11:23-12:15 UTC; pictures, frozen window 6 requests, three arms)
+
+The owner wants pictures improved, not turned off: reading the logo is how coins about the same thing under different
+names are found.
+
+**Why pictures hurt in window 6 (offline, from its recordings):** the logos are 256 px and clear (about 64 image tokens
+each). Pictures changed 13 of 150 careful answers. The losses were reasoning, not resolution: new stories started from
+a generic logo ("@", a dog with an "M", a drawn face), and joins made on one word written in a logo. Window 6 also
+showed the gain: 무직타이거 (Korean, "unemployed tiger") joined "toffee the unemployed tiger" by its picture alone.
+
+**Built:** `qwenPictures` (toOpenAI; probe `--qwen-pictures`; off by default, not in TUNE). The PICTURES section becomes
+Qwen's own rules: a picture showing the same specific character, logo or event as a listed story makes the coin
+"existing" whatever its name or language; a picture never starts a story on its own; a generic picture counts as no
+picture; one word in a logo joins nothing by itself. Each "Picture of coin n=<n>:" line also names its coin
+(`("name", "SYMBOL")`). A review found the first version also rewrote that phrase inside a coin's own text (reproduced,
+fixed in c0763c5; the window's requests were unaffected: 246 lines rewritten for 246 pictures). serve-live.sh now
+starts with `--n-cpu-moe 28` when given `--mmproj` (25 spills out of VRAM). VRAM peak 11.78 GB.
+
+**Arms** (all TUNE = window 7's arm 4, on window 6's 41 recorded requests, 146 pictures in the careful reads; offline
+replay 41/41 exact):
+
+| Careful read | Sonnet ref, fair 73 | Old judges, 80 coins | Picture judges, 28 coins: exact / kind / wrong filings | s per careful request |
+|---|---|---|---|---|
+| Text only (window 7 arm 4, w2 requests) | 82.2 % | 45 | 8 / 10 / 8 | 16.7 |
+| P1 pictures, shared picture text | 75.3 % | 48 | 13 / 18 / 11 | 23.3 |
+| **P2 pictures + qwenPictures** | **80.8 %** | **48** | **14 / 19 / 7** | **22.5** |
+| P3 = P2 + `--image-min-tokens 256` | 76.7 % | 45 | 7 / 13 / 15 | 26.9 |
+
+- **Picture judges:** 3 new blind Claude judges, logos shown, on the 30 coins whose careful answers differ between
+  these four (28 with a 2-of-3 majority; scratchpad pics/judge). The old judges saw text only.
+- **P2 is the best picture read and beats text only on the disputed coins.** Logo joins it got right: 무직타이거 to
+  "toffee the unemployed tiger", catwithblunt / catwifblunt to "blunt cat meme", Ishi-go coins to "ishigo dog statue",
+  Groktimus, SHILLD. It still misses some Ishi copies ("none") and puts both MOG coins under "huss slang" (#20) instead of
+  "mog slang word" (#2859).
+- **More picture tokens hurt** (P3: twice the wrong filings) and cost 4 s more a request. `--image-min-tokens 1024`
+  would not fit an 8-coin careful read in -c 16896.
+- **Cost:** pictures add about 6 s to each careful request (22.5 against 16.7 s), from the image encoder and the
+  28 CPU expert layers the vision file needs. Only careful reads carry pictures.
+- **Caveat:** text only ran on window 2's recorded requests and the picture arms on window 6's: the same coins and
+  batches, but a few offered stories differ.
+
+**Logo reuse (offline, no model):** a perceptual hash of the 64 px logos of the 9,037 coins tagged in the 48 h before
+the window: 479 groups of near-identical logos span more than one name (2,459 coins), and most of those coins were
+filed "none" one by one (Elonsan / Elon-Chan / Elon-san; Space Inu / Space Dog / Space Puppy; Rizzomas / Rizomas).
+Some groups are false matches on simple logos. Offering a coin the stories of coins with the same logo (recall by
+logo) is the larger lever for the owner's goal; not designed or built.
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.
