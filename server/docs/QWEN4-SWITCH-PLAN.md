@@ -389,6 +389,31 @@ Caveats:
     6a/6b arm 4 with card sampling, presence_penalty 0, seeds 1 and 2.
   - Each arm takes about 13 min. The default is `ARMS="4 2 3"` (~45 min); a second window would run `ARMS="1 5 6a 6b 0"`.
 
+### Stage 2, window 7 (Dec 9, 05:52-06:34 UTC; frozen w2 requests, three arms)
+
+Every arm re-sent the exact 41 requests of window 2 (`--freeze`, 41/41 exact matches), with `--tune on --shape live`
+and greedy sampling. Ollama was stopped 05:52-06:34 and restarted in a new tab "Gemma Ollama :11435" (c189). Before
+the window: pending 153, dropped 0. MTP draft acceptance was 0.80. Each arm took 13-14 min (w2 took 13). Outputs are in
+scratchpad shapefix/w7/arm{4,2,3}.
+
+| Strict, quick / plain / careful | w2 (before) | arm 2: qwenText | arm 3: evidence order | **arm 4: both** |
+|---|---|---|---|---|
+| Sonnet reference, fair 73 | 65.8 / 67.1 / 65.8 | 79.5 / 75.3 / 76.7 | 65.8 / 69.9 / 67.1 | **83.6 / 82.2 / 82.2** |
+| Blind judges, 80 coins, exact story | 63.8 / 60.0 / 58.8 | 56.3 / 58.8 / 60.0 | 61.3 / 57.5 / 62.5 | 61.3 / 57.5 / 56.3 |
+| Judges' "none" coins right (of 22) | 16 / 16 / 17 | 18 / 19 / 20 | 18 / 16 / 20 | **21 / 21 / 21** |
+| Coins filed (of 150) | 110 / 104 / 106 | 97 / 93 / 92 | 103 / 96 / 98 | 87 / 82 / 86 |
+| Wrong filings on judged coins | 15 / 14 / 17 | 13 / 10 / 10 | 13 / 13 / 11 | **7 / 8 / 9** |
+
+For comparison, Gemma live on the same judged coins made 26 / 10 / 20 wrong filings.
+
+- **qwenText drives the gain on the reference.** The evidence order adds to it, and also fixes the missing coin
+  lines (line required on every coin).
+- **Against the judges, the three arms are within noise of each other and of w2.** Arm 4 trades a few right filings for
+  half the wrong ones: wrong filings drop from 15-17 to 7-9, and right "none" answers rise from 16-17 to 21 of 22.
+- A wrong filing is silent and worse than an unfiled coin, which is asked again (see `--ids`). So **arm 4 is the
+  candidate for TUNE.**
+- Not run: arm 1 (keep-none-line alone), 5 (compact off), 6a/6b (card sampling), 0 (drift check).
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.
