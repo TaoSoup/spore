@@ -69,9 +69,10 @@ export function isTaggerSchema(schema) {
 /**
  * NARRATIVE_LOCAL_TUNE=on: the measured shape for the tagger's coin reads (docs/LOCAL-OPENAI-RUNTIME.md, Dec 8), plus
  * since Dec 9 the Qwen text and the evidence order (docs/QWEN4-SWITCH-PLAN.md window 7: on the frozen w2 requests they
- * halved wrong filings against blind judges, 15-17 to 7-9, and every coin keeps its line).
+ * halved wrong filings against blind judges, 15-17 to 7-9, and every coin keeps its line), and the Qwen picture rules
+ * (window 8: the best picture read, 80.8 % against Sonnet vs 75.3 % with the shared text, 7 wrong filings vs 11).
  */
-export const TUNE = Object.freeze({ exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence" });
+export const TUNE = Object.freeze({ exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence", qwenPictures: true });
 
 /** The topics-only re-ask's schema (lib/narrtags.mjs TOPICS_ONLY_SCHEMA): `coins` entries of exactly n and topics. */
 export function isTopicsOnlySchema(schema) {
@@ -155,7 +156,7 @@ export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
  *   (isQwenTextMissed; the client counts it in stats.qwenTextMisses).
  * - `order`: "answer" (as before) or "evidence" (evidenceSchema: n, then line, then kind and the rest; line required).
  * - `keepNoneLine`: with trim, a "none" entry's line stays required (evidence implies it).
- * - `qwenPictures` (Dec 9, window 8; not in TUNE): qwenPicturesText, the Qwen picture rules and each picture's line
+ * - `qwenPictures` (Dec 9, window 8; in TUNE since the owner's yes): qwenPicturesText, the Qwen picture rules and each picture's line
  *   naming its coin. Instructions without the picture text (pictures off) are left as they are; text that has it but not
  *   as expected goes out unmodified and the body is marked (isQwenPicturesMissed; stats.qwenPicturesMisses).
  */

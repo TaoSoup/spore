@@ -25,8 +25,8 @@ function fakeFetch(reply) {
 }
 const chat = (content, extra = {}) => ({ choices: [{ message: { content }, finish_reason: "stop", ...extra }], usage: { prompt_tokens: 900, completion_tokens: 40 }, timings: { prompt_ms: 1500, predicted_ms: 1000, prompt_per_second: 600, predicted_per_second: 40 } });
 
-// TUNE before Dec 9 (window 7 added the Qwen text and the evidence order): the tests of the older behaviour pin it
-const PRE_DEC9 = Object.freeze({ qwenText: false, order: "answer" });
+// TUNE before Dec 9 (window 7 added the Qwen text and the evidence order, window 8 the Qwen picture rules): the tests of the older behaviour pin it
+const PRE_DEC9 = Object.freeze({ qwenText: false, order: "answer", qwenPictures: false });
 
 test("toOpenAI: one system text (cache marks dropped), pictures as data-URL parts after their line, the schema as strict json_schema, thinking off, Claude-only fields left out", () => {
   const req = buildRequest({ model: "claude-haiku-5-5", coins: [{ ...coin("a"), picture: png }, coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true });
@@ -303,7 +303,7 @@ test("tune: only the tagger's coin reads change shape (and post lines take the v
     assert.equal(toOpenAI(r, { model: "q" }).messages[0].content, sys, "untuned: no note");
   }
   // the tagger's request with topics, refs and kind: tuned (tuple, one shape per kind, short keys, notes) and read back
-  assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence" });
+  assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence", qwenPictures: true });
   const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
   assert.equal(isTaggerSchema(req.output_config.format.schema), true);
   assert.equal(isTaggerSchema(REPLY_SCHEMA_REFS_KIND), true);
@@ -505,7 +505,7 @@ test("new options off: every body as before (the pre-Dec 9 pipeline restated fro
     assert.equal(o.messages[0].content, want.system, JSON.stringify(c));
     assert.deepEqual(sentSchema(o) ?? null, want.schema, JSON.stringify(c));
     // the new options at their defaults change nothing either
-    assert.deepEqual(toOpenAI(r, { model: "q", ...c, qwenText: false, order: "answer", keepNoneLine: false }), o);
+    assert.deepEqual(toOpenAI(r, { model: "q", ...c, qwenText: false, order: "answer", keepNoneLine: false, qwenPictures: false }), o);
     // without tune the new options are off by default: the body is the pre-Dec 9 one with nothing passed
     if (!c.tune) assert.deepEqual(toOpenAI(r, { model: "q", ...c }), o);
     n++;
@@ -693,12 +693,14 @@ test("explicit options win over TUNE (tune gives only the defaults); without tun
   assert.deepEqual(o({}), o({ exact: true, lean: false, compact: false, trim: false, sameNew: false }));
 });
 
-test("qwenPictures: the Qwen picture rules and each picture line naming its coin; off by default and not in TUNE; text-only and non-picture instructions untouched; a changed picture text goes out unmodified and is counted", async () => {
+test("qwenPictures: the Qwen picture rules and each picture line naming its coin; in TUNE, off without tune or when turned off; text-only and non-picture instructions untouched; a changed picture text goes out unmodified and is counted", async () => {
   const { TUNE, QWEN_PICTURES, QWEN_PICTURES_ANCHORS, isQwenPicturesMissed, qwenPicturesText } = await import("../lib/local-openai.mjs");
-  assert.equal(TUNE.qwenPictures, undefined, "not in TUNE until a window measures it");
+  assert.equal(TUNE.qwenPictures, true, "in TUNE since window 8");
   const req = buildRequest({ model: "local", coins: [{ ...coin("a"), picture: png }, coin("b"), { ...coin("c"), name: "무직 \"tiger\"", picture: png }], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true, kind: true, topics: true, refs: true });
-  const off = toOpenAI(req, { model: "q", tune: true }), on = toOpenAI(req, { model: "q", tune: true, qwenPictures: true });
-  assert.ok(off.messages[0].content.includes(QWEN_PICTURES_ANCHORS.block) && !off.messages[0].content.includes(QWEN_PICTURES), "off by default");
+  const off = toOpenAI(req, { model: "q", tune: true, qwenPictures: false }), on = toOpenAI(req, { model: "q", tune: true, qwenPictures: true });
+  assert.ok(off.messages[0].content.includes(QWEN_PICTURES_ANCHORS.block) && !off.messages[0].content.includes(QWEN_PICTURES), "off when turned off");
+  assert.deepEqual(toOpenAI(req, { model: "q", tune: true }), on, "on with tune");
+  assert.ok(!toOpenAI(req, { model: "q" }).messages[0].content.includes(QWEN_PICTURES), "off without tune");
   const sys = on.messages[0].content;
   assert.ok(sys.includes(QWEN_PICTURES) && !sys.includes(QWEN_PICTURES_ANCHORS.block) && !sys.includes(QWEN_PICTURES_ANCHORS.intro));
   assert.ok(sys.includes("(<its name>, <its symbol>):"));

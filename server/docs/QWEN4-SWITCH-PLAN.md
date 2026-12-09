@@ -424,7 +424,7 @@ each). Pictures changed 13 of 150 careful answers. The losses were reasoning, no
 a generic logo ("@", a dog with an "M", a drawn face), and joins made on one word written in a logo. Window 6 also
 showed the gain: 무직타이거 (Korean, "unemployed tiger") joined "toffee the unemployed tiger" by its picture alone.
 
-**Built:** `qwenPictures` (toOpenAI; probe `--qwen-pictures`; off by default, not in TUNE). The PICTURES section becomes
+**Built:** `qwenPictures` (toOpenAI; probe `--qwen-pictures`; in TUNE since Dec 9, see below). The PICTURES section becomes
 Qwen's own rules: a picture showing the same specific character, logo or event as a listed story makes the coin
 "existing" whatever its name or language; a picture never starts a story on its own; a generic picture counts as no
 picture; one word in a logo joins nothing by itself. Each "Picture of coin n=<n>:" line also names its coin
@@ -460,6 +460,9 @@ the window: 479 groups of near-identical logos span more than one name (2,459 co
 filed "none" one by one (Elonsan / Elon-Chan / Elon-san; Space Inu / Space Dog / Space Puppy; Rizzomas / Rizomas).
 Some groups are false matches on simple logos. Offering a coin the stories of coins with the same logo (recall by
 logo) is the larger lever for the owner's goal; not designed or built.
+
+**Decision (Dec 9, owner):** `qwenPictures` is part of TUNE, so it is on with `NARRATIVE_LOCAL_TUNE=on`; `qwenPictures: false`
+turns it off.
 
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
