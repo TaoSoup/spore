@@ -692,3 +692,39 @@ test("explicit options win over TUNE (tune gives only the defaults); without tun
   // no tune: the old defaults (exact on, the rest off)
   assert.deepEqual(o({}), o({ exact: true, lean: false, compact: false, trim: false, sameNew: false }));
 });
+
+test("qwenPictures: the Qwen picture rules and each picture line naming its coin; off by default and not in TUNE; text-only and non-picture instructions untouched; a changed picture text goes out unmodified and is counted", async () => {
+  const { TUNE, QWEN_PICTURES, QWEN_PICTURES_ANCHORS, isQwenPicturesMissed, qwenPicturesText } = await import("../lib/local-openai.mjs");
+  assert.equal(TUNE.qwenPictures, undefined, "not in TUNE until a window measures it");
+  const req = buildRequest({ model: "local", coins: [{ ...coin("a"), picture: png }, coin("b"), { ...coin("c"), name: "무직 \"tiger\"", picture: png }], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true, kind: true, topics: true, refs: true });
+  const off = toOpenAI(req, { model: "q", tune: true }), on = toOpenAI(req, { model: "q", tune: true, qwenPictures: true });
+  assert.ok(off.messages[0].content.includes(QWEN_PICTURES_ANCHORS.block) && !off.messages[0].content.includes(QWEN_PICTURES), "off by default");
+  const sys = on.messages[0].content;
+  assert.ok(sys.includes(QWEN_PICTURES) && !sys.includes(QWEN_PICTURES_ANCHORS.block) && !sys.includes(QWEN_PICTURES_ANCHORS.intro));
+  assert.ok(sys.includes("(<its name>, <its symbol>):"));
+  assert.ok(!isQwenPicturesMissed(on));
+  const lines = on.messages[1].content.filter((p) => p.type === "text").map((p) => p.text).join("\n").match(/Picture of coin n=\d+ \([^\n]*\):/g);
+  assert.deepEqual(lines, ['Picture of coin n=1 ("a coin", "A"):', 'Picture of coin n=3 ("무직 \\"tiger\\"", "C"):']);
+  assert.deepEqual(on.messages[1].content.filter((p) => p.type === "image_url"), off.messages[1].content.filter((p) => p.type === "image_url"), "the pictures themselves unchanged");
+  assert.deepEqual(on.response_format, off.response_format, "the schema unchanged");
+  // without pictures in the instructions (pictures off) nothing changes
+  const plain = buildRequest({ model: "local", coins: [coin("a")], narratives: [], fresh: [], pictures: false, kind: true, topics: true });
+  assert.deepEqual(toOpenAI(plain, { model: "q", tune: true, qwenPictures: true }), toOpenAI(plain, { model: "q", tune: true }));
+  // a picture-tagger batch without any picture: the instructions change (same bytes for every request), the user turn does not
+  const nopic = buildRequest({ model: "local", coins: [coin("a")], narratives: [], fresh: [], pictures: true, kind: true, topics: true });
+  const np = toOpenAI(nopic, { model: "q", tune: true, qwenPictures: true });
+  assert.ok(np.messages[0].content.includes(QWEN_PICTURES));
+  assert.deepEqual(np.messages[1], toOpenAI(nopic, { model: "q", tune: true }).messages[1]);
+  // the picture text not as expected: unmodified and marked; counted by the client
+  const bent = { ...req, system: [{ type: "text", text: req.system.map((b) => b.text).join("").replace("just as the word \"dog\" is not", "like the word dog") }] };
+  const b = toOpenAI(bent, { model: "q", tune: true, qwenPictures: true });
+  assert.ok(isQwenPicturesMissed(b) && b.messages[0].content.includes("like the word dog") && !b.messages[0].content.includes(QWEN_PICTURES));
+  assert.equal(qwenPicturesText("x\n\nPICTURES\n- something else", [], ""), null);
+  const stats = {};
+  const fetchFn = async (u, init) => (init?.body ? { ok: true, json: async () => chat("{}") } : { ok: false, status: 404, json: async () => ({}) });
+  await (await openaiClientFactory({ model: "q", tune: true, qwenPictures: true, fetchFn, stats })()).messages.create(bent);
+  assert.equal(stats.qwenPicturesMisses, 1);
+  // other requests (not the tagger's) never change
+  const story = { model: "local", max_tokens: 50, system: QWEN_PICTURES_ANCHORS.block, messages: [{ role: "user", content: "hi" }] };
+  assert.equal(toOpenAI(story, { model: "q", tune: true, qwenPictures: true }).messages[0].content, QWEN_PICTURES_ANCHORS.block);
+});

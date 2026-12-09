@@ -34,9 +34,9 @@ import { openaiClientFactory, parseSampling, DEFAULT_OPENAI_URL } from "../lib/l
 //   (the reply as the recording client handed it to the tagger: long keys, numbered coins). To check the harness offline.
 // --coins <json array of mints>: one more scored coin set; --labels <json {mint: {kind, id?, title?}}>: also scored
 //   against these labels (blind judges; "split" labels left out).
-// --qwen-text on|off, --order answer|evidence, --keep-none-line on|off: lib/local-openai.mjs toOpenAI's Qwen-only
+// --qwen-text on|off, --order answer|evidence, --keep-none-line on|off, --qwen-pictures on|off: lib/local-openai.mjs toOpenAI's Qwen-only
 //   options, passed through. With --tune on, --compact/--lean/--trim/--same-new override TUNE only when given.
-const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim", "--ids": "ids", "--same-new": "sameNew", "--tune": "tune", "--shape": "shape", "--freeze": "freeze", "--freeze-strict": "freezeStrict", "--replies-from": "repliesFrom", "--coins": "coins", "--labels": "labels", "--qwen-text": "qwenText", "--order": "order", "--keep-none-line": "keepNoneLine" };
+const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim", "--ids": "ids", "--same-new": "sameNew", "--tune": "tune", "--shape": "shape", "--freeze": "freeze", "--freeze-strict": "freezeStrict", "--replies-from": "repliesFrom", "--coins": "coins", "--labels": "labels", "--qwen-text": "qwenText", "--order": "order", "--keep-none-line": "keepNoneLine", "--qwen-pictures": "qwenPictures" };
 
 /** The text of a request's first user message (image blocks add nothing). */
 export function reqUserText(req) {
@@ -202,6 +202,7 @@ export function openaiOptions(o) {
   if (given.has("qwenText")) opt.qwenText = o.qwenText === "on";
   if (given.has("order")) opt.order = o.order;
   if (given.has("keepNoneLine")) opt.keepNoneLine = o.keepNoneLine === "on";
+  if (given.has("qwenPictures")) opt.qwenPictures = o.qwenPictures === "on";
   return { host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), tune: tuned, ...opt, ids: o.ids === "on" };
 }
 export function clientFor(o) {
@@ -229,7 +230,7 @@ export function clientFor(o) {
   return f;
 }
 export function parseArgs(argv) {
-  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "", compact: "off", lean: "off", trim: "off", ids: "off", sameNew: "off", tune: "off", shape: "plain", freezeStrict: "off", qwenText: "off", order: "answer", keepNoneLine: "off" };
+  const o = { model: "qwen3.5:9b", host: "http://127.0.0.1:11434", numCtx: 16384, api: "ollama", sampling: "", compact: "off", lean: "off", trim: "off", ids: "off", sameNew: "off", tune: "off", shape: "plain", freezeStrict: "off", qwenText: "off", order: "answer", keepNoneLine: "off", qwenPictures: "off" };
   const given = new Set();
   for (let i = 0; i < argv.length; i++) {
     const k = FLAGS[argv[i]];
@@ -247,9 +248,9 @@ export function parseArgs(argv) {
   if (o.tune === "on" && o.api !== "openai") throw new Error("--tune on needs --api openai");
   // --shape live: the requests as the live tagger sends them (recall + kind, topic tags, named things); plain: as before
   if (!["plain", "live"].includes(o.shape)) throw new Error("--shape must be plain or live");
-  for (const [k, flag] of [["freezeStrict", "--freeze-strict"], ["qwenText", "--qwen-text"], ["keepNoneLine", "--keep-none-line"]]) if (!["on", "off"].includes(o[k])) throw new Error(`${flag} must be on or off`);
+  for (const [k, flag] of [["freezeStrict", "--freeze-strict"], ["qwenText", "--qwen-text"], ["keepNoneLine", "--keep-none-line"], ["qwenPictures", "--qwen-pictures"]]) if (!["on", "off"].includes(o[k])) throw new Error(`${flag} must be on or off`);
   if (!["answer", "evidence"].includes(o.order)) throw new Error("--order must be answer or evidence");
-  for (const [k, flag] of [["qwenText", "--qwen-text"], ["order", "--order"], ["keepNoneLine", "--keep-none-line"]]) if (given.has(k) && o.api !== "openai") throw new Error(`${flag} needs --api openai`);
+  for (const [k, flag] of [["qwenText", "--qwen-text"], ["order", "--order"], ["keepNoneLine", "--keep-none-line"], ["qwenPictures", "--qwen-pictures"]]) if (given.has(k) && o.api !== "openai") throw new Error(`${flag} needs --api openai`);
   if (given.has("freezeStrict") && !o.freeze) throw new Error("--freeze-strict needs --freeze");
   // the OpenAI-compatible server's own defaults when not given (never Ollama's port: Ollama answers /v1 too and would
   // be measured instead, silently)
