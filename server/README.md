@@ -669,9 +669,13 @@ not read again from disk between requests.
 - **Health** `narrTags.local` (only when the setting is not `off`): `mode`, `model`, `url` (host:port), `routing`
   (`claude` or `local`, fallback only), `requests`, `ok`, `failed`, `lastError` (a class name), `lastMs`, `p50Ms` and
   `sinceFallbackAt` (unix s since reading went local, null on Claude), and also `api`
-  (`ollama` or `openai`), `vision` (`yes`, `no` or `unknown`: what the server last reported) and `p95Ms`.
-  scripts/health-log.mjs records these (with the image, quorum, post line and header counters) every few minutes to a
-  file and reports per-hour rates from it, summed across server restarts.
+  (`ollama` or `openai`), `vision` (`yes`, `no` or `unknown`: what the server last reported), `p95Ms` and `failedBy`
+  (failures by class, `too_large` included); with `openai` also `textMisses` / `picturesMisses` (requests whose Qwen
+  text or Qwen picture rules fell back to the shared text) and `thinkingLeaks`. `narrTags.images.carefulSent` (with
+  `NARRATIVE_BATCH`): pictures the careful reads sent (the first reads, counted in `sent`, never carry any).
+  scripts/health-log.mjs records these (with the image, quorum, post line, header, answer-check, topic and theme
+  counters and the serial queue) every few minutes to a file (its folder made when missing) and reports per-hour rates
+  from it, summed across server restarts, with the local failed share and the timeout share.
 
 ## Story attention (lib/attention.mjs)
 

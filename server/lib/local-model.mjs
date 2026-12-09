@@ -116,7 +116,7 @@ export const ollamaClientFactory = ({ host = DEFAULT_LOCAL_URL, model = DEFAULT_
  * what is left. It is thrown marked `tooLarge`, and the engine answers "too_large" (the caller splits the batch).
  */
 export class LocalRoute {
-  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, api = null, serial = api === "openai", now = Date.now, log = console }) {
+  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, api = null, serial = api === "openai", clientStats = null, now = Date.now, log = console }) {
     this.mode = mode === "on" ? "on" : "fallback"; this.model = model; this.numCtx = numCtx; this.recheckMs = recheckMs; this.now = now; this.log = log;
     // serial (Dec 8, Qwen4 load): llama-server runs one slot (-np 1) and its own queue counted against each request's
     // timeout: a request behind a burst could time out (and pause its engine) without being slow itself. With serial
@@ -127,6 +127,9 @@ export class LocalRoute {
     this.wait = { queued: 0, lastMs: null, maxMs: 0 };
     // NARRATIVE_LOCAL_API (health only); null: not shown (tests, callers without it)
     this.api = api;
+    // the local client's own counters (lib/local-openai.mjs openaiClientFactory `stats`: qwenTextMisses,
+    // qwenPicturesMisses, thinkingLeaks), shown in health as textMisses / picturesMisses / thinkingLeaks; null: not shown
+    this.clientStats = clientStats;
     let hp = null;
     try { hp = new URL(url).host; } catch { /* shown as null */ }
     this.hostPort = hp;
@@ -137,7 +140,8 @@ export class LocalRoute {
     this.routing = this.mode === "on" ? "local" : "claude"; this.until = 0; this.probing = false; this.since = null;
     // fallback: Claude has answered a request since start-up or since its last billing/auth refusal (claudeAnswers)
     this.claudeOk = false;
-    this.stats = { requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null };
+    // failedBy: failures by class (classifyError's, and "too_large"), shown in health with `api` (Dec 9, trial counters)
+    this.stats = { requests: 0, ok: 0, failed: 0, failedBy: {}, lastError: null, lastMs: null };
     // requests to the local model under way now (any caller; TOPIC_TAGS' tags-only ask waits for 0). Not in health.
     this.inFlight = 0;
     this.times = [];
@@ -174,7 +178,7 @@ export class LocalRoute {
   }
   async #toLocal(req, opts) {
     if (estimateInputTokens(req) + (Number(req.max_tokens) || 0) > this.numCtx) {
-      this.stats.requests++; this.stats.failed++; this.stats.lastError = "too_large";
+      this.stats.requests++; this.#fail("too_large");
       throw Object.assign(new Error("too large for the local model's context"), { local: true, tooLarge: true });
     }
     this.stats.requests++; this.inFlight++;
@@ -186,7 +190,7 @@ export class LocalRoute {
       this.stats.ok++; this.#took(this.now() - t0);
       return res;
     } catch (e) {
-      this.stats.failed++; this.stats.lastError = classifyError(e).cls; this.#took(this.now() - t0);
+      this.#fail(classifyError(e).cls); this.#took(this.now() - t0);
       throw Object.assign(e instanceof Error ? e : new Error("local model failed"), { local: true });
     } finally { this.inFlight--; if (held) this.#release(); }
   }
@@ -216,6 +220,7 @@ export class LocalRoute {
     const next = this.queue.shift();
     if (next) next.go(); else this.busy = false;
   }
+  #fail(cls) { this.stats.failed++; this.stats.lastError = cls; this.stats.failedBy[cls] = (this.stats.failedBy[cls] ?? 0) + 1; }
   #took(ms) { this.stats.lastMs = ms; this.times.push(ms); if (this.times.length > LOCAL_TIMES) this.times.shift(); }
   /** Claude refused the account (`cls`): the next `recheckMs` go to the local model. */
   #spell(cls) {
@@ -253,7 +258,8 @@ export class LocalRoute {
     const s = [...this.times].sort((a, b) => a - b);
     return { mode: this.mode, model: this.model, url: this.hostPort, ...(this.api ? { api: this.api, vision: this.vision() } : null), ...(this.mode === "fallback" ? { routing: this.routing } : null),
       requests: this.stats.requests, ok: this.stats.ok, failed: this.stats.failed, lastError: this.stats.lastError, lastMs: this.stats.lastMs,
-      p50Ms: s.length ? s[Math.floor((s.length - 1) / 2)] : null, ...(this.api ? { p95Ms: s.length ? s[Math.ceil(0.95 * s.length) - 1] : null } : null),
+      p50Ms: s.length ? s[Math.floor((s.length - 1) / 2)] : null, ...(this.api ? { p95Ms: s.length ? s[Math.ceil(0.95 * s.length) - 1] : null, failedBy: { ...this.stats.failedBy } } : null),
+      ...(this.clientStats ? { textMisses: this.clientStats.qwenTextMisses ?? 0, picturesMisses: this.clientStats.qwenPicturesMisses ?? 0, thinkingLeaks: this.clientStats.thinkingLeaks ?? 0 } : null),
       ...(this.serial ? { queue: { waiting: this.wait.queued, lastWaitMs: this.wait.lastMs, maxWaitMs: this.wait.maxMs } } : null),
       sinceFallbackAt: this.since == null ? null : Math.floor(this.since / 1000) };
   }

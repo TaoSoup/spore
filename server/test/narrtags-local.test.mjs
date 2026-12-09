@@ -275,7 +275,7 @@ test("NarrTags off: every engine gets Claude's own factory, no route, no health 
   assert.ok(on.localRoute);
   assert.deepEqual([on.engine.clientFactory, on.quick.clientFactory, on.qb.clientFactory], [on.localRoute.factory, on.localRoute.factory, on.localRoute.factory]);
   for (const eng of [on.engine, on.quick, on.qb]) assert.deepEqual([eng.price.inUsdPerM, eng.price.outUsdPerM], [LOCAL_PRICE.inUsdPerM, LOCAL_PRICE.outUsdPerM]);
-  assert.deepEqual(on.snapshot().local, { mode: "on", model: LOCAL, url: "127.0.0.1:11434", api: "ollama", vision: "unknown", requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null, p50Ms: null, p95Ms: null, sinceFallbackAt: null });
+  assert.deepEqual(on.snapshot().local, { mode: "on", model: LOCAL, url: "127.0.0.1:11434", api: "ollama", vision: "unknown", requests: 0, ok: 0, failed: 0, lastError: null, lastMs: null, p50Ms: null, p95Ms: null, failedBy: {}, sinceFallbackAt: null });
   // fallback keeps the key rules: no key file and no Claude factory -> off, as today
   const fb = new NarrTags({ model: fakeModel(), db: new Db(":memory:"), cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, keyFile: null, local: LOCAL_CFG("fallback") }, localFactory: fake(() => null), log: quiet });
   assert.equal(fb.on, false);
@@ -283,4 +283,52 @@ test("NarrTags off: every engine gets Claude's own factory, no route, no health 
   assert.equal(fb2.on, true);
   assert.equal(fb2.snapshot().local.routing, "claude");
   assert.equal(fb2.engine.price.inUsdPerM > 0, true, "fallback keeps Claude's price");
+});
+
+// ---- Dec 9 trial counters (docs/QWEN4-RUNBOOK.md P1) ----
+
+test("LocalRoute health: failures by class (too_large counted before sending) with `api`; the client's counters only when given", async () => {
+  const fail = { status: 500 };
+  const local = fake(() => { throw Object.assign(new Error("boom"), fail); });
+  const route = new LocalRoute({ mode: "on", model: LOCAL, url: "http://127.0.0.1:8090", numCtx: 4096, localFactory: local, api: "openai", clientStats: { qwenTextMisses: 2 }, log: quiet });
+  const c = await route.factory();
+  await assert.rejects(c.messages.create({ model: "x", max_tokens: 10, system: "s", messages: [{ role: "user", content: "a" }] }));
+  await assert.rejects(c.messages.create({ model: "x", max_tokens: 10, system: "s", messages: [{ role: "user", content: "b" }] }));
+  await assert.rejects(c.messages.create({ model: "x", max_tokens: 10, system: "s", messages: [{ role: "user", content: "x".repeat(60_000) }] }), (e) => e.tooLarge === true);
+  const h = route.snapshot();
+  assert.deepEqual(h.failedBy, { server_error: 2, too_large: 1 });
+  assert.equal(h.failed, 3);
+  assert.equal(h.lastError, "too_large");
+  assert.deepEqual([h.textMisses, h.picturesMisses, h.thinkingLeaks], [2, 0, 0]);
+  h.failedBy.server_error = 99;
+  assert.equal(route.snapshot().failedBy.server_error, 2, "a copy, not the live object");
+  // without api (tests, older callers) and without the client's counters: none of these fields
+  const plain = new LocalRoute({ mode: "on", model: LOCAL, url: "http://127.0.0.1:11434", localFactory: local, log: quiet }).snapshot();
+  assert.equal("failedBy" in plain || "textMisses" in plain, false);
+  const ollama = new LocalRoute({ mode: "on", model: LOCAL, url: "http://127.0.0.1:11434", localFactory: local, api: "ollama", log: quiet }).snapshot();
+  assert.deepEqual([ollama.failedBy, "textMisses" in ollama], [{}, false]);
+});
+
+test("NarrTags openai: the client's own counters reach health (one stats object shared by the client and the route); ollama shows none; the careful engine's pictures beside the first reads'", async () => {
+  const cfgOf = (api) => ({ on: true, model: "unpriced-model", dailyUsd: 0, keyFile: null, batch: BATCH_ON, quorum: { on: true }, local: { ...LOCAL_CFG("on"), url: "http://127.0.0.1:8090", api, tune: true } });
+  const real = globalThis.fetch;
+  // llama-server answering with only reasoning text (a thinking leak, counted by the openai client)
+  globalThis.fetch = async (u, init) => (init?.body ? { ok: true, json: async () => ({ choices: [{ message: { content: "", reasoning_content: "hmm" }, finish_reason: "stop" }], usage: {} }) } : { ok: false, status: 404, json: async () => ({}) });
+  try {
+    const nt = new NarrTags({ model: fakeModel(), db: new Db(":memory:"), cfg: cfgOf("openai"), log: quiet });
+    assert.equal(nt.on, true);
+    assert.deepEqual([nt.snapshot().local.textMisses, nt.snapshot().local.picturesMisses, nt.snapshot().local.thinkingLeaks], [0, 0, 0]);
+    const c = await nt.localRoute.factory();
+    try { await c.messages.create({ model: "x", max_tokens: 10, system: "s", messages: [{ role: "user", content: "a" }] }); } catch { /* an empty answer may be refused; the leak is counted first */ }
+    assert.equal(nt.snapshot().local.thinkingLeaks, 1, "the very object the client counts in");
+    const img = nt.snapshot().images;
+    assert.deepEqual([img.sent, img.carefulSent], [0, 0], "with batching both counts are shown");
+    nt.engine.stats.imagesSent = 4; nt.engine.stats.imagesNoVision = 1;
+    assert.deepEqual([nt.snapshot().images.carefulSent, nt.snapshot().images.carefulNoVision, nt.snapshot().images.sent], [4, 1, 0]);
+  } finally { globalThis.fetch = real; }
+  const ol = new NarrTags({ model: fakeModel(), db: new Db(":memory:"), cfg: cfgOf("ollama"), localFactory: fake(() => null), log: quiet });
+  assert.equal("textMisses" in ol.snapshot().local, false);
+  // without batching the one engine's count is `sent`; no careful field
+  const one = new NarrTags({ model: fakeModel(), db: new Db(":memory:"), cfg: { ...cfgOf("ollama"), batch: undefined, quorum: undefined }, localFactory: fake(() => null), log: quiet });
+  assert.equal("carefulSent" in one.snapshot().images, false);
 });

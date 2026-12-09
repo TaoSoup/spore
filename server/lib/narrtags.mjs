@@ -1939,11 +1939,13 @@ export class NarrTags {
     // together. NARRATIVE_LOCAL_API=openai: an OpenAI-compatible server (lib/local-openai.mjs; cfg.local.tune: the tagger's
     // coin reads in the measured fast shape, every other request as it is), else Ollama's own API.
     const localApi = cfg.local?.api === "openai" ? "openai" : "ollama";
+    // `localStats`: the openai client's own counters (Qwen text / picture-rule fallbacks, thinking leaks), shown by LocalRoute
+    const localStats = localApi === "openai" ? {} : null;
     const makeLocal = () => (localApi === "openai"
-      ? openaiClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs, tune: !!cfg.local.tune })
+      ? openaiClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs, tune: !!cfg.local.tune, stats: localStats })
       : ollamaClientFactory({ host: cfg.local.url, model: cfg.local.model, numCtx: cfg.local.numCtx, timeoutMs: cfg.local.timeoutMs }));
     this.localRoute = localMode === "off" ? null : new LocalRoute({ mode: localMode, model: cfg.local.model, url: cfg.local.url, numCtx: cfg.local.numCtx, claudeFactory,
-      localFactory: localFactory ?? makeLocal(), api: localApi, now, log });
+      localFactory: localFactory ?? makeLocal(), api: localApi, clientStats: localFactory ? null : localStats, now, log });
     const factory = this.localRoute ? this.localRoute.factory : claudeFactory;
     // "on": the engines' price is $0 (an owner's price given for none; a model PRICES does not list runs too)
     const priceFor = (p) => (localOn ? LOCAL_PRICE : p);
@@ -2384,7 +2386,9 @@ export class NarrTags {
     let narratives = null;
     try { narratives = this.db.narrCount(); } catch { /* unknown */ }
     return { on: true, model: this.modelId, tagged: this.counts.tagged, none: this.counts.none, narratives, pending: this.pending(), requestsToday: s.requests, usdToday: Math.round(s.usd * 1e6) / 1e6, dailyUsd: this.engine.dailyUsd, capped: this.#first.capped(), pausedMs: this.#first.pausedMs(), lastError: e.lastError, requests: e.requests, failed: e.failed, malformed: e.malformed, refusals: e.refusals, cutOff: e.cutOff, forcedNone: e.forcedNone, retitled: e.retitled, retitleRefused: e.retitleRefused, lastMs: e.lastMs, ...this.stats,
-      images: { on: this.pics.on, px: this.pics.px, sent: e.imagesSent, missing: this.imgStats.missing, waitedMs: this.imgStats.waitedMs, reasked: this.imgStats.reasked, refused: this.imgStats.refused, ...(e.imagesNoVision ? { noVision: e.imagesNoVision } : null) },
+      images: { on: this.pics.on, px: this.pics.px, sent: e.imagesSent, missing: this.imgStats.missing, waitedMs: this.imgStats.waitedMs, reasked: this.imgStats.reasked, refused: this.imgStats.refused, ...(e.imagesNoVision ? { noVision: e.imagesNoVision } : null),
+        // with NARRATIVE_BATCH the first reads (above) never carry pictures: the careful engine's own counts
+        ...(this.quick ? { carefulSent: this.engine.stats.imagesSent, ...(this.engine.stats.imagesNoVision ? { carefulNoVision: this.engine.stats.imagesNoVision } : null) } : null) },
       // story lines: kept / nothing stated / failed the checks (since start; `lastDrop` a check's reason), coins with a
       // line stored (sqlite, at start then counted), page coins waiting to be read for their line, and those read so
       lines: { version: COIN_LINE_VERSION, stored: this.counts.lined ?? 0, kept: e.linesKept, empty: e.linesEmpty, dropped: e.linesDropped, lastDrop: e.lastLineDrop, rereadWaiting: [...this.relines.values()].filter((x) => x.line !== false).length, reread: e.relined, rereadOffered: this.stats.relineOffered, rereadGaveUp: this.stats.relineGaveUp, rereadKept: this.stats.relineKept },
