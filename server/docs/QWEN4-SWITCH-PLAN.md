@@ -292,6 +292,103 @@ But a large mixed burst drains more slowly on Qwen than on Gemma (about 108 s ag
 catches up slower. Live traffic is far lighter than this burst. Owner's call: accept "each request's own time < 60 s,
 0 failures" as the load mark, or ask for a live-shaped trial to measure backlog catch-up first.
 
+### Stage 2, window 6 (Dec 8, 11:38-13:51 UTC; pictures on llama.cpp, and the Strata engine)
+
+Ollama was down for the whole window (longer than planned: a quoting bug in the script never started Strata,
+stopped runs left their node probes running, and Strata's launcher reported a failed start for a server that came up).
+The tagger kept its queue (367 pending, 0 dropped) and recovers on its own.
+
+**Pictures (llama.cpp + mmproj-BF16.gguf, 0.9 GB, downloaded with the owner's OK, SHA-256 checked):**
+
+- With the pinned `--n-cpu-moe 25` the vision file does not fit: VRAM 11.9 of 12 GB, Windows spills into shared memory,
+  prompt reading falls to 62-75 tok/s (from ~1000) and writing to 21 tok/s. `--n-cpu-moe 28` fits (11.4-11.8 GB) at
+  ~860-1220 tok/s. serve-live.sh would need `--n-cpu-moe 28` whenever `--mmproj` is given.
+- Coin reads, same 73 scored coins (146 pictures sent in careful reads):
+
+  | Read | Gemma (pictures) | Qwen text-only (window 2) | Qwen with pictures |
+  |---|---|---|---|
+  | Quick | 57.1 % | 65.8 % | 63.0 % |
+  | Plain | 69.4 % | 67.1 % | 67.1 % |
+  | Careful | 71.8 % | 65.8 % | 57.5 % |
+  | Unanswered | 21 | 0 | 0 |
+
+  Pictures did not help Qwen's careful read (−8 points, inside the ±11 noise but not better). llama.cpp warns that
+  Qwen-VL wants >= 1024 image tokens (`--image-min-tokens`); our thumbnails are 256 px. Untested.
+- llama-server died once without a log line, 25 min into a picture run, while two probes (one a leftover) shared it.
+  Not reproduced.
+
+**Strata 0.2.29 (engine strata-q4-lite 0.1.77, CUDA 13), our UD-IQ4_XS file:**
+
+- Install: Terminal 61 MB + engine 695 MB; one-time prepared copy `trunk40-UD-IQ4_XS.gguf` 19.9 GB (expert and PLE
+  bytes unchanged; 302 small tensors rounded to its format, max |err| 0.0156). Inside the Claude app its files land in
+  the app's virtualised `AppData\Local\Packages\Claude_...\LocalCache\Local\Strata`. `strata launch` reported a failed
+  start twice; `strata serve --profile %LOCALAPPDATA%\Strata\launch\ud-iq4_xs-32k.json` works (ready in ~40 s, 2,847
+  experts / 4.5 GB cached in VRAM, 10.4 GB used, `--parallel 1`, thinking off, MTP on).
+- Speed: prompt reading ~2,700 tok/s (llama.cpp ~1000), writing 63-77 tok/s (38-51), a coin request ~18 s.
+  The 9-request burst: **79.7 s** (llama.cpp cold 108.7 s, with the route 74.7 s; Gemma 61.8 s), 0 HTTP failures.
+- **Structured output fails our requirement, as predicted:** without the Python `jsonschema` package Strata checks
+  only that the answer is one JSON object; with it, a mismatch is an HTTP 502. The schema is never enforced while
+  decoding. The preflight post line came back as a claim with no voice opener. In the coin reads 26 requests were
+  answered but only 17 replies passed our checks; after the rejects the tagger backed off and the run stalled
+  (idle 13:40-13:49), so the probe was stopped with no accuracy result.
+- Not usable as the live engine until it ships grammar-constrained decoding (see Strata issue #3758 / PR #4222).
+
+### Dec 9: scoring fixed, blind judges, Qwen-only variants (offline; no GPU, Ollama untouched)
+
+The owner wants Qwen4. An analysis (scratchpad shapefix/: data/results.md, code/NOTES.md) found:
+- **The probe flattered Gemma.** It left unanswered coins out of the count, and the plain and live runs scored
+  different coin sets. Counted strictly (unanswered = wrong) on the live shape, Qwen leads: fair 73, Qwen
+  65.8 / 67.1 / 65.8 against Gemma 49.3 / 58.9 / 69.9 (quick / plain / careful); all 150 coins, 60.7 / 58.0 / 59.3
+  against 40.7 / 46.7 / 53.3.
+- **Qwen's real live-shape loss** is 7-8 of 71 coins. All of them are reference-"none" coins: Qwen opens a "new" story for
+  a coin's own product, or joins an [older] recalled story.
+- **The live system text contradicts the grammar Qwen is sent:** "always fill every field", "refs/parody_of always
+  given" against the trim notes. The schema is answer-first. Under trim, Qwen dropped the coin line on 57 of 76
+  "none" entries (a bug for the site).
+- **ref3 cannot hold "new"** (it is stored production reads), so every "new" answer is scored wrong.
+
+**Blind judges** (3, majority; 80 disputed coins: all 40 reference-none coins plus 40 where Qwen and Gemma differ;
+scratchpad shapefix/judges/; scored offline from the recorded w2 and gemma-live replies):
+
+| Against the judges, strict | Quick | Plain | Careful |
+|---|---|---|---|
+| Qwen4, exact story | 63.8 % | 60.0 % | 58.8 % |
+| Gemma, exact story | 26.3 % | 37.5 % | 43.8 % |
+| Qwen4, kind only | 70.0 % | 66.3 % | 67.5 % |
+| Gemma, kind only | 36.3 % | 40.0 % | 52.5 % |
+
+- On judge-"none" coins they are level (Qwen 16-17 of 22, Gemma 15-20).
+- On judge-"existing" coins Qwen names the story on 25-29 of 45, Gemma on 4-14.
+- Qwen's careful-read misses: 10 existing coins answered "new", 8 answered "none".
+
+Caveats:
+- The judges are Claude agents.
+- They saw every answer as an unattributed, shuffled candidate.
+- The 80 coins were picked because they were disputed.
+
+**Built (tests pass, off by default; Gemma's bodies byte-identical, checked on 28,776 request/option pairs):**
+- **toOpenAI / openaiClientFactory options:**
+  - `qwenText`: a Qwen-only system text. The OUTPUT paragraph is written from the schema actually sent. It adds an
+    own-product rule ("a coin that only promotes its own product, app, ... is none unless ..."). Topics, about and nk
+    "never decide kind". The rewrite is exact-once replacements; a missing anchor falls back to the plain text and is
+    counted in `qwenTextMisses`.
+  - `order: "evidence"`: n, line, then kind and the rest, with line required in every branch.
+  - `keepNoneLine`: the line-drop fix on its own.
+  - With tune, an option passed explicitly overrides TUNE.
+- **local-model-probe:**
+  - Strict scoring is the headline. It also reports the answered-only figure and a none/filed split, over three coin
+    sets: fair, all, and `--coins`. `--labels` scores against the judges.
+  - `--freeze <dump>` re-sends the recorded requests, so the narratives and recalls stay fixed while the DB moves;
+    `--freeze-strict on`. Loose matches between copycat coins are refused.
+  - `--replies-from <dump>` answers from the recorded replies, with no model. Replaying w2 and gemma-live reproduces
+    every published figure.
+  - Pass-through flags: `--qwen-text`, `--order`, `--keep-none-line`.
+- **The window-7 script** (scratchpad shapefix/window7.sh, not run; Ollama stop/start lines need the owner's OK): frozen
+  arms on the w2 requests.
+  - Arms: 0 baseline; 1 keep-none-line; 2 qwen-text; 3 evidence; 4 qwen-text + evidence; 5 arm 4 with compact off;
+    6a/6b arm 4 with card sampling, presence_penalty 0, seeds 1 and 2.
+  - Each arm takes about 13 min. The default is `ARMS="4 2 3"` (~45 min); a second window would run `ARMS="1 5 6a 6b 0"`.
+
 ## Stage 3 - into main (Opus, ~30 min; owner says commit/push)
 
 - Never check out the branch in the live tree or run the server from the worktree.

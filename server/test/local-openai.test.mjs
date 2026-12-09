@@ -445,3 +445,242 @@ test("stage 2 fixes (tune only): topics note on tagger reads with topics, topics
   assert.equal(r.ok, true);
   assert.deepEqual([r.answers[0].refs, r.answers[0].parody, r.answers[0].nk, r.answers[0].about, r.answers[0].topics], [[], null, null, null, ["opium", "bird"]]);
 });
+
+// ---- Dec 9 Qwen variants: qwenText, order "evidence", keepNoneLine; explicit options over TUNE ----
+
+/** Every tagger request shape the live system can send (pictures, refs, batch, kind, cont, topics), three coins, a story offered (an [older] one with cont). */
+function taggerVariants() {
+  const out = [];
+  for (const pictures of [false, true]) for (const refs of [false, true]) for (const batch of [false, true]) for (const kind of [false, true]) for (const cont of [false, true]) for (const topics of [false, true]) {
+    const req = buildRequest({ model: "local", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], recalled: cont ? [{ id: 3, title: "old dog", theme: "animals" }] : null, pictures, refs, things: [{ id: 1, kind: "person", name: "X" }], batch: batch ? { hint: { word: "a", coins: 3 }, page: ["p"] } : null, kind, cont, topics });
+    out.push({ req, name: JSON.stringify({ pictures, refs, batch, kind, cont, topics }) });
+  }
+  return out;
+}
+const sysOf = (r) => (Array.isArray(r.system) ? r.system.map((b) => b.text).join("") : r.system);
+const sentSchema = (o) => o.response_format.json_schema?.schema;
+const entryShapes = (s) => { const c = s.properties.coins ?? s.properties.c, first = c.prefixItems?.[0] ?? c.items; return first.anyOf ?? [first]; };
+const kindOf = (b) => (b.properties.kind ?? b.properties.k)?.const ?? "all";
+async function nonTaggerRequests() {
+  const { buildTopicsRequest } = await import("../lib/narrtags.mjs");
+  const pl = await import("../lib/post-lines.mjs"), sh = await import("../lib/story-headers.mjs"), th = await import("../lib/themes.mjs");
+  return [
+    buildTopicsRequest({ coins: [coin("a"), coin("b")] }),
+    pl.buildRequest({ posts: [{ handle: "a", text: "GTA 6 has dogs that wait by their owners", at: 1 }], nowS: 2, variant: "local" }),
+    th.buildPairRequest({ a: { tag: "x", coins: 2, shown: [] }, b: { tag: "y", coins: 2, shown: [] }, together: { coins: 1, deployers: 1 } }),
+    th.buildPickRequest({ tag: "dog", list: ["a", "b"] }),
+    { model: "x", max_tokens: 100, system: "s", messages: [{ role: "user", content: "u" }], output_config: { format: { type: "json_schema", schema: sh.REPLY_SCHEMA } } },
+  ];
+}
+const SHAPES = [{}, { tune: true }, { lean: true }, { lean: true, compact: true }, { lean: true, trim: "fields" }, { lean: true, trim: true, compact: true }, { trim: "fields" }, { exact: false, lean: true }, { tune: true, voice: false }, { tune: true, pairNote: "\n\nP" }];
+
+test("new options off: every body as before (the pre-Dec 9 pipeline restated from its parts), tune on and off, tagger, post-lines, topics-only, Pair and other schemas", async () => {
+  const m = await import("../lib/local-openai.mjs");
+  // the pipeline as it was: tune replaced the five switches, the notes in this order, the schema in this order
+  const before = (req, { tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = m.PAIR_NOTE, voice = true }) => {
+    if (tune) ({ exact, lean, compact, trim, sameNew } = m.TUNE);
+    let system = sysOf(req), schema = req.output_config?.format?.schema ?? null;
+    const text = typeof req.messages[0].content === "string" ? req.messages[0].content : req.messages[0].content.map((b) => b?.text ?? "").join("");
+    const tagger = m.isTaggerSchema(schema), topicsOnly = m.isTopicsOnlySchema(schema), postLines = m.isPostLinesSchema(schema);
+    const withTopics = topicsOnly || (tagger && !!schema.properties.coins.items.properties.topics);
+    if (!tagger) exact = lean = compact = trim = sameNew = ids = false;
+    if (tune && withTopics) system += m.TOPICS_NOTE;
+    if (tune && postLines) system += m.POST_LINES_NOTE;
+    if (tune && voice && postLines && schema) schema = m.voiceSchema(schema) ?? schema;
+    if (tune && pairNote && m.isPairSchema(schema)) system += pairNote;
+    if (exact && schema) schema = m.exactCoins(schema, text);
+    if (lean && schema) schema = m.leanSchema(schema, ids ? m.offeredIds(text) : null);
+    if (sameNew && schema) system += m.SAME_NEW_NOTE;
+    if (trim && schema) { const dropN = trim !== "fields"; const t = m.trimSchema(schema, { dropN }); if (t) { schema = t; system += (dropN ? m.TRIM_N_NOTE : "") + m.TRIM_NOTE + m.trimFieldsNote(t); } }
+    if (compact && schema) { const s = m.shortKeys(schema); if (s) { schema = s.schema; system += `\n\nReply with short JSON keys: ${s.legend}. Each short key holds exactly what its long field above holds.`; } }
+    return { system, schema };
+  };
+  const reqs = [...taggerVariants().map((v) => v.req), ...(await nonTaggerRequests())];
+  let n = 0;
+  for (const r of reqs) for (const c of SHAPES) {
+    const o = toOpenAI(r, { model: "q", ...c }), want = before(r, c);
+    assert.equal(o.messages[0].content, want.system, JSON.stringify(c));
+    assert.deepEqual(sentSchema(o) ?? null, want.schema, JSON.stringify(c));
+    // the new options at their defaults change nothing either
+    assert.deepEqual(toOpenAI(r, { model: "q", ...c, qwenText: false, order: "answer", keepNoneLine: false }), o);
+    n++;
+  }
+  assert.equal(n, reqs.length * SHAPES.length);
+  // the client sends the same bodies with the switches left undefined (tune decides) as toOpenAI does
+  const r = taggerVariants().at(-1).req;
+  let sent;
+  const fetchFn = async (u, init) => { if (init?.body) { sent = JSON.parse(init.body); return { ok: true, json: async () => ({ choices: [{ message: { content: "{}" } }] }) }; } return { ok: false, status: 404, json: async () => ({}) }; };
+  for (const c of [{}, { tune: true }, { lean: true, trim: "fields", compact: true }]) {
+    await (await openaiClientFactory({ model: "q", fetchFn, ...c })()).messages.create(r);
+    assert.deepEqual(sent, JSON.parse(JSON.stringify(toOpenAI(r, { model: "q", ...c }))), JSON.stringify(c));
+  }
+});
+
+test("qwenText: only tagger schemas change; every anchor found in every tagger variant and shape; no contradicting line left", async () => {
+  const { qwenSystemText, isQwenTextMissed, QWEN_SELF_PROMO, QWEN_TOPICS_NOTE, TOPICS_NOTE, TRIM_NOTE, TRIM_NOTE_KEEP_LINE } = await import("../lib/local-openai.mjs");
+  for (const r of await nonTaggerRequests()) for (const c of SHAPES) assert.deepEqual(toOpenAI(r, { model: "q", ...c, qwenText: true }), toOpenAI(r, { model: "q", ...c }), "not a tagger schema: as without");
+  const shapes = [...SHAPES, { tune: true, order: "evidence" }, { tune: true, keepNoneLine: true }, { tune: true, compact: false }, { lean: true, trim: true, order: "evidence" }, { exact: false, order: "evidence" }];
+  for (const { req, name } of taggerVariants()) for (const c of shapes) {
+    const o = toOpenAI(req, { model: "q", ...c, qwenText: true }), plain = toOpenAI(req, { model: "q", ...c });
+    const s = o.messages[0].content, tag = `${name} ${JSON.stringify(c)}`;
+    assert.equal(isQwenTextMissed(o), false, tag);
+    assert.deepEqual([o.messages[1], o.response_format, o.max_tokens], [plain.messages[1], plain.response_format, plain.max_tokens], `only the system text changes: ${tag}`);
+    for (const gone of ["Always fill every field", "is always given", "can still be about something", "Name the coin's own subject instead", "When you give about, it names the coin's own subject", TRIM_NOTE, TRIM_NOTE_KEEP_LINE, "when empty."]) assert.ok(!s.includes(gone), `${gone}: ${tag}`);
+    assert.equal(s.split(QWEN_SELF_PROMO).length, 2, tag);
+    assert.equal(s.split("\n\nOUTPUT\nReturn one entry per coin, in coin order").length, 2, tag);
+    if (c.tune && /"topics":true/.test(name)) { assert.ok(s.includes(QWEN_TOPICS_NOTE) && !s.includes(TOPICS_NOTE), tag); }
+    if (/"kind":true/.test(name)) assert.match(s, /they never decide kind\./, tag);
+    if (/"cont":true/.test(name)) assert.match(s, /Such a subject still needs a story other coins could share/, tag);
+    // the OUTPUT lists each kind's fields in the order the grammar writes them (required first, then optional)
+    const long = entryShapes(sentSchema(toOpenAI(req, { model: "q", ...c, compact: false })));
+    for (const b of long) {
+      const keys = Object.keys(b.properties), req2 = keys.filter((k) => b.required.includes(k)), opt = keys.filter((k) => !b.required.includes(k));
+      const line = b.properties.kind?.const ? s.split("\n").find((l) => l.startsWith(`- "${b.properties.kind.const}": `)) : s.split("\n").find((l) => l.startsWith("Every entry writes these fields"));
+      assert.ok(line?.includes(req2.join(", ") + (opt.length ? "; then " : ".")), `${kindOf(b)} ${tag}: ${line}`);
+    }
+    // straight from the function: nothing missing
+    assert.deepEqual(qwenSystemText(sysOf(req), sentSchema(toOpenAI(req, { model: "q", ...c, compact: false }))).missing, [], tag);
+  }
+});
+
+test("qwenText: a missing anchor refuses the whole rewrite: the text goes out unmodified, the body is marked and the client counts it", async () => {
+  const { qwenSystemText, isQwenTextMissed } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "local", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true, cont: true, recalled: [{ id: 3, title: "x", theme: "other" }] });
+  const sys = sysOf(req), schema = sentSchema(toOpenAI(req, { model: "q", tune: true, compact: false }));
+  assert.deepEqual(qwenSystemText(sys.replace("Always fill every field", "Fill every field"), schema).missing, ["output"]);
+  assert.deepEqual(qwenSystemText(sys.replace("can still be about something", "x"), schema).missing, ["topics"]);
+  assert.deepEqual(qwenSystemText(sys.replace("names the coin's own subject", "names it"), schema).missing, ["cont"]);
+  assert.deepEqual(qwenSystemText(`${sys}\n${sys}`, schema).missing.length > 0, true, "an anchor twice is missing too");
+  assert.deepEqual(qwenSystemText("no tagger text", schema).text, null);
+  // a field in the schema whose section is not in the text: refused (kind)
+  assert.ok(qwenSystemText(sys.replace("Otherwise nk \"other\" and about \"\".", ""), schema).missing.includes("kind"));
+  // through toOpenAI and the client
+  const broken = { ...req, system: [{ type: "text", text: sys.replace("Always fill every field", "Fill every field") }] };
+  const o = toOpenAI(broken, { model: "q", tune: true, qwenText: true });
+  assert.equal(isQwenTextMissed(o), true);
+  assert.deepEqual(o, toOpenAI(broken, { model: "q", tune: true }), "unmodified: as without qwenText");
+  assert.equal(isQwenTextMissed(toOpenAI(req, { model: "q", tune: true, qwenText: true })), false);
+  const stats = {};
+  const fetchFn = async (u, init) => (init?.body ? { ok: true, json: async () => ({ choices: [{ message: { content: "{}" } }] }) } : { ok: false, status: 404, json: async () => ({}) });
+  const client = await openaiClientFactory({ model: "q", tune: true, qwenText: true, fetchFn, stats })();
+  await client.messages.create(req);
+  assert.equal(stats.qwenTextMisses, undefined);
+  await client.messages.create(broken);
+  assert.equal(stats.qwenTextMisses, 1);
+});
+
+test("order evidence: n, line, kind, then the rest in every shape (exact, lean, trim, compact, items); line required everywhere, none too", async () => {
+  const { evidenceSchema } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "local", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
+  const cases = [
+    [{ tune: true, order: "evidence" }, "l", "k", "n"],
+    [{ tune: true, compact: false, order: "evidence" }, "line", "kind", "n"],
+    [{ lean: true, trim: true, compact: true, order: "evidence" }, "l", "k", null],
+    [{ order: "evidence" }, "line", "kind", "n"],
+    [{ exact: false, lean: true, order: "evidence" }, "line", "kind", "n"],
+    [{ exact: false, order: "evidence" }, "line", "kind", "n"],
+  ];
+  for (const [c, l, k, n] of cases) {
+    const s = sentSchema(toOpenAI(req, { model: "q", ...c })), coins = s.properties.coins ?? s.properties.c;
+    const entries = coins.prefixItems ?? [coins.items];
+    if (c.exact !== false) assert.equal(entries.length, 3);
+    for (const e of entries) for (const b of e.anyOf ?? [e]) {
+      const keys = Object.keys(b.properties), tag = `${JSON.stringify(c)} ${kindOf(b)}`;
+      assert.deepEqual(keys.slice(0, n ? 3 : 2), n ? [n, l, k] : [l, k], tag);
+      assert.ok(b.required.includes(l), `line required: ${tag}`);
+      // the grammar writes required fields first: line is still 2nd (or 1st without n)
+      assert.deepEqual(keys.filter((x) => b.required.includes(x)).slice(0, n ? 3 : 2), n ? [n, l, k] : [l, k], tag);
+      assert.deepEqual(b.required, keys.filter((x) => b.required.includes(x)), "required in property order");
+    }
+    // the same fields as the answer order, only moved
+    const a = sentSchema(toOpenAI(req, { model: "q", ...c, order: "answer" })), ac = a.properties.coins ?? a.properties.c;
+    const ae = ac.prefixItems ?? [ac.items];
+    entries.forEach((e, i) => (e.anyOf ?? [e]).forEach((b, j) => assert.deepEqual(Object.keys(b.properties).sort(), Object.keys((ae[i].anyOf ?? [ae[i]])[j].properties).sort())));
+  }
+  assert.throws(() => toOpenAI(req, { model: "q", order: "decision" }), /order must be/);
+  const other = { type: "object", properties: { tags: { type: "array", items: { type: "string" } } } };
+  assert.equal(evidenceSchema(other), other);
+  // not a tagger schema: order is ignored
+  const pl = await import("../lib/post-lines.mjs");
+  const p = pl.buildRequest({ posts: [{ handle: "a", text: "x y z", at: 1 }], nowS: 2, variant: "local" });
+  assert.deepEqual(toOpenAI(p, { model: "q", tune: true, order: "evidence", keepNoneLine: true }), toOpenAI(p, { model: "q", tune: true }));
+});
+
+test("keepNoneLine: with trim a none entry's line stays required (answer order kept); evidence implies it; the trim note no longer says to leave the line out", async () => {
+  const { TRIM_NOTE, TRIM_NOTE_KEEP_LINE } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "local", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
+  const none = (c) => entryShapes(sentSchema(toOpenAI(req, { model: "q", ...c }))).find((b) => kindOf(b) === "none");
+  assert.deepEqual(none({ tune: true }).required, ["n", "k", "tp"], "today: line optional, written after topics");
+  assert.deepEqual(none({ tune: true, keepNoneLine: true }).required, ["n", "k", "l", "tp"]);
+  assert.deepEqual(Object.keys(none({ tune: true, keepNoneLine: true }).properties).slice(0, 3), ["n", "k", "l"], "answer order kept");
+  assert.deepEqual(none({ tune: true, order: "evidence" }).required, ["n", "l", "k", "tp"]);
+  assert.deepEqual(none({ tune: true, order: "evidence", keepNoneLine: false }).required, ["n", "l", "k", "tp"], "evidence implies it");
+  assert.deepEqual(none({ lean: true, trim: true, keepNoneLine: true }).required, ["kind", "line", "topics"]);
+  const sys = (c) => toOpenAI(req, { model: "q", ...c }).messages[0].content;
+  assert.ok(sys({ tune: true }).includes(TRIM_NOTE));
+  assert.ok(sys({ tune: true, keepNoneLine: true }).includes(TRIM_NOTE_KEEP_LINE) && !sys({ tune: true, keepNoneLine: true }).includes(TRIM_NOTE));
+  assert.ok(!sys({ tune: true, order: "evidence" }).includes(TRIM_NOTE));
+  // with the Qwen text the OUTPUT says the line is written for every coin
+  assert.match(sys({ tune: true, keepNoneLine: true, qwenText: true }), /line is written for every coin, "none" too/);
+  assert.match(sys({ tune: true, qwenText: true }), /a "none" coin then leaves it out/);
+  // without trim nothing to keep: the line was required already
+  assert.deepEqual(toOpenAI(req, { model: "q", lean: true, keepNoneLine: true }), toOpenAI(req, { model: "q", lean: true }));
+});
+
+test("an evidence-order reply (short keys, trimmed, n dropped) reads back through longKeys, numberCoins and readReply to the same coins as the answer-order reply", async () => {
+  const { readReply } = await import("../lib/narrtags.mjs");
+  const req = buildRequest({ model: "local", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
+  const line = { s: "Dug", h: "New character introduced", ks: ["Dug"] }, empty = { s: "", h: "", ks: [] };
+  // the same answers written in the two orders the grammars allow
+  const answer = { c: [
+    { n: 1, k: "existing", i: 7, l: line, rf: [], nk: "other", a: "", tp: ["ai"] },
+    { n: 2, k: "new", t: "dog meme", th: "animals", l: line, rf: [{ i: 0, name: "Dug", k: "product", span: "Dug" }], nk: "meme_character", a: "Dug", tp: ["dug"] },
+    { n: 3, k: "none", l: empty, tp: [] }, // an empty line, as Gemma's full schema always writes it (the evidence grammar requires one)
+  ] };
+  const evidence = { c: [
+    { n: 1, l: line, k: "existing", i: 7, rf: [], nk: "other", a: "", tp: ["ai"] },
+    { n: 2, l: line, k: "new", t: "dog meme", th: "animals", rf: [{ i: 0, name: "Dug", k: "product", span: "Dug" }], nk: "meme_character", a: "Dug", tp: ["dug"] },
+    { n: 3, l: empty, k: "none", tp: [] },
+  ] };
+  const dropN = { c: evidence.c.map(({ n, ...e }) => e) };
+  const read = async (c, reply) => {
+    let sent;
+    const fetchFn = async (u, init) => { if (!init?.body) return { ok: false, status: 404, json: async () => ({}) }; sent = JSON.parse(init.body); return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(reply) }, finish_reason: "stop" }] }) }; };
+    const a = await (await openaiClientFactory({ model: "q", fetchFn, ...c })()).messages.create(req);
+    return { r: readReply(a.content[0].text, { count: 3, offered: new Set([7]), refs: true, kind: true, topics: true }), sent };
+  };
+  const A = await read({ tune: true }, answer), E = await read({ tune: true, order: "evidence" }, evidence), T = await read({ lean: true, trim: true, compact: true, order: "evidence" }, dropN);
+  assert.equal(Object.keys(E.sent.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf[0].properties)[1], "l");
+  assert.ok(!("n" in T.sent.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf[0].properties));
+  for (const x of [A, E, T]) assert.equal(x.r.ok, true);
+  assert.deepEqual(E.r, A.r);
+  assert.deepEqual(T.r, A.r);
+  assert.deepEqual(A.r.answers.map((a) => a.kind), ["existing", "new", "none"]);
+  assert.equal(A.r.answers[1].line.subject, "Dug");
+  assert.equal(A.r.answers[1].refs[0].kind, "product", "a ref's own k comes back as kind");
+});
+
+test("explicit options win over TUNE (tune gives only the defaults); without tune nothing changes", async () => {
+  const { TUNE, SAME_NEW_NOTE } = await import("../lib/local-openai.mjs");
+  const req = buildRequest({ model: "local", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
+  const o = (c) => toOpenAI(req, { model: "q", ...c });
+  const t = o({ tune: true });
+  assert.ok(sentSchema(t).properties.c, "tune: short keys");
+  assert.deepEqual(o({ tune: true, ...TUNE }), t, "TUNE's own values passed: the same");
+  assert.deepEqual(o({ tune: true, compact: undefined, lean: undefined }), t, "undefined is not given");
+  const noCompact = o({ tune: true, compact: false });
+  assert.ok(sentSchema(noCompact).properties.coins && !noCompact.messages[0].content.includes("short JSON keys"));
+  assert.deepEqual(entryShapes(sentSchema(noCompact)).map(kindOf), ["existing", "new", "none"], "still lean");
+  assert.ok(!entryShapes(sentSchema(o({ tune: true, lean: false, compact: false })))[0].anyOf && kindOf(entryShapes(sentSchema(o({ tune: true, lean: false, compact: false })))[0]) === "all");
+  assert.ok(!o({ tune: true, sameNew: false }).messages[0].content.includes(SAME_NEW_NOTE));
+  assert.ok(!o({ tune: true, trim: false }).messages[0].content.includes("Leave out \"retitle\""));
+  assert.equal(sentSchema(o({ tune: true, exact: false })).properties.c.items.anyOf.length, 3, "not a tuple");
+  assert.deepEqual(o({ tune: true, trim: true }).response_format.json_schema.schema.properties.c.prefixItems[0].anyOf[0].required.includes("n"), false, "trim true over fields");
+  // the client passes them through
+  let sent;
+  const fetchFn = async (u, init) => { if (init?.body) { sent = JSON.parse(init.body); return { ok: true, json: async () => ({ choices: [{ message: { content: "{}" } }] }) }; } return { ok: false, status: 404, json: async () => ({}) }; };
+  await (await openaiClientFactory({ model: "q", tune: true, compact: false, fetchFn })()).messages.create(req);
+  assert.ok(sent.response_format.json_schema.schema.properties.coins);
+  // no tune: the old defaults (exact on, the rest off)
+  assert.deepEqual(o({}), o({ exact: true, lean: false, compact: false, trim: false, sameNew: false }));
+});

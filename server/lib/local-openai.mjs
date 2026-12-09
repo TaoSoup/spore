@@ -141,9 +141,23 @@ export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
  * json_object); thinking off; `max_tokens` the request's. Claude-only fields (thinking, effort, cache_control) are left out.
  * The schema changes (`exact`: exactCoins, `lean`, `ids`, `sameNew`, `trim`, `compact`; `tune` = TUNE) apply only to a
  * tagger schema (isTaggerSchema, read before any change): every other request keeps its schema and system text.
+ * With `tune`, TUNE gives the defaults of exact, lean, compact, trim and sameNew; one of them passed (not undefined)
+ * wins, so a probe can run tune with compact off. Without tune they default as before (exact on, the rest off).
+ * Dec 9 variants, Qwen only, all off by default (tune does not turn them on), tagger schemas only:
+ * - `qwenText`: qwenSystemText's rewrite of the instructions (OUTPUT as the grammar sent, a coin that only promotes
+ *   its own product is "none", topics and about never decide kind), with QWEN_TOPICS_NOTE for TOPICS_NOTE and without
+ *   the trim notes (OUTPUT says it). An anchor not found: the text goes out unmodified and the body is marked
+ *   (isQwenTextMissed; the client counts it in stats.qwenTextMisses).
+ * - `order`: "answer" (as before) or "evidence" (evidenceSchema: n, then line, then kind and the rest; line required).
+ * - `keepNoneLine`: with trim, a "none" entry's line stays required (evidence implies it).
  */
-export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false, exact = true, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE, voice = true }) {
-  if (tune) ({ exact, lean, compact, trim, sameNew } = TUNE);
+export const ORDERS = Object.freeze(["answer", "evidence"]);
+export function toOpenAI(req, opts) {
+  const { model, sampling = DEFAULT_SAMPLING, tune = false, pairNote = PAIR_NOTE, voice = true } = opts;
+  const pick = (k, d) => (opts[k] !== undefined ? opts[k] : tune ? TUNE[k] : d);
+  let exact = pick("exact", true), lean = pick("lean", false), compact = pick("compact", false), trim = pick("trim", false), sameNew = pick("sameNew", false), ids = opts.ids ?? false;
+  let qwenText = !!opts.qwenText, order = opts.order ?? "answer", keepNoneLine = !!opts.keepNoneLine;
+  if (!ORDERS.includes(order)) throw new Error(`order must be one of ${ORDERS.join(", ")}`);
   let system = Array.isArray(req.system) ? req.system.map((b) => b?.text ?? "").join("") : String(req.system ?? "");
   const c = req.messages[0].content;
   let user;
@@ -164,22 +178,32 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
   let schema = req.output_config?.format?.schema ?? null;
   const tagger = isTaggerSchema(schema), topicsOnly = isTopicsOnlySchema(schema), postLines = isPostLinesSchema(schema);
   const withTopics = topicsOnly || (tagger && !!(schema.properties.coins.items.properties.topics));
-  if (!tagger) exact = lean = compact = trim = sameNew = ids = false;
-  if (tune && withTopics) system += TOPICS_NOTE;
-  if (tune && postLines) system += POST_LINES_NOTE;
+  if (!tagger) { exact = lean = compact = trim = sameNew = ids = qwenText = keepNoneLine = false; order = "answer"; }
+  const evidence = order === "evidence";
+  // the schema first (the notes below depend on it, not the other way round), then the system text in the same order
+  // of notes as before
   if (tune && voice && postLines && schema) schema = voiceSchema(schema) ?? schema;
-  if (tune && pairNote && isPairSchema(schema)) system += pairNote;
   let maxTokens = req.max_tokens;
   if (tune && topicsOnly) { const k = coinNumbers(userText)?.length ?? 0; maxTokens = Math.max(maxTokens ?? 0, TOPICS_ONLY_BASE + TOPICS_ONLY_OUT * k); }
   if (exact && schema) schema = exactCoins(schema, userText);
   if (lean && schema) schema = leanSchema(schema, ids ? offeredIds(userText) : null);
-  if (sameNew && schema) system += SAME_NEW_NOTE;
-  let trimmed = false;
+  let trimmed = false, trimNote = "";
   if (trim && schema) {
-    const dropN = trim !== "fields";
-    const t = trimSchema(schema, { dropN });
-    if (t) { schema = t; trimmed = dropN; system += (dropN ? TRIM_N_NOTE : "") + TRIM_NOTE + trimFieldsNote(t); }
+    const dropN = trim !== "fields", keepLine = keepNoneLine || evidence;
+    const t = trimSchema(schema, { dropN, keepNoneLine: keepLine });
+    if (t) { schema = t; trimmed = dropN; trimNote = (dropN ? TRIM_N_NOTE : "") + (keepLine ? TRIM_NOTE_KEEP_LINE : TRIM_NOTE) + trimFieldsNote(t); }
   }
+  if (evidence && schema) schema = evidenceSchema(schema);
+  let qwenMissed = false;
+  if (qwenText && schema) {
+    const q = qwenSystemText(system, schema);
+    if (q.text != null) { system = q.text; trimNote = ""; } else { qwenText = false; qwenMissed = true; }
+  }
+  if (tune && withTopics) system += qwenText ? QWEN_TOPICS_NOTE : TOPICS_NOTE;
+  if (tune && postLines) system += POST_LINES_NOTE;
+  if (tune && pairNote && isPairSchema(schema)) system += pairNote;
+  if (sameNew && schema) system += SAME_NEW_NOTE;
+  system += trimNote;
   let shortened = false;
   if (compact && schema) {
     const s = shortKeys(schema);
@@ -194,9 +218,12 @@ export function toOpenAI(req, { model, sampling = DEFAULT_SAMPLING, tune = false
   };
   if (trimmed) TRIMMED.add(body);
   if (shortened) SHORTENED.add(body);
+  if (qwenMissed) QWEN_MISSED.add(body);
   return body;
 }
-const SHORTENED = new WeakSet();
+const SHORTENED = new WeakSet(), QWEN_MISSED = new WeakSet();
+/** Whether toOpenAI was asked for the Qwen text but found an anchor missing, so the instructions went out unmodified. */
+export const isQwenTextMissed = (body) => QWEN_MISSED.has(body);
 /** Whether toOpenAI gave this body's schema short keys (its reply needs longKeys). */
 export const isShortened = (body) => SHORTENED.has(body);
 /** Whether toOpenAI trimmed this body's reply schema (its reply needs numberCoins). */
@@ -324,7 +351,14 @@ export function trimFieldsNote(schema) {
   return parts.length ? `\n\nAlso ${parts.join(", and ")}.` : "";
 }
 export const TRIM_NOTE = "\n\nLeave out \"retitle\" when it would be empty, and leave out \"line\" for a none coin that has no story line.";
-export function trimSchema(schema, { dropN = true } = {}) {
+/** TRIM_NOTE when a "none" entry keeps its line (keepNoneLine, or the evidence order). */
+export const TRIM_NOTE_KEEP_LINE = "\n\nLeave out \"retitle\" when it would be empty.";
+/**
+ * `keepNoneLine` (Dec 9): a "none" entry's line stays required. With it optional, llama.cpp writes the required fields
+ * first, so a live "none" entry became n, kind, topics and then maybe a line: Qwen left the line out on 57 of 76 such
+ * entries (6 of 180 in the plain shape), although THE LINE says a none coin keeps its line.
+ */
+export function trimSchema(schema, { dropN = true, keepNoneLine = false } = {}) {
   const arr = schema?.properties?.coins;
   if (!Array.isArray(arr?.prefixItems)) return null;
   const strip = (it) => {
@@ -333,7 +367,7 @@ export function trimSchema(schema, { dropN = true } = {}) {
     const { n, ...rest } = it.properties;
     const properties = dropN ? rest : { n, ...rest };
     const k = it.properties.kind?.const;
-    const optional = new Set([...(dropN ? ["n"] : []), ...TRIM_OPTIONAL_ALL, ...(k === "none" ? ["line", ...TRIM_OPTIONAL_NONE] : k === "existing" ? ["retitle"] : [])]);
+    const optional = new Set([...(dropN ? ["n"] : []), ...TRIM_OPTIONAL_ALL, ...(k === "none" ? [...(keepNoneLine ? [] : ["line"]), ...TRIM_OPTIONAL_NONE] : k === "existing" ? ["retitle"] : [])]);
     return { ...it, properties, required: (it.required ?? []).filter((p) => !optional.has(p)) };
   };
   return { ...schema, properties: { ...schema.properties, coins: { ...arr, prefixItems: arr.prefixItems.map(strip) } } };
@@ -347,6 +381,115 @@ export function numberCoins(text) {
   return JSON.stringify(v);
 }
 const TRIMMED = new WeakSet();
+
+/** `schema` with `fn` applied to every coin entry shape: each tuple entry or the items, each lean branch of them. */
+function mapEntries(schema, fn) {
+  const arr = schema?.properties?.coins;
+  if (arr?.type !== "array") return schema;
+  const one = (it) => (Array.isArray(it?.anyOf) ? { ...it, anyOf: it.anyOf.map(fn) } : fn(it));
+  const coins = Array.isArray(arr.prefixItems) ? { ...arr, prefixItems: arr.prefixItems.map(one) } : { ...arr, items: one(arr.items) };
+  return { ...schema, properties: { ...schema.properties, coins } };
+}
+/**
+ * Evidence first (Dec 9, `order: "evidence"`): in every shape Qwen wrote kind and then id or title as its 2nd and 3rd
+ * fields, before any evidence. Each coin entry becomes n, then line, then kind and the rest in their order, and line is
+ * required in every shape (a "none" too), so llama.cpp's required-first rule cannot move it. The reply keeps its keys, so
+ * longKeys, numberCoins and lib/narrtags.mjs readReply (which read by key) read it as before. Pure.
+ */
+export function evidenceSchema(schema) {
+  return mapEntries(schema, (it) => {
+    const p = it?.properties;
+    if (!p?.line || !p.kind) return it;
+    const keys = [...(p.n ? ["n"] : []), "line", "kind", ...Object.keys(p).filter((k) => k !== "n" && k !== "line" && k !== "kind")];
+    const req = new Set([...(it.required ?? []), "line"]);
+    return { ...it, properties: Object.fromEntries(keys.map((k) => [k, p[k]])), required: keys.filter((k) => req.has(k)) };
+  });
+}
+
+/**
+ * The Qwen text (Dec 9, `qwenText`): the shared instructions were written for Claude's structured output and Gemma's full
+ * schema, and under lean and trim they contradict the grammar Qwen gets ("Always fill every field", "refs is always
+ * given", then a note at the end to leave fields out). Qwen also over-labelled coins the reference calls "none": "new"
+ * for a coin's own app or product, and lines that push it to find a subject for every coin. Edits, each on an anchor
+ * that must be found exactly once (else the whole rewrite is refused):
+ * - OUTPUT: written from the schema actually sent (which fields each kind writes, in the order the grammar writes them,
+ *   which may be left out); the trim notes are then not sent.
+ * - After the "none" answer: a coin that only promotes its own product is "none" (QWEN_SELF_PROMO).
+ * - TOPICS, STORY KIND, STORIES CONTINUE: topics, nk and about describe the coin and never decide kind.
+ * - RETITLE and NAMED THINGS: "leave it out" where the grammar makes retitle or parody_of optional.
+ */
+const OUTPUT_HEAD = "\n\nOUTPUT\n";
+export const QWEN_ANCHORS = Object.freeze({
+  output: `${OUTPUT_HEAD}Return one entry per coin, with the same n. Always fill every field: id is the existing narrative's id, or 0 when kind is not "existing"; title is the new title, or "" when kind is not "new"; theme is the theme of a new narrative, or "other" when kind is not "new"; retitle is "" unless you suggest a wider title for the existing narrative; line is always given, with happened "" and keys [] when nothing is stated.`,
+  outputRefs: `${OUTPUT_HEAD}Return one entry per coin, with the same n. Always fill every field: id is the existing narrative's id, or 0 when kind is not "existing"; title is the new title, or "" when kind is not "new"; theme is the theme of a new narrative, or "other" when kind is not "new"; retitle is "" unless you suggest a wider title for the existing narrative; line is always given, with happened "" and keys [] when nothing is stated; refs is always given ([] when nothing specific is named); parody_of is always given (ticker "" and names [] when the coin is not one).`,
+  none: "or you are not sure. Do not guess from a ticker outside those rules.",
+  topics: "- Give topics with every kind, \"none\" too: a coin that tells no story can still be about something.",
+  kind: "Otherwise nk \"other\" and about \"\".",
+  cont: " When you give about, it names the coin's own subject.",
+  retitle: "It is a suggestion the server may ignore. Otherwise retitle is \"\".",
+  parody: "it never changes kind or line. Otherwise ticker \"\" and names [].",
+});
+/** The section headers whose anchors are then needed (a header present but its anchor not found refuses the rewrite). */
+const QWEN_HEADS = Object.freeze({ topics: "\n\nTOPICS (every coin, whatever its kind)\n", kind: "\n\nSTORY KIND (every coin)\n", cont: "\n\nSTORIES CONTINUE\n", named: "\n\nNAMED THINGS (every coin, whatever its kind)\n" });
+export const QWEN_SELF_PROMO = "\n- A coin that only promotes its own product, app, tool, service, charity or launch is \"none\", unless its text points at an outside story or event that other coins could share. Its own product is not a story.";
+/** TOPICS_NOTE for the Qwen text: the same banned words, without "Name the coin's own subject instead". */
+export const QWEN_TOPICS_NOTE = "\n\nTopics: never \"meme\", \"memecoin\", \"meme coin\", \"crypto\", \"token\" or \"coin\": every coin here is one, so they tell a reader nothing. Use words from the coin's own name and text instead (\"Opium Bird\": \"opium\", \"bird\"; \"LIBRA\": \"libra\"). Topics never decide kind.";
+
+const isOptional = (b, f) => !!b?.properties?.[f] && !(b.required ?? []).includes(f);
+const andList = (a) => (a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} and ${a.at(-1)}`);
+/** The OUTPUT paragraph for the entry shapes `branches` (long keys): per kind, the fields in the grammar's order (required first, then optional), then what each holds. */
+export function qwenOutputText(branches) {
+  const lean = branches.length > 1 || typeof branches[0]?.properties?.kind?.const === "string";
+  const props = new Set(branches.flatMap((b) => Object.keys(b.properties ?? {})));
+  const shape = (b) => {
+    const keys = Object.keys(b.properties ?? {}), req = keys.filter((k) => !isOptional(b, k)), opt = keys.filter((k) => isOptional(b, k));
+    return `${req.join(", ")}${opt.length ? `; then ${andList(opt)}, only when ${opt.length > 1 ? "they say" : "it says"} something` : ""}.`;
+  };
+  const opt = (f) => branches.some((b) => isOptional(b, f));
+  const out = [props.has("n") ? "Return one entry per coin, in coin order, with the same n." : "Return one entry per coin, in coin order, without n."];
+  if (lean) out.push("Each kind writes only the fields listed for it, in this order:", ...branches.map((b) => `- "${b.properties.kind.const}": ${shape(b)}`));
+  else out.push(`Every entry writes these fields, in this order: ${shape(branches[0])}`);
+  const say = [];
+  if (props.has("id")) say.push(lean ? "id is a listed narrative's id." : "id is the existing narrative's id, or 0 when kind is not \"existing\".");
+  if (props.has("title")) say.push(lean ? "title and theme are the new story's title and theme." : "title is the new title, or \"\" when kind is not \"new\"; theme is the theme of a new narrative, or \"other\" when kind is not \"new\".");
+  if (props.has("retitle")) say.push(opt("retitle") ? "retitle is a wider title you suggest for the listed narrative." : "retitle is \"\" unless you suggest a wider title for the listed narrative.");
+  if (props.has("line")) say.push(opt("line") ? "line has happened \"\" and keys [] when nothing is stated; a \"none\" coin then leaves it out." : "line is written for every coin, \"none\" too, with happened \"\" and keys [] when nothing is stated.");
+  if (props.has("refs")) say.push(opt("refs") ? "refs is [] when nothing specific is named; a \"none\" coin then leaves it out." : "refs is [] when nothing specific is named.");
+  if (props.has("parody_of")) say.push(opt("parody_of") ? "parody_of only for a coin that is one." : "parody_of has ticker \"\" and names [] when the coin is not one.");
+  if (props.has("nk")) say.push("nk and about: see STORY KIND.");
+  if (props.has("topics")) say.push("topics: see TOPICS.");
+  return `${out.join("\n")}\n${say.join(" ")}`;
+}
+/**
+ * `text` (a tagger's instructions) rewritten for Qwen against `schema` (the reply schema as sent, long keys, after
+ * exact/lean/trim/order): `{ text, missing: [] }`, or `{ text: null, missing: [anchor names] }` when an anchor the text or
+ * the schema needs is not in it exactly once (the caller then sends the text unmodified). Pure.
+ */
+export function qwenSystemText(text, schema) {
+  const arr = schema?.properties?.coins, first = arr?.prefixItems?.[0] ?? arr?.items;
+  const branches = Array.isArray(first?.anyOf) ? first.anyOf : first?.properties ? [first] : null;
+  if (!branches) return { text: null, missing: ["schema"] };
+  const props = new Set(branches.flatMap((b) => Object.keys(b.properties ?? {})));
+  const has = (h) => text.includes(h);
+  const noneNk = branches.some((b) => b.properties?.kind?.const === "none" && isOptional(b, "nk"));
+  const A = QWEN_ANCHORS;
+  const edits = [
+    ["output", props.has("refs") ? A.outputRefs : A.output, `${OUTPUT_HEAD}${qwenOutputText(branches)}`],
+    ["none", A.none, `${A.none}${QWEN_SELF_PROMO}`],
+  ];
+  if (props.has("topics") || has(QWEN_HEADS.topics)) edits.push(["topics", A.topics, "- Give topics with every kind, \"none\" too. Topics only describe the coin: they never make it \"existing\" or \"new\", and a coin with topics but no story other coins could share is still \"none\"."]);
+  if (props.has("nk") || has(QWEN_HEADS.kind)) edits.push(["kind", A.kind, `Otherwise nk "other" and about ""${noneNk ? ", and a \"none\" coin leaves both out" : ""}. nk and about describe the story you chose; they never decide kind.`]);
+  if (has(QWEN_HEADS.cont)) edits.push(["cont", A.cont, " Such a subject still needs a story other coins could share, by the rules above; else \"none\". When you give about, it names that subject."]);
+  if (branches.some((b) => isOptional(b, "retitle"))) edits.push(["retitle", A.retitle, "It is a suggestion the server may ignore. Otherwise leave retitle out."]);
+  if (props.has("parody_of") && branches.every((b) => !b.properties?.parody_of || isOptional(b, "parody_of"))) edits.push(["parody", A.parody, "it never changes kind or line. Otherwise leave parody_of out."]);
+  const missing = [];
+  let out = text;
+  for (const [name, from, to] of edits) {
+    if (out.split(from).length !== 2) { missing.push(name); continue; }
+    out = out.replace(from, () => to);
+  }
+  return missing.length ? { text: null, missing } : { text: out, missing };
+}
 
 /** The coin numbers of a request's `<coins>` block (`"n": 1` ...), or null when there is no such block. */
 export function coinNumbers(text) {
@@ -395,7 +538,9 @@ function originOf(host) {
  * carries `model`, `local: true`, `usage` and `timing` ({ totalMs, promptMs, genMs, promptPerS, genPerS } from
  * llama-server's `timings` when it sends them). `stats` (shared object, optional) counts `thinkingLeaks`.
  * `numCtx` is not sent (the server's -c decides); LocalRoute uses its own copy to refuse a request that will not fit.
- * `tune` (NARRATIVE_LOCAL_TUNE): the tagger's coin reads in the TUNE shape (toOpenAI); the single switches are the probes'.
+ * `tune` (NARRATIVE_LOCAL_TUNE): the tagger's coin reads in the TUNE shape (toOpenAI); the single switches are the probes'
+ * (exact, compact, lean, trim, sameNew: left undefined they follow tune; qwenText, order, keepNoneLine: toOpenAI's Dec 9
+ * variants, off by default). `stats.qwenTextMisses` counts requests whose Qwen text fell back to the unmodified text.
  * `vision()`: whether the server reads pictures ("yes", "no", "unknown"), from llama-server's GET /props
  * (`modalities.vision`), read again after VISION_TTL_MS; a failed read is never kept (the last answer stays and the
  * next call tries again); a 404 or no such field is "unknown". The tagger leaves pictures out on "no"
@@ -404,7 +549,7 @@ function originOf(host) {
 export const VISION_TTL_MS = 5 * 60_000;
 /** After a failed /props read, the next one waits this long (ms). */
 export const VISION_RETRY_MS = 15_000;
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, compact = false, lean = false, trim = false, ids = false, sameNew = false, pairNote = PAIR_NOTE, voice = true, fetchFn = fetch, stats = null, now = Date.now }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, exact, compact, lean, trim, ids = false, sameNew, qwenText = false, order = "answer", keepNoneLine = false, pairNote = PAIR_NOTE, voice = true, fetchFn = fetch, stats = null, now = Date.now }) => {
   const base = originOf(host);
   void numCtx;
   // retryAt: after a failed read (server down, or 503 while it loads the model) the value is not kept, but the next read
@@ -431,7 +576,8 @@ export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx =
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, tune, compact, lean, trim, ids, sameNew, pairNote, voice });
+        const body = toOpenAI(req, { model, sampling, tune, exact, compact, lean, trim, ids, sameNew, qwenText, order, keepNoneLine, pairNote, voice });
+        if (stats && isQwenTextMissed(body)) stats.qwenTextMisses = (stats.qwenTextMisses ?? 0) + 1;
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });
         const ch = j?.choices?.[0], msg = ch?.message ?? {};
         let text = typeof msg.content === "string" ? msg.content : "";
