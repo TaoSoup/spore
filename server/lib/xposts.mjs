@@ -37,6 +37,12 @@ export const MAX_WAITING = 40;
 export const LINK_SHARE = 0.25;
 /** Places at the end of the line a full-priority ask with a reserve (Discover's top rows) never takes: kept for coin pages and wake-ups. */
 export const RESERVE_SLOTS = 10;
+/**
+ * The New list's asks (`low: "new"`, lib/new-coins.mjs): the posts of launches minutes old, read before every `low` and link ask and
+ * after every full one. At most NEW_WAITING of them in line at once, and none once fewer than NEW_RESERVE of the day's requests are left
+ * (coin pages, wake-ups and Discover's stories keep those); their own day cap is XPOST_NEW_DAILY (`newDaily`, 0 = none).
+ */
+export const NEW_WAITING = 8, NEW_RESERVE = 300;
 /** An id whose fetch failed without an answer worth storing (5xx, timeout, network, redirect, oversize, bad JSON) is not queued again for this long. */
 export const RETRY_MS = 600_000;
 /** A 429 without a usable Retry-After, or the breaker, pauses every fetch this long, doubling each time up to the max; a post or a 404 resets the doubling. */
@@ -136,12 +142,15 @@ export class XPosts {
    * must not be shown (asked once, when a post is stored). `fetch`, `now` (ms), `sleep(ms, signal)` and `timeoutMs` are
    * injectable for tests.
    */
-  constructor({ perMin = 20, daily = 3000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS, flag = () => false } = {}) {
-    this.perMin = perMin; this.daily = daily; this.db = db; this.fetch = fetch; this.now = now; this.sleep = sleep; this.log = log; this.timeoutMs = timeoutMs; this.flag = flag;
+  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS, flag = () => false } = {}) {
+    this.perMin = perMin; this.daily = daily; this.newDaily = newDaily; this.db = db; this.fetch = fetch; this.now = now; this.sleep = sleep; this.log = log; this.timeoutMs = timeoutMs; this.flag = flag;
     this.gapMs = Math.ceil(60_000 / perMin);
     // `queue`: the ids in line, in arrival order; `inFlight`: the one being fetched; `lastAt`: when the last request went out.
     this.queue = []; this.inFlight = null; this.running = false; this.lastAt = -Infinity; this.pausedUntil = 0; this.backoffMs = 0;
     this.lowIds = new Set(); // the ids in line asked as `low` (a full-priority ask goes in before the first of them)
+    this.newIds = new Set(); // the ids in line asked as `low: "new"`: after the full asks, before the low ones
+    /** `(id)`: a post's answer (its words, or that it cannot be read) was just stored (index.mjs: the New list). */
+    this.onStored = null;
     this.lru = new Map();    // id → record, least recently used first
     this.failed = new Map(); // id → when its fetch last failed without a storable answer (ms)
     // The breaker: `bad` failed answers in a row, and what each "none" row written for one of them (a 200 that was not
@@ -150,7 +159,7 @@ export class XPosts {
     let saved = null;
     try { saved = db?.kvGet("xpostCalls", null) ?? null; } catch { /* a fresh count */ }
     const day = this.#day();
-    this.budget = saved && saved.day === day && Number.isFinite(saved.used) ? { day, used: saved.used } : { day, used: 0 };
+    this.budget = saved && saved.day === day && Number.isFinite(saved.used) ? { day, used: saved.used, newUsed: Number.isFinite(saved.newUsed) ? saved.newUsed : 0 } : { day, used: 0, newUsed: 0 };
     this.spentLogged = null;
     this.touches = new Map(); this.flushTimer = null; // post id → asked-for time not yet written (flushTouches)
     this.ac = new AbortController(); this.started = false; this.stopped = false; this.idleWaiters = [];
@@ -162,8 +171,10 @@ export class XPosts {
   }
   #day() { return Math.floor(this.now() / DAY_MS); }
   #nowS() { return Math.floor(this.now() / 1000); }
-  #rollDay() { const day = this.#day(); if (day !== this.budget.day) this.budget = { day, used: 0 }; }
+  #rollDay() { const day = this.#day(); if (day !== this.budget.day) this.budget = { day, used: 0, newUsed: 0 }; }
   #save() { try { this.db?.kvSet("xpostCalls", this.budget); } catch { /* kept in memory */ } }
+  /** The day's requests but the New list's, which have a cap of their own: what the low and link shares are counted from. */
+  #others() { return this.budget.used - this.budget.newUsed; }
   #paused() { return this.pausedUntil > this.now(); }
   /** The day's requests are used up (logged once a day). */
   spent() {
@@ -179,7 +190,7 @@ export class XPosts {
     this.#rollDay();
     let cached = this.lru.size;
     try { cached = this.db?.xpostCount() ?? cached; } catch { /* the in-memory count */ }
-    return { callsToday: this.budget.used, daily: this.daily, perMin: this.perMin, waiting: this.queue.length, touchesWaiting: this.touches.size, pausedMs: Math.max(0, this.pausedUntil - this.now()), cached, ...this.stats, links: { waiting: this.linkQueue.length, pausedMs: Math.max(0, this.linkPausedUntil - this.now()), ...this.linkStats } };
+    return { callsToday: this.budget.used, newUsed: this.budget.newUsed, newDaily: this.newDaily, daily: this.daily, perMin: this.perMin, waiting: this.queue.length, touchesWaiting: this.touches.size, pausedMs: Math.max(0, this.pausedUntil - this.now()), cached, ...this.stats, links: { waiting: this.linkQueue.length, pausedMs: Math.max(0, this.linkPausedUntil - this.now()), ...this.linkStats } };
   }
   /** Starts the hourly prune (the fetches need no start: a want() runs them). */
   start() {
@@ -193,7 +204,7 @@ export class XPosts {
   /** Saves the day's count and ends every wait; no request goes out after this. */
   stop() {
     if (this.stopped) return;
-    this.stopped = true; clearInterval(this.pruneTimer); clearInterval(this.flushTimer); this.flushTouches(Infinity); this.queue.length = 0; this.lowIds.clear(); this.linkQueue.length = 0;
+    this.stopped = true; clearInterval(this.pruneTimer); clearInterval(this.flushTimer); this.flushTouches(Infinity); this.queue.length = 0; this.lowIds.clear(); this.newIds.clear(); this.linkQueue.length = 0;
     this.#save(); this.ac.abort(new Error("stopping")); this.#wake();
   }
   /**
@@ -294,22 +305,27 @@ export class XPosts {
    * every recheck of a stored record) is also refused from half the line ("busy") and half the day ("budget") on, so
    * the posts a family shows first keep the other half. `low: "link"` (a quoted post a link leads to) stops at
    * LINK_SHARE of the day. `reserve` (a full-priority ask that leaves room for others, e.g. Discover's): refused once
-   * fewer than `reserve` requests of the day are left, so coin pages and wake-ups keep those.
+   * fewer than `reserve` requests of the day are left, so coin pages and wake-ups keep those. `low: "new"` has limits
+   * of its own (NEW_WAITING), and never asks for a post that is stored, due a recheck or not.
    */
   canQueue(id, { low = false, reserve = 0 } = {}) {
     if (this.stopped || !isId(id)) return "stopped";
     const r = this.#rec(id);
-    if (r && r.recheckAt > this.#nowS()) return "cached";
+    if (r && (low === "new" || r.recheckAt > this.#nowS())) return "cached";
     if (this.inFlight === id || this.queue.includes(id)) return "queued";
     if (this.queue.length >= MAX_WAITING || this.#paused()) return "busy";
     if (this.spent()) return "budget";
     const failedAt = this.failed.get(id);
     if (failedAt !== undefined && this.now() - failedAt < RETRY_MS) return "retry";
+    if (low === "new") {
+      if (this.newIds.size >= NEW_WAITING || this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return "busy";
+      return (this.daily > 0 && this.budget.used >= this.daily - NEW_RESERVE) || (this.newDaily > 0 && this.budget.newUsed + this.newIds.size >= this.newDaily) ? "budget" : "ok";
+    }
     if (low || r) {
       if (this.queue.length >= MAX_WAITING / 2) return "busy";
-      if (this.daily > 0 && this.budget.used >= this.daily / 2) return "budget";
+      if (this.daily > 0 && this.#others() >= this.daily / 2) return "budget";
     }
-    if (low === "link" && this.daily > 0 && this.budget.used >= this.daily * LINK_SHARE) return "budget";
+    if (low === "link" && this.daily > 0 && this.#others() >= this.daily * LINK_SHARE) return "budget";
     if (!low && reserve > 0) {
       // Discover's asks leave room in the line too: the last RESERVE_SLOTS places are for coin pages and wake-ups
       if (this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return "busy";
@@ -319,13 +335,15 @@ export class XPosts {
   }
   /**
    * canQueue, and on "ok" the id joins the line: a `low` ask at its end, a full-priority one before the first `low` id
-   * waiting (so a page's own post is not held behind the low asks already in line).
+   * waiting (so a page's own post is not held behind the low asks already in line); a `low: "new"` one between the two.
    */
   want(id, { low = false, reserve = 0 } = {}) {
-    const r = this.canQueue(id, { low, reserve });
+    let r = this.canQueue(id, { low, reserve });
+    // in line as a low ask: a new launch's ask moves it ahead
+    if (low === "new" && r === "queued" && this.lowIds.has(id)) { const i = this.queue.indexOf(id); this.queue.splice(i, 1); r = this.canQueue(id, { low }); if (r === "ok") this.lowIds.delete(id); else { this.queue.splice(i, 0, id); r = "queued"; } }
     if (r === "ok") {
-      if (low) { this.queue.push(id); this.lowIds.add(id); }
-      else { const i = this.queue.findIndex((x) => this.lowIds.has(x)); if (i < 0) this.queue.push(id); else this.queue.splice(i, 0, id); }
+      if (low && low !== "new") { this.queue.push(id); this.lowIds.add(id); }
+      else { const i = this.queue.findIndex((x) => this.lowIds.has(x) || (!low && this.newIds.has(x))); if (low) this.newIds.add(id); if (i < 0) this.queue.push(id); else this.queue.splice(i, 0, id); }
       this.#pump();
     }
     return r;
@@ -336,17 +354,19 @@ export class XPosts {
     try {
       // One line, one request at a time, `gapMs` apart: the posts first, a link only when no post waits.
       while ((this.queue.length || this.linkQueue.length) && !this.stopped) {
-        if (this.spent()) { this.queue.length = 0; this.lowIds.clear(); this.linkQueue.length = 0; break; }
+        if (this.spent()) { this.queue.length = 0; this.lowIds.clear(); this.newIds.clear(); this.linkQueue.length = 0; break; }
         if (!this.queue.length && this.linkPausedUntil > this.now()) { this.linkQueue.length = 0; break; }
         const at = Math.max(this.lastAt + this.gapMs, this.pausedUntil);
         if (at > this.now()) { await this.sleep(at - this.now(), this.ac.signal); continue; }
         if (this.queue.length) {
           const id = this.queue.shift();
           this.lowIds.delete(id);
+          if (this.newIds.delete(id)) { this.#rollDay(); this.budget.newUsed++; }
           this.inFlight = id; this.lastAt = this.now();
           try { await this.#fetchOne(id); }
           catch (e) { this.log.warn?.(`posts: ${id}: ${String(e?.message ?? e).slice(0, 160)}`); }
           finally { this.inFlight = null; }
+          if (this.onStored && !this.stopped && this.lru.has(id)) { try { this.onStored(id); } catch (e) { this.log.warn?.(`posts: onStored: ${String(e?.message ?? e).slice(0, 160)}`); } }
         } else {
           const id = this.linkQueue.shift();
           this.linkInFlight = id; this.lastAt = this.now();
@@ -361,7 +381,7 @@ export class XPosts {
   #pause(wait = null) {
     if (wait == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, XPOST_PAUSE_MAX_MS) : XPOST_PAUSE_MS; wait = this.backoffMs; }
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + wait);
-    this.queue.length = 0; this.lowIds.clear(); this.linkQueue.length = 0;
+    this.queue.length = 0; this.lowIds.clear(); this.newIds.clear(); this.linkQueue.length = 0;
     return wait;
   }
   /** A parsed post or a 404: the endpoint is answering, the run of failed answers is over. */
@@ -501,7 +521,7 @@ export class XPosts {
     if (this.linkInFlight === id || this.linkQueue.includes(id)) return "queued";
     if (l && l.nextTryAt > this.#nowS()) return "retry";
     if (this.linkQueue.length >= MAX_WAITING / 2 || this.#paused() || this.linkPausedUntil > this.now()) return "busy";
-    if (this.spent() || (this.daily > 0 && this.budget.used >= this.daily * LINK_SHARE)) return "budget";
+    if (this.spent() || (this.daily > 0 && this.#others() >= this.daily * LINK_SHARE)) return "budget";
     return "ok";
   }
   /** canQueueLink, and on "ok" the post's link joins the line (behind the posts). */

@@ -118,6 +118,7 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     posts: bool("NARRATIVE_POSTS", true),
     perMin: num("XPOST_PER_MIN", 20, { min: 1, max: 120 }),
     daily: num("XPOST_DAILY", 3_000, { min: 0, integer: true }),
+    newDaily: num("XPOST_NEW_DAILY", 1_000, { min: 0, integer: true }), // of those, at most this many for the New list (0 = no cap of its own)
   };
   // Holder facts of the Discover rows (dev and top-10 shares, lib/holders.mjs): off by default. On the free RPC its
   // getTokenLargestAccounts calls were rate limited for minutes (Nov 20) and compete with the indexer for the same

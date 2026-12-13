@@ -765,10 +765,10 @@ test("config: NARRATIVE, NARRATIVE_POSTS, XPOST_PER_MIN, XPOST_DAILY and RATE_NA
   const load = (env = {}) => loadConfig({ DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta"), ...env }, { here: dir });
   try {
     const c = load();
-    assert.deepEqual(c.narrative, { enabled: true, posts: true, perMin: 20, daily: 3000 });
+    assert.deepEqual(c.narrative, { enabled: true, posts: true, perMin: 20, daily: 3000, newDaily: 1000 });
     assert.deepEqual([DEFAULT_RATES.narrnew, c.rates.narrnew], [[120, 3_600_000], { limit: 120, windowMs: 3_600_000 }]);
     const o = load({ NARRATIVE: "0", NARRATIVE_POSTS: "no", XPOST_PER_MIN: "5", XPOST_DAILY: "0", RATE_NARRNEW: "7" });
-    assert.deepEqual([o.narrative, o.rates.narrnew.limit], [{ enabled: false, posts: false, perMin: 5, daily: 0 }, 7]);
+    assert.deepEqual([o.narrative, o.rates.narrnew.limit], [{ enabled: false, posts: false, perMin: 5, daily: 0, newDaily: 1000 }, 7]);
     for (const bad of [{ XPOST_PER_MIN: "0" }, { XPOST_PER_MIN: "121" }, { XPOST_DAILY: "-1" }, { XPOST_DAILY: "1.5" }, { NARRATIVE: "maybe" }, { NARRATIVE_POSTS: "2" }, { RATE_NARRNEW: "0" }]) {
       assert.throws(() => load(bad), new RegExp(Object.keys(bad)[0]), JSON.stringify(bad));
     }

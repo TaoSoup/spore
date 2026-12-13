@@ -207,6 +207,19 @@ test("a New card's line: a model's, else the coin's own words with a chip saying
   assert.equal(own.nw.saysDeployer, false);
 });
 
+test("a New card with no line says what its coins have, the best of the shown ones; in use it never goes back from words to that", () => {
+  const has = (k: number, text: string) => ({ has: { k, text } });
+  const one = N.newEntry(merge([card("a", [row("a", has(0, "links an X post by @zoo"))])]).cards[0], NOW);
+  assert.deepEqual([one.nw.line.subject, one.nw.line.happened, one.nw.line.quote, one.nw.saysDeployer], ["Coin a", "links an X post by @zoo", false, false]);
+  const two = merge([card("a", [row("a", has(7, "no description, post or link")), row("b", has(4, "links a TikTok video")), row("c", { mcapUsd: 2600, ...has(1, "links an X post · reading it") })])]);
+  assert.equal(N.newEntry(two.cards[0], NOW).nw.line.happened, "links a TikTok video", "the coin under the minimum is not spoken for");
+  for (const bad of [{ k: NaN, text: "x" }, { k: 1, text: "" }, null, "x"]) assert.match(N.newEntry(merge([card("a", [row("a", { has: bad } as never)])]).cards[0], NOW).nw.line.happened, /^launched 4m ago/);
+  const said = { subject: "Coin a", happened: "A fox counts cards", kind: "thin", by: "server", quote: true, chips: ["coin_line"], of: { mint: "a", symbol: "A" } } as never;
+  const v = merge([card("a", [row("a")], { line: said })]), bare = card("a", [row("a", has(5, "reading its details"))], { line: null });
+  assert.equal(N.newEntry(merge([bare], v, { hold: true }).cards[0], NOW).nw.line.happened, "A fox counts cards");
+  assert.equal(N.newEntry(merge([bare], v, { hold: false }).cards[0], NOW).nw.line.happened, "reading its details");
+});
+
 const line = (subject: string, happened: string) => ({ subject, happened, keys: [], by: "model", quote: false, source: "post" }) as never;
 const POST = { id: "1990000000000000001", handle: "zoo", at: NOW - 900, url: "https://x.com/zoo/status/1990000000000000001" };
 const ofLeft = {
@@ -246,6 +259,67 @@ test("a post is said only of a card that still shows a coin linking it (`post.mi
   assert.equal(gone.card.post, null);
   // the shown coin links it too, or an older server does not say
   for (const m of [["left", "right"], undefined]) assert.ok(texts([under, row("right")], m).nw.origin!.some((p) => p.text === "From @zoo's post"));
+});
+
+test("the launches a card does not show: its coins under the minimums first, then the ones the server does not list, all counted", () => {
+  const low = row("low", { mcapUsd: 3000, buyers5m: 0 }), copy = (mint: string, o = {}) => ({ mint, symbol: "A", createdAt: NOW - 600, mcapUsd: 1200, buyers5m: 1, ...o });
+  const v = merge([card("a", [row("a"), low], { copies: [copy("x"), copy("low"), copy("y", { mcapUsd: null, buyers5m: null })], copiesN: 5 }), card("b")]);
+  const h = v.cards[0].hidden!;
+  assert.deepEqual([h.n, h.rows.map((r) => [r.mint, r.below]), h.copies.map((k) => k.mint), h.rest], [5, [["low", "below $4k"]], ["x", "y"], 2]);
+  assert.deepEqual([N.hiddenText(5, false), N.hiddenText(1, false), N.hiddenText(5, true)], ["+5 more launches not shown", "+1 more launch not shown", "Hide 5 launches"]);
+  assert.equal(N.copyWords(h.copies[0], NOW), "$1.2K market cap · launched 10 min ago");
+  assert.match(N.copyWords(h.copies[1], NOW), /^market cap not known · /);
+  assert.equal(v.cards[1].hidden, null, "an older server, or nothing left out");
+  // left out for its holders with no count of them: the row says so
+  const u = merge([card("a", [row("a"), row("u", { holders: null, createdAt: NOW - 60, buyers5m: 1 })])]);
+  assert.deepEqual(u.cards[0].hidden!.rows.map((r) => [r.mint, r.below]), [["u", "below 5 holders"]]);
+  // the reader's own change counts again
+  assert.deepEqual([N.setMinNew(v, { mcap: 2500, holders: 5 }).cards[0].hidden!.rows.length, N.setMinNew(v, { mcap: 2500, holders: 5 }).cards[0].coins.length], [0, 2]);
+});
+
+test("the launches not shown are held with the list: in use no line and no row comes, goes or moves; only numbers change", () => {
+  const copy = (mint: string, mcapUsd: number) => ({ mint, symbol: "A", createdAt: NOW - 600, mcapUsd, buyers5m: 1 }), low = (m: string, mcapUsd: number) => row(m, { mcapUsd });
+  const v = merge([card("a", [row("a"), low("l1", 3000), low("l2", 2900)], { copies: [copy("x", 2000), copy("y", 1000)], copiesN: 2 }), card("b"), card("c", [row("c"), low("l3", 3000)])]);
+  const fresh = [card("a", [row("a"), low("l2", 3500), low("l1", 2600)], { copies: [copy("z", 2400), copy("y", 2300), copy("x", 900)], copiesN: 3 }), card("b", [row("b")], { copies: [copy("q", 1000)], copiesN: 1 })];
+  const held = merge(fresh, v, { hold: true });
+  const h = held.cards[0].hidden!;
+  assert.deepEqual([h.n, h.rows.map((r) => [r.mint, r.mcapUsd]), h.copies.map((k) => [k.mint, k.mcapUsd])], [4, [["l1", 2600], ["l2", 3500]], [["x", 900], ["y", 2300]]]);
+  assert.equal(held.cards[1].hidden, null, "no line appears"); assert.equal(held.cards[2].hidden!.n, 1, "nor goes, with the card gone from the read");
+  const idle = merge(fresh, held);
+  assert.deepEqual([idle.cards[0].hidden!.n, idle.cards[0].hidden!.copies.map((k) => k.mint), idle.cards[1].hidden!.n], [5, ["z", "y", "x"], 1]);
+  assert.deepEqual(idle.cards[0].hidden!.rows.map((r) => r.mint), ["l2", "l1"]);
+});
+
+test("the launches not shown follow live trades: kept over the same read laid again, and a row the server drops while held is marked left", () => {
+  const first = [card("a", [row("a"), row("l", { mcapUsd: 3900, priceUsd: 3.9e-6, buyers5m: 1 })])], v = merge(first);
+  const tr = new Map([["l", [{ mint: "l", time: NOW + 1, at: MS + 1000, priceUsd: 4.5e-6 }]]]) as unknown as Parameters<typeof N.liveNew>[1];
+  const lv = N.liveNew(v, tr), l = (x: typeof v) => x.cards.flatMap((c) => [...c.coins, ...(c.hidden?.rows ?? [])]).find((r) => r.mint === "l")!;
+  assert.deepEqual([Math.round(l(lv).mcapUsd!), l(lv).below], [4500, undefined]);
+  const held = merge(first, lv, { hold: true, nowMs: MS + 2000 });
+  assert.equal(Math.round(l(held).mcapUsd!), 4500, "the same body laid again while held");
+  assert.equal(Math.round(l(merge(first, lv, { nowMs: MS + 2000 })).mcapUsd!), 4500, "and idle");
+  const gone = merge([card("a", [row("a")], { copies: [{ mint: "l", symbol: "A", createdAt: NOW - 60, mcapUsd: 1200, buyers5m: 7 }], copiesN: 1 })], v, { hold: true });
+  assert.equal(l(gone).left, true); assert.ok(N.newMints(gone).has("l"), "its trades are still followed");
+  assert.equal(N.whyShown(gone.cards[0].coins, gone.cards[0].hidden!, MIN), null);
+});
+
+test("why this coin: only what every row of the card, shown, dimmed or hidden, bears out", () => {
+  const a = row("a", { buyers5m: 5 }), hid = (rows: N.NewRow[], copies: { mint: string; symbol: null; createdAt: number; mcapUsd: number | null; buyers5m?: number | null }[] = [], rest = 0) => ({ n: 1, rows, copies, rest });
+  const c = (buyers5m: number | null, mcapUsd: number | null = 1000) => ({ mint: "x", symbol: null, createdAt: NOW, mcapUsd, buyers5m }), under = (n: number) => ({ ...row("l", { mcapUsd: 3000, buyers5m: n }), below: "below $4k" });
+  const why = (s: N.NewRow[], h: ReturnType<typeof hid> | null) => N.whyShown(s, h, MIN);
+  assert.equal(why([a], hid([under(1)], [c(2)])), "Shown: most buyers");
+  assert.equal(why([a], hid([], [c(null, null)])), "Shown: most known buyers", "a launch Spore does not follow");
+  assert.equal(why([a], hid([], [c(1)], 3)), "Shown: most known buyers");
+  assert.equal(why([a], hid([under(9)])), "Shown: over your minimums");
+  assert.equal(why([a], hid([row("b", { buyers5m: 50 })])), null, "another one over them waits while the list is held");
+  assert.equal(why([row("a", { buyers5m: 0 })], hid([], [c(null, 5000)])), null, "a launch not followed that is over them too");
+  assert.equal(why([row("a", { buyers5m: 0 })], hid([], [c(null, null)])), null, "or whose market cap is not known");
+  assert.equal(why([a, under(40)], hid([], [c(1)])), "Shown: over your minimums", "a dimmed row above has more");
+  assert.equal(why([row("a", { buyers5m: 9 }), row("b", { buyers5m: 2 })], hid([], [c(1)])), "Most buyers first");
+  assert.equal(why([a, row("b", { buyers5m: 2 })], hid([under(9)])), null, "a hidden one has more");
+  assert.equal(why([row("a", { buyers5m: 1 }), row("b", { buyers5m: 2 })], hid([], [c(0)])), null, "the order held while the numbers moved");
+  assert.equal(why([{ ...row("z", { buyers5m: 9 }), left: true }, a], hid([under(1)])), null, "a row that left is still drawn");
+  assert.equal(why([a], null), null);
 });
 
 test("several coins with nothing to say: the first launch's time, and a wallet only when one launched them all", () => {

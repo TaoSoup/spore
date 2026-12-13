@@ -87,6 +87,7 @@ const images = new ImageCache(cfg.imgDir, { log, maxBytes: cfg.imgCacheBytes, th
 // First sight: every image url the model learns (a metadata image, an asset icon) gets its 64 px thumbnail queued at once.
 model.onImage = (url) => images.enqueueThumb(url);
 const meta = new MetaFetcher(model, { log, concurrency: 6 });
+model.metaTired = (uri) => meta.tired(uri); // a New card says "could not be read", not "reading" (lib/coinrows.mjs)
 // The story gate (lib/story-gate.mjs) and the word counts it reads (every launch, lib/word-bursts.mjs): off unless
 // STORY_GATE or BURST_LINKS is set. With BURST_LINKS it also counts every launch's name stems (with the waves' vocabulary,
 // once their baseline is read) and the launches per minute, for the burst links (lib/burst-links.mjs).
@@ -213,7 +214,7 @@ const chartHistory = cfg.history.enabled
 // Linked posts: the X posts a family's coins link in their metadata (GET /api/narrative/:mint); their texts come from
 // X's public embed API, a few a minute, each stored once (a text with a blocked word is stored empty).
 const narrative = cfg.narrative.enabled
-  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, db, log, flag: (text) => flagText(text) }) : null, log })
+  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, db, log, flag: (text) => flagText(text) }) : null, log })
   : null;
 // Poster roles (lib/posters.mjs, POSTER_STATS, default on): the handles of the stored posts coins link, counted from
 // stored rows only (no network, no model): a measured role per handle and the curated labels of data/known-posters.json
@@ -267,9 +268,12 @@ const rewards = cfg.rewards.mode === "on"
   : null;
 model.holderBook = holderBook;
 if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } });
-const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, log }) : null;
+const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, log }) : null;
+model.newCoins = newCoins; // told of each live trade: a new launch crossing a minimum is announced at once (SSE `newcoins`)
 if (newCoins) warmLines();
 if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);
+if (newCoins && narrative?.posts) narrative.posts.onStored = (id) => newCoins.postCame(id);
+if (newCoins && narrTags) narrTags.onLine = (mint) => newCoins.lineCame(mint);
 if (newCoins) log.info(`new view: on (GET /api/new${waves ? "" : "; WAVES is off: launches are not counted"})`);
 const app = createApp({
   model, indexer, rpc, hub, images, meta, metahost, treasury, metaDir: cfg.metaDir, platformWallet: cfg.platformWallet, splitBps: cfg.splitBps, launchFeeSol: cfg.launchFeeSol,
@@ -349,7 +353,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); newCoins?.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

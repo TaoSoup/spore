@@ -170,12 +170,12 @@ test("the card header: the most-bought coin whose line says more than its name, 
 // ---------------------------------------------------------------- storage and the tagger
 function fakeModel() {
   const m = { coins: new Map(), mints: new Map(), meta: new Map(), nameOf: (mint) => ({ name: m.mints.get(mint)?.name ?? null, symbol: m.mints.get(mint)?.symbol ?? null }), metaFor: (c) => m.meta.get(c.mint) ?? null };
-  m.add = (mint, o = {}) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: null, tracked: true }); m.mints.set(mint, { name: o.name ?? `${mint} coin`, symbol: o.symbol ?? mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description: "description" in o ? o.description : "says what it is about", twitter: null, website: null }); return mint; };
+  m.add = (mint, o = {}) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: null, tracked: true }); m.mints.set(mint, { name: o.name ?? `${mint} coin`, symbol: o.symbol ?? mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description: "description" in o ? o.description : "says what it is about", twitter: o.twitter ?? null, website: null }); return mint; };
   return m;
 }
 function tagger(o = {}) {
   const clock = fakeClock(T0 * 1000), db = o.db ?? new Db(":memory:"), model = o.model ?? fakeModel();
-  const t = new NarrTags({ model, db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, minBuyers: 10, keyFile: null }, clientFactory: o.client, now: clock.now, perMin: 600, hotFillMs: 0, log: quiet });
+  const t = new NarrTags({ model, db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, minBuyers: 10, keyFile: null }, posts: o.posts ?? null, clientFactory: o.client, now: clock.now, perMin: 600, hotFillMs: 0, log: quiet });
   return { t, clock, db, model };
 }
 
@@ -638,4 +638,42 @@ test("fallback off: every server line is what it was (deep-equal over the existi
     assert.equal(before.filed, undefined);
   }
   assert.deepEqual(coinStoryLine({ read: true, line: null, hadImg: false, dropped: false }, { name: "Bonk Cat", symbol: "BCAT", description: "a cat that bonks people on the head", filedTitle: "warren buffett tribute" }), { subject: "Bonk Cat", happened: NO_STORY, keys: [], by: "server", source: "name" });
+});
+
+test("the linked post of a new coin: its first read waits for a post about to be read, 8 s at most; one read without it and left with no telling line is read once more for the line", async () => {
+  const db = new Db(":memory:"), model = fakeModel(), stored = new Map(), near = new Set(), heard = [];
+  applyTagRules(db, quiet);
+  const pid = (n) => `170000000000000000${n}`, link = (n) => ({ twitter: `https://x.com/who/status/${pid(n)}` });
+  const say = (n) => { near.delete(pid(n)); stored.set(pid(n), { id: pid(n), state: "ok", handle: "who", text: "a hippo at a zoo bit its keeper", flagged: false }); };
+  const posts = { peek: (id) => stored.get(id) ?? null, state: (id) => (stored.has(id) ? "ok" : near.has(id) ? "wait" : "idle") };
+  const client = fakeClient((req) => reply(sentCoins(req).map((c) => fresh(c.n, "hippo story", L(c.name, "a hippo at a zoo")))));
+  const { t, clock } = tagger({ db, model, client, posts });
+  t.onLine = (m) => heard.push(m);
+  const add = (m, n, age = 60) => { model.add(m, { description: null, ...link(n) }); model.coins.get(m).createdAt = Math.floor(clock.t / 1000) - age; };
+  const asked = () => client.calls.flatMap((c) => sentCoins(c).map((x) => x.symbol));
+  add("a", 1); add("old", 2, 7200); add("idle", 3); near.add(pid(1)); near.add(pid(2));
+  for (const m of ["a", "old", "idle"]) t.offer(m, 9, { hot: true });
+  await t.pump();
+  assert.deepEqual(asked().sort(), ["IDLE", "OLD"], "an hour-old coin, and one whose post nobody is reading, do not wait");
+  clock.t += 1000; say(1); t.postCame("a"); await t.pump();
+  assert.ok(asked().includes("A")); assert.equal(db.tagGet("a").hadPost, true); assert.ok(heard.includes("a"));
+  clock.t += 1000; add("slow", 4); near.add(pid(4)); t.offer("slow", 9, { hot: true });
+  await t.pump(); assert.ok(!asked().includes("SLOW"));
+  clock.t += 8_000; await t.pump(); assert.ok(asked().includes("SLOW"), "no longer than that");
+  // its post stored while it is in a request: told once the answer is stored
+  clock.t += 1000; add("mid", 6); let seen = 0; const was = posts.peek;
+  posts.peek = (p) => { if (p === pid(6) && !stored.has(p)) { seen++; queueMicrotask(() => { if (!stored.has(p)) { say(6); t.postCame("mid"); } }); } return was(p); };
+  t.offer("mid", 9, { hot: true }); await t.pump(); posts.peek = was;
+  assert.deepEqual([seen > 0, db.tagGet("mid").hadPost, t.latePosts.size], [true, false, 0]);
+  // the same for a read that tells nobody (a second or careful read): at the next pump
+  t.flight.add("mid"); t.postCame("mid"); assert.equal(t.latePosts.size, 1); await t.pump(); assert.equal(t.latePosts.size, 1, "still in a request");
+  t.flight.delete("mid"); await t.pump(); assert.equal(t.latePosts.size, 0);
+  // tagged with no line: the line alone is read again, once; a coin with a line of its own is left alone
+  const id = db.narrByKey("hippo story").id;
+  for (const [m, line] of [["bare", null], ["fine", { subject: "Fine", happened: "fine is a hippo at a zoo", keys: [], source: "description" }]]) { add(m, 5); db.tagSet({ mint: m, narrativeId: id, at: T0 - 5, model: DEFAULT_MODEL, line, lineV: COIN_LINE_VERSION }); t.tagOf(m); }
+  t.postCame("bare"); assert.equal(t.pending(), 0, "its post says nothing yet");
+  say(5); t.postCame("bare"); t.postCame("fine"); assert.equal(t.pending(), 1);
+  heard.length = 0; clock.t += 1000; await t.pump();
+  assert.deepEqual([heard, db.tagGet("bare").line?.happened, db.tagGet("bare").lineV, db.tagGet("bare").narrativeId], [["bare"], "a hippo at a zoo", COIN_LINE_VERSION, id]);
+  t.stop(); db.close();
 });

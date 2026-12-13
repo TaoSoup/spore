@@ -273,6 +273,11 @@
 .dsc-why > span:first-child { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dsc-why a { color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
 .dsc-st-more { margin: 0; padding: 7px 12px; border-top: 1px solid var(--line-soft); }
+.dsc-others { display: flex; align-items: baseline; gap: 14px; white-space: nowrap; }
+.dsc-others > button { flex: none; }
+/* one line always: the words come and go with the numbers, and the rows under them must not move */
+.dsc-others-why { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--fs-xs); color: var(--muted); }
+.dsc-st-rows[hidden] { display: none; }
 /* a coin folded under the row above it (same ticker and image): one muted line, in line with the ticker */
 .dsc-copyrow { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; padding: 4px 12px 5px 80px; border-top: 1px solid var(--line-soft); font-size: var(--fs-2xs); color: var(--muted); }
 .dsc-copy-mint { font-family: var(--mono); color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 2px; }
@@ -370,6 +375,8 @@
   .dsc-rw { height: 20px; line-height: 18px; }
   .dsc-l2, .dsc-l2a { row-gap: 4px; }
   .dsc-ft { height: auto; max-height: 40px; }
+  /* a New card's facts stay one line, as on a wide screen: a post that arrives must not push the buttons down */
+  .dsc-story.nw .dsc-ft { height: 18px; }
   .dsc-lg { grid-column: 1; grid-row: 1; }
   .dsc-id { grid-column: 2 / 6; grid-row: 1; }
   .dsc-num { grid-row: 2; align-self: start; justify-items: start; text-align: left; }
@@ -383,6 +390,8 @@
   .dsc-hx, .dsc-hx.has-sp { grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0 10px; min-height: 0; padding: 10px; }
   .dsc-hx-num { min-width: 76px; }
   .dsc-ln-t { -webkit-line-clamp: 3; }
+  /* a New card's headline gets better words as they arrive: always two lines high, so the buttons under it never move */
+  .dsc-story.nw .dsc-ln:not([open]) .dsc-ln-t { height: 42px; -webkit-line-clamp: 2; }
   .dsc-hx-more { padding: 0 10px 8px; }
   .dsc-hx-facts { flex-wrap: wrap; padding: 6px 10px; white-space: normal; }
   .dsc-copyrow { padding-left: 10px; }

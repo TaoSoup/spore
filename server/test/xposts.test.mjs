@@ -97,14 +97,14 @@ test("3. the daily cap: every request sent counts, a spent day empties the line 
   assert.deepEqual([x.snapshot().callsToday, x.snapshot().daily, x.snapshot().waiting], [4, 4, 0]);
   assert.deepEqual([x.want(ids[6]), x.canQueue(ids[4]), x.state(ids[4])], ["budget", "budget", "idle"]);
   assert.equal(x.spent(), true);
-  assert.deepEqual(db.kvGet("xpostCalls"), { day: Math.floor(clock.now() / 86_400_000), used: 4 }, "saved when the day became spent");
+  assert.deepEqual(db.kvGet("xpostCalls"), { day: Math.floor(clock.now() / 86_400_000), used: 4, newUsed: 0 }, "saved when the day became spent");
   clock.t += 86_400_000;
   assert.equal(x.spent(), false);
   assert.equal(x.want(ids[6]), "ok");
   await x.idle();
   assert.deepEqual([fetch.calls.length, x.snapshot().callsToday], [5, 1]);
   x.stop();
-  assert.deepEqual(db.kvGet("xpostCalls"), { day: Math.floor(clock.now() / 86_400_000), used: 1 }, "saved at stop");
+  assert.deepEqual(db.kvGet("xpostCalls"), { day: Math.floor(clock.now() / 86_400_000), used: 1, newUsed: 0 }, "saved at stop");
   // between those two the count is saved every 10 calls
   const db2 = new Db(":memory:");
   const tens = make({ opts: { db: db2 } });
@@ -112,7 +112,7 @@ test("3. the daily cap: every request sent counts, a spent day empties the line 
   await tens.x.idle();
   assert.equal(db2.kvGet("xpostCalls", null), null, "9 calls: not written yet");
   tens.x.want(idAt(3600, 109)); await tens.x.idle();
-  assert.deepEqual(db2.kvGet("xpostCalls", null), { day: Math.floor(tens.clock.now() / 86_400_000), used: 10 }, "written at the 10th, before any stop()");
+  assert.deepEqual(db2.kvGet("xpostCalls", null), { day: Math.floor(tens.clock.now() / 86_400_000), used: 10, newUsed: 0 }, "written at the 10th, before any stop()");
   tens.x.stop(); db2.close();
   // daily = 0: no cap
   const free = make({ opts: { daily: 0 } });
@@ -890,4 +890,38 @@ test("28. a restart keeps what the links led to; the prune drops a link row with
   assert.equal(b.x.prune(), 1);
   assert.deepEqual([db.xpostGet(S), db.linkGet(S), !!db.linkGet(P)], [null, null, true]);
   b.x.stop(); db.close();
+});
+
+test("29. the New list's asks: before every low ask and after every full one, eight in line, their own day cap, 300 of the day left alone, emptied by a 429; each stored answer is told", async () => {
+  const clock = fakeClock(NOW_S * 1000), fetch = heldFetch(clock), told = [];
+  const { x } = make({ clock, fetch }); x.onStored = (id) => told.push(id);
+  const id = (n) => idAt(3600, n), step = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+  x.want(id(0)); x.want(id(1), { low: true }); x.want(id(2), { low: "new" }); x.want(id(3)); x.want(id(4), { low: "new" }); x.want(id(5), { low: true });
+  assert.deepEqual(x.queue, [id(3), id(2), id(4), id(1), id(5)]);
+  assert.equal(x.want(id(5), { low: "new" }), "ok", "a low ask in line moves up");
+  assert.deepEqual(x.queue, [id(3), id(2), id(4), id(5), id(1)]);
+  for (let n = 10; n < 15; n++) assert.equal(x.want(id(n), { low: "new" }), "ok");
+  assert.equal(x.want(id(16), { low: "new" }), "busy", "eight wait already");
+  assert.equal(x.want(id(1), { low: "new" }), "queued"); assert.equal(x.queue.at(-1), id(1), "and the low one keeps its place");
+  fetch.release(); await step();
+  assert.deepEqual(told, [id(0)]);
+  assert.equal(x.want(id(0), { low: "new" }), "cached");
+  x.stop();
+  const b = make({ opts: { daily: 400, newDaily: 2 } });
+  for (const n of [0, 1]) { assert.equal(b.x.want(id(n), { low: "new" }), "ok"); }
+  assert.equal(b.x.want(id(2), { low: "new" }), "budget", "those in line count");
+  await b.x.idle();
+  assert.deepEqual([b.x.snapshot().newUsed, b.x.snapshot().callsToday, b.x.want(id(2), { low: "new" }), b.x.canQueue(id(2))], [2, 2, "budget", "ok"]);
+  const c = make({ opts: { daily: 301, newDaily: 0 } });
+  c.x.want(id(0)); await c.x.idle();
+  assert.equal(c.x.want(id(1), { low: "new" }), "budget", "the last 300 of the day are for the rest of the site");
+  // what the New list used is not taken from the low and link shares
+  const s = make({ opts: { daily: 320, newDaily: 0 } });
+  s.x.budget.used = 200; s.x.budget.newUsed = 150;
+  assert.deepEqual([s.x.canQueue(id(1), { low: true }), s.x.canQueue(id(1), { low: "link" })], ["ok", "ok"]);
+  s.x.budget.newUsed = 20; assert.deepEqual([s.x.canQueue(id(1), { low: true }), s.x.canQueue(id(1), { low: "link" })], ["budget", "budget"]);
+  const d = make({ answer: () => json({}, 429) });
+  d.x.want(id(0)); for (const n of [1, 2]) d.x.want(id(n), { low: "new" });
+  await d.x.idle();
+  assert.deepEqual([d.x.queue.length, d.x.newIds.size, d.x.want(id(1), { low: "new" })], [0, 0, "busy"]);
 });

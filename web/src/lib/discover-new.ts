@@ -13,12 +13,12 @@
 // the busy coins) is listed like any other: unknown is not a small number. The status line says in words how many of the coins
 // shown have no count. Only one whose whole life is inside the 5-minute window, with fewer buyers in it than the minimum,
 // is left out: nobody else can hold it.
-import type { CoinHolders, CoinReward, CoinRow, NewCard, NewCoins, StoryCard, StoryRow } from "./api";
+import type { CoinHolders, CoinReward, CoinRow, NewCard, NewCoins, NewCopy, StoryCard, StoryRow } from "./api";
 import {
-  COIN_LINE_TITLE, carryLive, liveRows, originParts, rowAge, rowLine, subjectLine, storySplit, tfTotals,
+  COIN_LINE_TITLE, NO_SOURCE_TEXT, carryLive, liveRows, originParts, relTime, rowAge, rowLine, subjectLine, storySplit, tfTotals,
   type LiveTrade, type OneEntry, type OriginPart, type SafetyChip, type StoryCardShown, type StoryShown, type SubjectLine,
 } from "./discover";
-import { count, plural, short } from "./format";
+import { count, plural, short, usd } from "./format";
 
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
 const whole = (n: unknown): number => (finite(n) && n > 0 ? Math.floor(n) : 0);
@@ -84,7 +84,8 @@ const mcapWords = (n: number): string => MIN_MCAPS.find((x) => x.key === String(
 export type NewRow = StoryShown & { below?: string };
 /// A card on screen. `uid`: its identity on the page (its first key), kept when the server's key moves to another of its
 /// coins; `newAt`: when it joined the list on screen (ms, this browser's clock), absent on the cards of the first read.
-export type NewCardShown = Omit<NewCard, "coins"> & { uid: string; coins: NewRow[]; newAt?: number };
+/// `hidden`: the launches it does not show, as of the last read applied with the list idle (held with the rest of the list).
+export type NewCardShown = Omit<NewCard, "coins"> & { uid: string; coins: NewRow[]; newAt?: number; hidden?: HiddenLaunches | null };
 /// `all`: the last read, whole (the minimums can change without a new read); `cards`: what is on screen, in order;
 /// `waiting`: keys of cards of `all` that would join but wait behind "Show 2 new".
 export type NewView = { off: boolean; asOf: number; launched: number | null; min: NewMin; all: NewCard[]; cards: NewCardShown[]; waiting: string[] };
@@ -141,7 +142,10 @@ function matchCards(all: readonly NewCard[], cards: readonly NewCardShown[]): Ma
   return out;
 }
 const mark = (r: StoryRow, min: NewMin): NewRow => { const below = belowText(r, min); return below ? { ...r, below } : r; };
-const enter = (f: NewCard, min: NewMin, asOfS: number): NewCardShown => ({ ...f, uid: f.key, coins: f.coins.filter((r) => passesMin(r, min, asOfS)) });
+const enter = (f: NewCard, min: NewMin, asOfS: number): NewCardShown => {
+  const coins = f.coins.filter((r) => passesMin(r, min, asOfS));
+  return { ...f, uid: f.key, coins, hidden: hiddenLaunches({ coins }, f, min, asOfS) };
+};
 
 /// The view after a read (the header of this file says the rules). `nowMs`: when the read arrived; also what a live price
 /// is carried over by (lib/discover.ts carryLive). Never moves anything while `hold`.
@@ -149,7 +153,7 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
   const { min, hold, nowMs } = o, wait = hold || o.wait;
   let all = cleanCards(fresh?.cards);
   if (was) {
-    const shown = was.cards.flatMap((c) => c.coins);
+    const shown = was.cards.flatMap((c) => [...c.coins, ...(c.hidden?.rows ?? [])]);
     all = all.map((c) => { const coins = carryLive(c.coins, shown, nowMs); return coins === c.coins ? c : { ...c, coins }; });
   }
   const base = { off: fresh?.off === true, asOf: whole(fresh?.asOf), launched: finite(fresh?.launched) && fresh.launched >= 0 ? fresh.launched : null, min, all }, { asOf } = base;
@@ -165,7 +169,8 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
         const n = own.has(r.mint) ? listed.get(r.mint) : undefined;
         return n ? mark(n, min) : { ...r, left: true, moved: listed.has(r.mint) };
       });
-      cards.push({ ...c, ...f, uid: c.uid, coins });
+      // a header that said something never goes back to saying less while the list is in use
+      cards.push({ ...c, ...f, line: f ? f.line ?? c.line : c.line, uid: c.uid, coins, hidden: holdHidden(c.hidden, f, min, asOf) });
     }
   }
   for (const f of all) {
@@ -177,7 +182,7 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
         const p = prev.get(r.mint), m = mark(r, min);
         return passesMin(r, min, asOf) || (p && !(m.below && p.below)) ? [m] : [];
       });
-      if (coins.length) cards.push({ ...f, uid: c.uid, newAt: c.newAt, coins });
+      if (coins.length) cards.push({ ...f, uid: c.uid, newAt: c.newAt, coins, hidden: hiddenLaunches({ coins }, f, min, asOf) });
     } else if (!c && f.coins.some((r) => passesMin(r, min, asOf))) {
       if (wait) waiting.push(f.key); else cards.push({ ...enter(f, min, asOf), newAt: nowMs });
     }
@@ -213,17 +218,18 @@ export function setMinNew(v: NewView, min: NewMin): NewView {
 export function liveNew(v: NewView, by: Map<string, LiveTrade[]>): NewView {
   let moved = false;
   const cards = v.cards.map((c) => {
-    const coins = liveRows(c.coins, by);
-    if (coins === c.coins) return c;
+    const coins = liveRows(c.coins, by), under = c.hidden ? liveRows(c.hidden.rows, by) : null;
+    if (coins === c.coins && (!under || under === c.hidden!.rows)) return c;
     moved = true;
-    return { ...c, coins: coins.map((r, i) => { if (r === c.coins[i]) return r; const { below: _was, ...rest } = r; return mark(rest, v.min); }) };
+    const hidden = under ? { ...c.hidden!, rows: under.map((r) => markHidden(r, v.min, v.asOf)) } : c.hidden;
+    return { ...c, hidden, coins: coins.map((r, i) => { if (r === c.coins[i]) return r; const { below: _was, ...rest } = r; return mark(rest, v.min); }) };
   });
   const all = v.all.map((c) => { const coins = liveRows(c.coins as StoryShown[], by); if (coins === c.coins) return c; moved = true; return { ...c, coins }; });
   if (!moved) return v;
   return { ...v, cards, all };
 }
 /// The mints whose trades the New list follows.
-export const newMints = (v: NewView | null): Set<string> => new Set(v ? [...v.cards, ...v.all].flatMap((c) => c.coins.map((r) => r.mint)) : []);
+export const newMints = (v: NewView | null): Set<string> => new Set(v ? [...v.cards.flatMap((c) => [...c.coins, ...(c.hidden?.rows ?? [])]), ...v.all.flatMap((c) => c.coins)].map((r) => r.mint) : []);
 
 /// The status line: "13" + "coins shown of 1,723 launched in the last hour" (the total left out when the server has none),
 /// and beside it how many of those have no holder count (`note`, only under a holders minimum: those coins are listed
@@ -241,6 +247,59 @@ export const drawnRows = (c: Pick<NewCardShown, "coins">, open: boolean): NewRow
 export const trendCount = (n: number, words: string): { n: string; text: string } => ({ n: count(n), text: `${n === 1 ? "story or coin" : "stories and coins"} being bought in ${words}` });
 export const showNew = (n: number): string => `Show ${count(n)} new`;
 export const emptyNew = (v: NewView): string => (v.all.length ? "No new coins are over both minimums right now." : "No new coins right now.");
+
+// ---- the launches a card does not show
+
+/// What stands behind "+12 more launches not shown": `rows`, the card's own coins under the reader's minimums (whole rows,
+/// each saying which one it is under), then `copies`, the launches of its name the server does not list; `n` counts them
+/// all, `rest` the ones the server did not name.
+export type HiddenLaunches = { n: number; rows: NewRow[]; copies: NewCopy[]; rest: number };
+/// A hidden row says the minimum it is under; a coin left out for its holders with no count of them (surelyUnder) says so too.
+function markHidden(r: NewRow, min: NewMin, asOfS: number): NewRow {
+  const { below: _was, ...rest } = r, m = mark(rest, min);
+  return !m.below && min.holders > 0 && holdersOf(r) === null && surelyUnder(r, min.holders, asOfS) ? { ...m, below: `below ${min.holders} holders` } : m;
+}
+export function hiddenLaunches(c: Pick<NewCardShown, "coins">, read: NewCard, min: NewMin, asOfS: number): HiddenLaunches | null {
+  const on = new Set(c.coins.map((r) => r.mint));
+  const rows = read.coins.filter((r) => !on.has(r.mint)).map((r) => markHidden(r, min, asOfS));
+  const listed = new Set([...on, ...rows.map((r) => r.mint)]);
+  const copies = (Array.isArray(read.copies) ? read.copies : []).filter((k) => k && typeof k.mint === "string" && !listed.has(k.mint) && !!listed.add(k.mint));
+  const rest = Math.max(0, whole(read.copiesN) - (Array.isArray(read.copies) ? read.copies.length : 0)), n = rows.length + copies.length + rest;
+  return n > 0 ? { n, rows, copies, rest } : null;
+}
+/// The same with the list in use: no line and no row comes, goes or moves (each has a Buy button under the mouse); only the
+/// numbers of what is there are renewed, and a row the read no longer has is marked left, as the rows above it are. `read`:
+/// undefined when the read no longer has the card.
+function holdHidden(h: HiddenLaunches | null | undefined, read: NewCard | undefined, min: NewMin, asOfS: number): HiddenLaunches | null {
+  if (!h) return null;
+  if (!read) return { ...h, rows: h.rows.map((r) => ({ ...r, left: true })) };
+  const rows = new Map(read.coins.map((r) => [r.mint, r] as const)), copies = new Map((Array.isArray(read.copies) ? read.copies : []).filter((k) => !!k).map((k) => [k.mint, k] as const));
+  return {
+    ...h,
+    rows: h.rows.map((r) => { const n = rows.get(r.mint); return n ? markHidden(n, min, asOfS) : { ...r, left: true }; }),
+    copies: h.copies.map((k) => { const n = copies.get(k.mint) ?? rows.get(k.mint); return n ? { ...k, mcapUsd: n.mcapUsd, buyers5m: n.buyers5m } : k; }),
+  };
+}
+export const hiddenText = (n: number, open: boolean): string => (open ? `Hide ${plural(n, "launch", "launches")}` : `+${count(n)} more ${n === 1 ? "launch" : "launches"} not shown`);
+export const HIDDEN_TITLE = "Other launches of the same name or linked post in the last hour: under your minimums, or too small for Spore to follow";
+/// Why the coin shown is the one shown, said only when every row of the card bears it out, dimmed and hidden ones too: no
+/// other launch has as many buyers in the last 5 minutes ("known" when some launches' buyers are not known), or every other
+/// one is known to be under the minimums. Nothing while a row that left the list is still drawn (its numbers are old).
+export const WHY_TITLE = "Buyers of the last 5 minutes, $1 or more each, of the launches Spore follows";
+export function whyShown(shown: readonly NewRow[], hidden: HiddenLaunches | null, min: NewMin): string | null {
+  const rows = hidden?.rows ?? [], copies = hidden?.copies ?? [], on = shown.filter((r) => !r.below), top = shown[0];
+  if (!hidden || !top || top.below || [...shown, ...rows].some((r) => r.left)) return null;
+  const b = (r: { buyers5m?: number | null }) => whole(r.buyers5m), most = b(top);
+  if (most > 0 && [...shown.slice(1), ...rows, ...copies].every((r) => b(r) < most)) {
+    if (on.length > 1) return shown.every((r, i) => i === 0 || b(shown[i - 1]) >= b(r)) ? "Most buyers first" : null;
+    return hidden.rest > 0 || copies.some((k) => !finite(k.buyers5m)) ? "Shown: most known buyers" : "Shown: most buyers";
+  }
+  const under = hidden.rest === 0 && rows.every((r) => !!r.below) && copies.every((k) => finite(k.mcapUsd) && k.mcapUsd < min.mcap);
+  return on.length === 1 && under ? "Shown: over your minimums" : null;
+}
+/// The facts of a launch that is not listed: "$1.2K market cap · launched 35 min ago".
+export const copyWords = (k: NewCopy, nowS: number): string =>
+  [finite(k.mcapUsd) && k.mcapUsd > 0 ? `${usd(k.mcapUsd)} market cap` : "market cap not known", finite(k.createdAt) && k.createdAt > 0 ? `launched ${relTime(k.createdAt, nowS)}` : ""].filter(Boolean).join(" · ");
 
 // ---- a New card's header
 
@@ -270,7 +329,9 @@ const walletOf = (r: StoryRow | undefined): string | null => (r?.deployer && typ
 /// says something (a card of several names that coin in a chip), else the plain fact "launched 4m ago by 7xKp…3fAb".
 /// - The server's line is one coin's own (`line.of`): with that coin left out by the minimums its sentence would read as
 ///   the shown coins', so theirs are used instead (as lib/discover.ts soloLine does).
-/// - The plain fact takes its time and its wallet from the same coin. Several coins: "2 coins, first launched 30m ago", and
+/// - With no line at all, what the shown coins have, in the server's words (a row's `has`: "links a TikTok video", "links an
+///   X post · reading it"; the one that says most), so the header never only repeats the launch time of the line under it.
+/// - An older server sends no `has`: the plain fact, which takes its time and its wallet from the same coin. Several coins: "2 coins, first launched 30m ago", and
 ///   the wallet only when the same one launched them all.
 export function newLine(card0: NewCardShown, nowS: number): SubjectLine {
   const c = ownPost(card0);
@@ -289,10 +350,13 @@ export function newLine(card0: NewCardShown, nowS: number): SubjectLine {
     return { ...L, chips: [...L.chips.filter((x) => !one || x.title !== COIN_LINE_TITLE), ...(quoted ? [quoted] : [])] };
   }
   const name = plain(r?.name, 60) || (plain(r?.symbol, 20) ? `$${plain(r.symbol, 20)}` : "") || short(r?.mint);
+  const base = { subject: name, auto: false, badge: null, tone: "light" as const, quote: false, chips: [], who: null, when: "", old: null, href: null, words: null, quoted: null, keys: [] };
+  const has = c.coins.map((x) => x.has).filter((x) => !!x && finite(x.k) && !!plain(x.text, 90)).sort((a, b) => a!.k - b!.k)[0];
+  if (has) return { ...base, happened: plain(has.text, 90) };
   const who = walletOf(r), by = who && c.coins.every((x) => walletOf(x) === who) ? ` by ${short(who)}` : "";
   const at = oldest(c), ago = at === null ? "" : `${rowAge({ createdAt: at }, nowS).text} ago`;
   const happened = one ? (ago ? `launched ${ago}` : "just launched") : `${plural(c.coins.length, "coin")}, ${ago ? `first launched ${ago}` : "just launched"}`;
-  return { subject: name, happened: happened + by, auto: false, badge: null, tone: "light", quote: false, chips: [], who: null, when: "", old: null, href: null, words: null, quoted: null, keys: [] };
+  return { ...base, happened: happened + by };
 }
 /// Whose words a quote is: the coin's description or the linked post, from the coin row that carries the same words; nothing
 /// when no row says (a source is never guessed).
@@ -316,17 +380,18 @@ export const LAUNCH_AGE_TITLE = "When it launched";
 /// the minimums, only the card's own post stays as the source, and the launcher is the shown coin's own. `facts`: how many wallets launched this name, when at least
 /// LAUNCH_MIN_WALLETS did, and how many of them the card draws now (`open`: the reader opened its other rows). `saysDeployer`: the line itself is "launched 4m ago by 7xKp…3fAb", so the header and the row do
 /// not say that wallet again.
-export type NewHead = { line: SubjectLine; age: string; origin: OriginPart[] | null; launch: { wallets: string; coins: string; shown: string } | null; saysDeployer: boolean; fresh: boolean; below: boolean; coinHref: string };
+export type NewHead = { hidden: HiddenLaunches | null; why: string | null; line: SubjectLine; age: string; origin: OriginPart[] | null; launch: { wallets: string; coins: string; shown: string } | null; saysDeployer: boolean; fresh: boolean; below: boolean; coinHref: string };
 export type NewEntry = OneEntry & { nw: NewHead };
-export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000, open = false): NewEntry {
+export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000, open = false, min: NewMin = DEFAULT_MIN): NewEntry {
   const c = ownPost(card0);
   const one = c.coins.length === 1, r = c.coins[0], ok = c.coins.filter((x) => !x.left && !x.below);
   const lead = c.origin?.lead, away = typeof lead === "string" && !!lead && !shows(c, lead);
   // `row` names a coin the facts are not of, so originParts keeps none of them but the card's post
   let parts = originParts(c.origin, nowS, { group: false, post: c.post ?? null, row: away ? r.mint : null });
   if (away) parts = [...(parts ?? []), ...(originParts({ source: null, deployer: r.deployer ?? null }, nowS) ?? []).filter((p) => p.key === "deployer" || p.key === "launches")];
-  parts = parts?.filter((p) => p.key !== "when") ?? null;
-  const line = newLine(c, nowS), saysDeployer = !line.auto && !line.quote && / by /.test(line.happened);
+  // "No post or link" is left out: the header says what the coins have, and they may link a website or a video
+  parts = parts?.filter((p) => p.key !== "when" && p.text !== NO_SOURCE_TEXT) ?? null;
+  const line = newLine(c, nowS), saysDeployer = !line.auto && !line.quote && /launched.* by /.test(line.happened) && !c.coins.some((x) => x.has);
   const origin = parts && (!one || saysDeployer || r.reward?.kind === "holders") ? parts.filter((p) => p.key !== "deployer" && p.key !== "launches") : parts;
   const L = c.launch, w = whole(L?.wallets), n = whole(L?.coins);
   const t = tfTotals(c.coins, nowS);
@@ -336,7 +401,7 @@ export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000,
   return {
     key: `new:${c.uid}`, card, rows: c.coins, head: !one, ...t, left, moved: left && c.coins.every((x) => x.moved === true),
     nw: {
-      line, saysDeployer, age: newAge(c, nowS), origin,
+      hidden: card0.hidden ?? null, why: whyShown(card0.coins, card0.hidden ?? null, min), line, saysDeployer, age: newAge(c, nowS), origin,
       launch: w >= LAUNCH_MIN_WALLETS && n >= w ? { wallets: count(w), coins: count(n), shown: `${count(drawnRows(c, open).filter((x) => !x.left && !x.below).length)} shown` } : null,
       fresh: finite(c.newAt) && nowMs - c.newAt < NEW_PILL_MS, below: !left && ok.length === 0, coinHref: r.mint,
     },

@@ -7,7 +7,7 @@
 // in meta-gateways.test.mjs). Stub fetch only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { MetaFetcher, HostPacer, isTransientError, metaFailKind, metaRetryS, retryAfterS, META_RETRY_TRANSIENT_MAX_S, META_RETRY_DEAD_S, META_DEAD_AFTER, META_RETRY_MAX_S } from "../lib/meta.mjs";
+import { MetaFetcher, HostPacer, isTransientError, metaFailKind, metaRetryS, retryAfterS, META_RETRY_TRANSIENT_MAX_S, META_QUICK_MAX, META_QUICK_S, META_RETRY_DEAD_S, META_DEAD_AFTER, META_RETRY_MAX_S } from "../lib/meta.mjs";
 import { HostGuard } from "../lib/net.mjs";
 import { Db } from "../lib/db.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -239,4 +239,55 @@ test("db: a meta table from before dead_streak gets the column; its old rows sta
     const again = new Db(file); // idempotent
     try { assert.equal(again.metaGet(CDN).deadStreak, 5); } finally { again.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("hurry (2026-12-13): a new launch's failed details are read again within seconds, the stored counts untouched; two at once; then the usual wait", async () => {
+  const { stored, model } = fakeModel(), clock = { t: 1_800_000_000_000 }, U = (n) => `https://cdn.example.com/m/${n}`, asked = [];
+  let status = 404;
+  const f = new MetaFetcher(model, { now: () => clock.t, concurrency: 6, pacer: { fetchAny: async (u) => { asked.push(u); const r = new Response(status === 200 ? '{"description":"gm"}' : "", { status }); return { res: r, limited: false, summary: null }; } } });
+  const at = async (s) => { clock.t += s * 1000; f.quickTick(); await tick(); }, until = clock.t + 3600_000;
+  try {
+    f.hurry(U(1), clock.t); f.hurry("ipfs-not-a-link", until); assert.equal(f.urgent.size, 0, "too old, or no web address");
+    assert.deepEqual([f.tired("ipfs-not-a-link"), f.tired(U(1))], [true, null]);
+    f.hurry(U(1), until); await tick(); assert.deepEqual([asked.length, stored.get(U(1)).attempts], [1, 1], "never read: read now, as any first read");
+    const row = stored.get(U(1));
+    await at(4); assert.equal(asked.length, 1);
+    await at(1); assert.equal(asked.length, 2); assert.equal(stored.get(U(1)), row, "a quick try that fails stores nothing");
+    await at(9); assert.equal(asked.length, 2); await at(1); assert.equal(asked.length, 3);
+    for (const s of META_QUICK_S.slice(2)) { assert.equal(f.tired(U(1)), false); await at(s); }
+    assert.deepEqual([asked.length, f.tired(U(1)), stored.get(U(1)) === row, f.stats.failed], [1 + META_QUICK_S.length, true, true, 1]);
+    f.hurry(U(1), until); await at(60); assert.equal(asked.length, 1 + META_QUICK_S.length, "not started over");
+    // the usual wait goes on from the first failure, and counts
+    assert.equal(f.needsFetch(U(1), row.fetchedAt + 901), true); clock.t = (row.fetchedAt + 901) * 1000; f.request(U(1)); await tick();
+    assert.equal(stored.get(U(1)).attempts, 2);
+    // two at a time, whatever waits
+    for (const n of [2, 3, 4]) { stored.set(U(n), { ...row, uri: U(n), fetchedAt: Math.floor(clock.t / 1000) - 60 }); f.hurry(U(n), until); }
+    const n0 = asked.length; status = 200; f.quickTick(); assert.equal(f.quick.size, META_QUICK_MAX); await tick(); assert.equal(asked.length, n0 + 2);
+    assert.deepEqual([stored.get(U(2)).ok, stored.get(U(2)).attempts, stored.get(U(4)).ok, f.stats.quickFetched], [true, 0, false, 2]);
+    await at(1); assert.equal(stored.get(U(4)).ok, true);
+    clock.t = until; f.quickTick(); assert.deepEqual([f.urgent.size, f.quickTimer, f.quick.size], [0, null, 0], "the timer stops with nothing left");
+  } finally { f.stop(); }
+});
+
+test("hurry: a file already waiting at the back of the queue goes to its head, also when its first read was put off", async () => {
+  const { stored, model } = fakeModel(), clock = { t: 1_800_000_000_000 }, U = (n) => `https://cdn.example.com/m/${n}`, until = clock.t + 3600_000;
+  let free; const asked = [], f = new MetaFetcher(model, { now: () => clock.t, concurrency: 1, pacer: { fetchAny: (u) => { asked.push(u); return new Promise((r) => { free = () => r({ res: new Response("{}"), limited: false }); }); } } });
+  try {
+    for (let n = 0; n < 6; n++) f.request(U(n)); // 0 is being read, 1-5 wait
+    f.hurry(U(5), until); assert.equal(f.queue[f.head], U(5));
+    f.hurry(U(9), until); f.queued.delete(U(9)); f.queue.splice(f.head, 1); f.quickTick(); // its read was put off ...
+    f.queued.add(U(9)); f.queue.push(U(9)); f.quickTick(); assert.equal(f.queue[f.head], U(9)); // ... and it was queued again
+    f.quickTick(); assert.equal(f.queue.length - f.head, 6); free(); await tick(); assert.deepEqual(asked, [U(0), U(9)]);
+  } finally { f.stop(); }
+});
+
+test("hurry: a rate-limited rotation is not requeued three times over for a quick try", async () => {
+  const { stored, model } = fakeModel(), clock = { t: 1_800_000_000_000 }; let asked = 0;
+  const f = new MetaFetcher(model, { now: () => clock.t, concurrency: 2, pacer: { fetchAny: async () => { asked++; return null; } } });
+  try {
+    stored.set(IPFS, { uri: IPFS, ok: false, error: "read ECONNRESET", attempts: 1, deadStreak: 0, fetchedAt: clock.t / 1000 - 10 });
+    f.hurry(IPFS, clock.t + 3600_000); f.quickTick(); await tick();
+    assert.deepEqual([asked, f.attempts.size, f.quick.size, stored.get(IPFS).attempts], [1, 0, 0, 1]);
+    clock.t += META_QUICK_S[1] * 1000; f.quickTick(); await tick(); assert.equal(asked, 2);
+  } finally { f.stop(); }
 });

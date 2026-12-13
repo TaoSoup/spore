@@ -61,7 +61,7 @@ import {
 } from "../lib/discover";
 import {
   BOTH_MEDIA, LAUNCH_AGE_TITLE, MIN_HOLDERS, MIN_HOLDERS_KEY, MIN_MCAPS, MIN_MCAP_KEY, NEW_OFF, NEW_OFF_TEXT, ROW_LOGO_PX, TOP10_TITLE, VIEW_KEY, VIEW_SUB,
-  bsBar, drawnRows, emptyNew, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
+  HIDDEN_TITLE, WHY_TITLE, bsBar, copyWords, drawnRows, emptyNew, hiddenText, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
   type DscView, type NewEntry, type NewMin, type NewView,
 } from "../lib/discover-new";
 import { count, plural, short, usd } from "../lib/format";
@@ -130,7 +130,7 @@ type Layout = "wide" | "new" | "two";
 /// phone-width list the numbers and Buy go on a line of their own under the picture (dsc.css container queries).
 /// `dup`: another row of the list has this ticker, so the start of the mint tells them apart; `runner`: the top row of a
 /// story (a thin accent mark; `runnerTitle` says by what); `noDep`: the header already names the deployer.
-function CoinRow({ c, t, tf, now, dup, runner, noDep, lay }: { c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
+function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under }: { under?: boolean; c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
   const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c), pair = pairView(c);
   const held = holdersText(c.holders), bar = bsBar(c.tf, tfWords(tf));
   // the ten largest holders are said once; an amber chip always stays (top10Once)
@@ -162,7 +162,7 @@ function CoinRow({ c, t, tf, now, dup, runner, noDep, lay }: { c: StoryShown & {
             {held && <span className="dsc-held" title={holdersTitle(c.holders)}>{held}</span>}
           </span>
           {top10 && <span className="dsc-top10" title={TOP10_TITLE}>{top10}</span>}
-          {c.below && <span className="dsc-pill sm st-left" title="It fell under the minimum set above; the row goes once the list is idle">{c.below}</span>}
+          {c.below && <span className="dsc-pill sm st-left" title={under ? "Under the minimum set above" : "It fell under the minimum set above; the row goes once the list is idle"}>{c.below}</span>}
           <RowTags r={c} noDep={dep} />
           {safe.map((s) => <span key={s.key} className={`dsc-chip${s.amber ? " amber" : ""}${s.pending ? " pending" : ""}`} title={s.title}>{s.text}</span>)}
         </div>
@@ -297,8 +297,8 @@ function WaveLead({ v }: { v: WaveLeadView }) {
 /// runner, no counts; its line is soloCardLine ("<Name>: No story yet" when there is nothing to say), the deployer said
 /// once (in the header, not again on the row). `nar`: narratives are shown. `onPage` / `goTo`: whether a card (by key)
 /// is drawn on the page, and scroll to it ("Also about ..."). `e.nw`: a New card's own words (lib/discover-new.ts newEntry).
-function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e: OneEntry & Partial<Pick<NewEntry, "nw">>; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; onPage?: (key: string) => boolean; goTo?: (key: string) => void }) {
-  const id = useId(), chartId = useId();
+function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, onPage, goTo }: { e: OneEntry & Partial<Pick<NewEntry, "nw">>; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; others?: boolean; onOthers?: () => void; onPage?: (key: string) => boolean; goTo?: (key: string) => void }) {
+  const id = useId(), chartId = useId(), othersId = useId();
   const one = !e.head, nw = e.nw;
   const r0 = e.rows[0];
   if (!r0) return null;
@@ -387,7 +387,7 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
     </div>
   );
   return (
-    <li className={`dsc-story${one ? " one" : ""}${left || below ? " left" : ""}${nw?.fresh ? " fresh" : ""}`} data-entry={e.key}>
+    <li className={`dsc-story${one ? " one" : ""}${left || below ? " left" : ""}${nw ? " nw" : ""}${nw?.fresh ? " fresh" : ""}`} data-entry={e.key}>
       <div className={`dsc-hx${sp ? " has-sp" : ""}`}>
         <div className="dsc-hx-main">
           {SL && <SubjectLineBlock L={SL} plain foot={cue?.pill === "news" ? cue.title : undefined} />}
@@ -411,6 +411,24 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, onPage, goTo }: { e:
         <p className="dsc-st-more">
           <button type="button" className="linkish dsc-link" aria-expanded={open} aria-controls={id} onClick={onToggle}>{moreCoins(more, open)}</button>
         </p>
+      )}
+      {nw?.hidden && onOthers && (
+        <>
+          <p className="dsc-st-more dsc-others">
+            <button type="button" className="linkish dsc-link" aria-expanded={others === true} aria-controls={othersId} title={HIDDEN_TITLE} onClick={onOthers}>{hiddenText(nw.hidden.n, others === true)}</button>
+            {nw.why && <span className="dsc-others-why" title={WHY_TITLE}>{nw.why}</span>}
+          </p>
+          <ul id={othersId} className="dsc-st-rows" hidden={others !== true} aria-label={`Other launches of ${label}`}>
+            {others === true && nw.hidden.rows.map((r) => <CoinRow key={r.mint} c={r} t={o.t} tf={o.tf} now={o.now} dup under lay={o.lay} />)}
+            {others === true && nw.hidden.copies.map((k) => (
+              <li key={k.mint} className="dsc-copyrow">
+                <Link className="dsc-copy-mint" to={coinLink(k.mint)}>{short(k.mint)}</Link>
+                <span className="dsc-copy-facts">{copyWords(k, o.now)}</span>
+              </li>
+            ))}
+            {others === true && nw.hidden.rest > 0 && <li className="dsc-copyrow"><span className="dsc-copy-facts">and {plural(nw.hidden.rest, "smaller launch", "smaller launches")}</span></li>}
+          </ul>
+        </>
       )}
     </li>
   );
@@ -454,7 +472,7 @@ function Seg<K extends string>({ label, items, value, onChange, className = "" }
 // ---- the view, read every 10 s and held while in use
 
 type Held<S> = {
-  state: S | null; setState: Dispatch<SetStateAction<S | null>>; error: string | null; stale: boolean; retry: () => void;
+  state: S | null; setState: Dispatch<SetStateAction<S | null>>; error: string | null; stale: boolean; retry: () => void; readNow: () => void;
   /// the key the state on screen was read for (the timeframe its numbers and labels belong to)
   shownKey: string | null;
   /// the last read was applied with the order held
@@ -482,6 +500,8 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
   const gapRef = useRef(gapMs); gapRef.current = gapMs;
   const frozenRef = useRef(frozen); frozenRef.current = frozen;
   const [paused, setPaused] = useState(false);
+  // a read asked for outside the timer (`readNow`); one asked for while another is under way follows it
+  const loadRef = useRef<() => void>(() => {});
   // a mouse over the lists; a finger gives no hover (pointerleave follows every tap), so a touch or pen holds them
   // for TOUCH_HOLD_MS after its last pointerdown there (a tap, or the start of a scroll), and a timer settles it after
   const over = useRef(false);
@@ -508,7 +528,7 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
   useEffect(() => settleRef.current(), [frozen]);
   useEffect(() => () => clearTimeout(touchTimer.current), []);
   useEffect(() => {
-    let alive = true, busy = false, last = 0;
+    let alive = true, busy = false, again = false, last = 0;
     const load = () => {
       if (busy || document.hidden || frozenRef.current) return;
       busy = true;
@@ -524,8 +544,9 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
         setPaused(hold);
         setState((was) => mergeRef.current(d, was, hold, at));
         setLoadedKey(key);
-      }, (e) => { if (alive) setError(errorMessage(e)); }).finally(() => { busy = false; });
+      }, (e) => { if (alive) setError(errorMessage(e)); }).finally(() => { busy = false; if (again && alive) { again = false; load(); } });
     };
+    loadRef.current = () => { if (busy) again = true; else load(); };
     load();
     const timer = setInterval(() => { if (Date.now() - last >= (gapRef.current?.() ?? 0)) load(); }, DISCOVER_POLL_MS);
     // back on the tab: read at once when the view on screen is older than one interval
@@ -535,6 +556,7 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key, nonce]);
   const retry = useCallback(() => { setError(null); setNonce((n) => n + 1); }, []);
+  const readNow = useCallback(() => loadRef.current(), []);
   const areaProps: Held<S>["areaProps"] = {
     onPointerEnter: (e) => { if (e.pointerType === "mouse") over.current = true; },
     onPointerDown: (e) => {
@@ -546,7 +568,7 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
     onPointerLeave: (e) => { if (e.pointerType === "mouse") { over.current = false; settle(); } },
     onBlur: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) queueMicrotask(() => settleRef.current()); },
   };
-  return { state, setState, error, stale: state !== null && loadedKey !== key, retry, shownKey: loadedKey, paused, areaRef, areaProps };
+  return { state, setState, error, stale: state !== null && loadedKey !== key, retry, readNow, shownKey: loadedKey, paused, areaRef, areaProps };
 }
 
 const Skel = ({ n = 3 }: { n?: number }) => (
@@ -753,6 +775,8 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
     (e) => { if (e instanceof ApiError && e.status === 404) return NEW_OFF; throw e; },
   ), merge, frozen, { cache, gapMs: () => (offRef.current ? OFF_POLL_MS : 0) });
   const view = held.state, setView = held.setState;
+  // the server says when a new launch crossed a minimum: the list is read at once, not at the next turn of the timer
+  useEvents({ newcoins: held.readNow }, view !== null && !view.off);
   offRef.current = view?.off === true;
   const setMin = (v: NewMin) => {
     setMinState(v); writePref(store, MIN_MCAP_KEY, String(v.mcap)); writePref(store, MIN_HOLDERS_KEY, String(v.holders));
@@ -762,7 +786,7 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
   const [limit, setLimit] = useState(PAGE_ENTRIES);
   const mints = useMemo(() => newMints(view), [view]);
   useLivePrices(mints, (by) => setView((v) => (v ? liveNew(v, by) : v)));
-  const entries = useMemo(() => (view ? view.cards.map((c) => newEntry(c, now, Date.now(), opened.set.has(`new:${c.uid}`))) : []), [view, now, opened.set]);
+  const entries = useMemo(() => (view ? view.cards.map((c) => newEntry(c, now, Date.now(), opened.set.has(`new:${c.uid}`), view.min)) : []), [view, now, opened.set]);
   const page = pageEntries(entries, limit);
   const dups = useMemo(() => repeatedSyms(page.shown.flatMap((e) => e.rows)), [page.shown]);
   const lay: Layout = both ? "two" : "new";
@@ -794,7 +818,7 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
           ) : view.off ? <p className="dsc-empty">{NEW_OFF_TEXT}</p> : entries.length === 0 ? <p className="dsc-empty">{emptyNew(view)}</p> : (
             <section className="dsc-sec" aria-label="Coins launched in the last hour, newest first">
               <Table lay={lay} tf="5m">
-                {page.shown.map((e) => <Entry key={e.key} e={e} o={o} nar={false} open={opened.set.has(e.key)} onToggle={() => opened.toggle(e.key)} chart={charts.set.has(e.key)} onChart={() => charts.toggle(e.key)} />)}
+                {page.shown.map((e) => <Entry key={e.key} e={e} o={o} nar={false} open={opened.set.has(e.key)} onToggle={() => opened.toggle(e.key)} chart={charts.set.has(e.key)} onChart={() => charts.toggle(e.key)} others={opened.set.has(`${e.key}:others`)} onOthers={() => opened.toggle(`${e.key}:others`)} />)}
               </Table>
               <More rest={page.rest} words={page.rest > 0 ? plural(page.rest, "more card") : ""} onMore={() => setLimit(page.shown.length + PAGE_ENTRIES)} />
             </section>

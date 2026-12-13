@@ -90,6 +90,14 @@ export const META_DEAD_AFTER = 5;
 // would be retried within the hour forever, holding a worker ~20 s each time; it keeps the temporary rule above.
 export const META_DEFER_S = 10 * 60;
 export const META_DEFER_CAP = 3;
+// A new launch people are looking at (MetaFetcher.hurry) does not sit out those waits: one dropped connection left a coin
+// with no logo, words or links for 15 min (measured 2026-12-13). Its failed file is asked for again this many seconds
+// after each failure, then as any other. These tries are extra: one that fails leaves the stored row as it was, so the
+// counts above (a week's wait after five "no"s in a row) never see them. At most META_QUICK_MAX are queued or under way
+// at once, so a file nobody has does not hold the workers from other coins' first reads.
+export const META_QUICK_S = [5, 10, 20, 40, 80, 160, 300];
+export const META_QUICK_MAX = 2;
+const META_QUICK_TICK_MS = 1_000;
 
 /** Is an HTTP status a temporary condition (rate limit, timeout, server trouble) rather than an answer about the file? */
 const softStatus = (s) => s === 408 || s === 425 || s === 429 || s >= 500;
@@ -539,7 +547,10 @@ export class MetaFetcher {
     this.concurrency = concurrency; this.active = 0;
     this.queue = []; this.head = 0; this.queued = new Set(); this.inFlight = new Set(); this.attempts = new Map();
     this.recheck = new Set();       // uris due once more whatever their age (META_IMAGE_RULE, GATEWAY_RULE); each leaves when fetched
-    this.stats = { fetched: 0, failed: 0, failedTransient: 0, deferred: 0, rateLimited: 0, sweeps: 0 };
+    this.urgent = new Map();        // uri -> { n: quick tries made, at: the last one (ms), until (ms) } (hurry)
+    this.quick = new Set();         // the ones of them queued or under way as a quick try
+    this.quickTimer = null;
+    this.stats = { fetched: 0, failed: 0, failedTransient: 0, deferred: 0, rateLimited: 0, sweeps: 0, quick: 0, quickFetched: 0 };
     this.stopped = false; this.timer = null; this.coverageCache = null;
   }
   /** Uris waiting in the queue plus the ones being fetched right now. */
@@ -563,6 +574,37 @@ export class MetaFetcher {
     this.queued.add(uri);
     if (front) this.queue.splice(this.head, 0, uri); else this.queue.push(uri);
     this.#pump();
+  }
+  /** `uri` belongs to a new launch people look at until `untilMs`: read ahead of the queue, and a failure is tried again in seconds (META_QUICK_S). O(1) once known. */
+  hurry(uri, untilMs) {
+    if (this.stopped || this.urgent.has(uri) || !(untilMs > this.now())) return;
+    const m = this.model.meta.get(uri);
+    if ((m && m.ok !== false) || !isFetchableMetaUri(uri)) return;
+    this.urgent.set(uri, { n: 0, at: -Infinity, until: untilMs, up: true });
+    if (!m || this.queued.has(uri)) this.request(uri, { front: true });
+    if (!this.quickTimer) { this.quickTimer = setInterval(() => this.quickTick(), META_QUICK_TICK_MS); this.quickTimer.unref?.(); }
+  }
+  /** Queues the quick tries that are due; the timer stops when nothing is left to hurry. */
+  quickTick() {
+    const now = this.now();
+    for (const [uri, e] of this.urgent) {
+      const m = this.model.meta.get(uri);
+      if ((m && m.ok !== false) || now >= e.until) { this.urgent.delete(uri); continue; }
+      // at the back of the queue (a sweep's, or a first read put off while the gateways pause): lifted once to its head
+      if (!this.queued.has(uri)) e.up = false;
+      else if (!e.up && !this.quick.has(uri)) { e.up = true; this.request(uri, { front: true }); }
+      if (!m || e.n >= META_QUICK_S.length || this.quick.size >= META_QUICK_MAX || this.queued.has(uri) || this.inFlight.has(uri)) continue;
+      if (now < Math.max(e.at, m.fetchedAt * 1000) + META_QUICK_S[e.n] * 1000) continue;
+      e.n++; e.at = now; this.stats.quick++;
+      this.quick.add(uri); this.queued.add(uri); this.queue.splice(this.head, 0, uri);
+      this.#pump();
+    }
+    if (!this.urgent.size) { clearInterval(this.quickTimer); this.quickTimer = null; }
+  }
+  /** true: nothing is being tried for `uri` right now (no web address to read, or its quick tries all failed); false: it is being hurried; null: neither. */
+  tired(uri) {
+    const e = this.urgent.get(uri);
+    return e ? e.n >= META_QUICK_S.length && !this.quick.has(uri) : isFetchableMetaUri(uri) ? null : true;
   }
   /**
    * Queues every tracked coin's uri that needs a (re)fetch, ordered by locked value then recency;
@@ -697,13 +739,21 @@ export class MetaFetcher {
     while (!this.stopped && this.active < this.concurrency && this.head < this.queue.length) {
       const uri = this.#next(); this.queued.delete(uri);
       this.active++; this.inFlight.add(uri);
-      this.#fetchOne(uri).finally(() => { this.active--; this.inFlight.delete(uri); this.#pump(); });
+      this.#fetchOne(uri).finally(() => { this.active--; this.inFlight.delete(uri); this.#quickDone(uri); this.#pump(); });
     }
+  }
+  /** A quick try ended: the next one waits from now, not from when it was queued. */
+  #quickDone(uri) {
+    if (!this.quick.delete(uri)) return;
+    const e = this.urgent.get(uri); if (e) e.at = this.now();
+    if (this.model.meta.get(uri)?.ok) this.stats.quickFetched++;
   }
   async #fetchOne(uri) {
     const fetchedAt = Math.floor(this.now() / 1000);
     const fail = (error) => {
       const prev = this.model.meta.get(uri), kind = metaFailKind(uri, error), had = prev?.attempts ?? 0;
+      // a quick try made before the row's own wait was over: not counted, nothing stored (META_QUICK_S)
+      if (this.quick.has(uri) && prev && !prev.ok && !this.needsFetch(uri)) { this.attempts.delete(uri); return; }
       // a deferral (no public gateway looked) is no failed attempt: a run of them counts up to META_DEFER_CAP, so it waits
       // minutes (metaDeferS), and it never takes back what real failures counted (bringing an unpinned CID's timeouts down
       // to the cap would restart its climb at 2 h); counts the old rule inflated are capped at boot
@@ -742,7 +792,7 @@ export class MetaFetcher {
         const prev = this.model.meta.get(uri), summary = hit?.summary ?? out.summary;
         const n = (this.attempts.get(uri) ?? 0) + 1; this.attempts.set(uri, n);
         const unlooked = summary ? isGatewayDeferral(uri, summary) : hit === null;
-        if (n <= 3 && unlooked && !(prev && !prev.ok && metaFailKind(uri, prev.error) === "deferred")) { setTimeout(() => { if (!this.stopped && !this.queued.has(uri) && !this.inFlight.has(uri)) { this.queued.add(uri); this.queue.push(uri); this.#pump(); } }, HOST_PAUSE_MS).unref(); return; }
+        if (n <= 3 && unlooked && !this.quick.has(uri) && !(prev && !prev.ok && metaFailKind(uri, prev.error) === "deferred")) { setTimeout(() => { if (!this.stopped && !this.queued.has(uri) && !this.inFlight.has(uri)) { this.queued.add(uri); this.queue.push(uri); this.#pump(); } }, HOST_PAUSE_MS).unref(); return; }
         return fail(summary ? summary.slice(0, 200) : "HTTP 429");
       }
       if (!hit?.res?.ok) throw Object.assign(new Error(`HTTP ${hit?.res?.status ?? "?"}`), { summary: hit?.summary ?? null });
@@ -755,7 +805,7 @@ export class MetaFetcher {
       fail(String(e?.summary || e?.message || e).slice(0, 200));
     }
   }
-  stop() { this.stopped = true; if (this.timer) clearInterval(this.timer); this.timer = null; }
+  stop() { this.stopped = true; if (this.timer) clearInterval(this.timer); this.timer = null; clearInterval(this.quickTimer); this.quickTimer = null; }
 }
 
 export const IMAGE_CACHE_MAX_BYTES = 512 * 1024 * 1024;

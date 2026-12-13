@@ -393,7 +393,7 @@ export type StoryWhy = { how: StoryWhyHow; ref: string | null };
 /// newer server, a loose row): its place on the one list of cards and single coins (0 first). `topics` (a server with
 /// WAVE_CARDS=on; absent otherwise and on a coin with none): the coin's topic tags as the tagger's model gave them.
 /// `reward` (a server with REWARDS=on) and `holders` (REWARDS=on or NEW_VIEW=on); absent otherwise. Both null when not known.
-export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[]; reward?: CoinReward | null; holders?: CoinHolders | null };
+export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; has?: { k: number; text: string } | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[]; reward?: CoinReward | null; holders?: CoinHolders | null };
 /// Where a coin's creator fee goes (server lib/rewards.mjs), read from the chain; null when unknown, never guessed. `name`:
 /// the charity or the GitHub login when it was resolved (outside text: drawn as text); `pct`: a split's donation share;
 /// `title`: the one plain sentence the chip's popover says.
@@ -581,7 +581,11 @@ export type Stories = { asOf: number; tf: Tf; cards: StoryCard[]; loose: StoryRo
 /// card's or null when there is nothing to say, `launch` every launch of that name in the window (distinct wallets and
 /// launches, listed or not). `launched`: every pump.fun launch of the window; null when the server has no count yet.
 export type NewLaunch = { name: string | null; wallets: number; coins: number };
-export type NewCard = { key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
+/// A launch of a New card's name that the list leaves out (under $2,500, or a plain SOL launch Spore does not follow: `mcapUsd`
+/// and `buyers5m` null when not known).
+export type NewCopy = { mint: string; symbol: string | null; createdAt: number; mcapUsd: number | null; buyers5m?: number | null };
+/// `copies` / `copiesN` (a newer server; absent when there are none): those launches, at most 20, and how many there are.
+export type NewCard = { copies?: NewCopy[]; copiesN?: number; key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
 export type NewCoins = { asOf: number; tf?: Tf; windowS?: number; floorMcap?: number; launched?: number | null; coins?: number; cards: NewCard[] };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last
 /// 15 min (`sinceStart` null) and the other figures null or 0. 404 for a mint the server does not know.

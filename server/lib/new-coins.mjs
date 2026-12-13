@@ -1,16 +1,24 @@
 // New launches for Discover (GET /api/new, NEW_VIEW=on; docs/NEW-VIEW-SPEC.md 3.4): the tracked coins created in the last
 // hour with a market cap of FLOOR_MCAP or more, as the same coin rows the story cards carry (lib/coinrows.mjs listRow),
 // one card per name or linked X post. Built from the coin rows' own snapshot, so at most once every 5 s for everybody,
-// in slices (lib/sliced.mjs); while a build runs the last body is served (as /api/stories). Nothing here asks the tagger
-// to read a coin, queues a post or reads the chain; the one thing it queues is the reward read of the coins it lists
-// (lib/rewards.mjs note, its own public RPC). Nothing is left out for its wording.
+// in slices (lib/sliced.mjs); while a build runs the last body is served (as /api/stories). Nothing here reads the chain
+// but the reward read of the coins it lists (lib/rewards.mjs note, its own public RPC). Nothing is left out for its wording.
+// Headers at once (docs/NEW-VIEW-SPEC.md 7): the linked post of a launch at POST_MCAP or more is asked for when it gets there
+// (lib/xposts.mjs `low: "new"`, inside X's keyless embed API's day), with the page open or not; a listed coin at that cap with
+// enough buyers is offered to the tagger as a page coin; and while the list is read, a post, a model's line or a coin's
+// details arriving for a listed coin builds and announces it as a crossing does.
 // The holder counts are asked for before the rows are made and given HOLDERS_WAIT_MS: after a start, or when nobody read
 // the list for a while, the first body would have none, and the page's 5-holder minimum would show an empty list.
+// While the page is read (an ask in the last WATCH_MS), a new launch whose live trade takes it over one of the page's market
+// cap minimums (STEPS) is built at once, not at the next ask, and announced on the event stream (`newcoins`): the page then
+// reads the list again. At most one such build every NUDGE_GAP_MS, however many coins cross.
+// A card also names the launches of its names that are not listed (`copies`), so the page can show them on request.
 import { performance } from "node:perf_hooks";
 import { runSliced } from "./sliced.mjs";
 import { twinPart } from "./stories.mjs";
-import { coinStoryLine, headerLine, nameOnly } from "./coin-lines.mjs";
-import { STALE_MS, STALE_SNAP_MAX_MS } from "./coinrows.mjs";
+import { headerLine, linkFact, newStoryLine, nameOnly } from "./coin-lines.mjs";
+import { postOf } from "./narrative.mjs";
+import { STALE_MS, STALE_SNAP_MAX_MS, TF_KEYS } from "./coinrows.mjs";
 import { PublicKey } from "./sdk.mjs";
 
 export const NEW_TF = "5m", WINDOW_S = 3600, FLOOR_MCAP = 2_500;
@@ -20,6 +28,15 @@ export const MISSED_MCAP = 4_000, MISSED_HOLDERS = 5;
 export const CARD_KEEP_MS = 10 * 60_000;
 /** How long a build waits for the holder counts of its coins (ms); what is not counted by then comes with the next one. */
 export const HOLDERS_WAIT_MS = 3_000;
+/** The page's market cap minimums (web/src/lib/discover-new.ts MIN_MCAPS): crossing one upwards announces the coin. */
+export const STEPS = [2_500, 4_000, 10_000];
+/** The list counts as read for this long after an ask (ms); one announced build at most every NUDGE_GAP_MS, NUDGE_SETTLE_MS after the trade; one coin at the same minimum at most every NUDGE_COIN_MS. */
+export const WATCH_MS = 45_000, NUDGE_GAP_MS = 2_000, NUDGE_SETTLE_MS = 150, NUDGE_COIN_MS = 6_000;
+/** A launch's linked post is read from this market cap on, asked for again at most every POST_ASK_MS while it is refused; it and its line are the page's default minimum's business. */
+export const POST_MCAP = 4_000, POST_ASK_MS = 6_000, POST_NONE_MS = 10 * 60_000;
+/** A card names at most this many unlisted launches (`copies`); `copiesN` counts them all. */
+export const COPIES_MAX = 20;
+const newCap = (cap) => ({ cap, at: STEPS.map(() => -Infinity) });
 const WHOLE = 1e6; // one token, base units
 const r2 = (x) => Math.round(x * 100) / 100;
 
@@ -66,28 +83,155 @@ export class CardMemory {
  */
 export function warmLines() {
   const texts = ["The first dog to walk across Nevada on its own, as told by a ranger in Reno last week", "A cat – the “mayor” of a small town – naps on the city hall desk 🐈 every day https://example.com/a @mayor $CAT", "東京の駅で毎朝電車を待つ犬の話 told by the station staff every single morning"];
-  for (let i = 0; i < 4; i++) for (const t of texts) for (const f of [{ description: t }, { post: t }]) coinStoryLine(null, { name: i % 2 ? "Mayor Cat" : "駅の犬 Dog", symbol: "CAT", image: true, ...f }, { fallback: true });
+  for (let i = 0; i < 4; i++) for (const t of texts) for (const f of [{ description: t }, { post: t }]) newStoryLine(null, { name: i % 2 ? "Mayor Cat" : "駅の犬 Dog", symbol: "CAT", ...f });
+  for (let i = 0; i < 4; i++) linkFact({ meta: { website: "https://example.com/a" } });
 }
 
 export class NewCoins {
-  /** `model`: the index; `rows`: its CoinRows (with the rewards and the holder book attached as `facts`); `gate`: () → lib/trend-gate.mjs TrendGate or null. */
-  constructor({ model, rows = model?.coinRows, gate = () => null, now = Date.now, log = console } = {}) {
-    this.model = model; this.rows = rows; this.gate = gate; this.now = now; this.log = log;
+  /** `model`: the index; `rows`: its CoinRows (with the rewards and the holder book attached as `facts`); `gate`: () → lib/trend-gate.mjs TrendGate or null; `details`: lib/meta.mjs MetaFetcher. */
+  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
+    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.now = now; this.log = log; this.later = later;
+    // live crossings: mint → { cap: its cap in the last list built (0: not in it), at: per step, when it was last announced (ms) }, the last ask, the pending and the last announced build
+    this.caps = new Map(); this.askedAt = -Infinity; this.timer = null; this.nudgedAt = -Infinity; this.stopped = false;
+    // headers: mint → when its post may be asked for again (ms; Infinity: answered), and what the last list waits for: post id → its mints, metadata uri → its mint; `listed`: its mints; `reread`: the ones the tagger was told of
+    this.postAt = new Map(); this.waitPosts = new Map(); this.waitMeta = new Map(); this.listed = new Set(); this.reread = new Set();
     this.hit = null; this.job = null; this.memory = new CardMemory(); this.names = new WeakMap(); this.q = null;
-    this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0 };
+    this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, nudgesText: 0 };
   }
 
   /** The body, built when the snapshot moved on; with `stale` the last one is served while its rebuild runs (CoinRows.stories). */
   async serve({ stale = false } = {}) {
+    if (stale) this.askedAt = this.now(); // a page's ask (the HTTP route)
     const hit = this.hit;
     if (hit && hit.snap === this.rows.current()) return hit.body;
     const job = this.#run(), now = this.now();
     if (stale && hit && now - hit.builtAt < STALE_MS && now - hit.snap.at < STALE_SNAP_MAX_MS) return hit.body;
     return job;
   }
-  #run() {
+  stop() { this.stopped = true; clearTimeout(this.timer); this.timer = null; }
+
+  /** A live trade (model.recordTrade): O(1). A launch of the last hour that is over one of STEPS while the last list built has it under is announced. */
+  record(t) {
+    const now = this.now(), watched = !!this.hub && now - this.askedAt <= WATCH_MS;
+    if (this.stopped || !(t?.priceUsd > 0) || (!watched && !this.posts)) return;
+    const c = this.model.coins.get(t.mint);
+    if (!c?.tracked || !(c.createdAt > now / 1000 - WINDOW_S)) return;
+    const ask = !!this.posts && now >= (this.postAt.get(t.mint) ?? -Infinity);
+    if (!watched && !ask) return;
+    const cap = this.rows.capAt(c, t.priceUsd);
+    if (cap === null) return;
+    if (ask && cap >= POST_MCAP) this.#askPost(c, now);
+    if (!watched) return;
+    let e = this.caps.get(t.mint);
+    if (!e) this.caps.set(t.mint, e = newCap(0));
+    // Against the list, not the trade before: a coin that dips as the list is built and comes back is still said. The wait is
+    // the step's own: a coin hovering at $4k is said once in a while, one that goes on to $10k at once.
+    let say = false;
+    STEPS.forEach((s, i) => { if (e.cap < s && cap >= s && now - e.at[i] >= NUDGE_COIN_MS) { e.at[i] = now; say = true; } });
+    if (say) this.#nudge();
+  }
+  /** Asks for the post `c` links, unless it was answered or asked for a moment ago; its details may not be read yet, so it is looked at again. */
+  #askPost(c, now = this.now()) {
+    if (!this.posts || now < (this.postAt.get(c.mint) ?? -Infinity)) return;
+    let at = now + POST_ASK_MS;
+    try {
+      const meta = this.model.metaFor(c), id = postOf(meta);
+      if (id) {
+        const r = this.posts.want(id, { low: "new" });
+        if (r === "ok") this.stats.postAsked++;
+        else if (r === "cached") at = this.posts.state(id) === "ok" ? Infinity : now + POST_NONE_MS; // "cannot be read" may be taken back (lib/xposts.mjs breaker)
+        else if (r in this.stats.postRefused) this.stats.postRefused[r]++;
+      } else if (meta && meta.ok !== false) at = Infinity; // it links none
+      else this.#hurry(c);
+    } catch { /* asked again later */ }
+    this.postAt.set(c.mint, at);
+    if (this.postAt.size > 4_000) { const from = now / 1000 - WINDOW_S; for (const m of this.postAt.keys()) if (!(this.model.coins.get(m)?.createdAt > from)) this.postAt.delete(m); }
+  }
+  /** The details of `c` (logo, words, links) are not there: read first, and again in seconds when that fails, while it is new. */
+  #hurry(c) { const uri = this.model.mints.get(c.mint)?.uri; if (uri) this.details?.hurry(uri, (c.createdAt + WINDOW_S) * 1000); }
+  /** What a header waits for arrived: the list is built and announced at once while somebody reads it. */
+  #text() { if (this.hub && !this.stopped && this.now() - this.askedAt <= WATCH_MS) { this.stats.nudgesText++; this.#nudge(); } }
+  /** The tagger is told once a coin that its post is there. */
+  #tellPost(mint) { if (this.reread.has(mint)) return; this.reread.add(mint); try { this.narr?.postCame?.(mint); } catch { /* its line comes as ever */ } }
+  /** The post `id` was stored (lib/xposts.mjs onStored): the coins of the list that link it. */
+  postCame(id) {
+    const mints = this.waitPosts.get(id);
+    if (!mints) return;
+    this.waitPosts.delete(id);
+    for (const m of mints) this.#tellPost(m);
+    this.#text();
+  }
+  /** The tagger stored a line of `mint` (lib/narrtags.mjs onLine). */
+  lineCame(mint) { if (this.listed.has(mint)) this.#text(); }
+  /** The metadata at `uri` was read for the first time (model.setMeta). */
+  metaCame(uri) {
+    const mint = this.waitMeta.get(uri);
+    if (!mint) return;
+    this.waitMeta.delete(uri);
+    const c = this.model.coins.get(mint);
+    if (c) { this.postAt.delete(mint); if (this.caps.get(mint)?.cap >= POST_MCAP) this.#askPost(c); }
+    this.#text();
+  }
+  /**
+   * After a build, for each listed coin: what its header still waits for is remembered, its post asked for and, from PAGE
+   * buyers on (lib/narrtags.mjs offer), the coin offered to the local tagger as a page coin. Counts the headers for health.
+   */
+  *#noteHeaders(list, snap, ctx) {
+    const n = { model: 0, post: 0, desc: 0, link: 0, none: 0 }, early = this.narr?.earlyBuyers?.() > 0, h1 = TF_KEYS.indexOf("1h");
+    // filled beside the old ones, which answer until these take their place: what arrives during the build is not lost
+    const posts = new Map(), metas = new Map();
+    let late = false;
+    this.listed = new Set(list.map((r) => r.mint));
+    for (const m of this.reread) if (!this.listed.has(m)) this.reread.delete(m);
+    for (const r of list) {
+      yield "header";
+      const l = r.storyLine, c = this.model.coins.get(r.mint), id = ctx.ids.get(r.mint);
+      n[l?.by === "model" ? "model" : l ? (l.source === "post" ? "post" : "desc") : r.has && r.has.k < 5 ? "link" : "none"]++;
+      if (!c) continue;
+      const meta = this.model.metaFor(c), uri = this.model.mints.get(r.mint)?.uri;
+      if (uri && (!meta || meta.ok === false)) { metas.set(uri, r.mint); this.#hurry(c); }
+      else if (meta && meta.ok !== false && r.has?.k === 5) late = true; // its details came after its row was made
+      const st = id && this.posts ? this.posts.state(id) : null;
+      if (st && st !== "ok" && st !== "none") { if (!posts.has(id)) posts.set(id, []); posts.get(id).push(r.mint); }
+      else if (st === "ok" && (r.has?.k === 1 || r.has?.k === 2)) { late = true; this.#tellPost(r.mint); } // as its post
+      if (!(r.mcapUsd >= POST_MCAP)) continue;
+      if (st !== "ok" && st !== "none") this.#askPost(c);
+      if (early) this.narr.offer(r.mint, snap.per.get(r.mint)?.tf[h1]?.buyers ?? 0, { hot: true });
+    }
+    this.stats.headers = n; this.waitPosts = posts; this.waitMeta = metas;
+    for (const id of [...posts.keys()]) { const st = this.posts.state(id); if (st === "ok" || st === "none") this.postCame(id); }
+    for (const [uri, mint] of [...metas]) { const m = this.model.meta.get(uri); if (m && m.ok !== false && this.model.coins.has(mint)) this.metaCame(uri); }
+    if (late) this.#text();
+  }
+  #nudge() {
+    if (this.timer !== null) return;
+    this.timer = this.later(Math.max(NUDGE_SETTLE_MS, NUDGE_GAP_MS - (this.now() - this.nudgedAt)), () => {
+      this.#announce().catch(() => { /* counted and logged by the build */ });
+    });
+  }
+  async #announce() {
+    // a build under way may have read the trades before the crossing: this one starts after it
+    if (this.job) await this.job.catch(() => {});
+    this.timer = null; this.nudgedAt = this.now();
+    if (this.stopped) return;
+    let body;
+    try { body = await this.#run(NUDGE_SETTLE_MS); } catch (e) {
+      if (this.now() - this.askedAt <= WATCH_MS) this.#nudge(); // the crossing is not lost with the build: again after the gap, while somebody reads
+      throw e;
+    }
+    this.stats.nudges++;
+    this.hub.emit("newcoins", { asOf: body.asOf });
+  }
+  /** After a build: each coin's cap as the list has it; old coins go. */
+  #noteCaps(list, from) {
+    for (const e of this.caps.values()) e.cap = 0;
+    for (const r of list) { const e = this.caps.get(r.mint); if (e) e.cap = r.mcapUsd; else this.caps.set(r.mint, newCap(r.mcapUsd)); }
+    for (const m of this.caps.keys()) if (!(this.model.coins.get(m)?.createdAt > from)) this.caps.delete(m);
+  }
+
+  #run(maxAgeMs = undefined) {
     if (this.job) return this.job;
-    this.job = this.rows.snap().then(async (snap) => {
+    this.job = this.rows.snap({ maxAgeMs }).then(async (snap) => {
       const ctx = this.rows.listCtx(), found = (await runSliced(this.#candidatesGen(snap, ctx))).value, book = this.rows.facts?.book;
       if (book && found.length) { const mints = found.map((c) => c.mint); book.want(mints); if (!(await book.settled(mints, HOLDERS_WAIT_MS))) this.stats.holdersLate++; }
       const run = await runSliced(this.buildGen(snap, ctx, found));
@@ -132,6 +276,7 @@ export class NewCoins {
     yield "group";
     const launches = model.waves?.launchesSince?.(from) ?? null;
     const counts = launches ? yield* this.#namesGen(groups, launches) : null;
+    const others = launches ? yield* this.#copiesGen(groups, launches, ctx, snap) : null;
     const cards = [];
     for (const [i, coins] of groups.entries()) {
       yield "card";
@@ -139,10 +284,11 @@ export class NewCoins {
       const at = coins.map((r) => r.createdAt), post = rows.listPost(coins, { lead: h.mint, ids: ctx.ids, nowS });
       cards.push({
         key: places[i].key, kind: "new", coins,
-        line: h.mint ? h.line : null, // null: the page says who launched it and when, never "No story yet"
+        line: h.mint ? h.line : null, // null: the page says what the coins have (a row's `has`), never "No story yet"
         post, // as a stories card's: the page opens its words, or links to it while it is not read
         origin: rows.listOrigin(coins, { lead: h.mint, post, ids: ctx.ids, nowS }),
         firstAt: Math.min(...at), lastAt: Math.max(...at),
+        ...(others?.[i] ?? null),
         launch: counts?.[i] ?? null, buyers5m: coins[0].buyers5m, order: places[i].order,
       });
     }
@@ -154,6 +300,8 @@ export class NewCoins {
     yield "facts";
     yield* rows.factsGen(list, snap, NEW_TF);
     const missed = yield* this.#missedGen();
+    this.#noteCaps(list, from);
+    yield* this.#noteHeaders(list, snap, ctx);
     Object.assign(this.stats, { cards: cards.length, coins: list.length, launched: launches?.length ?? null, missed });
     return { asOf: nowS, tf: NEW_TF, windowS: WINDOW_S, floorMcap: FLOOR_MCAP, launched: launches?.length ?? null, coins: list.length, cards };
   }
@@ -181,6 +329,33 @@ export class NewCoins {
       let best = null;
       for (const r of g) { const x = of(twinPart(r.name)); if (x && (!best || x.mints.size > best.mints.size)) best = x; }
       return best ? { name: best.name, wallets: Math.max(1, best.wallets.size), coins: best.mints.size } : null;
+    });
+  }
+  /**
+   * Each group's launches of the hour that are not listed: `{ copies: [{ mint, symbol, createdAt, mcapUsd, buyers5m }], copiesN }`, or
+   * null when there are none. The same name as one of its coins; the largest market cap first (null: not known, a plain
+   * SOL launch the index does not follow; its `buyers5m` is null too), then the newest. Memory only, but for a tracked coin's stored price.
+   */
+  *#copiesGen(groups, launches, ctx, snap) {
+    const listed = new Set(), at = new Map(); // normalised name → the groups' index
+    groups.forEach((g, i) => { for (const r of g) { listed.add(r.mint); const k = twinPart(r.name); if (k) at.set(k, i); } });
+    const out = groups.map(() => new Map()), w = this.gate()?.watched, sol = this.model.solUsd;
+    const k5 = TF_KEYS.indexOf(NEW_TF);
+    let n = 0;
+    for (const L of launches) {
+      if ((++n & 255) === 0) yield "copies";
+      const i = at.get(this.names.get(L) ?? twinPart(L.name));
+      if (i === undefined || listed.has(L.mint) || out[i].has(L.mint)) continue;
+      const c = this.model.coins.get(L.mint), e = w?.get(L.mint)?.last, vt = Number(e?.virtualTokenReserves);
+      let cap = null;
+      if (c?.tracked) { cap = this.rows.mcapUsdOf(c, ctx.px); yield "copy"; }
+      else if (vt > 0 && sol > 0) { const v = (Number(e.virtualQuoteReserves) / vt) * 1e6 * sol; cap = Number.isFinite(v) ? v : null; }
+      out[i].set(L.mint, { mint: L.mint, symbol: L.symbol ?? null, createdAt: L.t, mcapUsd: cap, buyers5m: c?.tracked ? snap.per.get(L.mint)?.tf[k5].buyers ?? 0 : null });
+    }
+    return out.map((m) => {
+      if (!m.size) return null;
+      const all = [...m.values()].sort((a, b) => (b.mcapUsd ?? -1) - (a.mcapUsd ?? -1) || b.createdAt - a.createdAt || (a.mint < b.mint ? -1 : 1));
+      return { copies: all.slice(0, COPIES_MAX), copiesN: all.length };
     });
   }
   /**

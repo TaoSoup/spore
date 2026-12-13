@@ -523,6 +523,7 @@ export class Model {
     const prev = this.meta.get(uri);
     const m = { uri, ...meta };
     this.meta.set(uri, m);
+    if (m.ok !== false && (!prev || prev.ok === false)) this.newCoins?.metaCame(uri); // a new launch's details: its header changes at once
     if (m.image) this.imageUrls.add(m.image);
     this.db.metaSet(m);
     // A logo that just arrived (or changed) reaches every coin behind this uri: `since=` and `mapdelta`.
@@ -638,7 +639,7 @@ export class Model {
    * is tracked: one Map lookup per trade otherwise. It is asked for a replayed trade too, since the wallet may have
    * become tracked between the two deliveries; its own primary key keeps the row single.
    */
-  recordTrade(t) { const fresh = this.db.insertTrade(t); if (fresh) { this.activity.record(t); this.wakeups.record(t); this.coinRows.record(t); this.attention?.record(t); this.holderBook?.record(t); } this.walletTrades?.onTrade(t); this.#bump(); return fresh; }
+  recordTrade(t) { const fresh = this.db.insertTrade(t); if (fresh) { this.activity.record(t); this.wakeups.record(t); this.coinRows.record(t); this.attention?.record(t); this.holderBook?.record(t); this.newCoins?.record(t); } this.walletTrades?.onTrade(t); this.#bump(); return fresh; }
   /**
    * A trade read back from the chain (lib/trade-fill.mjs): stored, and kept for a tracked trader. Nothing else, for these reasons:
    * - Activity is not fed: its ring is time-ordered, and an hours-old row would stay counted about a day too long. The

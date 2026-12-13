@@ -32,7 +32,7 @@
 // COIN_LINE_VERSION names the rules and instructions a stored line was made under (coin_tags.line_v). A coin whose
 // stored answer is older (0: made before lines existed) is read once more for its line when it is listed on Discover
 // (lib/narrtags.mjs NarrTags reline): its tag is kept, only its line is written.
-import { checkLine, cleanField, keepKeys, quoteText, quoteRefused, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
+import { checkLine, cleanField, isNoise, keepKeys, quoteText, quoteRefused, tellingQuote, THIN_WORDS, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
 import { flagText } from "./narrative.mjs";
 import { cleanText } from "./narrtags.mjs";
 
@@ -307,6 +307,70 @@ export function coinStoryLine(m, f, { flag = flagText, fallback = false } = {}) 
 
 /** Whether a story line is "name only" (it says nothing beyond the coin's name). */
 export const nameOnly = (l) => !l || l.source === "name";
+
+/** A model's line too thin to take the place of the coin's or its post's own words on the New list: under three words, nothing beyond the name, or noise. */
+export const thinLine = (l) => nameOnly(l) || wordsOf(l.happened).length < 3 || noiseLine(l);
+/** A short line that is only noise; a longer one states something ("US Army deployed robot dogs to patrol the border"). */
+const noiseLine = (l) => wordsOf(l.happened).length <= THIN_WORDS && isNoise(l.happened);
+/**
+ * The line of a coin on the New list (docs/NEW-VIEW-SPEC.md 7), or null when nothing it has may be shown: `own` (its model's line,
+ * or its post's stored one: coinStoryLine / lib/coinrows.mjs) unless it is thin; else its post's words, the part that
+ * says most (lib/post-lines.mjs tellingQuote); else its description the same way, when it says something its name does
+ * not; else the thin line, unless it is noise ("Deployed using j7tracker"). `f` as coinServerLine's.
+ */
+export function newStoryLine(own, f, { flag = flagText } = {}) {
+  const model = own?.by === "model" ? own : null;
+  if (model && !thinLine(model)) return model;
+  const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }], names = new Set(wordsOf(`${f?.name ?? ""} ${f?.symbol ?? ""}`));
+  const quote = (text, source) => {
+    const q = text ? tellingQuote(text, coins, { flag }) : null;
+    return q && !lineVisual(q) && !linePromises({ happened: q }) && wordsOf(q).some((w) => !STOP.has(w) && !names.has(w)) ? { subject: nameSubject(f?.name, f?.symbol, flag), happened: q, keys: [], by: "server", source, quote: true } : null;
+  };
+  return quote(f?.post, "post") ?? quote(f?.description, "description") ?? (nameOnly(model) || noiseLine(model) ? null : model);
+}
+
+// host, then [a path that shows what it is, its words]..., then the words for any other path of it
+const HOSTS = [
+  [/(?:^|\.)tiktok\.com$/, [[/\/video\/\d/, "a TikTok video"]], "a TikTok page"],
+  [/(?:^|\.)youtube\.com$/, [[/^\/(?:watch|shorts\/.|live\/.)/, "a YouTube video"]], "a YouTube page"], [/^youtu\.be$/, [[/^\/./, "a YouTube video"]], "a YouTube page"],
+  [/(?:^|\.)reddit\.com$/, [[/\/comments\/./, "a Reddit post"]], "a Reddit page"],
+  [/(?:^|\.)instagram\.com$/, [[/\/p\/./, "an Instagram post"], [/\/reels?\/./, "an Instagram video"]], "an Instagram page"],
+  [/^(?:t|telegram)\.me$/, [], "a Telegram page"], [/(?:^|\.)github\.com$/, [], "a GitHub page"], [/(?:^|\.)wikipedia\.org$/, [], "a Wikipedia page"],
+];
+const X_HOST = /(?:^|\.)(?:x|twitter)\.com$/;
+/** What a link is, read from its address alone ("a TikTok video", "the site example.com"): "a website" when it cannot be named, null when it is no web link at all. The address is a stranger's: lower case, letters, digits, dots and hyphens only, 40 characters at most. */
+function linkWords(url, flag) {
+  if (typeof url !== "string" || !url.trim() || url.length > 2048) return null;
+  let u;
+  try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`); } catch { return null; }
+  const host = u.hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  if (!host.includes(".") && !host.startsWith("[")) return null; // "none", "soon"
+  if (!/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(host) || host.length > 40) return "a website";
+  const known = HOSTS.find(([re]) => re.test(host));
+  if (known) return known[1].find(([re]) => re.test(u.pathname))?.[1] ?? known[2];
+  if (X_HOST.test(host)) return /^\/i\/communities\//.test(u.pathname) ? "an X community" : "a page on X";
+  try { return flag(host) ? "a website" : `the site ${host}`; } catch { return "a website"; }
+}
+/**
+ * What a coin of the New list has, in the server's words, while it has no line to show: `{ k, text }` (`k`: the smaller
+ * the more it says, so a card of several coins shows the best). Facts of its links only, never a guess at what they say. `f`:
+ * `{ meta (its metadata row, or null), waiting (its metadata is still being read), failed (it was tried and could not be), post: { state, handle, text, flagged,
+ * picture } | null (the X post it links; `state` lib/xposts.mjs: "ok", "none", "wait", "idle"), account (an X handle) }`.
+ */
+export function linkFact(f, { flag = flagText } = {}) {
+  const p = f?.post ?? null, m = f?.meta ?? null;
+  if (p) {
+    const by = /^[A-Za-z0-9_]{1,15}$/.test(p.handle ?? "") ? ` by @${p.handle}` : "";
+    if (p.state === "ok") return { k: 0, text: p.flagged || hasWords(cleanPost(p.text ?? "")) ? `links an X post${by}` : p.picture ? `links an X post${by} with only a picture` : `links an X post${by} with no words` };
+    return { k: p.state === "wait" ? 1 : 2, text: p.state === "wait" ? "links an X post · reading it" : p.state === "none" ? "links an X post that cannot be read" : "links an X post · not read yet" };
+  }
+  if (/^[A-Za-z0-9_]{1,15}$/.test(f?.account ?? "")) return { k: 3, text: `links the X account @${f.account}` };
+  for (const url of [m?.website, m?.twitter, m?.telegram]) { const w = linkWords(url, flag); if (w) return { k: 4, text: `links ${w}` }; }
+  if (f?.waiting) return { k: 5, text: "reading its details" };
+  if (f?.failed) return { k: 7, text: "its details could not be read" };
+  return hasWords(coinText(m?.description ?? "")) ? { k: 6, text: "no post or link, only a description" } : { k: 7, text: "no description, post or link" };
+}
 
 /**
  * A card's header (`card.line`) from its coins' story lines, for a card whose post has no words (or none): `rows` the

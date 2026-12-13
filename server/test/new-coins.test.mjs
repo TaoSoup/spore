@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { NewCoins, CardMemory, groupNew, CARD_KEEP_MS, FLOOR_MCAP, HOLDERS_WAIT_MS } from "../lib/new-coins.mjs";
+import { NewCoins, CardMemory, groupNew, CARD_KEEP_MS, FLOOR_MCAP, HOLDERS_WAIT_MS, NUDGE_SETTLE_MS, NUDGE_GAP_MS, NUDGE_COIN_MS, WATCH_MS } from "../lib/new-coins.mjs";
 import { HolderBook, CURVE_TOKENS } from "../lib/holder-book.mjs";
 import { NameWaves } from "../lib/waves.mjs";
 import { Db } from "../lib/db.mjs";
@@ -15,6 +15,8 @@ import { EventHub } from "../lib/events.mjs";
 import { ImageCache } from "../lib/meta.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { postUrl } from "../lib/narrative.mjs";
+import { tellingQuote } from "../lib/post-lines.mjs";
+import { linkFact, newStoryLine } from "../lib/coin-lines.mjs";
 import { PublicKey, pk } from "../lib/sdk.mjs";
 import { PLATFORM, quiet, base, T22 } from "./helpers/tree.mjs";
 import { fakeClock } from "./helpers/chain.mjs";
@@ -210,7 +212,76 @@ test("the stories rows: with a switch on, sellers, holders and reward on every r
   assert.deepEqual(strip(on.s), strip(off.s));
 });
 
-test("GET /api/new: one build for everybody, cached 5 s, an ETag; 404 and no health keys with the switch off", async () => {
+test("copies: the launches of a card's name that are not listed, the largest cap first, then the newest; none named twice", async () => {
+  const w = world(), L = (mint, t, name = "Twin") => ({ mint, t: NOW - t, name, symbol: "TWIN", creator: W1, by: W1 });
+  w.coin(mintN(1), "Twin", { age: 100 }); w.coin(mintN(2), "twin", { age: 90, usd: 1500 }); w.trade(mintN(2), W2);
+  const ring = [L(mintN(9), 20), L(mintN(2), 90), L(mintN(1), 100), L(mintN(8), 300), L(mintN(7), 10, "Other")];
+  w.model.waves = { launchesSince: () => ring };
+  w.gate.watched.set(mintN(8), { mint: mintN(8), trades: [], last: { virtualTokenReserves: 1e15, virtualQuoteReserves: 2e10 } });
+  const [c] = (await w.body()).cards;
+  assert.deepEqual([c.coins.map((r) => r.mint), c.copiesN, c.launch.coins], [[mintN(1)], 3, 4]);
+  assert.deepEqual(c.copies.map((k) => [k.mint, k.mcapUsd === null ? null : Math.round(k.mcapUsd / 100), k.buyers5m, k.createdAt]), [[mintN(8), 20, null, NOW - 300], [mintN(2), 15, 1, NOW - 90], [mintN(9), null, null, NOW - 20]]);
+  w.model.waves = null;
+  assert.ok(!("copies" in (await w.body()).cards[0]), "no launches recorded: not said");
+  w.close();
+});
+
+test("a new launch crossing a minimum while the page is read: built at once and announced, at most one build every 2 s; nothing when nobody reads", async () => {
+  const w = world(), sent = [], timers = [];
+  const nc = new NewCoins({ model: w.model, now: w.clock.now, log: quiet, hub: { emit: (k, d) => sent.push([k, d]) }, later: (ms, fn) => { timers.push({ ms, fn }); return timers.length; } });
+  w.model.newCoins = nc;
+  w.coin(mintN(1), "Alpha", { usd: 5000 }); w.coin(mintN(2), "Old", { age: 3700, usd: 5000 });
+  const trade = (mint, usd) => w.model.recordTrade({ sig: `N${Math.random()}`, mint, idx: 0, slot: 1, time: Math.floor(w.clock.t / 1000), isBuy: true, user: W2, baseAmount: "1", quoteAmount: "1", priceQuote: 1, priceUsd: usd / 1e9, valueUsd: 5 });
+  trade(mintN(1), 5000);
+  assert.equal(timers.length, 0, "nobody has asked for the list");
+  await nc.serve({ stale: true });
+  trade(mintN(1), 5100); trade(mintN(2), 5100);
+  assert.equal(timers.length, 0, "already over that minimum in the list, or no new launch");
+  w.coin(mintN(3), "Beta", { age: 5, usd: 4100 });
+  trade(mintN(3), 2000); assert.equal(timers.length, 0, "under every minimum");
+  trade(mintN(3), 4100); trade(mintN(1), 12_000);
+  assert.deepEqual(timers.map((t) => t.ms), [NUDGE_SETTLE_MS], "two crossings, one build");
+  w.clock.t += 200; timers[0].fn(); await new Promise((r) => setTimeout(r, 50)); await nc.job;
+  assert.deepEqual(sent.map(([k]) => k), ["newcoins"]);
+  const b = await nc.serve({ stale: true });
+  assert.deepEqual([b.asOf, b.cards.map((c) => c.coins[0].name)], [sent[0][1].asOf, ["Beta", "Alpha"]], "the list read after the event has the coin");
+  // the next crossing waits out the gap; the same coin is not announced twice within its own
+  trade(mintN(3), 3000); trade(mintN(3), 4200); assert.equal(timers.length, 1);
+  w.coin(mintN(4), "Gamma", { age: 5, usd: 2600 }); trade(mintN(4), 2600);
+  assert.ok(timers[1].ms > NUDGE_SETTLE_MS && timers[1].ms <= NUDGE_GAP_MS);
+  nc.stop(); timers[1].fn(); await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, 1, "stopped");
+  w.clock.t += WATCH_MS + 1; assert.equal(nc.snapshot().nudges, 1);
+  w.close();
+});
+
+test("a fast starter is announced at each minimum it passes, one hovering at a minimum once in a while, and a failed build does not lose a crossing", async () => {
+  const w = world(), sent = [], timers = [];
+  const nc = new NewCoins({ model: w.model, now: w.clock.now, log: quiet, hub: { emit: (k) => sent.push(k) }, later: (ms, fn) => { timers.push({ ms, fn }); return timers.length; } });
+  w.model.newCoins = nc;
+  const trade = (mint, usd) => w.model.recordTrade({ sig: `F${Math.random()}`, mint, idx: 0, slot: 1, time: Math.floor(w.clock.t / 1000), isBuy: true, user: W2, baseAmount: "1", quoteAmount: "1", priceQuote: 1, priceUsd: usd / 1e9, valueUsd: 5 });
+  // the cap the list reads follows the trade, as it does live
+  const go = (usd) => { w.coin(mintN(1), "Fast", { age: 5, usd }); trade(mintN(1), usd); };
+  const fire = async () => { w.clock.t += 200; timers.at(-1).fn(); await new Promise((r) => setTimeout(r, 50)); await nc.job?.catch(() => {}); await new Promise((r) => setTimeout(r, 5)); };
+  w.coin(mintN(2), "Other"); await nc.serve({ stale: true });
+  go(3060); assert.equal(timers.length, 1); await fire();
+  w.clock.t += 3000; go(4500); assert.equal(timers.length, 2, "three seconds later, over the page's default"); await fire();
+  w.clock.t += 5000; go(10_500); assert.equal(timers.length, 3); await fire();
+  assert.equal(sent.length, 3);
+  w.clock.t += 1000; go(9000); go(10_200); assert.equal(timers.length, 3, "the list already has it over");
+  // it dips as the list is built, then comes back for good: said once the wait is over, not lost
+  w.clock.t += 6000; go(9000); w.rows.hit = null; nc.hit = null; await nc.serve(); go(12_000); assert.equal(timers.length, 4);
+  go(9000); await fire(); assert.equal(sent.length, 4);
+  go(12_000); assert.equal(timers.length, 4, "the same minimum within the wait");
+  w.clock.t += NUDGE_COIN_MS; go(12_100); assert.equal(timers.length, 5, "and after it, with no new crossing");
+  const snap = w.rows.snap; w.rows.snap = async () => { throw new Error("disk"); };
+  await fire(); w.rows.snap = snap;
+  assert.deepEqual([sent.length, timers.length], [4, 6], "the failed build is tried again"); assert.ok(timers[5].ms > NUDGE_SETTLE_MS);
+  w.clock.t += 2000; await fire(); assert.equal(sent.length, 5);
+  nc.stop(); w.close();
+});
+
+test("GET /api/new: one build for everybody, always asked again, an ETag; 404 and no health keys with the switch off", async () => {
   const w = world(); w.coin(mintN(1), "Alpha");
   const serve = async (more) => {
     const dir = mkdtempSync(join(tmpdir(), "spore-new-")), hub = new EventHub({ heartbeatMs: 60_000 });
@@ -221,7 +292,7 @@ test("GET /api/new: one build for everybody, cached 5 s, an ETag; 404 and no hea
   const on = await serve({ newCoins: w.nc, holderBook: w.book }), off = await serve({});
   try {
     const rs = await Promise.all([1, 2, 3].map(() => on.get("/api/new")));
-    assert.deepEqual(rs.map((r) => [r.status, r.headers.get("cache-control")]), Array(3).fill([200, "public, max-age=5"]));
+    assert.deepEqual(rs.map((r) => [r.status, r.headers.get("cache-control")]), Array(3).fill([200, "no-cache"]));
     const b = await rs[0].json(); assert.deepEqual([b.cards.length, w.nc.stats.builds], [1, 1]);
     assert.equal((await on.get("/api/new", { "if-none-match": rs[1].headers.get("etag") })).status, 304);
     // past 5 s the last body is served at once while the next one is built
@@ -250,4 +321,94 @@ test("config: NEW_VIEW, REWARDS, REWARD_NAMES, REWARDS_RPC_URL; metered endpoint
     assert.equal(no({ RPC_USER_URL: "https://u.example.com/a", REWARDS_RPC_URL: "https://u.example.com/" }), "it is the endpoint of RPC_USER_URL");
     assert.equal(no({ RPC_URL: "https://mainnet.helius-rpc.com/?api-key=k" }), null, "the public default, whatever RPC_URL is");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the first words: the sentence that names the coin, or the first that says something; refusals over the whole text; a thin model line gives way", () => {
+  const q = (text, name, symbol = name) => tellingQuote(text, [{ name, symbol }]);
+  assert.equal(q("The biggest coding meme is 'Hello World'\nSending to python charity", "Hello World"), "The biggest coding meme is 'Hello World'");
+  assert.equal(q("BREAKING!!\nWow. He is here at last. Pickles is the most viral cat on x right now.pic.twitter.com/abc", "Pickles"), "… Pickles is the most viral cat on x right now.");
+  assert.equal(q("solana employee just donated here, we can do the same:https://t.co/abc", "Serbs for Serbs"), "solana employee just donated here, we can do the same");
+  assert.equal(q("Mr. Beast just opened a school in Ghana", "School"), "Mr. Beast just opened a school in Ghana");
+  assert.equal(q("trenching is genuinely just gambling atp", "Gambling"), "trenching is genuinely just gambling atp");
+  for (const t of ["The fox is here. This will pump soon", "https://t.co/x", "LFG", "", null, "SEND THIS NOW PLEASE", "Trending token Fox discovered on solana."]) assert.equal(q(t, "Fox"), null, String(t));
+  // never a claim without the words that take it back, before or after it
+  assert.equal(q("This is fake news. Moo Deng has died at the zoo in Thailand today.", "Moo Deng"), "This is fake news. Moo Deng has died at the zoo in Thailand today.");
+  for (const t of ["FAKE!!\nMoo Deng has died at the zoo today", "Moo Deng has died at the zoo today. Just a rumour that went around", "He said:\nMoo Deng signed a deal with Nike", "Sell your house and put everything in this dog now", "This dog will double by the weekend"]) assert.equal(newStoryLine(null, { name: "Moo Deng", symbol: "MOO", post: t }) ?? null, null, t);
+  assert.equal(q("BREAKING:\nMoo Deng gave birth to twins at the Thai zoo", "Moo Deng"), "… Moo Deng gave birth to twins at the Thai zoo");
+  assert.equal(q("This did not happen. Moo Deng signed a deal with Nike today.", "Moo Deng"), "This did not happen. Moo Deng signed a deal with Nike today.");
+  assert.equal(q("Moo Deng was adopted by Prof. Smith of Bangkok", "Moo Deng"), "Moo Deng was adopted by Prof. Smith of Bangkok");
+  const long = q(`${"many words of this sentence go on and ".repeat(5)}end`, "Fox");
+  assert.ok([...long].length <= 80 && long.endsWith("…"));
+  const f = { name: "Moo Deng", symbol: "MOO", post: "A pygmy hippo bit its keeper in Chonburi", description: "The hippo that the internet loves" };
+  const line = (happened, source = "description") => ({ by: "model", subject: "Moo Deng", happened, source, keys: [] });
+  assert.equal(newStoryLine(line("Viral pygmy hippo at a Thai zoo"), f).by, "model");
+  assert.deepEqual([newStoryLine(line("Hippo coin"), f).source, newStoryLine(line("Says the name again", "name"), f).source, newStoryLine(null, f).source], ["post", "post", "post"], "thin, name only, none");
+  assert.deepEqual([newStoryLine(null, { ...f, post: null }).source, newStoryLine(null, { ...f, post: null, description: "moo deng the moo" })], ["description", null], "words the name has already are no line");
+  assert.equal(newStoryLine(line("Hippo coin"), { name: "Moo Deng", symbol: "MOO" }).happened, "Hippo coin", "better than nothing");
+  assert.equal(newStoryLine(line("US Army deployed robot dogs to patrol the southern border near Texas"), { name: "Robot Dog", symbol: "DOG" })?.by, "model");
+  for (const t of ["Deployed using j7tracker", "Launched on notrandom.fun"]) assert.equal(newStoryLine(line(t), { name: "Moo Deng", symbol: "MOO" }), null, t);
+});
+
+test("linkFact: what a coin has, from its links' addresses and its post's state only", () => {
+  const t = (f) => linkFact(f).text, site = (website) => t({ meta: { website } });
+  assert.deepEqual(["https://www.tiktok.com/@a/video/1", "youtu.be/x", "https://old.reddit.com/r/a/comments/1/x", "https://Example.com/a?b=c", "https://x.com/i/communities/1"].map(site), ["links a TikTok video", "links a YouTube video", "links a Reddit post", "links the site example.com", "links an X community"]);
+  assert.deepEqual(["javascript:alert(1)", "https://nottiktok.com", "http://[::1]/", "ftp://a.com", `https://${"a".repeat(50)}.com`].map(site), ["no description, post or link", "links the site nottiktok.com", "links a website", "no description, post or link", "links a website"]);
+  for (const t of ["none", "N/A", "soon", "TBA", " "]) assert.equal(site(t), "no description, post or link", t);
+  assert.deepEqual(["tiktok.com/@a", "youtube.com/@a", "youtube.com/watch?v=1", "instagram.com/a", "instagram.com/reel/1", "reddit.com/r/cats", "t.me/a"].map(site), ["links a TikTok page", "links a YouTube page", "links a YouTube video", "links an Instagram page", "links an Instagram video", "links a Reddit page", "links a Telegram page"], "a post or a video only when the address shows one");
+  assert.deepEqual([{ state: "wait" }, { state: "idle" }, { state: "none" }, { state: "ok", handle: "zoo", text: "buy now" }, { state: "ok", handle: "zoo", text: "https://t.co/x pic.twitter.com/y", picture: true }, { state: "ok", handle: "<b>", text: "" }, { state: "ok", handle: "zoo", text: "", flagged: true }].map((post) => t({ post })),
+    ["links an X post · reading it", "links an X post · not read yet", "links an X post that cannot be read", "links an X post by @zoo", "links an X post by @zoo with only a picture", "links an X post with no words", "links an X post by @zoo"]);
+  assert.deepEqual([t({ account: "zoo" }), t({ waiting: true }), t({ meta: { ok: false }, failed: true }), t({ meta: { description: "gm all" } })], ["links the X account @zoo", "reading its details", "its details could not be read", "no post or link, only a description"]);
+});
+
+test("a header at once: the post asked for at $4k with nobody reading, the list announced when the post, a model's line or the details come, the tagger told once", async () => {
+  const w = world(), ID = "1990000000000000001", post = postUrl(ID), stored = new Map(), asks = [], sent = [], told = [], offers = [];
+  let answer = "ok";
+  const posts = { want: (id, o) => { asks.push([id, o]); return stored.has(id) ? "cached" : answer; }, peek: (id) => stored.get(id) ?? null, state: (id) => stored.get(id)?.state ?? "wait" };
+  const narr = { earlyBuyers: () => 5, offer: (...a) => offers.push(a), postCame: (m) => told.push(m) };
+  w.model.wakeups.narrative = { posts };
+  const timers = [], nc = new NewCoins({ model: w.model, hub: { emit: (e) => sent.push(e) }, posts, narr, now: w.clock.now, log: quiet, later: (ms, fn) => { timers.push(fn); return timers.length; } });
+  const fire = async () => { w.clock.t += 3000; for (const f of timers.splice(0)) f(); await new Promise((r) => setTimeout(r, 60)); };
+  const A = w.coin(mintN(1), "Hello World", { age: 20, usd: 5000, twitter: post });
+  const trade = (priceUsd) => nc.record({ mint: A, priceUsd });
+  trade(3.9e-6); assert.equal(asks.length, 0, "under $4k");
+  answer = "busy"; trade(4.1e-6); trade(4.2e-6); assert.deepEqual(asks, [[ID, { low: "new" }]], "once, then again after six seconds");
+  answer = "ok"; w.clock.t += 6000; trade(4.2e-6); assert.equal(asks.length, 2);
+  assert.deepEqual([sent.length, timers.length, nc.stats.postAsked, nc.stats.postRefused.busy], [0, 0, 1, 1]);
+  let b = await nc.serve({ stale: true });
+  assert.deepEqual([b.cards[0].line, b.cards[0].coins[0].has, offers[0][0], offers[0][2]], [null, { k: 1, text: "links an X post · reading it" }, A, { hot: true }]);
+  stored.set(ID, { state: "ok", handle: "zoo", text: "The biggest coding meme is 'Hello World'", flagged: false });
+  nc.postCame("1"); assert.equal(timers.length, 0, "no listed coin links that one");
+  nc.postCame(ID); nc.postCame(ID); assert.deepEqual([timers.length, told], [1, [A]]);
+  await fire(); assert.deepEqual(sent, ["newcoins"]);
+  b = nc.hit.body;
+  assert.deepEqual([b.cards[0].line.happened, b.cards[0].line.quote, "has" in b.cards[0].coins[0], nc.stats.headers], ["The biggest coding meme is 'Hello World'", true, false, { model: 0, post: 1, desc: 0, link: 0, none: 0 }]);
+  nc.lineCame("other"); assert.equal(timers.length, 0); nc.lineCame(A); assert.equal(timers.length, 1); await fire(); assert.equal(sent.length, 2);
+  // details that come late
+  const B = mintN(2), uri = `https://ipfs.io/ipfs/${B}`; w.coin(B, "Late", { age: 10, usd: 6000 }); w.model.meta.delete(uri);
+  w.clock.t += 6000; b = await nc.serve({ stale: true }); await nc.job; b = nc.hit.body;
+  assert.equal(b.cards.find((c) => c.coins[0].mint === B).coins[0].has.text, "reading its details");
+  w.model.newCoins = nc; w.model.setMeta(uri, { description: null, twitter: null, website: "https://www.tiktok.com/@a/video/1", fetchedAt: 1, ok: true });
+  assert.equal(timers.length, 1); await fire();
+  assert.equal(nc.hit.body.cards.find((c) => c.coins[0].mint === B).coins[0].has.text, "links a TikTok video");
+  // a coin whose mint names no details: said so, and the list is not built over and over for it
+  const C = mintN(3); w.coin(C, "Bare", { age: 5, usd: 6000 }); w.model.setMint({ ...w.model.mints.get(C), uri: "" });
+  nc.lineCame(A); await fire(); const sentN = sent.length;
+  assert.equal(nc.hit.body.cards.find((c) => c.coins[0].mint === C).coins[0].has.text, "no description, post or link");
+  for (let i = 0; i < 3; i++) await fire();
+  assert.deepEqual([sent.length, timers.length], [sentN, 0]);
+  // details that failed: asked for again in a hurry while the coin is new, with the page open or not, and said when the tries are over
+  const D = mintN(4), bad = `https://ipfs.io/ipfs/${D}`, hurried = []; let tired = false;
+  nc.details = { hurry: (u, until) => hurried.push([u, until]) }; w.model.metaTired = () => tired;
+  const d = w.model.coins.get(w.coin(D, "Dropped", { age: 10, usd: 3000 }));
+  w.model.setMeta(bad, { description: null, twitter: null, website: null, fetchedAt: 1, ok: false, error: "read ECONNRESET", attempts: 1 });
+  const text = () => nc.hit.body.cards.find((c) => c.coins[0].mint === D).coins[0].has.text, until = (d.createdAt + 3600) * 1000;
+  nc.lineCame(A); await fire(); assert.equal(text(), "reading its details"); assert.deepEqual(hurried, [[bad, until]], "a listed coin, under $4k too");
+  const many = { ...w.model.meta.get(bad), attempts: 4 }; w.model.setMeta(bad, many); nc.lineCame(A); await fire(); assert.equal(text(), "reading its details", "an old file's many failures: still being tried");
+  tired = null; nc.lineCame(A); await fire(); assert.equal(text(), "its details could not be read");
+  tired = true; nc.lineCame(A); await fire(); assert.equal(text(), "its details could not be read");
+  w.clock.t += WATCH_MS + 1; hurried.length = 0; nc.record({ mint: D, priceUsd: 3.9e-6 }); assert.equal(hurried.length, 0);
+  nc.record({ mint: D, priceUsd: 4.1e-6 }); nc.record({ mint: D, priceUsd: 4.2e-6 }); assert.deepEqual(hurried, [[bad, until]], "nobody reads: from $4k on");
+  // nobody reads: nothing is built or sent
+  w.clock.t += WATCH_MS + 1; nc.lineCame(A); assert.equal(timers.length, 0);
+  nc.stop(); w.close();
 });

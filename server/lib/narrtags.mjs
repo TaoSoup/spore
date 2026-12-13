@@ -325,6 +325,8 @@ export const MAX_WAITING = 2_000, TICK_MS = 5_000, FILL_WAIT_MS = 120_000, META_
 export const RUN_GAP_MS = 60_000 + TICK_MS;
 /** NarrTags: page coins waiting at most (the oldest then joins the others); a page coin not offered again for this long joins the others too. */
 export const HOT_MAX = 600, HOT_STALE_MS = 300_000;
+/** A first read of a page coin launched under POST_HOLD_S ago whose linked post is about to be read waits for it this long at most, so it is read once, with its post. */
+export const POST_HOLD_MS = 8_000, POST_HOLD_S = 3_600;
 /** NarrTags: page coins waiting to be read once more for their story line alone, at most (the oldest offer leaves first). */
 export const RELINE_MAX = 600;
 /** NarrTags: how often the last hour's new coins are swept; how often old named-things rows are trimmed. */
@@ -3164,6 +3166,37 @@ export class NarrTags {
     this.hot.delete(mint); this.hotSeen.delete(mint);
     if (this.wait.size >= MAX_WAITING) this.stats.dropped++; else this.wait.set(mint, at);
   }
+  /** `mint` launched within POST_HOLD_S and its linked post is being read now, or is near the head of the reader's line. */
+  #postNear(mint) {
+    try {
+      const c = this.model.coins.get(mint), pid = c?.createdAt > this.now() / 1000 - POST_HOLD_S ? postOf(this.model.metaFor(c)) : null;
+      return !!pid && this.posts?.state?.(pid) === "wait";
+    } catch { return false; }
+  }
+  /**
+   * `(mint)`: a line of `mint` was just stored (index.mjs: the New list reads it at once).
+   */
+  onLine = null;
+  /** Coins whose post was stored while they were in a request. */
+  latePosts = new Set();
+  #lineCame(mint, line) { if (this.latePosts.delete(mint)) this.postCame(mint); if (this.onLine && line && !line.dropped) { try { this.onLine(mint); } catch (e) { this.log.warn?.(`narrtags: onLine: ${e?.message ?? e}`); } } }
+  /**
+   * The linked post of `mint` was just stored (lib/new-coins.mjs, once a coin). A coin waiting for it goes now; one answered
+   * "none" without it may be asked again at once, not after RECHECK_MS; one answered without it whose line is missing, or
+   * says nothing its name does not, is read once more for its line alone. Its tag is not changed by that.
+   */
+  postCame(mint) {
+    if (!this.on || this.stopped || typeof mint !== "string") return;
+    if (this.hot.has(mint)) { this.#kick(0); return; }
+    if (this.flight.has(mint)) { this.latePosts.add(mint); if (this.latePosts.size > 500) this.latePosts.delete(this.latePosts.values().next().value); return; } // told again when its answer is stored (#lineCame), or at the next pump (the second and careful reads)
+    const r = this.#rec(mint);
+    if (!r || r.model === GAVE_UP || r.hadPost || !postSays(this.describe(mint)?.post?.text)) return;
+    if (!this.#settled(r)) { r.chk = 0; return; }
+    const l = r.line;
+    if (l && !l.dropped && l.source !== "name" && l.source !== "picture") return;
+    if ((r.lineV ?? 0) >= COIN_LINE_VERSION) r.lineV = COIN_LINE_SHOWN; // in memory only: what it shows stays until the re-read
+    this.reline(mint);
+  }
   /** What the model may read of `mint`, from the index and the stored posts only (nothing is fetched): null for a coin the index no longer has. */
   describe(mint) {
     const model = this.model, c = model.coins.get(mint);
@@ -3234,6 +3267,7 @@ export class NarrTags {
         // pending or unsure (filed under nothing: no answer of its own to keep or to re-ask with its post).
         const prior = r && r.model !== GAVE_UP && !(qUnsure(r.qs) && !this.qb) ? r : null;
         if (!prior && !d.hasMeta && t - at < META_WAIT_MS) continue; // its metadata is still being fetched
+        if (!prior && isHot && !d.post && t - at < POST_HOLD_MS && this.#postNear(mint)) continue; // its post is next in line: postCame wakes the pump
         if (prior) {
           if (!this.#settled(prior) && (postSays(d.post?.text) || (prior.bare && d.description))) this.stats.rechecked++;
           else if (picAsk) {
@@ -3371,6 +3405,7 @@ export class NarrTags {
     // NARRATIVE_QUORUM_FAST: the second reads' own lane looks on every pump (the tick), whatever the serial pump is doing
     if (this.fast && this.on && !this.stopped) this.#fastPump();
     if (!this.on || this.running || this.stopped) return;
+    for (const m of [...this.latePosts]) if (!this.flight.has(m)) { this.latePosts.delete(m); this.postCame(m); }
     this.running = true;
     const tm = this.timing;
     try {
@@ -3443,6 +3478,7 @@ export class NarrTags {
               }
               if (readRefs) { if ((had?.refsV ?? 0) < REFS_VERSION) this.counts.refs = (this.counts.refs ?? 0) + 1; if (had) had.refsV = REFS_VERSION; }
               if (c.reask && hasPicture(c)) this.imgStats.reasked++;
+              this.#lineCame(c.mint, c.relineLine !== false ? line : null);
               continue;
             }
             const id = r.done.get(c.mint), had = this.cache.get(c.mint);
@@ -3455,6 +3491,7 @@ export class NarrTags {
             // the timing log: answered; without the quorum this one read files it (or says none)
             if (tm) { const d = this.now(); tm.note(c.mint, pend ? { first_done: d } : id != null ? { first_done: d, outcome: "single", filed_at: d } : { first_done: d, outcome: "none" }); }
             this.attempts.delete(c.mint);
+            this.#lineCame(c.mint, line);
             if (c.reask && hasPicture(c)) this.imgStats.reasked++;
             if (id != null) this.#noteNew(id, c.mint, this.model.coins.get(c.mint)?.createdAt ?? null);
           }

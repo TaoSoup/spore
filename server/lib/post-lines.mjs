@@ -774,6 +774,48 @@ export function quoteText(text, coins = [], { flag = flagText } = {}) {
   return shown;
 }
 
+/** A picture link X glues to the word before it ("here:https://t.co/x", "day.pic.twitter.com/y"): a space goes in front. */
+const GLUED_RE = /(?<=\S)(?=https?:\/\/|pic\.(?:twitter|x)\.com\/)/giu;
+/** What a launch tool writes in a description for the coin: no words of the coin's own. */
+const TOOL_WORDS_RE = /(?<![\p{L}\p{N}])trending\s+(?:token|coin)\s+.{0,80}?discovered\s+on\s+(?:solana|sol|pump(?:\.fun)?)\.?/giu;
+/** Where a text's sentences end: a line break, or an end mark before a space (not after one or two letters, "Mr. Beast", nor a title or short form, "Prof. Smith"). */
+const PIECE_RE = /\n+|(?<!(?<!\p{L})(?:prof|gov|sen|rep|gen|capt|mrs|inc|ltd|corp|feat|approx|dept|univ)\.)(?<=[^\s.]{3}[.!?…]["'”’)]?)\s+|(?<=[。！？])\s*/iu;
+/** Words that take back what stands beside them: a quote that leaves them out would say the opposite of the text. */
+const DENY_RE = /(?<![\p{L}\p{N}])(?:fake[ds]?|false(?:ly)?|hoax(?:es)?|untrue|not\s+(?:true|real)|(?:isn|wasn|ain)['’]?t\s+(?:true|real)|never\s+(?:happened|said)|(?:did\s+not|didn['’]?t)\s+(?:happen|say)|nobody|no\s+one|rumou?r(?:s|ed)?|debunk\w*|parody|satire|joke|joking|jk|april\s+fools?|unconfirmed|alleged(?:ly)?|misinformation)(?![\p{L}\p{N}])/iu;
+/** "BREAKING:", "Just in 🚨:": a news opener takes nothing away from what follows it. */
+const OPENER_RE = /^[^\p{L}]*(?:breaking(?:\s+news)?|just\s+in|news|update|alert|now|today|new)[^\p{L}]*$/iu;
+/** A call to put money in, beyond QUOTE_REFUSE. */
+const CALL_RE = /(?<![\p{L}\p{N}])(?:sell\s+(?:your|ur|the|everything)|put\s+(?:everything|it\s+all|all\s+(?:of\s+)?(?:your|ur)|your|ur)|(?:go|going|went)\s+all[\s-]in|invest(?:ing|ed|ment)?|(?:life\s+)?savings|\d+x)(?![\p{L}\p{N}])/iu;
+/**
+ * The part of a stranger's text that says most about the coins, as the server may show it in quote marks before any model
+ * read it (the New list, docs/NEW-VIEW-SPEC.md 7), or null: the first sentence holding a word of a coin's name or ticker, else the
+ * first one that says something. Sentences of one or two words, all in capitals or digits, or only noise (isNoise) are
+ * passed over; a short one takes the next ones along while they fit whole. A text that denies something (DENY_RE) is quoted only with
+ * those words in view, and one led in by a colon from its start ("He never said this: ..."). "… " leads when words before it were left out.
+ * The refusals are quoteText's own, over the WHOLE text as ever (QUOTE_REFUSE), then over the words shown. Never throws.
+ */
+export function tellingQuote(text, coins = [], { flag = flagText } = {}) {
+  if (typeof text !== "string") return null;
+  try {
+    const raw = text.replace(GLUED_RE, " ").replace(TOOL_WORDS_RE, "\n");
+    const whole = sayText(plainQuote(raw));
+    if (quoteRefused(whole) || CALL_RE.test(whole)) return null;
+    const all = raw.split(PIECE_RE).map((p) => postText(plainQuote(p))).filter(hasWords);
+    const good = (p) => countWords(p) >= QUOTE_MIN_WORDS && /\p{Ll}|\p{Lo}/u.test(p) && !(countWords(p) <= THIN_WORDS && isNoise(p));
+    const own = new Set((coins ?? []).flatMap((c) => wordsOf(`${c?.name ?? ""} ${c?.symbol ?? ""}`)).map((w) => w.toLowerCase()).filter((w) => len(w) >= 3 && !SMALL.has(w) && !GENERIC.has(w)));
+    let i = all.findIndex((p) => good(p) && wordsOf(p).some((w) => own.has(w.toLowerCase())));
+    const led = (k) => all.slice(0, k).some((p) => /[:：]$/u.test(p) && !OPENER_RE.test(p));
+    if (i < 0 || led(i) || DENY_RE.test(all.slice(0, i).join(" "))) i = all.findIndex(good);
+    if (led(i)) return null;
+    if (i < 0) return null;
+    let say = all[i];
+    for (let j = i + 1; j < all.length && countWords(say) < 5 && len(say) + 1 + len(all[j]) <= QUOTE_MAX; j++) say += ` ${all[j]}`;
+    const shown = quoteText(say.replace(/[\s:;,–—-]+$/u, ""), coins, { flag });
+    if (shown && DENY_RE.test(whole) && !DENY_RE.test(shown)) return null;
+    return shown && i > 0 ? `… ${shown}` : shown;
+  } catch { return null; }
+}
+
 /**
  * The line the server writes itself for a card with a post (no model, no "AI" chip): the poster's own words in quote
  * marks (quoteText), or null. `c`: `{ post: { text } | null, coins: [{ name, symbol, parent }] (EVERY coin of the card,

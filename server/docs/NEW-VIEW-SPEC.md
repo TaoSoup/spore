@@ -122,3 +122,29 @@ encoding path as /api/stories):
 - An older server (no `reward`, `holders`, `sellers`; 404 on /api/new): Trending as before, New says
   "New coins are not switched on yet." No errors in the console.
 - Both reads both lists; a hidden list is not read.
+
+## 6. Added after going live (Dec 13 2026, the owner comparing with other terminals)
+- **Launches not shown.** A card ends with "+N more launches not shown", which opens them in place: its own coins under the
+  reader's minimums as whole dimmed rows, then the launches of its name the server does not list (`copies`, `copiesN`) as
+  one quiet line each. Beside it, why the coin on the card is the one shown ("Shown: most buyers"), only when every row bears it out.
+  The line and its rows are held with the list: in use, nothing appears, goes or moves.
+- **Faster.** A launch crossing one of the page's market cap minimums builds the list at once (at most every 2 s, only
+  while someone reads it) and sends SSE `newcoins`; the page reads the list then. The 10 s poll stays for the numbers.
+  No chain read and no request of any kind is added.
+
+## 7. Headers at once (Dec 13 2026, the owner: "we should be able to very quickly see what it's about")
+Design by Fable. This replaces the order of `line` in 3.4 and "the build asks the tagger nothing new".
+- **At once**, from what is stored: the description's telling words in quote marks, else what the coin has (a row's `has`,
+  `{ k, text }`: "links a TikTok video", "links an X post · reading it", "no description, post or link"). Read from the links' addresses only.
+- **When its post is read**: the sentence of it that names the coin, else the first that says something (lib/post-lines.mjs
+  tellingQuote, every refusal of quoteText kept). It takes the place of the description's words.
+- **When the model answers**: its line, unless it is thin (coin-lines.mjs thinLine); then the quote stays.
+- A launch's post is asked for when a trade takes it to $4,000, the page open or not (xposts.mjs `low: "new"`: before the low asks,
+  after the full ones, 8 in line, `XPOST_NEW_DAILY` 1,000 a UTC day inside `XPOST_DAILY`, none of the day's last 300). Keyless; no chain read.
+- While the list is read, a post, a model's line or a coin's details arriving for a listed coin builds and announces it (`newcoins`).
+- The tagger waits up to 8 s for a post about to be read, so a coin is read once, with it. A coin answered without its post, with no
+  line or one that says nothing its name does not, is read again for its line when the post comes. Coins at $4,000+ are offered as page coins.
+- While the list is in use a header that says something never goes back to a fact. On a phone a New header is always two lines high.
+- Health: `newView.headers` (what the last list's coins were headed by), `postAsked`, `postRefused`, `nudgesText`; the posts' `newUsed`.
+
+**Details that fail to load (Dec 13).** A listed launch, or one at $4k or more, whose metadata file could not be read is tried again 5, 10, 20, 40, 80, 160 and 300 s after each failure (lib/meta.mjs `hurry`), two such files at once at most, and then on the usual backoff. The quick tries are not counted in the stored row. While they run the card says "reading its details", after them "its details could not be read". Health: `meta.run.quick` (tries) and `quickFetched`.

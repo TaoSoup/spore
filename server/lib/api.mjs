@@ -785,7 +785,8 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
     const body = await newCoins.serve({ stale: true });
     let prep = storyBytes.get(body);
     if (!prep) storyBytes.set(body, prep = prepareJson(body));
-    return sendPrepared(req, res, prep, WAKE_CACHE);
+    // always asked again (the ETag answers 304): the page reads at once on a `newcoins` event, and a kept copy would be the list from before it
+    return sendPrepared(req, res, prep, { cacheControl: "no-cache" });
   }));
   // The inputs of the last stories grouping plus the tagger's texts (docs/STORY-LINKS-SPEC.md P4), for
   // scripts/story-snapshot.mjs and story-replay.mjs: loopback only (a direct local connection with no forwarding header;

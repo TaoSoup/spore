@@ -53,7 +53,8 @@ import { StoryMemory } from "./story-memory.mjs";
 import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
-import { coinStoryLine, headerLine, lineVisual, burstHeader, twinHeader, NO_STORY } from "./coin-lines.mjs";
+import { coinStoryLine, headerLine, lineVisual, linkFact, newStoryLine, burstHeader, twinHeader, NO_STORY } from "./coin-lines.mjs";
+import { hasPicture } from "./xposts.mjs";
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
 import { headerInput, fallbackTitle, sharesWord } from "./story-headers.mjs";
@@ -913,10 +914,13 @@ export class CoinRows {
   }
 
   // ---------------------------------------------------------------- the snapshot
-  /** The latest snapshot (built when older than SNAP_TTL_MS; one build shared by the askers that come together). */
-  async snap() {
+  /**
+   * The latest snapshot (built when older than SNAP_TTL_MS; one build shared by the askers that come together). `maxAgeMs`:
+   * a younger one is wanted (lib/new-coins.mjs, when a new launch crosses a minimum).
+   */
+  async snap({ maxAgeMs = SNAP_TTL_MS } = {}) {
     const hit = this.hit;
-    if (hit && this.now() - hit.at < SNAP_TTL_MS) return hit;
+    if (hit && this.now() - hit.at < maxAgeMs) return hit;
     if (!this.job) {
       this.job = runSliced(this.#snapGen()).then((run) => {
         this.stats.snaps++; this.stats.lastSnapMs = r2(run.cpuMs);
@@ -1127,11 +1131,13 @@ export class CoinRows {
   /** A build's memos for listRow and listOrigin: stored prices, linked post ids by mint, deployers by wallet. */
   listCtx() { return { px: new Map(), ids: new Map(), dep: new Map() }; }
   /** Market cap now (USD) or null, as row() computes it. */
-  mcapUsdOf(c, px) { const p = this.priceUsdOf(c, px); try { const v = p == null ? null : p * units(c.tokenTotalSupply ?? 0, this.model.decimalsOf(c.mint)); return Number.isFinite(v) ? v : null; } catch { return null; } }
+  mcapUsdOf(c, px) { return this.capAt(c, this.priceUsdOf(c, px)); }
+  /** Market cap (USD) of coin `c` at the price `p` (USD a token), or null. */
+  capAt(c, p) { try { const v = p == null ? null : p * units(c.tokenTotalSupply ?? 0, this.model.decimalsOf(c.mint)); return Number.isFinite(v) ? v : null; } catch { return null; } }
   /**
    * One coin as a stories row: parent, family, its stored narrative tag, `storyLine`, `deployer` and the safety facts that
-   * cost no chain read. The line is the model's, else the coin's description quoted, else its post's words; null when
-   * there is only the name. Nothing is asked of the tagger or the post reader.
+   * cost no chain read. The line: #newLine; null when nothing it has may be shown, and then `has` says what it has
+   * (`{ k, text }`, #linkFactOf: "links a TikTok video"). Nothing is asked of the tagger or the post reader.
    */
   listRow(c, snap, tf, ctx) {
     const model = this.model, wk = model.wakeups, nt = this.narr?.on ? this.narr : null, q = c.quoteMint;
@@ -1141,7 +1147,9 @@ export class CoinRows {
     r.family = q && q !== SOL_MINT ? wk?.familyState?.(q) ?? null : null;
     try { const t = nt?.tagOf(c.mint); if (t) r.narrative = t; } catch { /* no tag */ }
     try { const id = postOf(model.metaFor(c)); if (id) ctx.ids.set(c.mint, id); } catch { /* no post */ }
-    try { const l = this.#rowStoryLine(r, ctx.ids, nt, wk?.narrative?.posts ?? null, { fallback: true }); r.storyLine = l?.by === "model" || l?.quote === true ? l : null; } catch { r.storyLine = null; }
+    const posts = wk?.narrative?.posts ?? null;
+    try { r.storyLine = this.#newLine(r, ctx.ids, nt, posts); } catch { r.storyLine = null; }
+    if (!r.storyLine) { try { r.has = this.#linkFactOf(c, ctx.ids.get(c.mint), posts); } catch { /* the page says when it launched */ } }
     try { r.deployer = this.#deployerOf(c.mint, snap.nowS, ctx.dep); } catch { r.deployer = null; }
     return r;
   }
@@ -1882,6 +1890,24 @@ export class CoinRows {
   }
 
   /** A row's own line `own` (#rowStoryLine), or its linked post's stored line in its place (below). */
+  /** A New row's line (lib/coin-lines.mjs newStoryLine): its model's, its post's stored one, or a quote of its post or description. Nothing is asked. */
+  #newLine(r, ids, nt, posts) {
+    const c = this.model.coins.get(r.mint), id = ids.get(r.mint), meta = c ? this.model.metaFor(c) : null, p = id ? posts?.peek?.(id) : null;
+    const post = p?.state === "ok" && !p.flagged && typeof p.text === "string" ? p.text : null;
+    const f = { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post };
+    let own = nt ? coinStoryLine(nt.storyLineOf(r.mint), { name: f.name, symbol: f.symbol }) : null;
+    if (own?.by !== "model") own = this.#viaPostLine(null, r, id, post, null, this.lines?.on ? this.lines : null, posts);
+    return newStoryLine(own, f);
+  }
+  /** What a New coin with no line has (lib/coin-lines.mjs linkFact), from its stored metadata and post. */
+  #linkFactOf(c, id, posts) {
+    const meta = this.model.metaFor(c), m = this.model.mints.get(c.mint), bare = !!m?.onchainAt && !m.uri; // its mint names no details at all
+    // no details yet: being tried for (lib/meta.mjs hurry), or not any more for now
+    const tired = m?.uri && !(meta && meta.ok !== false) ? this.model.metaTired?.(m.uri) ?? null : null;
+    let post = null;
+    if (id) { const p = posts?.peek?.(id); post = p ? { state: p.state, handle: p.handle, text: p.text, flagged: p.flagged, picture: hasPicture(p.text ?? "") } : { state: posts?.state?.(id) ?? "idle" }; }
+    return linkFact({ meta, waiting: !bare && !tired && (!meta || meta.ok === false && (tired === false || !(meta.attempts >= 3))), failed: !!tired || meta?.ok === false, post, account: xAccountOf(meta?.twitter)?.handle ?? null });
+  }
   #viaPostLine(own, r, id, post, parody, pl, posts) {
     // No model line and no words quoted from the coin's description or post: its linked post's stored line (the post lines read
     // the post, its quoted post included), so a coin whose post is only a link is not "No story stated". Never a
