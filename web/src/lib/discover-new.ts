@@ -3,6 +3,9 @@
 // with it: the reward chip's words, the holders, the bought / sold bar, the logo's size. Pure: no React, no DOM, no
 // stylesheet (test/discover-new.test.mts). Every name, line and label here is outside text: the page draws it as text.
 //
+// The order (newestFirst): the coin launched last is on top. A card stands by its newest coin on screen, never by a launch it
+// does not show (the server's own order counts those, as it does not know the reader's minimums); so do the rows of a card.
+//
 // How a New read is applied (mergeNew):
 // - nothing is hidden silently. A row on screen that falls under a minimum stays, dimmed, with the reason ("below $4k"),
 //   and goes at the next read applied while the page is idle; a coin the server stopped listing goes the same way;
@@ -142,8 +145,16 @@ function matchCards(all: readonly NewCard[], cards: readonly NewCardShown[]): Ma
   return out;
 }
 const mark = (r: StoryRow, min: NewMin): NewRow => { const below = belowText(r, min); return below ? { ...r, below } : r; };
+/// The rows of a card, newest launch first; one with no launch time last. Launched in the same second: the server's order.
+const launched = (r: Pick<StoryRow, "createdAt">): number => (finite(r.createdAt) && r.createdAt > 0 ? r.createdAt : 0);
+const rowsNewest = (rows: NewRow[]): NewRow[] => rows.sort((a, b) => launched(b) - launched(a));
+/// The cards, the one with the newest coin on screen first. Only for a list that may move (never while it is in use).
+const newestFirst = (cards: NewCardShown[]): NewCardShown[] => {
+  const at = new Map(cards.map((c) => [c, Math.max(0, ...c.coins.map(launched))] as const));
+  return cards.sort((a, b) => at.get(b)! - at.get(a)!);
+};
 const enter = (f: NewCard, min: NewMin, asOfS: number): NewCardShown => {
-  const coins = f.coins.filter((r) => passesMin(r, min, asOfS));
+  const coins = rowsNewest(f.coins.filter((r) => passesMin(r, min, asOfS)));
   return { ...f, uid: f.key, coins, hidden: hiddenLaunches({ coins }, f, min, asOfS) };
 };
 
@@ -157,7 +168,7 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
     all = all.map((c) => { const coins = carryLive(c.coins, shown, nowMs); return coins === c.coins ? c : { ...c, coins }; });
   }
   const base = { off: fresh?.off === true, asOf: whole(fresh?.asOf), launched: finite(fresh?.launched) && fresh.launched >= 0 ? fresh.launched : null, min, all }, { asOf } = base;
-  if (!was || was.off) return { ...base, cards: all.map((f) => enter(f, min, asOf)).filter((c) => c.coins.length > 0), waiting: [] };
+  if (!was || was.off) return { ...base, cards: newestFirst(all.map((f) => enter(f, min, asOf)).filter((c) => c.coins.length > 0)), waiting: [] };
   const of = matchCards(all, was.cards);
   const waiting: string[] = [], cards: NewCardShown[] = [];
   if (hold) {
@@ -176,42 +187,32 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
   for (const f of all) {
     const c = of.get(f);
     if (c && !hold) {
-      // idle: the server's rows in its order. One on screen that fell under a minimum stays once, dimmed; dimmed already, it goes
+      // idle: the server's rows, newest launch first. One on screen that fell under a minimum stays once, dimmed; dimmed already, it goes
       const prev = new Map(c.coins.map((r) => [r.mint, r] as const));
-      const coins = f.coins.flatMap((r): NewRow[] => {
+      const coins = rowsNewest(f.coins.flatMap((r): NewRow[] => {
         const p = prev.get(r.mint), m = mark(r, min);
         return passesMin(r, min, asOf) || (p && !(m.below && p.below)) ? [m] : [];
-      });
+      }));
       if (coins.length) cards.push({ ...f, uid: c.uid, newAt: c.newAt, coins, hidden: hiddenLaunches({ coins }, f, min, asOf) });
     } else if (!c && f.coins.some((r) => passesMin(r, min, asOf))) {
       if (wait) waiting.push(f.key); else cards.push({ ...enter(f, min, asOf), newAt: nowMs });
     }
   }
-  return { ...base, cards, waiting };
+  return { ...base, cards: hold ? cards : newestFirst(cards), waiting };
 }
-/// "Show 2 new": the waiting cards join, each above the first card on screen that the read lists after it; nothing on
-/// screen changes or leaves. They carry the "new" mark from now.
+/// "Show 2 new": the waiting cards join, each at its place by launch time. The cards on screen are in that order already,
+/// so none of them moves past another, changes or leaves. The new ones carry the "new" mark from now.
 export function takeNew(v: NewView, nowMs: number): NewView {
   if (!v.waiting.length) return v;
-  const at = new Map(v.all.map((c, i) => [c, i] as const)), of = matchCards(v.all, v.cards);
-  const place = new Map([...of].map(([f, c]) => [c, at.get(f)!] as const));
-  const cards = [...v.cards];
-  for (const f of v.all) {
-    if (!v.waiting.includes(f.key)) continue;
-    const c = { ...enter(f, v.min, v.asOf), newAt: nowMs };
-    if (!c.coins.length) continue;
-    const i = at.get(f)!, j = cards.findIndex((x) => (place.get(x) ?? -1) > i);
-    place.set(c, i);
-    cards.splice(j < 0 ? cards.length : j, 0, c);
-  }
-  return { ...v, cards, waiting: [] };
+  const come = v.all.filter((f) => v.waiting.includes(f.key)).map((f) => ({ ...enter(f, v.min, v.asOf), newAt: nowMs })).filter((c) => c.coins.length > 0);
+  return { ...v, cards: newestFirst([...come, ...v.cards]), waiting: [] };
 }
 /// Another minimum, chosen by the reader: the last read again under it, at once (their own change, so nothing waits and
 /// nothing is marked new).
 export function setMinNew(v: NewView, min: NewMin): NewView {
   const of = matchCards(v.all, v.cards);
   const cards = v.all.map((f): NewCardShown => { const c = of.get(f), e = enter(f, min, v.asOf); return c ? { ...e, uid: c.uid, newAt: c.newAt } : e; }).filter((c) => c.coins.length > 0);
-  return { ...v, min, cards, waiting: [] };
+  return { ...v, min, cards: newestFirst(cards), waiting: [] };
 }
 /// Live trades over the view: prices on the rows on screen and on the last read (what waits joins with its live price). A
 /// row a trade takes under the minimum is dimmed there and then, one it brings back is not. The same object when none applied.
@@ -291,7 +292,7 @@ export function whyShown(shown: readonly NewRow[], hidden: HiddenLaunches | null
   if (!hidden || !top || top.below || [...shown, ...rows].some((r) => r.left)) return null;
   const b = (r: { buyers5m?: number | null }) => whole(r.buyers5m), most = b(top);
   if (most > 0 && [...shown.slice(1), ...rows, ...copies].every((r) => b(r) < most)) {
-    if (on.length > 1) return shown.every((r, i) => i === 0 || b(shown[i - 1]) >= b(r)) ? "Most buyers first" : null;
+    if (on.length > 1) return null; // several shown, newest first: their times say it
     return hidden.rest > 0 || copies.some((k) => !finite(k.buyers5m)) ? "Shown: most known buyers" : "Shown: most buyers";
   }
   const under = hidden.rest === 0 && rows.every((r) => !!r.below) && copies.every((k) => finite(k.mcapUsd) && k.mcapUsd < min.mcap);

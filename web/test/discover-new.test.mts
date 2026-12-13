@@ -60,13 +60,13 @@ test("holders not known: never called a small number, listed, and said in words 
   // quiet now, but older than the window: its earlier buyers are not known here, so it is not left out either
   assert.equal(N.passesMin({ ...busy, buyers5m: 0 }, MIN, NOW), true);
   const v = merge([card("a", [busy]), card("b")]);
-  assert.deepEqual(keys(v), ["a", "b"]);
+  assert.deepEqual(keys(v), ["b", "a"]);
   const n = counted(v);
   assert.equal(n.n, "2");
   assert.equal(n.note!.text, "1 with no holder count");
   assert.ok(!/yet/.test(n.note!.text + n.note!.title));
   assert.equal(counted(N.setMinNew(v, { ...MIN, holders: 0 })).note, null, "no holders minimum, nothing to say");
-  assert.deepEqual(keys(N.setMinNew(v, { ...MIN, holders: 12 })), ["a", "b"]);
+  assert.deepEqual(keys(N.setMinNew(v, { ...MIN, holders: 12 })), ["b", "a"]);
 });
 
 test("holders not known, launched inside the window with fewer buyers than the minimum: surely under it", () => {
@@ -112,11 +112,36 @@ test("in use: order and rows stay, numbers move, new cards wait; 'Show 2 new' pu
   assert.deepEqual(v.waiting, ["n1", "n2"]);
   assert.equal(N.showNew(v.waiting.length), "Show 2 new");
   const t = N.takeNew(v, MS + 5);
-  // each above the first card on screen that the read lists after it (newest first), nothing else moved
+  // launched in the same second: the new ones first; nothing on screen moved past another
   assert.deepEqual(keys(t), ["n1", "n2", "a", "b"]);
   assert.deepEqual(t.waiting, []);
   assert.ok(t.cards.filter((c) => c.uid.startsWith("n")).every((c) => c.newAt === MS + 5));
   assert.equal(N.takeNew(t, MS), t);
+});
+
+test("order: the coin launched last is on top, whatever the server's order, a hidden launch or the buyers say", () => {
+  const at = (m: string, ago: number, o: Partial<StoryRow> = {}) => row(m, { createdAt: NOW - ago, ...o });
+  const uids = (v: { cards: { uid: string }[] }) => keys(v).join(" ");
+  const mints = (v: ReturnType<typeof N.mergeNew>, i = 0) => v.cards[i].coins.map((r) => r.mint).join(" ");
+  // "net" stands first in the server's list for a launch of 5 s ago that is under the minimum
+  const read = [card("net", [at("net", 60), at("tiny", 5, { mcapUsd: 2600 })]), card("amphi", [at("amphi", 12)]), card("old", [at("old", 900, { buyers5m: 90 }), at("copy", 300, { buyers5m: 2 })])];
+  const v = merge(read);
+  assert.equal(uids(v), "amphi net old");
+  assert.equal(mints(v, 2), "copy old", "the rows of a card too");
+  assert.equal(uids(N.setMinNew(v, { mcap: 2500, holders: 0 })), "net amphi old", "shown under a lower minimum, the 5 s old coin leads");
+  // a newer coin joins the last card: it goes to the top when idle, and only then
+  const next = [read[0], read[1], card("old", [...read[2].coins, at("fresh", 2)]), card("late", [at("late", 30)])];
+  const held = merge(next, v, { hold: true });
+  assert.equal(uids(held), "amphi net old");
+  assert.equal(mints(held, 2), "copy old");
+  assert.equal(uids(N.takeNew(held, MS)), "amphi late net old", "what waited takes its place, the rest stays");
+  const idle = merge(next, held);
+  assert.equal(uids(idle), "old amphi late net");
+  assert.equal(mints(idle), "fresh copy old");
+  // no launch time: last
+  assert.equal(uids(merge([card("x", [row("x", { createdAt: undefined as never })]), card("amphi", [at("amphi", 12)])])), "amphi x");
+  // the read itself is left as it came
+  assert.deepEqual(read[2].coins.map((r) => r.mint), ["old", "copy"]);
 });
 
 test("scrolled past the top, not in use: the list is brought up to date but a new card still waits", () => {
@@ -315,7 +340,7 @@ test("why this coin: only what every row of the card, shown, dimmed or hidden, b
   assert.equal(why([row("a", { buyers5m: 0 })], hid([], [c(null, 5000)])), null, "a launch not followed that is over them too");
   assert.equal(why([row("a", { buyers5m: 0 })], hid([], [c(null, null)])), null, "or whose market cap is not known");
   assert.equal(why([a, under(40)], hid([], [c(1)])), "Shown: over your minimums", "a dimmed row above has more");
-  assert.equal(why([row("a", { buyers5m: 9 }), row("b", { buyers5m: 2 })], hid([], [c(1)])), "Most buyers first");
+  assert.equal(why([row("a", { buyers5m: 9 }), row("b", { buyers5m: 2 })], hid([], [c(1)])), null, "several shown stand newest first: no word about buyers");
   assert.equal(why([a, row("b", { buyers5m: 2 })], hid([under(9)])), null, "a hidden one has more");
   assert.equal(why([row("a", { buyers5m: 1 }), row("b", { buyers5m: 2 })], hid([], [c(0)])), null, "the order held while the numbers moved");
   assert.equal(why([{ ...row("z", { buyers5m: 9 }), left: true }, a], hid([under(1)])), null, "a row that left is still drawn");

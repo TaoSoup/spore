@@ -93,7 +93,9 @@ encoding path as /api/stories):
   Rows as /api/stories rows (`storyLine`, `deployer`, `parent`, `narrative` where known), most 5-minute buyers first.
   `key` is stable while the card lives (the oldest coin's mint). `launch`: distinct creators and launches of that name in
   the last hour, all launches counted. Cards: newest `lastAt` first; a card keeps its place when one more coin joins it
-  (order by the newest coin at the time the card first appeared).
+  (order by the newest coin at the time the card first appeared). **Dec 13, the owner:** the page has the last word, and
+  sorts strictly by launch time: cards by their newest coin on screen, a card's rows newest first (discover-new.ts
+  `newestFirst`). The server's order counts coins under the reader's minimums, which put cards out of order.
 - `line`, by the existing story-line code: the model's line; else the coin's description in quotes; else the linked
   post's words in quotes; else null (the page writes "launched 4m ago by 7xKp…3f"). Never "No story yet".
 - `post`: the X post the card's coins link, as a stories card's, in its `unread` form while nothing is stored of it;

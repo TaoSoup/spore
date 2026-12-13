@@ -14,7 +14,7 @@
 //   "Chart ›", and in Trending alone the story's last 3 hours as a small shape, which opens the same chart.
 // - A story's rows are sorted by market cap (a toggle in the bar sorts them by volume over the timeframe; kept in this
 //   browser); the top row, the story's runner, carries a thin accent mark. Three rows show; the rest wait behind
-//   "+N more coins", which opens in place. A New card's rows are the server's order, most 5-minute buyers first.
+//   "+N more coins", which opens in place. A New card's rows, like the New cards, are newest launch first.
 // - A coin alone (a one-coin card, or a loose coin) has the same header: its line at the same size (lib/discover.ts
 //   soloCardLine; "<Name>: No story yet" when there is nothing to say; a New coin says when and by whom it was launched),
 //   its source ("From @x's post", "From its description", the deployer; soloOrigin), its own buyers of the last 5 minutes
