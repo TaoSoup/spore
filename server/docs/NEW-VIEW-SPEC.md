@@ -169,3 +169,21 @@ launched. Sketch A (its own row) chosen by the owner; design by Fable.
 - Cost: names of the coins traded in 24 h (about 13,000 names) every 30 s; a count over all 860,000 names, 0.25 s of CPU in slices, at most once a
   minute, each name again after 30 min. No request of any kind.
 - On Dec 13's list (66 cards): 17 had a row, 6 an OG.
+
+## Speed (Dec 13 2026)
+
+New launches came late for three reasons, measured on the live stream (12 minutes, over $4K -> on the page):
+
+1. The trend gate's hourly limit was full, so launches that had passed waited for a free place (18-25 s, some for minutes).
+   Now `TREND_GATE_PER_HOUR` is set above the usual number of passes and `TREND_GATE_PER_MIN` guards the event loop.
+2. Twelve counted buyers come after $4K. `TREND_EARLY` lets a launch in at $4K with 5 late buyers, provisional: New shows it,
+   everything else (`inTrending`, lib/trend-gate.mjs) leaves it out until the full pass. `trend_gate` outcome `early`, then
+   `promoted`. Code from before this change would load `early` rows as ordinary tracked coins: switch the setting off to go
+   back, not the code.
+3. The event loop was held 0.5-1.4 s at a time: the trim of a busy coin's trades inside a live insert (now `trimStep`, a few
+   rows at a time), the refresh stamps in one commit (now 50 rows a commit), and the metadata coverage of every
+   `/api/health` read (now counted by the minute's sweep).
+
+Result: median 5.2 -> 1.4 s, 75th percentile 36 -> 3.4 s, 90th 42 -> 9.1 s; requests over 250 ms 6 % -> 0.7 %. The "before"
+run had 9 listed coins, the "after" run 58. Left out on purpose: the `processed` stream (saves 0.2 s) and rows inside the
+SSE event. Not built: a clean-up of coins let in early that never pass (about 3,500 a day).

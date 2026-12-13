@@ -68,6 +68,7 @@ import { postOf, postTime } from "./narrative.mjs";
 import { coinStoryKey, parseStoryKey, copyKey, dustWhy, SITE_KEY } from "./stories.mjs";
 import { BUCKET_S, GRACE_S } from "./wakeups.mjs";
 import { units } from "./pricing.mjs";
+import { inTrending } from "./trend-gate.mjs";
 
 export { BUCKET_S, GRACE_S, SITE_KEY };
 /** Buckets kept in story_buckets (s), and the calibration log (s). */
@@ -323,7 +324,7 @@ export class Attention {
     const time = Math.floor(Number(t?.time));
     if (!Number.isFinite(time) || typeof t.mint !== "string") return;
     const c = this.model.coins.get(t.mint);
-    if (!c || !c.tracked) return;
+    if (!inTrending(this.model, c)) return;
     this.stats.trades++;
     const nowK = Math.floor(this.#nowS() / BUCKET_S);
     let k = Math.floor(time / BUCKET_S);

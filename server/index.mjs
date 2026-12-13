@@ -70,6 +70,9 @@ const db = new Db(join(cfg.dataDir, "spore.sqlite"));
 // The WAL checkpoint runs in a worker thread (lib/checkpointer.mjs): in a commit on the main thread it held the loop 45-81 ms.
 const checkpointer = new Checkpointer(db, join(cfg.dataDir, "spore.sqlite"), { log }).start();
 db.checkpointer = checkpointer; // health
+// Old trades are deleted a few rows at a time, never inside a live trade's insert (lib/db.mjs trimStep).
+db.trimInSteps();
+setInterval(() => { try { db.trimStep(); } catch (e) { log.warn(`trades: trim: ${e.message}`); } }, 50).unref();
 const model = new Model(db, { platformWallet: cfg.platformWallet, splitBps: cfg.splitBps, platformMinBps: cfg.platformMinBps, mode: cfg.show, log });
 model.load();
 configureLocalMetaHost({ domain: cfg.pagesDomain, dir: join(cfg.metaDir, "m") });
@@ -269,7 +272,7 @@ const rewards = cfg.rewards.mode === "on"
   : null;
 model.holderBook = holderBook;
 if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } });
-const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, log }) : null;
+const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, gapMs: cfg.newView.gapMs, settleMs: cfg.newView.settleMs, announcePromoted: cfg.newView.announcePromoted, log }) : null;
 model.newCoins = newCoins; // told of each live trade: a new launch crossing a minimum is announced at once (SSE `newcoins`)
 if (newCoins) warmLines();
 if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);

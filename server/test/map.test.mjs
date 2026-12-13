@@ -208,7 +208,7 @@ test("SSE mapdelta: batched from the dirty set, only when something changed, lab
   assert.equal(indexer.state.map.deltas, 3);
 });
 
-test("metadata sweep queues every tracked coin's uri that needs a fetch, biggest locked value first then newest; coverage shows in health", () => {
+test("metadata sweep queues every tracked coin's uri that needs a fetch, biggest locked value first then newest; coverage shows in health", async () => {
   const f = new MetaFetcher(model, { concurrency: 0, pacer: { fetchAny: async () => null }, log: quiet });
   const n = f.sweep();
   const order = f.queue.slice(f.head);
@@ -218,6 +218,9 @@ test("metadata sweep queues every tracked coin's uri that needs a fetch, biggest
   assert.ok(!order.includes("https://ipfs.io/ipfs/GGG"), "a fresh resolved image is not re-fetched");
   assert.equal(order.length, 5);
   assert.equal(f.sweep(), 0, "already queued: nothing added twice");
+  await f.sweepAsync();
+  const fromSweep = f.coverage(); f.sweptCoverage = null; f.coverageCache = null;
+  assert.deepEqual(fromSweep, f.coverage(), "the sweep's count is the same");
   const cov = f.coverage();
   assert.equal(cov.total, model.tracked().length);
   assert.equal(cov.withMeta, 2); assert.equal(cov.withImage, 2); assert.equal(cov.failed, 0); assert.equal(cov.queued, n);

@@ -151,6 +151,7 @@ import { runSliced } from "./sliced.mjs";
 import { performance } from "node:perf_hooks";
 import { TF_DEFAULT, SNAP_TTL_MS, isDust } from "./coinrows.mjs";
 import { MIN_USD, EXISTING_S, r1, r2, byMint } from "./rowshared.mjs";
+import { inTrending } from "./trend-gate.mjs";
 
 /** Bucket width (s), buckets in the 24 h baseline, buckets in the 2 h spark. */
 export const BUCKET_S = 300, BASE_BUCKETS = 288, SPARK_BUCKETS = 24;
@@ -340,7 +341,7 @@ export class Wakeups {
     if (this.firstK == null) this.firstK = k;
     if (this.seeding && time > this.seedT) this.#seedTo(time);
     const c = this.model.coins.get(t.mint);
-    if (!c || !c.tracked) return;
+    if (!inTrending(this.model, c)) return;
     // Every tracked coin's launch window, a SOL root's too: /api/trending lists roots, with their creator facts and sniper share.
     if (c.createdAt != null && time >= c.createdAt && time < c.createdAt + DEAD_SOLD_S) this.#launchTrade(c, t, time);
     const p = c.quoteMint;
@@ -734,6 +735,8 @@ export class Wakeups {
   }
 
   // ---------------------------------------------------------------- creator facts
+  /** `mint` counts for Trending from now on (it passed the gate): its launcher's index is made again. */
+  creatorChanged(mint) { const c = this.model.coins.get(mint); for (const k of [c?.creator, c?.launcher]) if (k) this.creatorIdx.delete(k); }
   /** One creator's launches: sorted creation times, and per `parent\nticker` the first coin. Rebuilt when the creator's set changed size. */
   #creatorIndex(key) {
     const set = this.model.creators?.get(key);
@@ -743,7 +746,7 @@ export class Wakeups {
     const times = [], firsts = new Map();
     for (const m of set) {
       const x = this.model.coins.get(m);
-      if (!x || x.createdAt == null) continue;
+      if (!x || x.createdAt == null || (x.tracked && !inTrending(this.model, x))) continue; // let in early, not passed: it would not be known here without the early lane
       times.push(x.createdAt);
       const sym = normSym(this.model.nameOf(m).symbol);
       if (!sym || !x.quoteMint) continue;
@@ -1000,7 +1003,7 @@ export class Wakeups {
     for (const [m, e] of w.coins) {
       yield;
       const c = model.coins.get(m);
-      if (!c || !c.tracked) continue;
+      if (!inTrending(model, c)) continue;
       // a coin only noted at the start (#start) has not traded since: no vote
       const postId = e.trades > 0 ? postOf(model.metaFor(c)) : null;
       if (postId) {
@@ -1210,7 +1213,7 @@ export class Wakeups {
       seen++;
       yield;
       const c = this.model.coins.get(m);
-      if (!c || !c.tracked || this.deadWhy(c, nowMs)) continue;
+      if (!inTrending(this.model, c) || this.deadWhy(c, nowMs)) continue;
       const row = this.model.coinRows.row(c, snap, tf, { at: nowS, px, safety: false });
       yield;
       if (isDust(row)) { dust++; continue; }

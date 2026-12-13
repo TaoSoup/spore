@@ -644,6 +644,9 @@ export class Db {
         VALUES (@sig, @mint, @idx, @slot, @time, @isBuy, @user, @baseAmount, @quoteAmount, @priceQuote, @priceUsd, @valueUsd)`),
       tradeTrim: p("DELETE FROM trades WHERE mint = ? AND rowid NOT IN (SELECT rowid FROM trades WHERE mint = ? ORDER BY time DESC, rowid DESC LIMIT ?)"),
       tradeTrimOld: p("DELETE FROM trades WHERE mint = ?1 AND time < ?2 AND rowid NOT IN (SELECT rowid FROM trades WHERE mint = ?1 ORDER BY time DESC, rowid DESC LIMIT ?3)"),
+      trimNth: p("SELECT time, rowid AS id FROM trades WHERE mint = ? ORDER BY time DESC, rowid DESC LIMIT 1 OFFSET ?"),
+      trimRows: p("SELECT rowid AS id FROM trades WHERE mint = ? AND time <= ? AND (time, rowid) < (?, ?) ORDER BY time, rowid LIMIT ?"),
+      trimDrop: p("DELETE FROM trades WHERE rowid = ?"),
       tradeCount: p("SELECT COUNT(*) AS n FROM trades WHERE mint = ?"),
       // A trade's place: time (1 s), then its slot (rows read back later by the gap fill, lib/trade-fill.mjs, can be stored
       // after live rows of the same second, or a child's after the rest of its own), then the rowid (the arrival order).
@@ -693,10 +696,12 @@ export class Db {
       eventCoinsTrim: p("DELETE FROM event_coins WHERE (subject_key, started_at, mint) IN (SELECT subject_key, started_at, mint FROM event_coins WHERE started_at < ? ORDER BY started_at LIMIT ?)"),
       storyGateRecent: p("SELECT story_key, hour, at, mode, title, buyers, lift, inflow_sol, coins5, word, why FROM story_gate WHERE at >= ? ORDER BY at DESC LIMIT ?"),
       storyGateIn: p("SELECT story_key, at, title, buyers, lift, inflow_sol, coins5, word FROM story_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
-      trendGateIn: p("SELECT mint, at, created_at, outcome, symbol, mcap_usd FROM trend_gate WHERE at >= ? AND at < ? ORDER BY at LIMIT ?"),
+      trendGateIn: p("SELECT mint, at, created_at, outcome, symbol, mcap_usd FROM trend_gate WHERE at >= ? AND at < ? AND outcome <> 'early' ORDER BY at LIMIT ?"),
       trendGatePut: p("INSERT OR IGNORE INTO trend_gate (mint, at, created_at, outcome, symbol, name, mcap_usd, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
       trendGateRecent: p("SELECT mint, at, created_at, outcome, symbol, name, mcap_usd, why FROM trend_gate WHERE at >= ? ORDER BY at DESC LIMIT ?"),
       trendGatePromoted: p("SELECT mint FROM trend_gate WHERE outcome = 'promoted'"),
+      trendGateEarly: p("SELECT mint FROM trend_gate WHERE outcome = 'early'"),
+      trendGateConfirm: p("UPDATE trend_gate SET outcome = 'promoted', at = ?, mcap_usd = ?, why = ? WHERE mint = ? AND outcome = 'early'"),
       trendGateCounts: p("SELECT outcome, count(*) n FROM trend_gate GROUP BY outcome"),
       // The first whole record wins: a late print in a coin's window seen after it was written must not replace it.
       launchFlowPut: p("INSERT OR IGNORE INTO launch_flow (mint, bought, sold, created_at, sniped) VALUES (?, ?, ?, ?, ?)"),
@@ -1109,9 +1114,36 @@ export class Db {
     const n = (this.tradeAdds.get(t.mint) ?? 0) + 1;
     if (n < every) { this.tradeAdds.set(t.mint, n); return true; }
     this.tradeAdds.delete(t.mint);
+    if (this.trimQueue) { this.trimQueue.set(t.mint, null); return true; } // trimStep does it, a few rows at a time
     this.q.tradeTrimOld.run(t.mint, Math.floor(Date.now() / 1000) - dayS, keep);
     if (max > keep) this.q.tradeTrim.run(t.mint, t.mint, max);
     return true;
+  }
+  /**
+   * The server's way to trim: insertTrade only notes the coin, and trimStep (a timer) deletes a few rows a call. In the
+   * insert, a busy coin's trim (200 rows and a list of up to 50,000) held the loop 0.1-1 s, about ten times a minute
+   * (Dec 13 2026), and every launch waited behind it.
+   */
+  trimInSteps() { this.trimQueue ??= new Map(); return this; }
+  /** Deletes up to `rows` of the oldest rows due of the coin first in line; the same rows as insertTrade's own trim. Returns how many. */
+  trimStep(rows = 20, { keep = TRADE_KEEP, max = 50_000, dayS = TRADE_DAY_S } = {}) {
+    const first = this.trimQueue?.entries().next().value;
+    if (!first) return 0;
+    const mint = first[0];
+    let b = first[1];
+    if (!b) { // kept: the newest `keep` rows and the last day's, at most `max` in all. Everything before `b` goes.
+      const nth = (n) => this.q.trimNth.get(mint, n - 1), older = (x, y) => (x.time - y.time || x.id - y.id) < 0;
+      const k = nth(keep), day = { time: Math.floor(Date.now() / 1000) - dayS, id: 0 };
+      b = k && (older(k, day) ? k : day);
+      const m = b && max > keep ? nth(max) : null;
+      if (m && older(b, m)) b = m;
+      if (!b) { this.trimQueue.delete(mint); return 0; }
+      this.trimQueue.set(mint, b);
+    }
+    const ids = this.q.trimRows.all(mint, b.time, b.time, b.id, rows);
+    if (ids.length) this.transaction(() => { for (const r of ids) this.q.trimDrop.run(r.id); });
+    if (ids.length < rows) this.trimQueue.delete(mint);
+    return ids.length;
   }
   static trade(r) { return { sig: r.sig, mint: r.mint, slot: r.slot, time: r.time, isBuy: !!r.is_buy, user: r.user, baseAmount: r.base_amount, quoteAmount: r.quote_amount, priceQuote: r.price_quote, priceUsd: r.price_usd, valueUsd: r.value_usd }; }
   tradesFor(mint, limit = 50) { return this.q.tradesFor.all(mint, limit).map(Db.trade); }
@@ -1207,6 +1239,9 @@ export class Db {
   trendGatePut({ mint, at, createdAt = null, outcome, symbol = null, name = null, mcapUsd = null, why }) { return Number(this.q.trendGatePut.run(mint, at, createdAt, outcome, symbol, name, mcapUsd, JSON.stringify(why ?? {})).changes) > 0; }
   /** The gate's passes since `since` (unix s), newest first. */
   /** Every mint the gate promoted (the model's Discover-only set, lib/model.mjs discoverOnly): a few thousand a day at most. */
+  /** Every mint let in early that has not passed (model.provisional), and the pass of one: its row becomes a promotion's. */
+  trendGateEarly() { return this.q.trendGateEarly.all().map((x) => x.mint); }
+  trendGateConfirm({ mint, at, mcapUsd = null, why }) { return Number(this.q.trendGateConfirm.run(at, mcapUsd, JSON.stringify(why ?? {}), mint).changes) > 0; }
   trendGatePromoted() { return this.q.trendGatePromoted.all().map((x) => x.mint); }
   /** Passes recorded per outcome, all time: `{ shadow, promoted, capped, tree }` (health; read once at boot). */
   trendGateCounts() { const out = {}; for (const x of this.q.trendGateCounts.all()) out[x.outcome] = Number(x.n); return out; }
@@ -1290,7 +1325,7 @@ export class Db {
   tradesBetween(mint, a, b, cap = 1000) { return this.q.tradesBetween.get(mint, a, b, cap).n; }
   tradeOldestTime(mint) { return this.q.tradeOldest.get(mint)?.t ?? null; }
   /** The time of the mint's n-th newest trade (1 = the newest); null when it has fewer. */
-  tradeNthTime(mint, n) { return n >= 1 ? this.q.tradeNth.get(mint, n - 1)?.time ?? null : null; }
+  tradeNthTime(mint, n) { return n >= 1 ? this.q.trimNth.get(mint, n - 1)?.time ?? null : null; }
   /** The fill's row of a mint, its gap id lists as Sets; null when it has none. */
   fillCoin(mint) {
     const r = this.q.fillCoinGet.get(mint);

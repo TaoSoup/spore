@@ -89,14 +89,14 @@ export function warmLines() {
 
 export class NewCoins {
   /** `model`: the index; `rows`: its CoinRows (with the rewards and the holder book attached as `facts`); `gate`: () → lib/trend-gate.mjs TrendGate or null; `details`: lib/meta.mjs MetaFetcher; `older`: lib/older-names.mjs OlderNames or null. */
-  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, older = null, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
-    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.older = older; this.now = now; this.log = log; this.later = later;
+  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, older = null, gapMs = NUDGE_GAP_MS, settleMs = NUDGE_SETTLE_MS, announcePromoted = false, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
+    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.older = older; this.gapMs = gapMs; this.settleMs = settleMs; this.announcePromoted = announcePromoted; this.now = now; this.log = log; this.later = later;
     // live crossings: mint → { cap: its cap in the last list built (0: not in it), at: per step, when it was last announced (ms) }, the last ask, the pending and the last announced build
     this.caps = new Map(); this.askedAt = -Infinity; this.timer = null; this.nudgedAt = -Infinity; this.stopped = false;
     // headers: mint → when its post may be asked for again (ms; Infinity: answered), and what the last list waits for: post id → its mints, metadata uri → its mint; `listed`: its mints; `reread`: the ones the tagger was told of
     this.postAt = new Map(); this.waitPosts = new Map(); this.waitMeta = new Map(); this.listed = new Set(); this.reread = new Set();
     this.hit = null; this.job = null; this.memory = new CardMemory(); this.names = new WeakMap(); this.q = null;
-    this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, nudgesText: 0 };
+    this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, nudgesText: 0, promoted: 0 };
   }
 
   /** The body, built when the snapshot moved on; with `stale` the last one is served while its rebuild runs (CoinRows.stories). */
@@ -121,18 +121,37 @@ export class NewCoins {
     const cap = this.rows.capAt(c, t.priceUsd);
     if (cap === null) return;
     if (ask && cap >= POST_MCAP) this.#askPost(c, now);
-    if (!watched) return;
-    let e = this.caps.get(t.mint);
-    if (!e) this.caps.set(t.mint, e = newCap(0));
+    if (watched) this.#crossed(t.mint, cap, now);
+  }
+  /**
+   * The trend gate promoted `mint` (lib/indexer.mjs #promote): the trades it kept were stored without record(), so the
+   * coin would be said only at its next live trade. With `announcePromoted` it is said now, as a crossing is.
+   */
+  promoted(mint) {
+    const now = this.now();
+    if (!this.announcePromoted || this.stopped || !this.hub || now - this.askedAt > WATCH_MS) return;
+    const c = this.model.coins.get(mint);
+    if (!c?.tracked || !(c.createdAt > now / 1000 - WINDOW_S)) return;
+    const cap = this.rows.capAt(c, this.model.priceOf(mint)?.priceUsd ?? null);
+    if (cap === null) return;
+    if (cap >= POST_MCAP) this.#askPost(c, now);
+    if (this.#crossed(mint, cap, now)) this.stats.promoted++;
+  }
+  /** `mint` is at `cap` now: announced when that is over one of STEPS and the last list built has it under; whether it was. */
+  #crossed(mint, cap, now) {
+    let e = this.caps.get(mint);
+    if (!e) this.caps.set(mint, e = newCap(0));
     // Against the list, not the trade before: a coin that dips as the list is built and comes back is still said. The wait is
     // the step's own: a coin hovering at $4k is said once in a while, one that goes on to $10k at once.
     let say = false;
     STEPS.forEach((s, i) => { if (e.cap < s && cap >= s && now - e.at[i] >= NUDGE_COIN_MS) { e.at[i] = now; say = true; } });
     if (say) this.#nudge();
+    return say;
   }
   /** Asks for the post `c` links, unless it was answered or asked for a moment ago; its details may not be read yet, so it is looked at again. */
   #askPost(c, now = this.now()) {
-    if (!this.posts || now < (this.postAt.get(c.mint) ?? -Infinity)) return;
+    // a coin let in early spends none of the posts' budget, nor the tagger's time, before it passes (TREND_EARLY)
+    if (!this.posts || now < (this.postAt.get(c.mint) ?? -Infinity) || this.model.provisional?.has(c.mint)) return;
     let at = now + POST_ASK_MS;
     try {
       const meta = this.model.metaFor(c), id = postOf(meta);
@@ -152,7 +171,7 @@ export class NewCoins {
   /** What a header waits for arrived: the list is built and announced at once while somebody reads it. */
   #text() { if (this.hub && !this.stopped && this.now() - this.askedAt <= WATCH_MS) { this.stats.nudgesText++; this.#nudge(); } }
   /** The tagger is told once a coin that its post is there. */
-  #tellPost(mint) { if (this.reread.has(mint)) return; this.reread.add(mint); try { this.narr?.postCame?.(mint); } catch { /* its line comes as ever */ } }
+  #tellPost(mint) { if (this.reread.has(mint) || this.model.provisional?.has(mint)) return; this.reread.add(mint); try { this.narr?.postCame?.(mint); } catch { /* its line comes as ever */ } }
   /** The post `id` was stored (lib/xposts.mjs onStored): the coins of the list that link it. */
   postCame(id) {
     const mints = this.waitPosts.get(id);
@@ -196,7 +215,7 @@ export class NewCoins {
       else if (st === "ok" && (r.has?.k === 1 || r.has?.k === 2)) { late = true; this.#tellPost(r.mint); } // as its post
       if (!(r.mcapUsd >= POST_MCAP)) continue;
       if (st !== "ok" && st !== "none") this.#askPost(c);
-      if (early) this.narr.offer(r.mint, snap.per.get(r.mint)?.tf[h1]?.buyers ?? 0, { hot: true });
+      if (early && !this.model.provisional?.has(r.mint)) this.narr.offer(r.mint, snap.per.get(r.mint)?.tf[h1]?.buyers ?? 0, { hot: true });
     }
     this.stats.headers = n; this.waitPosts = posts; this.waitMeta = metas;
     for (const id of [...posts.keys()]) { const st = this.posts.state(id); if (st === "ok" || st === "none") this.postCame(id); }
@@ -205,7 +224,7 @@ export class NewCoins {
   }
   #nudge() {
     if (this.timer !== null) return;
-    this.timer = this.later(Math.max(NUDGE_SETTLE_MS, NUDGE_GAP_MS - (this.now() - this.nudgedAt)), () => {
+    this.timer = this.later(Math.max(this.settleMs, this.gapMs - (this.now() - this.nudgedAt)), () => {
       this.#announce().catch(() => { /* counted and logged by the build */ });
     });
   }
@@ -215,7 +234,7 @@ export class NewCoins {
     this.timer = null; this.nudgedAt = this.now();
     if (this.stopped) return;
     let body;
-    try { body = await this.#run(NUDGE_SETTLE_MS); } catch (e) {
+    try { body = await this.#run(this.settleMs); } catch (e) {
       if (this.now() - this.askedAt <= WATCH_MS) this.#nudge(); // the crossing is not lost with the build: again after the gap, while somebody reads
       throw e;
     }
@@ -231,10 +250,13 @@ export class NewCoins {
 
   #run(maxAgeMs = undefined) {
     if (this.job) return this.job;
+    const t0 = performance.now();
     this.job = this.rows.snap({ maxAgeMs }).then(async (snap) => {
+      const t1 = performance.now();
       const ctx = this.rows.listCtx(), found = (await runSliced(this.#candidatesGen(snap, ctx))).value, book = this.rows.facts?.book;
       if (book && found.length) { const mints = found.map((c) => c.mint); book.want(mints); if (!(await book.settled(mints, HOLDERS_WAIT_MS))) this.stats.holdersLate++; }
-      const run = await runSliced(this.buildGen(snap, ctx, found));
+      const t2 = performance.now(), run = await runSliced(this.buildGen(snap, ctx, found));
+      this.stats.wallMs = { snap: r2(t1 - t0), holders: r2(t2 - t1), build: r2(performance.now() - t2) }; // where the last build's time went, by the clock
       this.stats.builds++; this.stats.lastMs = r2(run.cpuMs); this.stats.lastStep = { ms: r2(run.maxStepMs), at: run.maxStepAt ?? null };
       if (run.maxSliceMs > this.stats.maxSliceMs) this.stats.maxSliceMs = r2(run.maxSliceMs);
       this.hit = { snap, body: run.value, builtAt: this.now() };

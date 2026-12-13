@@ -65,6 +65,7 @@ import { entityKey } from "./entities.mjs";
 import { cardCue, eventIsDeath } from "./story-cues.mjs";
 import { waveCards, topicHourRows, WaveMemory, HISTORY_DAYS, STANDING, standingSet } from "./wave-cards.mjs";
 import { ThemeLinks } from "./themes.mjs";
+import { inTrending } from "./trend-gate.mjs";
 // A post's line or quote is checked for a picture's description without the figure shape: its subject doing something
 // is the post's event (lib/coin-lines.mjs lineVisual).
 const POST_VISUAL = Object.freeze({ figure: false });
@@ -874,7 +875,7 @@ export class CoinRows {
     if (e.users.size < need) return;
     const n = e.users.size;
     e.users = null;
-    if (!this.model.coins?.get(t.mint)?.tracked) { this.earlyStats.untracked++; return; }
+    if (!inTrending(this.model, this.model.coins?.get(t.mint))) { this.earlyStats.untracked++; return; }
     this.earlyStats.triggers++;
     this.#earlyBuild();
   }
@@ -993,12 +994,12 @@ export class CoinRows {
       if ((++n & 1023) === 0) yield;
       if (tw) {
         const H = A.tf[NF - 1], c = coins.get(m);
-        if (H.w && H.buyers >= need && c?.tracked && Number(c.createdAt) > hourCut && tw.timingWants(m)) {
+        if (H.w && H.buyers >= need && inTrending(this.model, c) && Number(c.createdAt) > hourCut && tw.timingWants(m)) {
           try { const b = buyerTimes(H.w, hourCut, OFF_N); tw.timingBuyers(m, b.b5, b.b10); } catch { /* a measurement only */ }
         }
       }
       for (const T of A.tf) T.w = null;
-      if (A.tf[NF - 1].buyers >= need && coins.get(m)?.tracked) nt.offer(m, A.tf[NF - 1].buyers);
+      if (A.tf[NF - 1].buyers >= need && inTrending(this.model, coins.get(m))) nt.offer(m, A.tf[NF - 1].buyers);
     }
     this.stats.snapCoins = per.size;
     return { at, nowS, cuts, from, per, seq, memo: new Map() };
@@ -1273,7 +1274,7 @@ export class CoinRows {
       if ((++n & 1023) === 0) yield;
       const T = A.tf[k];
       if (T.buyers < 1 || T.buyers < floor) continue;
-      if (!model.coins.get(m)?.tracked) continue; // never listed: not counted in `candidates` either
+      if (!inTrending(model, model.coins.get(m))) continue; // never listed: not counted in `candidates` either
       cands.push({ m, b: T.buyers, h: T.holding, v: T.v });
     }
     yield;
@@ -1287,7 +1288,7 @@ export class CoinRows {
       seen++;
       yield;
       const c = model.coins.get(x.m);
-      if (!c || !c.tracked || wk?.deadWhy(c, at)) continue;
+      if (!inTrending(model, c) || wk?.deadWhy(c, at)) continue;
       const row = this.row(c, snap, tf, { sinceStart: wk?.sinceStartOf?.(c) ?? null, px, safety: false });
       if (isDust(row)) continue;
       if (safety) row.safety = this.safetyOf(c);
@@ -1438,7 +1439,7 @@ export class CoinRows {
       const ci = of.get(e.m);
       if (ci !== undefined) sets[ci].add(e.u);
       let tk = tracked.get(e.m);
-      if (tk === undefined) tracked.set(e.m, tk = !!coins?.get(e.m)?.tracked);
+      if (tk === undefined) tracked.set(e.m, tk = inTrending(this.model, coins?.get(e.m)));
       if (tk) site.add(e.u);
     }
     cards.forEach((c, i) => { c.buyers = sets[i].size; });

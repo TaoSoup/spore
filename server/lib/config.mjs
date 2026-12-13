@@ -370,6 +370,9 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // within TREND_GATE_WINDOW_S of the create; buyers whose first buy is in the create slot or the next TREND_GATE_EARLY_SLOTS
   // slots, or in the first TREND_GATE_EARLY_S seconds, are not counted.
   const trendGate = { mode: oneOf("TREND_GATE", "off", ["off", "shadow", "on"]), perHour: num("TREND_GATE_PER_HOUR", 60, { min: 1, max: 10_000, integer: true }), holdS: num("TREND_GATE_HOLD_S", 600, { min: 0, max: 3600, integer: true }),
+    perMin: num("TREND_GATE_PER_MIN", 0, { min: 0, max: 1000, integer: true }), releaseMs: num("TREND_GATE_RELEASE_MS", 15_000, { min: 250, max: 60_000, integer: true }),
+    early: { mode: oneOf("TREND_EARLY", "off", ["off", "shadow", "on"]), mcap: num("TREND_EARLY_MCAP", 4000, { min: 0, max: 10_000_000 }), buyers: num("TREND_EARLY_BUYERS", 5, { min: 1, max: 1000, integer: true }),
+      perMin: num("TREND_EARLY_PER_MIN", 15, { min: 1, max: 1000, integer: true }), perHour: num("TREND_EARLY_PER_HOUR", 300, { min: 1, max: 10_000, integer: true }) },
     cfg: { minCounted: num("TREND_GATE_BUYERS", 12, { min: 1, max: 1000, integer: true }), minInflowSol: num("TREND_GATE_SOL", 3, { min: 0, max: 10_000 }), windowS: num("TREND_GATE_WINDOW_S", 600, { min: 30, max: 3600, integer: true }), earlyAfterS: num("TREND_GATE_EARLY_S", 0, { min: 0, max: 600, integer: true }), earlySlots: num("TREND_GATE_EARLY_SLOTS", 3, { min: 0, max: 150, integer: true }) } };
   // STORY_GATE=off|shadow|on (lib/story-gate.mjs, default off): which Discover stories are drawing real buyers now, over 30
   // min: STORY_GATE_BUYERS counted buyers, STORY_GATE_LIFT times their normal (the median 30-min window of the prior 24 h,
@@ -457,7 +460,8 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // RPC_USER_URL or of an RPC_URL set to something else than the public default, is refused (`refused` says why, without
   // the URL: it may hold a key) and the reads stay off; nothing is used in its place. REWARD_NAMES=on|off (default on,
   // with REWARDS=on): charity names from donate.gg and logins from GitHub.
-  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]), ogTag: oneOf("OG_TAG", "off", ["off", "on"]) === "on" };
+  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]), ogTag: oneOf("OG_TAG", "off", ["off", "on"]) === "on",
+    gapMs: num("NEW_NUDGE_GAP_MS", 2000, { min: 250, max: 60_000, integer: true }), settleMs: num("NEW_NUDGE_SETTLE_MS", 150, { min: 0, max: 5000, integer: true }), announcePromoted: oneOf("NEW_ANNOUNCE_PROMOTED", "off", ["off", "on"]) === "on" };
   const rewards = { mode: oneOf("REWARDS", "off", ["off", "on"]), rpcUrl: url("REWARDS_RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]), names: oneOf("REWARD_NAMES", "on", ["on", "off"]) === "on", refused: null };
   const rewardHost = new URL(rewards.rpcUrl).hostname.toLowerCase(), hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return null; } };
   if (rewardHost.includes("helius")) rewards.refused = "its host is Helius";

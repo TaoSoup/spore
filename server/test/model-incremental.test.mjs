@@ -247,7 +247,7 @@ test("computed(): a coin indexed while a sliced pass runs has its row in the tab
   assert.equal(d.get(key(25)).children, 1);
 });
 
-test("coin rows: a re-read that changes only refreshedAt is not rewritten but queued, and flushRefreshed writes the queue in one transaction; any stored field still rewrites the row", () => {
+test("coin rows: a re-read that changes only refreshedAt is not rewritten but queued, and flushRefreshed writes the queue in one transaction; any stored field still rewrites the row", async () => {
   const m = model();
   m.upsertCoin({ mint: key(1), curve: "C1", depth: 0, quoteMint: null, ...base, virtualQuoteReserves: "1000000000000000", refreshedAt: 100 });
   const up = m.db.upsertCoin.bind(m.db);
@@ -271,6 +271,9 @@ test("coin rows: a re-read that changes only refreshedAt is not rewritten but qu
   assert.equal(writes, 2);
   assert.equal(m.db.allCoins().find((c) => c.mint === key(1)).refreshedAt, 400);
   assert.equal(m.flushRefreshed(), 0, "nothing queued");
+  for (let i = 0; i < 120; i++) m.refreshedDue.set(`none${i}`, 5);
+  const many = m.db.refreshedMany.bind(m.db), sizes = []; m.db.refreshedMany = (r) => { sizes.push(r.length); return many(r); };
+  assert.equal(await m.flushRefreshedSliced(50), 0); assert.deepEqual([sizes, m.refreshedDue.size], [[50, 50, 20], 0], "the server's way: small commits, the loop free between them"); m.db.refreshedMany = many;
 });
 
 test("statsAsync({ stale: true }) (GET /api/stats): the last counts at once while the next pass runs, under STATS_STALE_MS; without the flag the current ones", async () => {

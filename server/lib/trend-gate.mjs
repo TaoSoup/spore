@@ -33,6 +33,13 @@ export const GATE_DEFAULTS = Object.freeze({
 
 const LAMPORTS = 1e9;
 
+/**
+ * Whether a coin counts for Trending (the stories, the wake-ups, attention, the waves' tracked coins, the tagger): tracked,
+ * and not `provisional`: let in early for the New list alone (TREND_EARLY, lib/indexer.mjs #early) and not passed yet. A
+ * provisional coin another tracked coin is quoted in counts: it would have joined the tree without the early lane too.
+ */
+export const inTrending = (model, c) => !!c?.tracked && !(model.provisional?.size > 0 && model.provisional.has(c.mint) && !model.hasTrackedChild(c.mint));
+
 export class TrendGate {
   /** `cfg`: GATE_DEFAULTS overrides; `onPass(cand, why)`: a launch passed; `now()`: ms. */
   constructor({ cfg = {}, onPass = () => {}, now = Date.now } = {}) {
@@ -46,7 +53,7 @@ export class TrendGate {
   /** A dropped launch's CreateEvent (decoded) and its slot: watched from now on. */
   create(e, slot) {
     if (!e?.mint || this.watched.has(e.mint)) return;
-    this.watched.set(e.mint, { mint: e.mint, create: e, slot: slot ?? null, t: Number(e.timestamp) || Math.floor(this.now() / 1000), trades: [], last: null, full: false, w: new Map(), nTrades: 0, nBuys: 0, two: 0, sizes: new Map(), topSize: 0, counted: 0, inflow: 0, done: false });
+    this.watched.set(e.mint, { mint: e.mint, create: e, slot: slot ?? null, t: Number(e.timestamp) || Math.floor(this.now() / 1000), trades: [], last: null, full: false, w: new Map(), nTrades: 0, nBuys: 0, two: 0, sizes: new Map(), topSize: 0, counted: 0, inflow: 0, late: 0, early: false, done: false });
     this.stats.watched++;
     while (this.watched.size > this.cfg.maxWatched) { const k = this.watched.keys().next().value; this.watched.delete(k); this.stats.dropped++; }
   }
@@ -61,8 +68,9 @@ export class TrendGate {
     const cfg = this.cfg, t = Number(e.timestamp) || Math.floor(this.now() / 1000);
     this.stats.trades++;
     c.last = e;
-    if (c.trades.length >= cfg.maxTrades) { if (!c.full) { c.full = true; this.stats.full++; } return; }
-    c.trades.push({ e, sig, slot: slot ?? null, idx });
+    if (c.early) { /* tracked already: its trades are stored as they come */ }
+    else if (c.trades.length >= cfg.maxTrades) { if (!c.full) { c.full = true; this.stats.full++; } return; }
+    else c.trades.push({ e, sig, slot: slot ?? null, idx });
     if (t - c.t > cfg.windowS) return; // past the window: kept for the record, not counted
     c.nTrades++;
     let x = c.w.get(e.user);
@@ -75,6 +83,7 @@ export class TrendGate {
       if (x.first == null) {
         x.first = t; x.spray = this.#spray(e.user, t);
         if ((c.slot != null && slot != null && slot <= c.slot + cfg.earlySlots) || (cfg.earlyAfterS > 0 && t - c.t < cfg.earlyAfterS)) x.early = true;
+        else if (e.user !== c.create.creator) c.late++; // buyers past the launch's own slots, whatever they did since (TREND_EARLY)
       }
       if (t - x.first <= cfg.flipS) x.flipBuy += q;
       c.nBuys++;

@@ -55,6 +55,7 @@
 // all on primary keys or existing indexes.
 import { performance } from "node:perf_hooks";
 import { postOf } from "./narrative.mjs";
+import { inTrending } from "./trend-gate.mjs";
 
 /** EVENT_TIMES modes (read only when STORY_EVENTS=shadow). */
 export const TIMES_MODES = Object.freeze(["on", "off"]);
@@ -288,7 +289,7 @@ export function dbTimesRefs({ db, model }) {
   return {
     coin(mint) {
       const c = model.coins.get(mint);
-      if (!c) return null;
+      if (!c || (c.tracked && !inTrending(model, c))) return null;
       const nt = model.coinRows?.narr?.on ? model.coinRows.narr : null;
       let narrativeId = null, postId = null;
       try { const tg = nt ? nt.tagOf(mint) : null; narrativeId = tg && Number.isInteger(tg.id) ? tg.id : null; } catch { narrativeId = null; }

@@ -306,6 +306,9 @@ test("trend gate config: off by default; TREND_GATE_PER_HOUR defaults to 60 and 
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
     const d = loadConfig(base, { here: dir }).trendGate;
     assert.equal(d.mode, "off"); assert.equal(d.perHour, 60); assert.equal(d.holdS, 600);
+    assert.deepEqual([d.perMin, d.releaseMs], [0, 15_000]);
+    const fast = loadConfig({ ...base, TREND_GATE_PER_MIN: "20", TREND_GATE_RELEASE_MS: "2000", NEW_NUDGE_GAP_MS: "1000", NEW_NUDGE_SETTLE_MS: "50", NEW_ANNOUNCE_PROMOTED: "on" }, { here: dir });
+    assert.deepEqual([fast.trendGate.perMin, fast.trendGate.releaseMs, fast.newView.gapMs, fast.newView.settleMs, fast.newView.announcePromoted], [20, 2000, 1000, 50, true]);
     const on = loadConfig({ ...base, TREND_GATE: "on", TREND_GATE_PER_HOUR: "150", TREND_GATE_HOLD_S: "0" }, { here: dir }).trendGate;
     assert.equal(on.mode, "on"); assert.equal(on.perHour, 150); assert.equal(on.holdS, 0);
     assert.throws(() => loadConfig({ ...base, TREND_GATE_PER_HOUR: "0", TREND_GATE_HOLD_S: "3601" }, { here: dir }), (e) => e.message.includes("TREND_GATE_PER_HOUR") && e.message.includes("TREND_GATE_HOLD_S"));

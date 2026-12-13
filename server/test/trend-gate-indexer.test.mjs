@@ -7,6 +7,7 @@ import { BN, PublicKey, pumpIdl } from "../lib/sdk.mjs";
 import { Db } from "../lib/db.mjs";
 import { Model } from "../lib/model.mjs";
 import { Indexer } from "../lib/indexer.mjs";
+import { inTrending } from "../lib/trend-gate.mjs";
 import { payload, frame, key, CURVE } from "./helpers/chain.mjs";
 import { PLATFORM, quiet } from "./helpers/tree.mjs";
 
@@ -103,4 +104,115 @@ test("trend gate in the indexer: a promoted coin is offered to the narrative tag
   assert.deepEqual(offers, [[R4, 3, true]]);
   w.m.coinRows.narr = null;
   w.db.close();
+});
+
+test("trend gate in the indexer: TREND_GATE_PER_MIN holds a burst and lets it go when a minute has room; the New list is told of each promotion", () => {
+  const w = world({ mode: "on", cfg: CFG, perHour: 400, holdS: 600, perMin: 1 }), told = [];
+  w.m.newCoins = { record() {}, promoted: (mint) => told.push([mint, w.m.get(mint)?.tracked, w.m.priceOf(mint)?.priceUsd > 0]) };
+  const A = key(180), B = key(181), C = key(182), users = [key(183), key(184), key(185)], outcome = (m) => w.db.trendGateRecent(0).find((r) => r.mint === m)?.outcome;
+  for (const m of [A, B, C]) { feed(w.ix, createEv(m), (s += 10)); for (const u of users) feed(w.ix, buyEv(u, 0.5, T + 30, m)); }
+  assert.deepEqual([outcome(A), outcome(B), outcome(C)], ["promoted", undefined, undefined]);
+  assert.deepEqual([w.ix.gateHeld.size, w.ix.snapshot().trendGate.perMin], [2, 1]);
+  w.ix.gateRelease(); assert.equal(w.ix.gateHeld.size, 2, "the minute is still full");
+  w.ix.gatePromoted = w.ix.gatePromoted.map((t) => t - 61);
+  w.ix.gateRelease(); assert.equal(w.ix.gateHeld.size, 1, "one place a minute");
+  w.ix.gatePromoted = w.ix.gatePromoted.map((t) => t - 61);
+  w.ix.gateRelease(); assert.deepEqual([outcome(B), outcome(C)], ["promoted", "promoted"]);
+  assert.deepEqual(told.map(([m]) => m).sort(), [A, B, C].sort());
+  assert.ok(told.every(([, tracked, priced]) => tracked && priced), "told after its kept trades are stored");
+  // a fault in the list does not undo the promotion
+  w.m.newCoins = { record() {}, promoted() { throw new Error("x"); } };
+  w.ix.gatePromoted = [];
+  const D = key(186); feed(w.ix, createEv(D), (s += 10)); for (const u of users) feed(w.ix, buyEv(u, 0.5, T + 30, D));
+  assert.deepEqual([outcome(D), w.m.get(D)?.tracked], ["promoted", true]);
+  w.db.close();
+});
+
+test("trend gate in the indexer: with no minute rule (the default) only the hour counts", () => {
+  const w = world({ mode: "on", cfg: CFG, perHour: 3, holdS: 600 });
+  const mints = [key(190), key(191), key(192), key(193)];
+  for (const m of mints) { feed(w.ix, createEv(m), (s += 10)); for (const u of [key(194), key(195), key(196)]) feed(w.ix, buyEv(u, 0.5, T + 30, m)); }
+  assert.deepEqual([w.ix.gatePromoted.length, w.ix.gateHeld.size, w.ix.gateReleaseMs], [3, 1, 15_000]);
+  w.db.close();
+});
+
+const EARLY = { mode: "on", mcap: 4000, buyers: 2, perMin: 15, perHour: 300 };
+test("early lane: a launch over the minimum with a few late buyers is let in provisional, Trending leaves it out, and its pass makes it a promoted coin", () => {
+  const w = world({ mode: "on", cfg: { ...CFG, minCounted: 4 }, perHour: 400, holdS: 600, early: EARLY }), told = [], offered = [];
+  w.m.newCoins = { record() {}, promoted: (mint) => told.push(mint) }; w.m.coinRows.narr = { offer: (m) => offered.push(m) };
+  const A = key(200), u = [201, 202, 203, 204, 205].map(key); vq = 60e9; // $6k at $100 a SOL
+  const outcome = () => w.db.trendGateRecent(0).find((r) => r.mint === A)?.outcome;
+  feed(w.ix, createEv(A), 5000);
+  feed(w.ix, buyEv(u[0], 0.5, T + 1, A), 5002); // in the launch's own slots: not a late buyer
+  feed(w.ix, buyEv(CREATOR, 0.5, T + 20, A), 5050); feed(w.ix, buyEv(u[1], 0.5, T + 20, A), 5060);
+  assert.equal(w.m.coins.has(A), false, "one late buyer");
+  feed(w.ix, buyEv(u[2], 0.5, T + 21, A), 5070);
+  const c = w.m.get(A), n = () => w.db.db.prepare("SELECT count(*) n FROM trades WHERE mint = ?").get(A).n;
+  assert.deepEqual([c?.tracked, w.m.provisional.has(A), w.m.mapHidden(A), outcome(), n(), told, offered], [true, true, true, "early", 4, [A], []]);
+  assert.equal(inTrending(w.m, c), false);
+  feed(w.ix, buyEv(u[3], 0.5, T + 22, A), 5080);
+  assert.deepEqual([n(), w.ix.gate.watched.get(A).counted, w.ix.gate.watched.get(A).trades.length], [5, 3, 0], "stored once, still counted by the gate");
+  // a restart meanwhile knows it as provisional
+  const m2 = new Model(w.db, { platformWallet: PLATFORM, splitBps: [5000, 0, 0, 5000], mode: "all", log: quiet }); m2.load();
+  assert.deepEqual([m2.provisional.has(A), m2.discoverOnly.has(A)], [true, true]);
+  assert.deepEqual(w.db.trendGateIn(0, T + 1e6), [], "not a pass on the timeline");
+  feed(w.ix, buyEv(u[4], 0.5, T + 23, A), 5090);
+  assert.deepEqual([outcome(), w.m.provisional.size, w.m.discoverOnly.has(A), inTrending(w.m, c), told, offered, n()], ["promoted", 0, true, true, [A, A], [A], 6]);
+  assert.equal(w.ix.gatePromoted.length, 0, "no place of the hour used");
+  const e = w.ix.snapshot().trendGate.early; assert.deepEqual([e.mode, e.let, e.confirmed, e.provisional], ["on", 1, 1, 0]);
+  w.db.close();
+});
+
+test("early lane: its own limits retry at the next trade, shadow only counts, off does nothing, a low cap is never let in", () => {
+  const mints = [key(210), key(211)], users = [key(212), key(213), key(214)];
+  const run = (early, v = 60e9) => { const w = world({ mode: "on", cfg: { ...CFG, minCounted: 9 }, perHour: 400, early }); vq = v;
+    for (const m of mints) { feed(w.ix, createEv(m)); for (const u of users) feed(w.ix, buyEv(u, 0.1, T + 30, m)); } return w; };
+  const a = run({ ...EARLY, perMin: 1 });
+  assert.deepEqual(mints.map((m) => a.m.coins.has(m)), [true, false]); assert.equal(a.ix.earlyCounts.waited, 1);
+  a.ix.earlyAt = [a.ix.earlyAt[0] - 61]; feed(a.ix, buyEv(key(215), 0.1, T + 31, mints[1]));
+  assert.equal(a.m.coins.has(mints[1]), true);
+  const s1 = run({ ...EARLY, mode: "shadow" }); assert.deepEqual([s1.m.coins.size, s1.ix.earlyCounts.let, s1.db.trendGateRecent(0).length], [0, 2, 0]);
+  const off = run(null); assert.deepEqual([off.m.coins.size, off.ix.earlyMode, "early" in off.ix.snapshot().trendGate], [0, "off", false]);
+  assert.equal(run(EARLY, 30e9).m.coins.size, 0, "$3k");
+  for (const w of [a, s1, off]) w.db.close();
+});
+
+test("early lane: the stories and trending bodies are the same with a provisional coin trading as without it", async () => {
+  const now = Math.floor(Date.now() / 1000), w = world(null), P = key(221), Q = key(222);
+  const coin = (mint, name) => { w.m.upsertCoin({ mint, curve: key(name.length + 230), depth: 0, quoteMint: null, tracked: true, creator: key(name.length + 250 - 6), virtualTokenReserves: "1000000000000000", virtualQuoteReserves: "60000000000", realTokenReserves: "1", realQuoteReserves: "1", tokenTotalSupply: "1000000000000000", createdAt: now - 300 }); w.m.setMint({ mint, decimals: 6, name, symbol: name, uri: null, onchainAt: 1 }); };
+  coin(Q, "Quokka");
+  const trade = (mint, i) => w.m.recordTrade({ sig: `E${mint.slice(0, 4)}${i}`, mint, idx: 0, slot: i, time: now - 60 + i, isBuy: true, user: key(240 + i), baseAmount: "1000000", quoteAmount: "1", priceQuote: 1, priceUsd: 6e-6, valueUsd: 20 });
+  for (let i = 0; i < 6; i++) trade(Q, i);
+  const bodies = async () => { w.m.coinRows.snapNow(); const s = await w.m.coinRows.stories("5m"), t = await w.m.coinRows.trending("5m"); return JSON.stringify([s, t], (k, v) => (["asOf", "at", "generatedAt"].includes(k) ? undefined : v)); };
+  const before = await bodies();
+  w.m.provisional.add(P); coin(P, "Pangolin"); for (let i = 0; i < 6; i++) trade(P, i);
+  const during = await bodies();
+  assert.ok(before.includes(Q) && !during.includes(P));
+  assert.equal(during, before);
+  w.m.provisional.delete(P); assert.ok((await bodies()).includes(P), "once it passed it is there");
+  w.db.close();
+});
+
+test("early lane, the review's cases: the pass gives the early build its trigger back, a confirmation sqlite refused is written again, the launcher's index leaves provisional coins out, a release lets a few go", () => {
+  const w = world({ mode: "on", cfg: { ...CFG, minCounted: 3 }, perHour: 400, holdS: 600, early: EARLY }), A = key(160), u = [161, 162, 163].map(key); vq = 60e9;
+  feed(w.ix, createEv(A)); feed(w.ix, buyEv(u[0], 0.5, T + 20, A)); feed(w.ix, buyEv(u[1], 0.5, T + 21, A));
+  assert.equal(w.m.provisional.has(A), true);
+  const spree = () => { const c = w.m.get(A); w.m.wakeups.deadWhy(c, Date.now()); return w.m.wakeups.creatorIdx.get(CREATOR)?.times.length ?? null; };
+  assert.equal(spree(), 0, "not among its launcher's launches yet");
+  w.m.coinRows.early.set(A, { at: T, users: null });
+  const real = w.db.trendGateConfirm.bind(w.db); w.db.trendGateConfirm = () => { throw new Error("database is locked"); };
+  feed(w.ix, buyEv(u[2], 0.5, T + 22, A));
+  const outcome = () => w.db.trendGateRecent(0).find((r) => r.mint === A).outcome;
+  assert.deepEqual([w.m.provisional.has(A), outcome(), w.ix.unconfirmed.size, w.m.coinRows.early.has(A)], [false, "early", 1, false]);
+  w.db.trendGateConfirm = real; w.ix.confirmRetry();
+  assert.deepEqual([outcome(), w.ix.unconfirmed.size], ["promoted", 0]);
+  w.m.wakeups.facts.clear(); assert.equal(spree(), 1);
+  w.db.close();
+  const b = world({ mode: "on", cfg: CFG, perHour: 400, holdS: 600, perMin: 5 }); vq = 30e9;
+  for (let i = 0; i < 12; i++) { const m = new PublicKey(Buffer.alloc(32, 60 + i)).toBase58(); feed(b.ix, createEv(m)); for (const x of u) feed(b.ix, buyEv(x, 0.5, T + 30, m)); }
+  assert.equal(b.ix.gateHeld.size, 7);
+  b.ix.gatePromoted = b.ix.gatePromoted.map((t) => t - 61); b.ix.gateRelease();
+  assert.equal(b.ix.gateHeld.size, 4, "three a call, though five places are free");
+  b.ix.gateRelease(); assert.equal(b.ix.gateHeld.size, 2);
+  b.db.close();
 });

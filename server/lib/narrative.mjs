@@ -382,7 +382,8 @@ export class Narrative {
     if (!c && !model.children.get(mint)?.size) return null;
     this.stats.served++;
     const fam = await this.#family(mint);
-    const nowMs = this.now(), ctx = { mayQueue, seen: new Map() };
+    // a coin let in early (TREND_EARLY) spends none of the posts' budget before it passes: what is stored is shown
+    const nowMs = this.now(), ctx = { mayQueue: this.model.provisional?.has(mint) ? () => false : mayQueue, seen: new Map() };
     const { list: events, examined } = this.#list(fam, EVENTS_MAX, ctx);
     let own = null, under = null;
     if (c) {

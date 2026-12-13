@@ -59,6 +59,7 @@ import { performance } from "node:perf_hooks";
 import { nameFeatures, nameRest, nonAscii as hasNonAscii, featsText, parseFeats, featsV2 } from "./name-features.mjs";
 import { runSliced } from "./sliced.mjs";
 import { postOf } from "./narrative.mjs";
+import { inTrending } from "./trend-gate.mjs";
 
 export const WAVE_RULES_V = 3;
 
@@ -595,7 +596,7 @@ export class NameWaves {
     wave.lastT = nowS; this.dirty.add(wave.key);
     return { key: wave.key, r, how: x.how, tier, formedT: wave.formedT };
   }
-  #tracked(mint) { try { return this.model?.get?.(mint)?.tracked === true; } catch { return false; } }
+  #tracked(mint) { try { return inTrending(this.model, this.model?.get?.(mint)); } catch { return false; } }
 
   /** A later candidacy of a launch: recorded; joins a pending coin's candidates, decides it if lexical; a decided coin stays. */
   #offer(L, cand, nowS) {
@@ -702,7 +703,7 @@ export class NameWaves {
     for (const x of watch.values()) {
       if ((++n & 127) === 0) yield "facts";
       const c = model?.get?.(x.mint) ?? null;
-      x.tracked = c?.tracked === true; x.curveCreator = c?.creator ?? null;
+      x.tracked = inTrending(model, c); x.curveCreator = c?.creator ?? null;
       if (c && !x.tracked) st.cached++;
       const m = x.m = this.#memo(x.mint);
       if (!x.tracked) continue;

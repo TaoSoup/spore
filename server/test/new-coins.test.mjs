@@ -255,6 +255,25 @@ test("a new launch crossing a minimum while the page is read: built at once and 
   w.close();
 });
 
+test("a coin the trend gate promotes is announced at once with NEW_ANNOUNCE_PROMOTED; the gap and the settle time are settings", async () => {
+  const w = world(), sent = [], timers = [], make = (o) => new NewCoins({ model: w.model, now: w.clock.now, log: quiet, hub: { emit: (k) => sent.push(k) }, later: (ms, fn) => { timers.push({ ms, fn }); return timers.length; }, ...o });
+  w.coin(mintN(1), "Alpha", { age: 5, usd: 5000 }); w.coin(mintN(2), "Tiny", { age: 5, usd: 2000 }); w.coin(mintN(3), "Old", { age: 3700, usd: 5000 });
+  const off = make({}); await off.serve({ stale: true }); off.caps.clear(); off.promoted(mintN(1));
+  assert.equal(timers.length, 0, "off by default");
+  const nc = make({ announcePromoted: true, gapMs: 1000, settleMs: 50 });
+  nc.promoted(mintN(1)); assert.equal(timers.length, 0, "nobody reads the list");
+  await nc.serve({ stale: true }); nc.caps.clear();
+  nc.promoted(mintN(2)); nc.promoted(mintN(3)); nc.promoted("unknown"); assert.equal(timers.length, 0, "under every minimum, over an hour old, not known");
+  nc.promoted(mintN(1)); assert.deepEqual([timers.map((t) => t.ms), nc.snapshot().promoted], [[50], 1]);
+  w.clock.t += 60; timers[0].fn(); await new Promise((r) => setTimeout(r, 50)); await nc.job;
+  assert.deepEqual(sent, ["newcoins"]);
+  assert.deepEqual(Object.keys(nc.snapshot().wallMs), ["snap", "holders", "build"]);
+  nc.promoted(mintN(1)); assert.equal(timers.length, 1, "the list has it: said once");
+  w.coin(mintN(4), "Gamma", { age: 1, usd: 4500 }); w.clock.t += 100; nc.promoted(mintN(4));
+  assert.equal(timers[1].ms, 900, "the next one waits out the shorter gap");
+  nc.stop(); w.close();
+});
+
 test("a fast starter is announced at each minimum it passes, one hovering at a minimum once in a while, and a failed build does not lose a crossing", async () => {
   const w = world(), sent = [], timers = [];
   const nc = new NewCoins({ model: w.model, now: w.clock.now, log: quiet, hub: { emit: (k) => sent.push(k) }, later: (ms, fn) => { timers.push({ ms, fn }); return timers.length; } });
@@ -311,7 +330,7 @@ test("config: NEW_VIEW, REWARDS, REWARD_NAMES, REWARDS_RPC_URL; metered endpoint
   const dir = mkdtempSync(join(tmpdir(), "spore-new-cfg-"));
   try {
     const c = (env) => loadConfig({ DATA_DIR: join(dir, "d"), ...env }, { here: dir });
-    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
+    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, gapMs: 2000, settleMs: 150, announcePromoted: false }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
     assert.deepEqual([c({ NEW_VIEW: "on", OG_TAG: "on" }).newView.ogTag, c({ REWARDS: "on", REWARD_NAMES: "off" }).rewards.names], [true, false]);
     assert.throws(() => c({ NEW_VIEW: "shadow" }), /NEW_VIEW="shadow" must be one of off, on/);
     assert.throws(() => c({ REWARDS_RPC_URL: "ftp://x" }), /REWARDS_RPC_URL must be a http\/https URL/);

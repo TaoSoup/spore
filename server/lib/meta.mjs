@@ -630,12 +630,17 @@ export class MetaFetcher {
     const due = (uri) => typeof uri === "string" && !this.queued.has(uri) && !this.inFlight.has(uri) && this.needsFetch(uri, nowS) && isFetchableMetaUri(uri);
     const cands = [];
     let i = 0;
+    const cov = { total: 0, withMeta: 0, withImage: 0, noUri: 0, failed: 0 }; // coverage() for free: its own pass held the loop 1.2 s per health read (717k coins)
     for (const c of this.model.coins.values()) {
       if ((++i & 1023) === 0) { yield; if (this.stopped) return 0; }
       if (!c.tracked) continue;
-      const uri = this.model.mints?.get(c.mint)?.uri;
+      const uri = this.model.mints?.get(c.mint)?.uri, m = uri ? this.model.meta.get(uri) : null;
+      cov.total++;
+      if (!uri) cov.noUri++;
+      else if (m) { if (m.ok) cov.withMeta++; else cov.failed++; if (m.image) cov.withImage++; }
       if (due(uri)) cands.push({ uri, locked: d.get(c.mint)?.lockedUsd ?? -1, at: c.createdAt ?? 0 });
     }
+    if (shared) this.sweptCoverage = { at: this.now(), value: cov };
     // The listed quote assets the map draws at the top of their families (PUMP, USDC, $baton…) need logos too.
     const fam = typeof this.model.assetFamiliesStep === "function" ? yield* this.model.assetFamiliesStep({ shared })
       : typeof this.model.assetFamilies === "function" ? this.model.assetFamilies() : new Map();
@@ -709,8 +714,9 @@ export class MetaFetcher {
     this.timer.unref?.();
     return this;
   }
-  /** Coverage over tracked coins (`/api/health.meta`), memoized for 5 s. */
+  /** Coverage over tracked coins (`/api/health.meta`): the last minute's sweep counted it on its way; without one, counted here and kept 5 s. */
   coverage() {
+    if (this.sweptCoverage && this.now() - this.sweptCoverage.at < 3 * this.sweepMs) return { ...this.sweptCoverage.value, queued: this.pendingCount };
     if (this.coverageCache && this.now() - this.coverageCache.at < 5_000) return this.coverageCache.value;
     let total = 0, withMeta = 0, withImage = 0, failed = 0, noUri = 0;
     for (const c of this.model.coins?.values?.() ?? []) {

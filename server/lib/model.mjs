@@ -166,6 +166,7 @@ export class Model {
     // Discover-only coins (DISCOVER_ONLY below): plain SOL launches the trending gate promoted into the tree
     // (lib/indexer.mjs #promote). Everything Discover reads has them; the map leaves them out until they have a child.
     this.discoverOnly = new Set(); this.discoverOnlyCache = null;
+    this.provisional = new Set(); // let in early for the New list alone, not passed yet (lib/trend-gate.mjs inTrending)
     this.touched = new Map();       // mint → last API access (ms); the refresh loop prioritises these
     this.refreshedDue = new Map();  // mint → refreshedAt (s) not written yet (upsertCoin, flushRefreshed)
     this.updatedAt = nowS();
@@ -186,6 +187,7 @@ export class Model {
     for (const c of this.db.allCoins()) this.#index(c);
     // the flag is the gate's own record (trend_gate outcome "promoted"), so it survives restarts with no column on coins
     for (const m of this.db.trendGatePromoted?.() ?? []) this.discoverOnly.add(m);
+    for (const m of this.db.trendGateEarly?.() ?? []) { this.discoverOnly.add(m); this.provisional.add(m); }
     this.solUsd = this.db.kvGet("solUsd"); this.solUsdAt = this.db.kvGet("solUsdAt", 0);
     this.quoteUsd = new Map(Object.entries(this.db.kvGet("quoteUsd", {})));
     this.quoteMcap = new Map(Object.entries(this.db.kvGet("quoteMcap", {})));
@@ -476,6 +478,15 @@ export class Model {
     const rows = [...this.refreshedDue];
     this.refreshedDue.clear();
     return this.db.refreshedMany(rows);
+  }
+  /** flushRefreshed in commits of `size` rows with the loop free between them: a tick's thousands in one held it 1.4 s (Dec 13 2026). */
+  async flushRefreshedSliced(size = 50) {
+    if (!this.refreshedDue.size || typeof this.db.refreshedMany !== "function") return 0;
+    const rows = [...this.refreshedDue];
+    this.refreshedDue.clear();
+    let n = 0;
+    for (let i = 0; i < rows.length; i += size) { if (i) await new Promise((r) => setImmediate(r)); n += this.db.refreshedMany(rows.slice(i, i + size)); }
+    return n;
   }
   /**
    * Drops untracked coins nobody asked for in `idleMs` (no children, not pending, not viewed):
@@ -1073,6 +1084,7 @@ export class Model {
       const e = d.get(parent); if (!e) continue;
       let locked = 0n, k = 0;
       for (const m of set) {
+        if ((++n & 2047) === 0) yield; // PUMP alone has tens of thousands
         const ch = this.coins.get(m); if (!ch || !ch.tracked) continue;
         k++;
         let v = this.lockMemo.get(ch);
