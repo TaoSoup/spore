@@ -332,6 +332,15 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const answerChecksRaw = oneOf("NARRATIVE_ANSWER_CHECKS", "off", ["off", "shadow", "on"]);
   if (answerChecksRaw !== "off" && !narrTags.continue) errors.push(`NARRATIVE_ANSWER_CHECKS=${answerChecksRaw} needs NARRATIVE_CONTINUE=on (it reads the narratives' recall index)`);
   narrTags.answerChecks = narrTags.continue ? answerChecksRaw : "off";
+  // JOIN_OVERRIDE=off|shadow|on (default off; needs NARRATIVE_CONTINUE=on, whose join check it watches; lib/join-override.mjs):
+  // for answers the join check refuses for an OLD story, counts the ones a copy rule (same name as 2+ coins filed there) or
+  // a picture read (both text reads and a read with the picture pick the story) would let through. shadow: counted in
+  // health (narrTags.joinOverride) and listed in DATA_DIR/join-override.jsonl; nothing is filed differently.
+  // on: the copy rule lets the answer stand (both reads must still agree); the picture rule is not asked.
+  const joinOverrideRaw = oneOf("JOIN_OVERRIDE", "off", ["off", "shadow", "on"]);
+  if (joinOverrideRaw !== "off" && !narrTags.continue) errors.push(`JOIN_OVERRIDE=${joinOverrideRaw} needs NARRATIVE_CONTINUE=on (it watches the join check)`);
+  narrTags.joinOverride = narrTags.continue ? joinOverrideRaw : "off";
+  narrTags.joinOverrideLog = join(dataDir, "join-override.jsonl");
   // TOPIC_TAGS=off|on (docs/THEME-CARDS-SPEC.md Stage 1, lib/topics.mjs; default off): every read of the tagger also
   // asks per coin what it is ABOUT as 1 to 3 topic tags ("hanukkah", "jewish"), also for an answer "none", stored per
   // coin (coin_tags.topics, topics_v); page coins read before it are asked for their topics alone, only on the local

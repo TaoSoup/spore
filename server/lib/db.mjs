@@ -780,6 +780,8 @@ export class Db {
       narrRetitled: p("SELECT retitled FROM narratives WHERE id = ?"),
       narrRetitle: p("UPDATE narratives SET title = ?, key = ?, retitled = 1 WHERE id = ? AND retitled = 0"),
       narrTagged: p("SELECT COUNT(*) AS n FROM coin_tags WHERE narrative_id = ?"),
+      // JOIN_OVERRIDE (lib/join-override.mjs): same-named coins filed under one story (coin_tags_narrative index, then the mint row)
+      tagSameNameIn: p("SELECT COUNT(*) AS n FROM coin_tags t JOIN mints m ON m.mint = t.mint WHERE t.narrative_id = ? AND lower(trim(m.name)) = lower(?) AND t.mint <> ?"),
       narrWipe: p("DELETE FROM narratives"),
       tagWipe: p("DELETE FROM coin_tags"),
       tagGet: p("SELECT mint, narrative_id, tagged_at, model, asks, had_post, bare, had_img, line, line_v, refs_v, quick, quorum, pend, topics, topics_v FROM coin_tags WHERE mint = ?"),
@@ -1393,6 +1395,8 @@ export class Db {
   narrRetitle(id, title, key) { return Number(this.q.narrRetitle.run(title, key, id).changes) > 0; }
   /** Coins stored under narrative `id` (the coin_tags_narrative index). */
   narrTagged(id) { return this.q.narrTagged.get(id).n; }
+  /** Coins other than `mint` filed under narrative `id` whose name is `name` (case and outer spaces ignored). */
+  tagSameNameIn(id, name, mint) { return Number(this.q.tagSameNameIn.get(id, String(name).trim(), mint ?? "").n) || 0; }
 
   // ---- story updates (lib/story-updates.mjs, docs/STORY-UPDATES-SPEC.md 1): rows keyed by the card key ("n:<id>"), unix s
   /** Runs `fn` in a transaction of its own, or inside the one already open (a filing's). */

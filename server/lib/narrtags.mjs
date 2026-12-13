@@ -148,6 +148,10 @@ import { TagTiming } from "./tag-timing.mjs";
 import { LocalRoute, ollamaClientFactory } from "./local-model.mjs";
 import { openaiClientFactory } from "./local-openai.mjs";
 import { cleanTopics, TOPICS_VERSION, TOPICS_ASKED } from "./topics.mjs";
+import { JoinOverride, PIC_PER_HOUR } from "./join-override.mjs";
+
+/** JOIN_OVERRIDE: no picture read is started while more coins than this wait for a first, second or careful read. */
+export const JO_BACKLOG = 40;
 
 /**
  * A stored story line still shown (lineV at least COIN_LINE_SHOWN, not dropped, readable by storedLine): the line a
@@ -1233,8 +1237,10 @@ export class TagEngine {
    * also carries the narrative kind (`nk`, `about`; checkAbout), stored on the narrative once. `now` (ms) is injectable for tests.
    * `recall` (NARRATIVE_CONTINUE=on): a lib/narr-recall.mjs NarrRecall over the same store's narratives (see tag()).
    */
-  constructor({ store, model = DEFAULT_MODEL, clientFactory, dailyUsd = 1, perMin = PER_MIN, price = null, badRunPause = BAD_RUN_PAUSE, pictures = false, entities = null, kind = false, live = false, recall = null, quick = false, share = null, quorum = false, vote = false, snapOf = null, updates = null, subjectJoin = null, answerChecks = "off", answerSeen = null, topics = false, now = Date.now, log = console } = {}) {
+  constructor({ store, model = DEFAULT_MODEL, clientFactory, dailyUsd = 1, perMin = PER_MIN, price = null, badRunPause = BAD_RUN_PAUSE, pictures = false, entities = null, kind = false, live = false, recall = null, quick = false, share = null, quorum = false, vote = false, snapOf = null, updates = null, subjectJoin = null, answerChecks = "off", answerSeen = null, topics = false, onRefused = null, now = Date.now, log = console } = {}) {
     this.badRunPause = Math.max(1, badRunPause); this.pictures = !!pictures; this.entities = entities; this.kind = !!kind;
+    // JOIN_OVERRIDE (lib/join-override.mjs): told of every answer the join check refuses, `(coin, id, why, { pic })`; true lets the answer stand; null: nothing told
+    this.onRefused = typeof onRefused === "function" ? onRefused : null;
     // `topics` (TOPIC_TAGS=on, lib/topics.mjs): every entry also carries `topics`, stored with the coin's answer on every
     // path that stores one (store.tagSet, or store.tagTopicsSet beside a line re-read or a careful re-read of a filed
     // coin). A vote stores nothing and is never asked. False: every request and row as without it.
@@ -1608,7 +1614,14 @@ export class TagEngine {
       const g = continueGuard({ id, coin: c, recall: this.recall, nowS, recalledFor: merge ? null : recalledFor?.get(c.mint) ?? null, recalled: merge ? null : recalledIds, stems: stemsOf?.get(c.mint) ?? null, aged: this.answerChecks });
       const cs = this.cstats;
       if (!this.vote && (g.agedWould || g.why === "aged_no_words")) this.#answerNote(g.agedWould ? "agedWould" : "agedRefused", c, titles.get(id) ?? this.store.narrGet?.(id)?.title ?? null, `aged:${id}`);
-      if (!g.ok) { cs.contRefused++; cs.lastRefused = g.why; return false; }
+      if (!g.ok) {
+        // JOIN_OVERRIDE: told of the refusal (a merge by title key is not the model's pick); on, true lets a copy stand
+        let allowed = false;
+        if (this.onRefused && !merge) { try { allowed = this.onRefused(c, id, g.why, { pic: picsOn && hasPicture(c) }) === true; } catch { /* the refusal stands */ } }
+        if (allowed) { cs.oldJoins++; if (g.recalled) cs.recalledJoins++; return true; }
+        cs.contRefused++; cs.lastRefused = g.why;
+        return false;
+      }
       if (g.recalled) cs.recalledJoins++;
       if (g.old) cs.oldJoins++;
       return true;
@@ -2023,6 +2036,22 @@ export class NarrTags {
       }
     }
     if (cfg.quorum?.on && !this.qb) log.warn?.("narrtags: NARRATIVE_QUORUM=on needs the batched first reads (NARRATIVE_BATCH=on with a priced model); the quorum stays off");
+    // JOIN_OVERRIDE=on: the copy rule lets a refused answer stand, in every read and in #agree's re-check; no picture reads.
+    // JOIN_OVERRIDE=shadow (cfg.joinOverride; lib/join-override.mjs): every engine tells it of the answers the join check
+    // refuses; it counts what a copy rule or a picture read would let through, and changes nothing. The picture reads go
+    // to `jb`, a vote engine with pictures (nothing stored), only while every read is the local model's (paid nothing).
+    this.jo = null; this.jb = null; this.joChain = Promise.resolve(); this.joBusy = 0;
+    if ((cfg.joinOverride === "shadow" || cfg.joinOverride === "on") && this.recall) {
+      const jo = this.jo = new JoinOverride({ mode: cfg.joinOverride, sameNameIn: (id, name, mint) => db.tagSameNameIn(id, name, mint), titleOf: (id) => { try { return db.narrGet(id)?.title ?? null; } catch { return null; } }, outPath: cfg.joinOverrideLog ?? null, now, log });
+      const tell = (role) => (c, id, why, x) => jo.refused(c, id, why, role, x);
+      this.engine.onRefused = tell("careful");
+      if (this.quick) this.quick.onRefused = tell("quick");
+      if (this.qb) this.qb.onRefused = tell("second");
+      if (jo.mode === "shadow" && this.qb && this.pics.on && this.localRoute?.mode === "on")
+        this.jb = new TagEngine({ store: db, model: this.modelId, clientFactory: factory, dailyUsd: cfg.dailyUsd ?? 1, perMin, price: priceFor(cfg), pictures: true, entities: null, live, recall, vote: true, snapOf: this.quick, subjectJoin, answerChecks, answerSeen, onRefused: tell("pic"), now, log });
+      if (jo.mode === "on") log.info?.("narrtags: JOIN_OVERRIDE=on (copy rule: a refused join to an older story stands when 2+ coins of the same name are filed there; picture rule off)");
+      else log.info?.(`narrtags: JOIN_OVERRIDE=shadow (refused joins counted${this.jb ? ", picture reads up to " + PIC_PER_HOUR + " an hour" : ", no picture reads"}; nothing filed differently)`);
+    }
     // the local pace (LOCAL_PER_MIN) is the first reads' only: careful and second reads keep theirs, so they never run
     // ahead of first reads on the one GPU
     if (this.localRoute) this.#first.localPace = true;
@@ -2054,7 +2083,7 @@ export class NarrTags {
   }
   stop() {
     if (this.stopped) return;
-    this.stopped = true; clearInterval(this.timer); this.engine?.stop(); this.quick?.stop(); this.qb?.stop(); this.updates?.stop(); this.#wake();
+    this.stopped = true; clearInterval(this.timer); this.engine?.stop(); this.quick?.stop(); this.qb?.stop(); this.jb?.stop(); this.updates?.stop(); this.#wake();
     if (this.fast?.timer != null) { clearTimeout(this.fast.timer); this.fast.timer = null; }
     if (this.kickTimer != null) { clearTimeout(this.kickTimer); this.kickTimer = null; }
     // the timing log: what waits is written now (one transaction)
@@ -2410,6 +2439,8 @@ export class NarrTags {
       ...(this.answerChecks !== "off" ? { answerChecks: this.#answerSnapshot() } : null),
       // subject joins (SUBJECT_JOIN shadow / on): joins made (on) or that would be made (shadow) per rule, refusals per reason, the NameBook's size
       ...(this.sj ? { subjectJoin: this.sj.snapshot() } : null),
+      // JOIN_OVERRIDE (shadow / on): refused joins per reason and read, what the copy rule lets (shadow: it and the picture reads would let) through
+      ...(this.jo ? { joinOverride: { ...this.jo.snapshot(), picRequests: this.jb?.stats.requests ?? 0, picRequestsFailed: this.jb?.stats.failed ?? 0, picQueued: this.joBusy } } : null),
       // story updates (NARRATIVE_UPDATES=on): since start, origin updates opened, waves written, filings that raised an
       // update, narratives whose rows were rebuilt from their stored filings
       ...(this.updates ? { updates: this.updates.snapshot() } : null),
@@ -2903,14 +2934,17 @@ export class NarrTags {
   #agree(mint, a, first = null) {
     const nowS = Math.floor(this.now() / 1000);
     const k = this.kind && first && NARR_KINDS.includes(first.nk) ? { kind: first.nk, about: typeof first.about === "string" && first.about ? first.about : null } : null;
-    let id = null, made = false, kinded = false, refused = null, wasOld = false;
+    let id = null, made = false, kinded = false, refused = null, wasOld = false, byCopy = false;
     // Story continuations (NARRATIVE_CONTINUE): the agreed narrative passes the continuation guard once more before it is
     // filed (lib/narr-recall.mjs continueGuard, the one helper; both reads checked it, but a story may have aged since and
     // a new title may now merge into an old one). The recalled-for part was each read's own; here the story's age, its
     // anchors in the coin's text and the umbrella test. Refused: the coin is filed as "none" (agreed). Off: no check.
     const recheck = (nid) => {
       if (!this.recall || nid == null) return nid;
-      const g = continueGuard({ id: nid, coin: this.describe(mint) ?? {}, recall: this.recall, nowS, aged: this.answerChecks });
+      const coin = this.describe(mint) ?? {};
+      const g = continueGuard({ id: nid, coin, recall: this.recall, nowS, aged: this.answerChecks });
+      // JOIN_OVERRIDE=on: the copy rule lets the model's own pick stand here too
+      if (!g.ok && a.kind === "existing" && this.jo?.allows({ ...coin, mint }, nid, g.why)) { wasOld = g.old; byCopy = true; return nid; }
       // counted once a coin and story (a read may have counted it already)
       const fresh = (g.agedWould || g.why === "aged_no_words") && answerOnce(this.answerSeen, `${mint}|aged:${nid}`);
       if (g.agedWould && fresh) this.agreeAged.would++;
@@ -2966,6 +3000,7 @@ export class NarrTags {
         if (id != null) this.recall.touch(id, nowS);
       } catch { /* the index misses one change until the next start */ }
       if (refused) this.cont.agreeRefused++; else if (wasOld) this.cont.agreeOld++;
+      if (byCopy && id != null) this.jo.filed();
     }
     if (made) this.quick.stats.newNarratives++;
     if (kinded) { this.kstats.agreedSet++; this.narrs.delete(id); }
@@ -3039,12 +3074,39 @@ export class NarrTags {
         if (tm) tm.note(c.mint, { second_done: this.now() });
         const a = normOutcome(c.qe.a, narrBy), b = normOutcome(v, narrBy);
         if (sameOutcome(a, b) || this.#sameVote(a, b, c.qe.a)) this.#agree(c.mint, a, c.qe.a); else this.#disagree(c.mint, c.qe.a);
+        if (this.jb) this.#joPic(c.mint); // JOIN_OVERRIDE: both reads refused one OLD story → one read with the picture (watched only)
       }
       return true;
     }
     const bad = res.why === "malformed" || res.why === "too_large";
     for (const c of batch) { this.flight.delete(c.mint); run?.held.delete(c.mint); if (bad) again(c); else this.bQ.set(c.mint, c.qe); }
     return bad;
+  }
+  /**
+   * JOIN_OVERRIDE=shadow: when both text reads of `mint` picked one OLD story and were refused, one read of the coin
+   * with its picture by `jb` (a vote: nothing stored), one at a time behind live work: skipped while the tagger has a
+   * backlog (JO_BACKLOG) or two such reads already wait, and capped an hour (JoinOverride.picTake).
+   */
+  #joPic(mint) {
+    const jo = this.jo, id = jo?.picWanted(mint);
+    if (id == null || this.stopped) return;
+    if (this.joBusy >= 2 || this.hot.size + this.careQ.size + this.bQ.size > JO_BACKLOG) { jo.picSkip(mint, id); return; }
+    if (!jo.picTake(mint, id)) return;
+    this.joBusy++;
+    this.joChain = this.joChain.then(() => this.#joPicRun(mint, id)).catch(() => { /* counted in picDone */ }).finally(() => { this.joBusy--; });
+  }
+  async #joPicRun(mint, id) {
+    const jo = this.jo;
+    if (this.stopped) { jo.picDone({ mint }, id, null, "stopped"); return; }
+    const d = this.describe(mint);
+    if (!d) { jo.picDone({ mint }, id, null, "no_coin"); return; }
+    const batch = [{ ...d, asks: 0 }];
+    await this.#pictures(batch);
+    if (!hasPicture(batch[0])) { jo.picDone(batch[0], id, null, "no_picture"); return; }
+    let res;
+    try { res = await this.jb.tag(batch); } catch (e) { jo.picDone(batch[0], id, null, e?.name ?? "error"); return; }
+    if (!res?.ok) { jo.picDone(batch[0], id, null, res?.why ?? "failed"); return; }
+    jo.picDone(batch[0], id, normOutcome(res.votes?.get(mint) ?? null, (k) => this.db.narrByKey(k)));
   }
   /** Why `engine` would refuse a send now ("capped", "share", "paused", "rate"), or null when it may send. */
   #refusal(engine) { return engine.capped() ? "capped" : engine.shareStopped() ? "share" : engine.pausedMs() > 0 ? "paused" : engine.rateWaitMs() > 0 ? "rate" : null; }
