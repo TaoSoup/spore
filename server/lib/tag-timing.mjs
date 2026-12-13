@@ -114,13 +114,14 @@ export class TagTiming {
 
 /**
  * The 5th and 10th buyer times (unix ms, or null) from a coins-rows snapshot window's wallet map `w` (lib/coinrows.mjs
- * tfAgg: wallet → first buy offset x OFF_N + last sale offset, offsets in seconds past `cutS`, 0: none): the offsets of
+ * tfAgg: wallet → first buy offset x OFF_N + last sale offset, offsets in seconds past `cutS`, 0: none, and a mark
+ * above both, dropped here): the offsets of
  * the wallets' first buys, sorted. Only meaningful when the window holds the coin's whole life (the caller checks that).
  */
 export function buyerTimes(w, cutS, offN) {
   if (!w || !w.size) return { b5: null, b10: null };
   const offs = [];
-  for (const v of w.values()) { const fb = Math.floor(v / offN); if (fb > 0) offs.push(fb); }
+  for (const v of w.values()) { const fb = Math.floor(v / offN) % offN; if (fb > 0) offs.push(fb); }
   if (offs.length < 5) return { b5: null, b10: null };
   offs.sort((x, y) => x - y);
   return { b5: (cutS + offs[4]) * 1000, b10: offs.length >= 10 ? (cutS + offs[9]) * 1000 : null };

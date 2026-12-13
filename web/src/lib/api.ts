@@ -276,7 +276,8 @@ export type WakePost = { id: string; url: string; at: number | null; handle: str
 /// null before the first trade; `safety`: measured shares of supply (1 dp), "pending" until the chain was read.
 export type Tf = "1m" | "5m" | "30m" | "1h";
 /// `holding` (a newer server): the window's buyers with no sell of the coin after their first buy in it.
-export type CoinTf = { p0: number | null; chg: number | null; volUsd: number; buys: number; sells: number; buyers: number; holding?: number };
+/// `sellers` (a newer server): distinct wallets that sold in the window, for the small bought / sold bar under the buyers.
+export type CoinTf = { p0: number | null; chg: number | null; volUsd: number; buys: number; sells: number; buyers: number; holding?: number; sellers?: number };
 export type CoinSpark = { from: number; step: number; p: (number | null)[] };
 export type CoinSafety = { devPct: number | null; top10Pct: number | null; sniperPct: number | null; state: "ok" | "pending" | "unknown" };
 export type WakeCoin = {
@@ -391,11 +392,21 @@ export type StoryWhy = { how: StoryWhyHow; ref: string | null };
 /// `deployer` (a newer server, every row): the coin's launching wallet (StoryDeployer), null when unknown. `rank` (a
 /// newer server, a loose row): its place on the one list of cards and single coins (0 first). `topics` (a server with
 /// WAVE_CARDS=on; absent otherwise and on a coin with none): the coin's topic tags as the tagger's model gave them.
-export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[] };
+/// `reward` (a server with REWARDS=on) and `holders` (REWARDS=on or NEW_VIEW=on); absent otherwise. Both null when not known.
+export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[]; reward?: CoinReward | null; holders?: CoinHolders | null };
+/// Where a coin's creator fee goes (server lib/rewards.mjs), read from the chain; null when unknown, never guessed. `name`:
+/// the charity or the GitHub login when it was resolved (outside text: drawn as text); `pct`: a split's donation share;
+/// `title`: the one plain sentence the chip's popover says.
+export type CoinReward = { kind: "holders" | "creator" | "charity" | "donation" | "github" | "split" | "other"; text: string; name?: string | null; pct?: number | null; title: string };
+/// Wallets holding the coin, counted from the trades Spore stored since its launch, and the share of supply its ten
+/// largest hold; `approx`: the trades do not add up exactly (tokens sent between wallets, a missed trade), so `n` is near and the share
+/// null; the whole is null when those trades are too far off to say.
+export type CoinHolders = { n: number; top10Pct: number | null; approx?: boolean };
 export type DustReason = "paper" | "tiny";
 export type DustRow = StoryRow & { reason: DustReason };
 /// `unread`: a post nothing is stored of yet (STORY_POST_UNREAD=on): the coins share it; no handle or text until it is read.
-export type StoryPost = { id: string; handle: string | null; text: string | null; at: number | null; url: string; unread?: boolean };
+/// `mints` (a New card's post): the coins of the card that link it themselves; absent elsewhere.
+export type StoryPost = { id: string; handle: string | null; text: string | null; at: number | null; url: string; unread?: boolean; mints?: string[] };
 export type StoryFamily = { mint: string; symbol: string | null; image: string | null; startedAt: number | null };
 /// `kind` "narrative" (key "n:<id>"): the coins that share one narrative, two or more of them; `narrative.newCoins1h`
 /// counts every tagged coin of it created in the last 60 min, `post` is the usable post of its most-bought coin that has
@@ -564,6 +575,14 @@ export type StoryTheme = { theme: string; cards: number };
 export type Stories = { asOf: number; tf: Tf; cards: StoryCard[]; loose: StoryRow[]; dust: DustRow[]; hidden: { dust: number; cards?: number; loose?: number; rows?: number }; floor?: number; floor5m?: number; candidates?: number; tagging?: StoryTagging; themes?: StoryTheme[]; siteBuyers?: number | null;
   /// a server with KIND_NEWS=on (absent otherwise): "News" is drawn from a headline's `line.news` alone, never from a narrative kind
   kindNews?: boolean };
+/// `GET /api/new` (a server with NEW_VIEW=on; 404 otherwise): pump.fun coins launched in the last `windowS` seconds with a
+/// market cap of `floorMcap` USD or more, newest launch first. One card per name or linked post: `key` (its oldest coin's
+/// mint) is stable while the card lives, `coins` the same rows as /api/stories (most 5-minute buyers first), `line` as a story
+/// card's or null when there is nothing to say, `launch` every launch of that name in the window (distinct wallets and
+/// launches, listed or not). `launched`: every pump.fun launch of the window; null when the server has no count yet.
+export type NewLaunch = { name: string | null; wallets: number; coins: number };
+export type NewCard = { key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
+export type NewCoins = { asOf: number; tf?: Tf; windowS?: number; floorMcap?: number; launched?: number | null; coins?: number; cards: NewCard[] };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last
 /// 15 min (`sinceStart` null) and the other figures null or 0. 404 for a mint the server does not know.
 export type DiscoverQuiet = {
@@ -737,6 +756,7 @@ export const api = {
   trending: (tf?: Tf) => request<Trending>(`/trending${qs({ tf })}`),
   /// The same coins grouped by story (see `Stories`); the server caches it 5 s.
   stories: (tf?: Tf) => request<Stories>(`/stories${qs({ tf })}`),
+  newCoins: () => request<NewCoins>("/new"),
   /// One story's 5-minute series (a card's `key`; the colon of "n:<id>" is encoded).
   storySeries: (key: string, since?: number) => request<StorySeries>(`/story-series/${encodeURIComponent(key)}${qs({ since })}`),
   timeline: (from: number, to: number, min: number) => request<Timeline>(`/timeline${qs({ from, to, min })}`),

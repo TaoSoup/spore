@@ -158,6 +158,8 @@ export const FIRST_MAX = 20_000;
 export const LAUNCH_S = 86_400, LAUNCH_TTL_MS = 60_000, LAUNCH_MAX = 2_000;
 /** A wallet's packed times (tfAgg): seconds past the window start, capped under OFF_N (the longest window is 3 600 s plus block-time slack). */
 const OFF_N = 8192;
+/** Added to a wallet's packed times (each under OFF_N x OFF_N) once it made a $1+ sale in the window. */
+const SOLD_BIG = OFF_N * OFF_N;
 /** topic_hours (WAVE_CARDS) keeps this many seconds of hours. */
 const TOPIC_KEEP_S = 30 * 86_400;
 /** The gate timer skips its build when a visitor's 5-minute build made the verdicts this many seconds ago or less. */
@@ -174,11 +176,12 @@ const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
 /**
  * One coin's counters over one timeframe while the pass runs: `bv` the USD of its buys (`v` is buys and sells), `w`
  * wallet -> its earliest $1+ buy and its latest sale in the window, as seconds past the window's start packed into one
- * number (buy x OFF_N + sale, 0: none), so no object per wallet. `buyers` the wallets with a buy, `holding` those with
+ * number (buy x OFF_N + sale, 0: none; SOLD_BIG on top once it sold for $1+), so no object per wallet. `buyers` the
+ * wallets with a buy, `sellers` those with a $1+ sale (MIN_USD, as a buyer's buy, so the two compare), `holding` those with
  * no sale at or after it (a later buy does not bring a wallet back; a sale in the same second counts as after). Both
  * are kept as the trades come, in any order. The Map is dropped when the pass ends.
  */
-function tfAgg() { return { v: 0, bv: 0, buys: 0, sells: 0, w: null, buyers: 0, holding: 0, ft: Infinity, fp: null, bt: -Infinity, bp: null }; }
+function tfAgg() { return { v: 0, bv: 0, buys: 0, sells: 0, w: null, buyers: 0, sellers: 0, holding: 0, ft: Infinity, fp: null, bt: -Infinity, bp: null }; }
 
 /** Whether a row's coin is dust: a known market cap under DUST_USD. */
 export const isDust = (row) => row.mcapUsd != null && row.mcapUsd < DUST_USD;
@@ -411,6 +414,7 @@ export class CoinRows {
     // `later(ms, fn)`: the early build's timer (tests pass a fake); a plain unref'd setTimeout by default
     this.later = typeof later === "function" ? later : (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; };
     this.model = model; this.holders = holders; this.now = now; this.log = log; this.narr = null; this.lines = null;
+    this.facts = null; // attach({ facts })
     this.a = []; this.h = 0; this.seq = 0; // held trades from `h` on, in arrival order: { m, t, b, u, v, p, s (arrival number) }
     this.hit = null; this.job = null;          // the latest snapshot and the build under way
     this.trend = new Map(); this.trendJobs = new Map(); // tf → { at, snap, body, builtAt }, tf → its build
@@ -475,7 +479,10 @@ export class CoinRows {
    * `heads`: story heads `{ fresh: bool (STORY_HEAD_FRESH=on), unread, dated, affairs: "off" | "shadow" | "on"
    * (STORY_POST_UNREAD, BURST_DATED, STANDING_AFFAIRS) }` (lib/stories.mjs headFresh, unreadPosts, burstDated, affairs), or null.
    */
-  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader, waveWords, waveThemes } = {}) {
+  attach({ holders, narr, lines, links, bursts, events, cues, heads, sameName, lineFallback, kindNews, waveCards: wc, waveStanding, waveHeader, waveWords, waveThemes, facts } = {}) {
+    // NEW_VIEW / REWARDS (docs/NEW-VIEW-SPEC.md 3.3): `{ rewards: lib/rewards.mjs Rewards | null, book: lib/holder-book.mjs HolderBook | null }`,
+    // or null (both switches off): the stories rows are then as before
+    if (facts !== undefined) this.facts = facts && (facts.rewards || facts.book) ? facts : null;
     // WAVE_THEMES (`{ mode: "shadow" | "on", bases (WAVE_BASES), logFile, start? }`, tests add ThemeLinks options such
     // as `ask`, `idle`, `now`), else off: the asker stopped and dropped. Its requests go to the tagger's local route only
     // (LocalRoute.askLocal), and only while the tagger leaves room (#themesIdle).
@@ -954,10 +961,12 @@ export class CoinRows {
         // A sale is kept for a wallet with no buy yet too: its buy may be a filled row still to come, or one under $1 so far.
         if (e.u && (!e.b || e.v >= MIN_USD)) {
           const W = (T.w ??= new Map()), v = W.get(e.u) ?? 0, off = Math.min(t - cuts[k], OFF_N - 1);
-          let fb = Math.floor(v / OFF_N), ls = v % OFF_N;
+          const big = v >= SOLD_BIG || (!e.b && e.v >= MIN_USD), times = v % SOLD_BIG;
+          let fb = Math.floor(times / OFF_N), ls = times % OFF_N;
           const held = fb > 0 && ls < fb;
           if (e.b) { if (fb === 0) T.buyers++; if (fb === 0 || off < fb) fb = off; } else if (off > ls) ls = off;
-          const nv = fb * OFF_N + ls;
+          if (big && v < SOLD_BIG) T.sellers++;
+          const nv = (big ? SOLD_BIG : 0) + fb * OFF_N + ls;
           if (nv !== v) { W.set(e.u, nv); T.holding += (fb > 0 && ls < fb) - held; }
         }
         if (p != null && t < T.ft) { T.ft = t; T.fp = p; }
@@ -1086,6 +1095,82 @@ export class CoinRows {
       thin: mcapUsd != null && liqUsd != null && mcapUsd >= THIN_MCAP_USD && mcapUsd > THIN_RATIO * liqUsd,
     };
   }
+
+  /**
+   * What the stories and the new-launches rows carry on top of `row()` while NEW_VIEW or REWARDS is on (in steps, a
+   * yield every 32): `tf.sellers` (distinct wallets with a $1+ sale in the window, as `buyers` counts $1+ buys), `holders`
+   * (lib/holder-book.mjs `{ n, top10Pct }`, with `approx` when only about right, null while not known) and, with REWARDS=on, `reward` (lib/rewards.mjs label or
+   * null). Memory only. The listed coins are named to both, which read what they miss on their own time; `note` false
+   * (bot dust) asks for nothing.
+   */
+  *factsGen(rows, snap, tf, { note = true } = {}) {
+    const F = this.facts, k = TF_KEYS.indexOf(tf);
+    if (!F) return;
+    let n = 0;
+    for (const r of rows) {
+      if ((++n & 31) === 0) yield "facts";
+      r.tf.sellers = snap.per.get(r.mint)?.tf[k].sellers ?? 0;
+      r.holders = F.book?.of(r.mint) ?? null;
+      if (F.rewards) r.reward = F.rewards.rewardOf(r.mint);
+    }
+    if (!note) return;
+    const mints = rows.map((r) => r.mint);
+    F.book?.want(mints); F.rewards?.note(mints);
+  }
+  /**
+   * The wallet that launched coin `c` as the deployer facts name it (model.creatorKey), or null. With `facts` on a
+   * holder-reward coin has none: its creator is a program account, one per coin, never a person.
+   */
+  #launcherOf(c) { return !c || (this.facts && c.holderReward) ? null : this.model.creatorKey?.(c) ?? c.creator ?? null; }
+
+  // ---------------------------------------------------------------- the new-launches list (lib/new-coins.mjs)
+  /** A build's memos for listRow and listOrigin: stored prices, linked post ids by mint, deployers by wallet. */
+  listCtx() { return { px: new Map(), ids: new Map(), dep: new Map() }; }
+  /** Market cap now (USD) or null, as row() computes it. */
+  mcapUsdOf(c, px) { const p = this.priceUsdOf(c, px); try { const v = p == null ? null : p * units(c.tokenTotalSupply ?? 0, this.model.decimalsOf(c.mint)); return Number.isFinite(v) ? v : null; } catch { return null; } }
+  /**
+   * One coin as a stories row: parent, family, its stored narrative tag, `storyLine`, `deployer` and the safety facts that
+   * cost no chain read. The line is the model's, else the coin's description quoted, else its post's words; null when
+   * there is only the name. Nothing is asked of the tagger or the post reader.
+   */
+  listRow(c, snap, tf, ctx) {
+    const model = this.model, wk = model.wakeups, nt = this.narr?.on ? this.narr : null, q = c.quoteMint;
+    let r = this.row(c, snap, tf, { sinceStart: wk?.sinceStartOf?.(c) ?? null, px: ctx.px, safety: false });
+    r.safety = this.safetyOf(c, { holders: false });
+    r.parent = q && q !== SOL_MINT ? this.#parentRef(q) : null;
+    r.family = q && q !== SOL_MINT ? wk?.familyState?.(q) ?? null : null;
+    try { const t = nt?.tagOf(c.mint); if (t) r.narrative = t; } catch { /* no tag */ }
+    try { const id = postOf(model.metaFor(c)); if (id) ctx.ids.set(c.mint, id); } catch { /* no post */ }
+    try { const l = this.#rowStoryLine(r, ctx.ids, nt, wk?.narrative?.posts ?? null, { fallback: true }); r.storyLine = l?.by === "model" || l?.quote === true ? l : null; } catch { r.storyLine = null; }
+    try { r.deployer = this.#deployerOf(c.mint, snap.nowS, ctx.dep); } catch { r.deployer = null; }
+    return r;
+  }
+  /**
+   * The X post a card's coins link, as a stories card's `post`: the lead coin's, else the first coin's that links one; null
+   * when none does. `{ id, handle, text, at, url }`; one nothing is stored of yet has no handle, no text and `unread: true`
+   * (lib/stories.mjs); one X refused, or stored without its words, has null for both. Nothing is queued.
+   */
+  listPost(rows, { lead, ids, nowS }) {
+    const id = ids.get(lead) ?? rows.map((r) => ids.get(r.mint)).find(Boolean) ?? null;
+    if (!id) return null;
+    // `mints`: the rows that link it themselves (a card can be one by its coins' name alone), so a page that leaves rows
+    // out never names this post as the source of a coin that does not link it
+    const p = this.#storyPost(id, { queue: false }), to = { at: postTime(id, nowS * 1000), url: postUrl(id), mints: rows.filter((r) => ids.get(r.mint) === id).map((r) => r.mint) };
+    if (p) return { id, handle: p.handle, text: p.text, ...to };
+    let st = "idle";
+    try { st = this.model.wakeups?.narrative?.posts?.state?.(id) ?? "idle"; } catch { /* as not read */ }
+    return st === "ok" || st === "none" ? { id, handle: null, text: null, ...to } : { id, handle: null, text: "", ...to, unread: true };
+  }
+  /**
+   * A card's `origin` (#originOf): who posted or launched it, from memory. `post` (listPost) is its source also while its
+   * handle is not known: a coin that links a post must never read as one with "No post or link".
+   */
+  listOrigin(rows, { lead, post = null, ids, nowS }) {
+    const link = post && !post.handle ? { source: { kind: "post", handle: null, at: post.at, url: post.url } } : null;
+    try { return { ...this.#originOf(rows, { lead, post, ids, nowS }), ...link }; } catch { return { source: null, deployer: null, deployers: 0, lead: null, ...link }; }
+  }
+  /** Sets `buyers` on each of `cards`: the distinct $1+ buyers over all its coins (#cardBuyersGen). */
+  cardBuyersGen(snap, tf, cards) { return this.#cardBuyersGen(snap, tf, cards); }
 
   /**
    * An undated coin's first stored trade (unix s; null when it has none), one indexed read per coin, then remembered.
@@ -1614,11 +1699,11 @@ export class CoinRows {
       } catch { /* the source as before */ }
     }
     let deployer = null;
-    const key = c ? model.creatorKey?.(c) ?? c.creator ?? null : null;
+    const key = this.#launcherOf(c);
     if (typeof key === "string" && key) deployer = { wallet: key, short: key.length > 10 ? `${key.slice(0, 4)}…${key.slice(-4)}` : key, launches24h: this.#launches24h(key, nowS) };
     const ws = new Set();
     for (const r of rows) for (const m of [r.mint, ...(r.copies ?? []).map((x) => x.mint)]) {
-      const x = model.coins.get(m), k = x ? model.creatorKey?.(x) ?? x.creator ?? null : null;
+      const k = this.#launcherOf(model.coins.get(m));
       if (k) ws.add(k);
     }
     return { source, deployer, deployers: ws.size, lead: L?.mint ?? null };
@@ -1630,7 +1715,7 @@ export class CoinRows {
    * Memory only (#launches24h).
    */
   #deployerOf(mint, nowS, memo) {
-    const c = this.model.coins.get(mint), key = c ? this.model.creatorKey?.(c) ?? c.creator ?? null : null;
+    const key = this.#launcherOf(this.model.coins.get(mint));
     if (typeof key !== "string" || !key) return null;
     let d = memo.get(key);
     if (!d) memo.set(key, d = { wallet: key, short: key.length > 10 ? `${key.slice(0, 4)}…${key.slice(-4)}` : key, launches24h: this.#launches24h(key, nowS) });
@@ -1762,7 +1847,7 @@ export class CoinRows {
    * a read coin with no model line adds one to what the switch on gives it in the end (a quote of its description or
    * post, its filed line, or NO_STORY; a parody fact or its post's stored line is not counted), in both modes.
    */
-  #rowStoryLine(r, ids, nt, posts, { filedTitle = null, count = null } = {}) {
+  #rowStoryLine(r, ids, nt, posts, { filedTitle = null, count = null, fallback = this.lineFallback === "on" } = {}) {
     const c = this.model.coins.get(r.mint), pl = this.lines?.on ? this.lines : null;
     let meta = null, post = null;
     try { meta = c ? this.model.metaFor(c) : null; } catch { meta = null; }
@@ -1774,7 +1859,7 @@ export class CoinRows {
     let parody = null;
     try { parody = this.links ? nt?.parodyOf?.(r.mint) ?? null : null; } catch { parody = null; }
     const f = { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post, image: !!(r.image || meta?.image), ...(parody ? { parody } : null), ...(typeof filedTitle === "string" && filedTitle ? { filedTitle } : null) };
-    const on = this.lineFallback === "on";
+    const on = fallback; // the new-launches list (listRow) always quotes; the stories rows follow the switch
     // the line shown with the fallback on or off: with it on, a post quote the fallback added (the line without it is no
     // post quote) gives way to the post's stored line, as without the fallback
     const lineWith = (fallback, l = coinStoryLine(m, f, { fallback })) => {
@@ -2355,6 +2440,13 @@ export class CoinRows {
     for (const r of g.loose) { if ((++n & 31) === 0) yield; fill(r, spends(r)); }
     yield;
     for (const r of g.dust) fill(r, false);
+    // NEW_VIEW / REWARDS: sellers, holders and the reward label (factsGen); not in the background build, which nobody is served
+    if (this.facts && !background) {
+      const listed = [...g.cards.flatMap((c) => c.coins ?? []), ...g.loose];
+      yield;
+      yield* this.factsGen(listed, snap, tf);
+      yield* this.factsGen(g.dust, snap, tf, { note: false });
+    }
     // `hidden.rows`: candidates past STORY_ROWS / STORY_SCAN, never looked at (some would be dust or creator-fact coins)
     // `kindNews` (KIND_NEWS=on only): the page draws "News" from `line.news` alone; absent while off (the body as before)
     return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, cards: g.cards, loose: g.loose, dust: g.dust, hidden: { ...g.hidden, rows: p.past }, tagging, themes: g.themes, siteBuyers, ...(this.kindNews === "on" ? { kindNews: true } : null) } };

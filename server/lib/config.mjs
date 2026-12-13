@@ -441,6 +441,18 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // the page draws "News" from it alone (a narrative's "news_event" kind no longer does). off: the body as before; health
   // coinRows.kindNews counts what on would mark either way.
   const kindNews = { mode: oneOf("KIND_NEWS", "off", ["off", "on"]) };
+  // NEW_VIEW=off|on (lib/new-coins.mjs, docs/NEW-VIEW-SPEC.md; default off): GET /api/new, the last hour's launches as
+  // Discover rows. REWARDS=off|on (lib/rewards.mjs; default off): each Discover row says where the coin's creator fee goes,
+  // read from the chain through REWARDS_RPC_URL only. That is never a metered endpoint: a Helius host, or the endpoint of
+  // RPC_USER_URL or of an RPC_URL set to something else than the public default, is refused (`refused` says why, without
+  // the URL: it may hold a key) and the reads stay off; nothing is used in its place. REWARD_NAMES=on|off (default on,
+  // with REWARDS=on): charity names from donate.gg and logins from GitHub.
+  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]) };
+  const rewards = { mode: oneOf("REWARDS", "off", ["off", "on"]), rpcUrl: url("REWARDS_RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]), names: oneOf("REWARD_NAMES", "on", ["on", "off"]) === "on", refused: null };
+  const rewardHost = new URL(rewards.rpcUrl).hostname.toLowerCase(), hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return null; } };
+  if (rewardHost.includes("helius")) rewards.refused = "its host is Helius";
+  else if (rewardHost === hostOf(rpcUserUrl)) rewards.refused = "it is the endpoint of RPC_USER_URL";
+  else if (rewardHost === hostOf(rpcUrl) && rewardHost !== hostOf(DEFAULT_RPC_URL)) rewards.refused = "it is the endpoint of RPC_URL";
   // WAVE_CARDS=off|shadow|on (lib/wave-cards.mjs, docs/THEME-CARDS-SPEC.md Stage 2; default off; reads the topic tags of
   // TOPIC_TAGS, so it needs NARRATIVES=on): after the grouping, the 5m build puts the cards and single coins whose coins
   // share a tag that runs hot now on one card ("v:<tag>"). shadow: counted (health coinRows.waveCards) and the hourly
@@ -569,5 +581,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, kindNews, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

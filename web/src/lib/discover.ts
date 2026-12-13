@@ -318,7 +318,7 @@ export function urlPrefs(search: string | null | undefined): { tab: DscTab | nul
 /// The address with one of them changed ("/discover?tab=trending&tf=1h#x"), the other keys and the hash kept. The page
 /// writes it with history.replaceState, not through the router: a router navigation, replace included, makes the
 /// shell scroll to the top, and the tab or timeframe under the finger would jump away.
-export function prefsUrl(loc: { pathname: string; search?: string | null; hash?: string | null }, k: "tab" | "tf", v: string): string {
+export function prefsUrl(loc: { pathname: string; search?: string | null; hash?: string | null }, k: "tab" | "tf" | "view", v: string): string {
   const q = new URLSearchParams(loc.search ?? "");
   q.set(k, v);
   return `${loc.pathname}?${q.toString()}${loc.hash ?? ""}`;

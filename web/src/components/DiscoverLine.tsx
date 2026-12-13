@@ -4,16 +4,20 @@
 // deployer), and a coin row's own chips and its one muted line (RowTags: its deployer, the "Open post" link). A coin
 // alone has the same header as a story (pages/Discover.tsx Entry: one card, only its size differs). Kept apart from
 // the page so they can be rendered on their own (test/discover-line.test.mts): no stylesheet, no wallet, no trade.
+// Also the two lines the card gained with the New view (Dec 13): FactsLine, the one quiet line under a headline (age,
+// source, deployer, kind, where the sentence came from), and a coin row's reward chip with its popover (RewardChip).
 // Every class starts with "dsc-" (components/dsc.css, loaded by the page). Every text is a stranger's or a model's:
 // React text nodes only. The pragma gives tsx (the tests, which read the root tsconfig without `jsx`) the build's JSX runtime.
 /** @jsxRuntime automatic */
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   COPIES_TITLE, LEFT_PILL, LINE_NOTE, MOVED_PILL, MOVED_TITLE, NO_POST_TEXT,
   aboutBeside, cardPostHref, copiesMark, dustChip, keySpans, rowDeployer,
   type AlsoAboutItem, type CueView, type EarlierView, type KindView, type OriginPart, type StoryShown, type SubjectLine, type UpdatesView,
 } from "../lib/discover";
-import type { StoryCard } from "../lib/api";
+import type { CoinReward, StoryCard } from "../lib/api";
+import { NEW_PILL_TITLE, rewardView, shortAgo } from "../lib/discover-new";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 
 /// What the link to a post says, on a plain row and in an opened line.
@@ -97,6 +101,94 @@ export function CuePill({ c }: { c: CueView | null }) {
   );
 }
 
+/// The "AI" badge of a model-written line and the chips saying where the sentence came from, each with its note.
+export function LineTags({ L }: { L: Pick<SubjectLine, "badge" | "chips"> }) {
+  return (
+    <>
+      {L.badge && <span className="dsc-ln-ai" title={L.badge.title}>{L.badge.text}<span className="dsc-vh">: {L.badge.title}</span></span>}
+      {L.chips.map((c) => <span key={c.text} className="dsc-ln-chip" title={c.title}>{c.text}<span className="dsc-vh">: {c.title}</span></span>)}
+    </>
+  );
+}
+
+/// The facts line under a card's headline: one line (two in a phone-width list; what does not fit after it is left out
+/// whole, dsc.css), in this order: a state (`pill`, the "new" mark), how old (`age`, else the post's time from `parts`),
+/// where it comes from (a link to the post), or `lead` in its place (a wave's most-bought coin): these stay together at the
+/// start of the line (.dsc-ft-a), the link cut with an ellipsis when tight and never left out; then the "why now" pill,
+/// "From its description", the poster's public name, who launched it, its kind, the line's own tags. The origin's counts are not on the
+/// line: they are said in the title of what they are about (the source's "207 coins from their posts", the deployer's "4
+/// launches in 24 h", "3 deployers"). Text nodes only.
+export function FactsLine({ pill, fresh, age, cue, parts, lead, kind, L }: { pill?: ReactNode; fresh?: boolean; age?: { text: string; title: string } | null; cue?: ReactNode; parts: readonly OriginPart[] | null; lead?: ReactNode; kind?: ReactNode; L: Pick<SubjectLine, "badge" | "chips"> | null }) {
+  const of = (k: readonly OriginPart["key"][]) => (parts ?? []).filter((p) => k.includes(p.key));
+  const when = of(["when"])[0];
+  const shown = when ? { text: shortAgo(when.text), title: "When the post was posted" } : age;
+  const counts = (k: readonly OriginPart["key"][]) => of(k).map((p) => p.text).join(", ");
+  const one = (p: OriginPart, i: number) => {
+    const extra = p.key === "source" ? counts(["role"]) : p.key === "deployer" ? counts(["launches", "deployers"]) : "";
+    const title = [p.title, extra].filter(Boolean).join(p.key === "deployer" ? " · " : " ") || undefined;
+    return (
+      <span key={`${p.key}:${i}`} className={`dsc-or-${p.key}`}>
+        {p.href
+          ? <a href={p.href} target="_blank" rel="noopener noreferrer" title={title}>{p.text}</a>
+          : <span title={title}>{p.text}</span>}
+      </span>
+    );
+  };
+  return (
+    <p className="dsc-ft">
+      <span className="dsc-ft-a">
+        {pill}
+        {fresh && <span className="dsc-newp" title={NEW_PILL_TITLE}>new</span>}
+        {shown && shown.text && <b className="dsc-ft-age" title={shown.title}>{shown.text}</b>}
+        {lead ?? of(["source"]).map(one)}
+      </span>
+      {cue}
+      {!lead && of(["own", "label"]).map(one)}
+      {of(["deployer"]).map(one)}
+      {kind}
+      {L && <LineTags L={L} />}
+    </p>
+  );
+}
+
+/// Where a coin's creator fee goes, a small neutral chip on its row ("Holder rewards", "Charity: NASA Alumni League"):
+/// no colour and no icon, since it is a setting and not a promise. A button: a click, a tap or Enter opens its one
+/// sentence in a small popover (a phone has no hover), and Escape, a click elsewhere or leaving it closes it. The popover is drawn on
+/// the page's body, because the row and the card cut what reaches past them. Nothing for an unknown reward.
+export function RewardChip({ r }: { r: CoinReward | null | undefined }) {
+  const v = rewardView(r);
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const btn = useRef<HTMLButtonElement>(null), tip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: Event) => { const t = e.target as Node | null; if (!btn.current?.contains(t) && !tip.current?.contains(t)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const size = () => setOpen(false);
+    document.addEventListener("pointerdown", away, true);
+    document.addEventListener("keydown", key);
+    window.addEventListener("resize", size);
+    return () => { document.removeEventListener("pointerdown", away, true); document.removeEventListener("keydown", key); window.removeEventListener("resize", size); };
+  }, [open]);
+  // under the chip, inside the window; placed again on every render, since a read can move the row while it is open
+  useLayoutEffect(() => {
+    const b = btn.current, t = tip.current;
+    if (!open || !b || !t) return;
+    const at = b.getBoundingClientRect();
+    const under = at.bottom + 6 + t.offsetHeight <= window.innerHeight || at.top - 6 - t.offsetHeight < 0;
+    t.style.left = `${Math.max(8, Math.min(at.left, document.documentElement.clientWidth - t.offsetWidth - 8)) + window.scrollX}px`;
+    t.style.top = `${(under ? at.bottom + 6 : at.top - 6 - t.offsetHeight) + window.scrollY}px`;
+  });
+  if (!v) return null;
+  return (
+    <>
+      <button ref={btn} type="button" className="dsc-rw" title={open ? undefined : v.tip} aria-expanded={open} aria-describedby={open ? id : undefined}
+        onClick={() => setOpen((x) => !x)} onBlur={() => setOpen(false)}>{v.lead}{v.rest && <em>{v.rest}</em>}</button>
+      {open && createPortal(<div ref={tip} id={id} role="tooltip" className="dsc-tip">{v.tip}</div>, document.body)}
+    </>
+  );
+}
+
 /// The "Subject: what happened" line (lib/discover.ts subjectLine), the same on a single coin's card and in a story's
 /// header: the subject in the accent with a colon, then the sentence in a quieter ink with its key points (`L.keys`:
 /// names, the thing that is new, lib/discover.ts keySpans) as <span class="dsc-key">s in the brightest ink, underlined
@@ -111,8 +203,9 @@ export function CuePill({ c }: { c: CueView | null }) {
 /// and it is plain text. Every text is a stranger's or a model's: React text nodes only.
 /// `pill`: a state pill drawn before the subject (a story that left the read). `bare`: an origin line under it already
 /// says who posted and when (OriginLine), so the summary does not say it again (the opened body still does). `foot`: one
-/// more quiet note at the end of the opened body (a News pill's note, for screens that cannot hover).
-export function SubjectLineBlock({ L, pill, bare, foot }: { L: SubjectLine; pill?: ReactNode; bare?: boolean; foot?: string }) {
+/// more quiet note at the end of the opened body (a News pill's note, for screens that cannot hover). `plain`: the badge
+/// and the chips are left out, because the facts line under it draws them (LineTags): the headline has the whole width.
+export function SubjectLineBlock({ L, pill, bare, foot, plain }: { L: SubjectLine; pill?: ReactNode; bare?: boolean; foot?: string; plain?: boolean }) {
   const cls = `dsc-ln${L.tone === "personal" ? " dsc-ln-personal" : L.tone === "light" ? " dsc-ln-light" : ""}${L.quote ? " dsc-ln-quote" : ""}`;
   const inner = (
     <>
@@ -122,10 +215,9 @@ export function SubjectLineBlock({ L, pill, bare, foot }: { L: SubjectLine; pill
         <span className="dsc-ln-h">{L.quote ? `“${L.happened}”` : keySpans(L.happened, L.keys).map((p, i) => (p.key ? <span key={i} className="dsc-key">{p.text}</span> : p.text))}</span>
       </span>
       {/* the meta also carries the mark that the line opens (dsc.css), so a line with something to open keeps it */}
-      {(L.badge || L.chips.length > 0 || (!bare && (L.who || L.when || L.old)) || L.href || L.words || L.quoted) && (
+      {!plain && (L.badge || L.chips.length > 0 || (!bare && (L.who || L.when || L.old)) || L.href || L.words || L.quoted) && (
         <span className="dsc-ln-m">
-          {L.badge && <span className="dsc-ln-ai" title={L.badge.title}>{L.badge.text}<span className="dsc-vh">: {L.badge.title}</span></span>}
-          {L.chips.map((c) => <span key={c.text} className="dsc-ln-chip" title={c.title}>{c.text}<span className="dsc-vh">: {c.title}</span></span>)}
+          <LineTags L={L} />
           {!bare && L.who && <span className="dsc-ln-who">{L.who}</span>}
           {!bare && (L.old ? <span className="dsc-ln-old" title="How old the linked post is">{L.old}</span> : L.when && <span className="dsc-ln-when">{L.when}</span>)}
         </span>

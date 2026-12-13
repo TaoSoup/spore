@@ -1,0 +1,124 @@
+# New view on Discover (Trending | New | Both) and reward types
+
+Owner-approved Dec 13 2026 (third sketch). The approved look is the sketch, not this text: where they differ on
+looks, the sketch wins. Switches: `NEW_VIEW=on|off` (default off) and `REWARDS=on|off` (default off). With both off
+every answer and every byte of work is as before.
+
+## 1. What the reader gets
+
+- A switch in the Discover header: Trending (default) | New | Both. `?view=`, remembered in the browser. Both only from
+  1120 px of width (below it the choice falls back to New for that session; the stored choice is kept).
+- New: pump.fun coins launched in the last 60 minutes, newest launch first, on the same cards as Trending. Launches with
+  the same name (normalised) or the same linked post are one card.
+- Min mcap: $2.5k / $4k (default) / $10k. Min holders: Any / 5+ (default) / 12+. Applied in the page, remembered.
+- Status line: "13 coins shown of 1,723 launched in the last hour".
+- Every coin row, in both lists: 56 px rounded-square logo, reward chip, holders, share of the top 10 (single views
+  only), a buyers/sellers bar under the buyers figure.
+- Both: two equal columns; title, toolbar, status line, table heading and first card start at the same height; same
+  column tracks, same header height (74 px) and row height (72 px). No attention chart in Both.
+
+## 2. Hard limits
+
+- No request to Helius or to `RPC_URL` is added by this feature, ever. `RPC_URL` may be a metered Helius endpoint.
+  The reward reads use their own `Rpc` client on `REWARDS_RPC_URL` (default `https://api.mainnet-beta.solana.com`);
+  a value whose host contains "helius" is refused at start (the reads stay off, one log line). No fallback.
+- Nothing on the event loop for more than ~15 ms at a time: builds run through `lib/sliced.mjs`, reads of many trades
+  are paged with yields, PDA searches yield every 16.
+- Nothing is blocked or hidden for crude text.
+- No label is ever guessed: unknown, unread or failed means no label.
+- Others have uncommitted edits in lib/coinrows.mjs, index.mjs, lib/themes.mjs, lib/config.mjs, lib/db.mjs: change only
+  what this needs, keep their lines as they are.
+
+## 3. Server
+
+### 3.1 `lib/rewards.mjs`
+`rewardOf(mint)` (memory only, sync) → `null` or `{ kind, text, name, pct, title }`:
+
+| kind | when | text |
+|---|---|---|
+| `holders` | `holderReward` | Holder rewards |
+| `creator` | not holder reward, creator is not `feeSharingConfigPda(mint)`, and the curve was re-read after the launch (`refreshedAt > createdAt`); or a config paying the named creator 100 % | Creator rewards |
+| `charity` | config pays only DonationFeePda accounts and every config id resolved to one beneficiary of type `charity`, available | Charity (`name` = the charity when there is exactly one) |
+| `donation` | as above, but not resolved, opted out, or another type | Donation via donate.gg |
+| `github` | one recipient, a SocialFeePda of platform 2 | GitHub account (`name` = login when resolved) |
+| `split` | 2+ recipients not all donations | Fee split (`pct` = the donation share when there is one) |
+| `other` | one recipient that is neither the creator nor one of the above | Other wallet |
+
+- A coin created before 2026-09-12 00:00 UTC gets a label only when `holderReward` (old cashback coins look the same).
+- `title` (tooltip), exactly:
+  - holders: "The creator fee is set aside for holders, not the creator. pump.fun sends the payouts and decides who qualifies."
+  - creator: "The creator fee goes to the wallet named as this coin's creator."
+  - charity: "The creator fee is set to go to donate.gg for this listed charity. The charity may not have agreed, and donate.gg may keep a cut."
+  - donation: "The creator fee is set to go to donate.gg. We could not confirm who receives it."
+  - github: "The creator fee is set aside for this GitHub account. Its owner may know nothing about this coin, and the fee may never be claimed."
+  - split: "The creator fee is divided between several recipients in fixed shares."
+  - other: "The creator fee goes to a different wallet from the one named as creator at launch. We can't tell who owns it."
+- Decoding: `PUMP_SDK.decodeSharingConfig` (also `adminRevoked`), `decodeDonationFeePda`, `decodeSocialFeePda`, each only
+  on an account owned by the pump_fees program with the right discriminator. Verify against the installed SDK.
+- Reads: `note(mints)` is called by the list builds for the coins they list and nothing else; a small queue reads configs
+  then recipients, 100 accounts a call, at most 10 calls a minute, retried with growing waits. Results in sqlite
+  (`coin_rewards`: mint, recipients json, locked, at; `reward_names`: kind+id → name, type, ok, at). A locked config
+  (`adminRevoked`) is re-read after 7 days, an open one after 1 h, and only while listed.
+- A recipient whose account is not there yet (an escrow made after the launch) is asked again after 1, 2, 4 … minutes.
+- Names: `REWARD_NAMES=on|off` (default on with REWARDS=on): `https://api.donate.gg/api/v2/configs/<id>/beneficiaries` (at most 10
+  a minute) and `https://api.github.com/user/<id>` (at most 40 an hour), each id once, kept 7 days, a failure retried
+  after 1 h (an earlier name stands meanwhile, 14 days at most; a 404 or 410 drops it at once); 8 s timeout, answers capped at 256 KB, no redirects to other hosts, a generic User-Agent, ids validated
+  before they go in a URL. Names are outside text: plain strings, control characters removed, cut at 80.
+- Holder-reward coins: `creator` is a program account, never a person. `deployer` on such rows and origins is null.
+
+### 3.2 `lib/holder-book.mjs`
+Holders counted from the trades Spore stored, for coins launched in the last 24 h that a list shows (or the New build
+considers): net tokens per wallet (buys minus sells) → `of(mint)` = `{ n, top10Pct }` or null until loaded. Loaded once in
+pages with yields from sqlite, kept current from `recordTrade`/`storeFilled` (no double count: same identity as the
+stored row), dropped after 10 minutes unlisted, at most 600 coins. Unknown (null) when the stored trades do not start at
+the launch (trimmed or missed) or a wallet's balance is below zero by more than 1 % of supply.
+
+Changed after the review of Dec 13 2026, for the owner to confirm: by the rule above nearly every coin that really has
+holders was unknown (tokens sent between wallets), so the default New list was almost empty. A coin whose sums are off by
+5 % of supply or less, with at most two wallets below zero for every three holders, now has an approximate count,
+`{ n, top10Pct: null, approx: true }`: the holders less one for each wallet below zero, two digits kept ("about 850
+holders"). Beyond that it is still null. Limits and the check on chain: the head of `lib/holder-book.mjs`.
+
+### 3.3 Coin rows
+`row().tf.sellers`: distinct wallets with a $1+ sale in the window (same pass and same minimum as `buyers`). Every row of /api/stories and /api/new
+gains `reward` (REWARDS=on) and `holders` (either switch on); absent otherwise. /v1, /api/trending and wake-up rows unchanged.
+
+### 3.4 `GET /api/new` (lib/new-coins.mjs; 404 with NEW_VIEW=off)
+One body for everybody, built at most every 5 s from the same snapshot as the stories (stale-while-revalidate, the same
+encoding path as /api/stories):
+`{ asOf, tf: "5m", windowS: 3600, floorMcap: 2500, launched, coins, cards }`
+- `launched`: every pump.fun launch of the last hour, from memory counts the server already keeps; null when it has none.
+- Candidates: tracked coins created in the last hour with mcap >= floorMcap (not `thin` junk), Discover-only ones included.
+- A card: `{ key, kind: "new", coins: [row…], line, post, origin, firstAt, lastAt, launch: { name, wallets, coins } | null, buyers5m }`.
+  Rows as /api/stories rows (`storyLine`, `deployer`, `parent`, `narrative` where known), most 5-minute buyers first.
+  `key` is stable while the card lives (the oldest coin's mint). `launch`: distinct creators and launches of that name in
+  the last hour, all launches counted. Cards: newest `lastAt` first; a card keeps its place when one more coin joins it
+  (order by the newest coin at the time the card first appeared).
+- `line`, by the existing story-line code: the model's line; else the coin's description in quotes; else the linked
+  post's words in quotes; else null (the page writes "launched 4m ago by 7xKp…3f"). Never "No story yet".
+- `post`: the X post the card's coins link, as a stories card's, in its `unread` form while nothing is stored of it;
+  `origin.source` names it either way, so "No post or link" is said only when no coin links one.
+- The build asks the tagger nothing new and queues no chain read except `rewards.note`.
+- Plain SOL launches the trend gate turned down are not listed. Count them only (shadow): launches still watched with mcap
+  >= $4k and 5+ holding wallets, `missed` in health, so the owner can decide later with a number.
+
+### 3.5 Health
+`newView: { mode, builds, lastMs, maxSliceMs, cards, coins, launched, missed }`,
+`rewards: { mode, rpcCalls, rpcErrors, known by kind, queued, nameCalls, nameErrors, lastError }`, `holderBook: {…}`.
+
+## 4. Page (web/)
+
+- Visual source: the approved sketch. Files: `inner3.js` (markup), `build3.cjs` (CSS), screenshots `s3-both.png`, `s3-new.png`,
+  `s3-tr.png`, `s3-ph.png`.
+- The one card (`Entry`) and the one row (`CoinRow`) serve every list, the dust included; no second card component.
+- Everything the cards do today stays: post one tap away, kind and cue pills, updates, earlier post, also about, wave
+  leads, copies, safety chips, the chart (also from "Chart ›" in Both), left/moved states, live prices and flashes,
+  blocked coins, held order, keyboard use, `prefers-reduced-motion`, forced colours.
+- New: read every 10 s by the same `useHeld`; a new card slides in at the top with a lime left edge and a "new" pill for 60 s;
+  while the list is in use or the page is scrolled past its top, new cards wait behind a "Show 2 new" button in the status line. A
+  card that falls below the minimums is dimmed ("below $4k") and goes at the next idle read.
+- Filters and view choice in one pure module with tests (`web/src/lib/discover-new.ts`).
+- The reward chip is a button with a popover (click or tap; Escape or a click elsewhere closes it), neutral colours.
+- An older server (no `reward`, `holders`, `sellers`; 404 on /api/new): Trending as before, New says
+  "New coins are not switched on yet." No errors in the console.
+- Both reads both lists; a hidden list is not read.

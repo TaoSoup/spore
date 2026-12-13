@@ -49,6 +49,10 @@ import { createImageGen, imageUrlFor } from "./lib/agents-live/imagegen.mjs";
 import { createBriefStore } from "./lib/agents/brief.mjs";
 import { StoryGroups } from "./lib/story-groups-live.mjs";
 import { loadSubjects, TABLE_URL } from "./lib/subjects.mjs";
+import { HolderBook } from "./lib/holder-book.mjs";
+import { Rewards, rewardsRpc } from "./lib/rewards.mjs";
+import { RewardNames } from "./lib/reward-names.mjs";
+import { NewCoins, warmLines } from "./lib/new-coins.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const log = {
@@ -254,10 +258,23 @@ model.profiles = profiles; // the stories build, the profile endpoint and health
 // wallets of launches it watches. Started before the indexer, so the restored launches are in place for the first create.
 waves?.attach({ posts: narrative?.posts ?? null, narr: narrTags ?? null, gate: indexer.gate ?? null });
 waves?.start();
+// NEW_VIEW / REWARDS (docs/NEW-VIEW-SPEC.md 3; both off by default: nothing is constructed). The holder book counts the
+// holders of the last day's listed coins from the stored trades (the model feeds it); the rewards read where a listed
+// coin's creator fee goes, on their own public RPC client, never RPC_URL or RPC_USER_URL; the new coins are GET /api/new.
+const holderBook = cfg.newView.mode === "on" || cfg.rewards.mode === "on" ? new HolderBook({ model, db, log }) : null;
+const rewards = cfg.rewards.mode === "on"
+  ? new Rewards({ model, db, log, rpc: cfg.rewards.refused ? null : rewardsRpc({ url: cfg.rewards.rpcUrl, log }), names: cfg.rewards.names ? new RewardNames({ db }) : null })
+  : null;
+model.holderBook = holderBook;
+if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } });
+const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, log }) : null;
+if (newCoins) warmLines();
+if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);
+if (newCoins) log.info(`new view: on (GET /api/new${waves ? "" : "; WAVES is off: launches are not counted"})`);
 const app = createApp({
   model, indexer, rpc, hub, images, meta, metahost, treasury, metaDir: cfg.metaDir, platformWallet: cfg.platformWallet, splitBps: cfg.splitBps, launchFeeSol: cfg.launchFeeSol,
   distDir: cfg.distDir, origins: cfg.origins, log, rates: cfg.rates, trustProxy: cfg.trustProxy, hsts: cfg.hsts, logSample: cfg.logSample, pagesDomain: cfg.pagesDomain, cspConnect: cfg.cspConnect,
-  apiKeys, publicUrl: cfg.publicUrl, v1Limits: cfg.v1Limits, jupiter, pnl, tradeFill, chartHistory, narrative, holders, narrTags, postLines, storyLinks, burstLinks,
+  apiKeys, publicUrl: cfg.publicUrl, v1Limits: cfg.v1Limits, jupiter, pnl, tradeFill, chartHistory, narrative, holders, narrTags, postLines, storyLinks, burstLinks, newCoins, rewards, holderBook,
   agents: { registry: agentRegistry, runner: agentRunner, mode: cfg.agents.mode, cooldownMin: cfg.agents.cooldownMin, dataDir: cfg.dataDir, vault: agentVault, live: liveAgents, briefs: agentBriefs },
 });
 
@@ -332,7 +349,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

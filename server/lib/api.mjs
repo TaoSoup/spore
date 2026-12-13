@@ -309,7 +309,7 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
 }
 
 export function createApp({ model, indexer, rpc, hub, images, meta, metahost = null, treasury = null, metaDir = null, platformWallet, splitBps, launchFeeSol = DEFAULT_LAUNCH_FEE_SOL, distDir, origins = [], log = console,
-  rates = null, jupiter = null, trustProxy = "loopback", hsts = "auto", logSample = 0.1, pagesDomain = null, cspConnect = [], apiKeys = null, publicUrl = DEFAULT_PUBLIC_URL, v1Limits = {}, agents = null, card = null, pnl = null, tradeFill = null, chartHistory = null, narrative = null, holders = null, narrTags = null, postLines = null, storyLinks = null, burstLinks = null, now = Date.now }) {
+  rates = null, jupiter = null, trustProxy = "loopback", hsts = "auto", logSample = 0.1, pagesDomain = null, cspConnect = [], apiKeys = null, publicUrl = DEFAULT_PUBLIC_URL, v1Limits = {}, agents = null, card = null, pnl = null, tradeFill = null, chartHistory = null, narrative = null, holders = null, narrTags = null, postLines = null, storyLinks = null, burstLinks = null, newCoins = null, rewards = null, holderBook = null, now = Date.now }) {
   const app = express();
   const startedAt = nowS();
   const launchFee = launchFeeOf(launchFeeSol, platformWallet);
@@ -431,7 +431,8 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
   // While a pass runs, the last counts (under 15 s old, model STATS_STALE_MS) are served at once.
   app.get("/api/stats", wrap(async (req, res) => sendCachedJson(req, res, await model.statsAsync({ stale: true }), { maxAge: 3 })));
   app.get("/api/health", (req, res) => {
-    const h = { ...healthOf({ model, indexer, hub, images, meta, metahost, treasury, rpc, startedAt, v1, agents: ag }), jupiter: jupiter ? jupiter.snapshot() : null, pnl: pnlOf.snapshot(), fill: fillOf?.snapshot() ?? null, history: histOf?.snapshot() ?? null, narrative: narrOf?.snapshot() ?? null, wakeups: wake.snapshot(), coinRows: rows.snapshot(), attention: model.attention?.snapshot?.() ?? null, checkpoint: model.db?.checkpointer?.snapshot?.() ?? null, storyGroups: model.storyGroups ? { ...model.storyGroups.stats } : null, narrTags: narrTags?.snapshot?.() ?? { on: false }, postLines: postLines?.snapshot?.() ?? { on: false }, storyLinks: rows.linksSnapshot?.() ?? { mode: "off" }, burstLinks: rows.burstsSnapshot?.() ?? { mode: "off" } };
+    const h = { ...healthOf({ model, indexer, hub, images, meta, metahost, treasury, rpc, startedAt, v1, agents: ag }), jupiter: jupiter ? jupiter.snapshot() : null, pnl: pnlOf.snapshot(), fill: fillOf?.snapshot() ?? null, history: histOf?.snapshot() ?? null, narrative: narrOf?.snapshot() ?? null, wakeups: wake.snapshot(), coinRows: rows.snapshot(), attention: model.attention?.snapshot?.() ?? null, checkpoint: model.db?.checkpointer?.snapshot?.() ?? null, storyGroups: model.storyGroups ? { ...model.storyGroups.stats } : null, narrTags: narrTags?.snapshot?.() ?? { on: false }, postLines: postLines?.snapshot?.() ?? { on: false }, storyLinks: rows.linksSnapshot?.() ?? { mode: "off" }, burstLinks: rows.burstsSnapshot?.() ?? { mode: "off" },
+      ...(newCoins ? { newView: newCoins.snapshot() } : null), ...(rewards ? { rewards: rewards.snapshot() } : null), ...(holderBook ? { holderBook: holderBook.snapshot() } : null) };
     res.status(!h.ok && req.query.strict != null ? 503 : 200).json(h);
   });
 
@@ -774,6 +775,14 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
     const tf = tfOf(req, res);
     if (!tf) return;
     const body = await rows.stories(tf, { stale: true });
+    let prep = storyBytes.get(body);
+    if (!prep) storyBytes.set(body, prep = prepareJson(body));
+    return sendPrepared(req, res, prep, WAKE_CACHE);
+  }));
+  // The last hour's launches (README §API, lib/new-coins.mjs; NEW_VIEW=on, else 404 as any unknown route): one sliced
+  // build per coin-row snapshot for everybody, served stale while it is rebuilt and encoded once, as the stories are.
+  if (newCoins) app.get("/api/new", wrap(async (req, res) => {
+    const body = await newCoins.serve({ stale: true });
     let prep = storyBytes.get(body);
     if (!prep) storyBytes.set(body, prep = prepareJson(body));
     return sendPrepared(req, res, prep, WAKE_CACHE);

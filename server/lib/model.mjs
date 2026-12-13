@@ -638,7 +638,7 @@ export class Model {
    * is tracked: one Map lookup per trade otherwise. It is asked for a replayed trade too, since the wallet may have
    * become tracked between the two deliveries; its own primary key keeps the row single.
    */
-  recordTrade(t) { const fresh = this.db.insertTrade(t); if (fresh) { this.activity.record(t); this.wakeups.record(t); this.coinRows.record(t); this.attention?.record(t); } this.walletTrades?.onTrade(t); this.#bump(); return fresh; }
+  recordTrade(t) { const fresh = this.db.insertTrade(t); if (fresh) { this.activity.record(t); this.wakeups.record(t); this.coinRows.record(t); this.attention?.record(t); this.holderBook?.record(t); } this.walletTrades?.onTrade(t); this.#bump(); return fresh; }
   /**
    * A trade read back from the chain (lib/trade-fill.mjs): stored, and kept for a tracked trader. Nothing else, for these reasons:
    * - Activity is not fed: its ring is time-ordered, and an hours-old row would stay counted about a day too long. The
@@ -649,9 +649,10 @@ export class Model {
    * - Never upsertCoin: the event's reserves are old.
    * - Never an SSE "trade" event: the print is not fresh.
    * The coin rows (lib/coinrows.mjs) do take a row of their last hour: their numbers are counts over a window, and a
-   * filled row of that hour is a trade the window missed (an older one is ignored there).
+   * filled row of that hour is a trade the window missed (an older one is ignored there). So does the holder book
+   * (lib/holder-book.mjs, when the server runs one): a balance is a sum, whatever the order.
    */
-  storeFilled(t) { const fresh = this.db.insertTrade(t); if (fresh) this.coinRows.record(t); this.walletTrades?.onTrade(t); return fresh; }
+  storeFilled(t) { const fresh = this.db.insertTrade(t); if (fresh) { this.coinRows.record(t); this.holderBook?.record(t); } this.walletTrades?.onTrade(t); return fresh; }
   touch(mint) { this.touched.set(mint, Date.now()); }
 
   // ---------------------------------------------------------------- "ours" (DESIGN §11.1)

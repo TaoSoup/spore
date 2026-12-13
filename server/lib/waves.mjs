@@ -203,6 +203,17 @@ export class NameWaves {
     this.#advance(Math.floor(this.now() / 1000));
     return this.byCreator.get(creator) ?? 0;
   }
+  /**
+   * The launches after `from` (unix s) as the ring keeps them, newest first, or null when this process records none. Read
+   * only. Arrival order is launch order within seconds, so the walk back stops a little past `from`. Not a rule input:
+   * lib/new-coins.mjs counts the last hour's launches and names from it.
+   */
+  launchesSince(from) {
+    if (!this.started || this.off) return null;
+    const out = [];
+    for (let i = this.a.length - 1; i >= this.c24; i--) { const L = this.a[i]; if (L.t > from) out.push(L); else if (L.t < from - 120) break; }
+    return out;
+  }
   /** When `mint` launched (unix s) if its launch is in the 24 h ring, else null. Not a rule input: lib/profiles.mjs reads it. */
   launchedAt(mint) {
     if (!this.started || this.off || typeof mint !== "string") return null;
@@ -301,6 +312,8 @@ export class NameWaves {
     const base = this.counts?.base ?? null;
     const fs = nameFeatures(e.name, e.symbol, base ? base.vocab() : null);
     const L = { mint: e.mint, t, seen: seenMs, creator: e.creator, name: e.name ?? "", symbol: e.symbol ?? "", bh: base?.H ?? null, home: null, pend: null, final: false, gone: false, i: 0, tracked: trackedAtLaunch(e),
+      // who launched it: a holder-reward coin's creator is an account of its own, so its signer (read by lib/new-coins.mjs only)
+      by: e.isHolderReward ? e.user ?? null : e.creator,
       feats: fs.map((x) => ({ ...x, ctx: nameRest(e.name, x.f, x.how, x.other) })) };
     const na = hasNonAscii(e.name, e.symbol);
     this.stats.launches++; if (na) this.stats.nonAscii++;
