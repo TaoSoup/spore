@@ -585,7 +585,12 @@ export type NewLaunch = { name: string | null; wallets: number; coins: number };
 /// and `buyers5m` null when not known).
 export type NewCopy = { mint: string; symbol: string | null; createdAt: number; mcapUsd: number | null; buyers5m?: number | null };
 /// `copies` / `copiesN` (a newer server; absent when there are none): those launches, at most 20, and how many there are.
-export type NewCard = { copies?: NewCopy[]; copiesN?: number; key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
+/// `older` (a server with OG_TAG=on; absent when it knows nothing to say): older coins of the card's name, at most 2. `tag` "og"
+/// the most traded one, "older" one of two near each other (or one that went `quiet`), "also" another that still trades.
+/// `olderN` the other older ones it knows (absent until counted), `olderLive` how many of those still trade. Of the coins
+/// Spore knows, never of all there are.
+export type OlderCoin = { mint: string; name: string | null; symbol: string | null; image: string | null; createdAt: number | null; firstSeenAt?: number | null; mcapUsd: number | null; volume24hUsd: number; tag: "og" | "older" | "also"; quiet?: boolean };
+export type NewCard = { older?: OlderCoin[]; olderN?: number; olderLive?: number; copies?: NewCopy[]; copiesN?: number; key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
 export type NewCoins = { asOf: number; tf?: Tf; windowS?: number; floorMcap?: number; launched?: number | null; coins?: number; cards: NewCard[] };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last
 /// 15 min (`sinceStart` null) and the other figures null or 0. 404 for a mint the server does not know.

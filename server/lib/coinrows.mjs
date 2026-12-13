@@ -1185,6 +1185,7 @@ export class CoinRows {
    * Remembered for the process's life on purpose: the per-mint trim deletes a busy coin's oldest rows, so a fresh read
    * would move the time forward and "seen 40m+" would shrink; the first value read stays a true lower bound.
    */
+  firstSeenOf(mint) { return this.#firstSeenOf(mint); }
   #firstSeenOf(mint) {
     const F = this.firstSeen;
     if (F.has(mint)) return F.get(mint);

@@ -53,6 +53,7 @@ import { HolderBook } from "./lib/holder-book.mjs";
 import { Rewards, rewardsRpc } from "./lib/rewards.mjs";
 import { RewardNames } from "./lib/reward-names.mjs";
 import { NewCoins, warmLines } from "./lib/new-coins.mjs";
+import { OlderNames } from "./lib/older-names.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const log = {
@@ -268,7 +269,7 @@ const rewards = cfg.rewards.mode === "on"
   : null;
 model.holderBook = holderBook;
 if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } });
-const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, log }) : null;
+const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, log }) : null;
 model.newCoins = newCoins; // told of each live trade: a new launch crossing a minimum is announced at once (SSE `newcoins`)
 if (newCoins) warmLines();
 if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);

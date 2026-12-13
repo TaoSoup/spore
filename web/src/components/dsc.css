@@ -283,6 +283,24 @@
 .dsc-copy-mint { font-family: var(--mono); color: var(--ink-2); text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 2px; }
 .dsc-copy-mint:hover, .dsc-copy-mint:focus-visible { color: var(--ink); }
 .dsc-copy-facts { min-width: 0; }
+/* an older coin of a New card's name: one slim line in the same columns, the whole of it a link; only the OG is tinted */
+.dsc-old { border-top: 1px solid var(--line-soft); }
+.dsc-old > a { display: grid; grid-template-columns: var(--dsc-cols); align-items: center; gap: 0 var(--dsc-gap); height: 40px; padding: 0 12px; color: var(--ink-2); white-space: nowrap; }
+.dsc-old > a:hover { text-decoration: none; background: var(--accent-soft); }
+.dsc-old > a:focus-visible { outline-offset: -2px; }
+.dsc-old.t-og > a:not(:hover) { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.dsc-old.quiet > a { opacity: .6; }
+.dsc-old-lg { justify-self: center; flex: none; display: block; }
+.dsc-old-id { display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+.dsc-old-id b { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font: 600 14px/20px var(--mono); color: var(--ink); }
+.dsc-old-tag, .dsc-old-age { flex: none; }
+.dsc-old-tag { padding: 0 6px; border: 1px solid var(--line-2); border-radius: 5px; font: 600 11px/17px var(--sans); color: var(--ink-2); }
+.dsc-old.t-og .dsc-old-tag { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.dsc-old-age { font: 12px/16px var(--mono); color: var(--muted); }
+.dsc-old-n { justify-self: end; font: 500 13px/17px var(--mono); color: var(--ink); }
+.dsc-old-n small { font: 11px/13px var(--sans); color: var(--muted); }
+.dsc-old-go { text-align: center; font-size: var(--fs-sm); color: var(--accent); }
+.dsc-old-more { flex: none; font-size: var(--fs-xs); color: var(--muted); }
 .dsc-x { flex: none; color: var(--muted); }
 
 /* the story's chart, inside the card between its header and its rows: a fixed height in every state (reading, failed,
@@ -338,6 +356,11 @@
   .dsc-cols .dsc-chart, .dsc-coin .dsc-chart { display: none; }
   .dsc-age-w, .dsc-cue-full { display: none; }
   .dsc-cue-short { display: inline; }
+  /* an older coin's line no longer follows the columns: who it is at the left, its two figures and the arrow at the right */
+  .dsc-old > a { display: flex; gap: 10px; }
+  .dsc-old-id { flex: 1 1 auto; }
+  .dsc-old-n { flex: none; }
+  .dsc-old-sp, .dsc-old .dsc-chart, .dsc-old-go .w { display: none; }
 }
 /* a list too narrow for those tracks and still wide enough for a table (each half of Both from about 1100 to 1320 px):
    the same columns, closer, and the holders under the reward when they do not fit beside it (the row stays 72 px);
@@ -395,6 +418,14 @@
   .dsc-hx-more { padding: 0 10px 8px; }
   .dsc-hx-facts { flex-wrap: wrap; padding: 6px 10px; white-space: normal; }
   .dsc-copyrow { padding-left: 10px; }
+  .dsc-old > a { gap: 8px; padding: 0 10px; }
+  .dsc-old-id { gap: 6px; }
+  .dsc-old-id b { font-size: 13px; }
+  .dsc-old-n { font-size: 12px; }
+  .dsc-old-age { font-size: 11px; }
+  .dsc-old-age .w, .dsc-old-id .dsc-coin-nm { display: none; }
+  /* the older ones are said; why this coin is the one shown gives way */
+  .dsc-old-more + .dsc-others-why { display: none; }
   .dsc-st-more { padding: 7px 10px; }
   .dsc-sc { padding: 8px 10px; }
 }

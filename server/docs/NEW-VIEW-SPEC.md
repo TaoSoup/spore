@@ -148,3 +148,22 @@ Design by Fable. This replaces the order of `line` in 3.4 and "the build asks th
 - Health: `newView.headers` (what the last list's coins were headed by), `postAsked`, `postRefused`, `nudgesText`; the posts' `newUsed`.
 
 **Details that fail to load (Dec 13).** A listed launch, or one at $4k or more, whose metadata file could not be read is tried again 5, 10, 20, 40, 80, 160 and 300 s after each failure (lib/meta.mjs `hurry`), two such files at once at most, and then on the usual backoff. The quick tries are not counted in the stored row. While they run the card says "reading its details", after them "its details could not be read". Health: `meta.run.quick` (tries) and `quickFetched`.
+
+## 8. The OG and other older coins of a name (Dec 13 2026, `OG_TAG=on`)
+The owner: a token is often launched again a day or more later, and people then buy the OG, which is not always the first one
+launched. Sketch A (its own row) chosen by the owner; design by Fable.
+- **The row.** Under the new coin, at most two slim lines: tag, ticker, age, market cap, 24 h volume, "View". The whole line opens the
+  coin's page; there is no Buy on it, so the one on the card is always the new coin's. The new coin gets a "new" tag beside them.
+- **OG**: the same name (twinPart; the ticker alone is noise), launched an hour or more before the card's first coin of it, the most 24 h
+  volume, a trade in the last 30 min, a $20K+ market cap and $25K+ in 24 h (once tagged: 60 % of both).
+- **Older**: two whose volumes are near each other (the second at half the first's or more): neither is called the OG.
+- **Also trading**: over an hour old, a trade in the last 30 min, $5K+ in 24 h.
+- A tag moves only when the change held for 15 minutes, at once when the tagged coin stops qualifying. A row once shown stays, dimmed
+  and "quiet" when it stops trading, unless two that do trade need the places. With the list in use no row and no line comes, goes or moves.
+- **The rest** is counted: "40 older, quiet", or "7 more older" while some of them trade. A coin whose launch was not seen is aged from its
+  first stored trade ("12d+") and is not in the count.
+- A card of several names (joined by one post) shows only older coins named like a coin it draws, and no count.
+- Spore does not know every coin: a card with none says nothing, never that there is none.
+- Cost: names of the coins traded in 24 h (about 13,000 names) every 30 s; a count over all 860,000 names, 0.25 s of CPU in slices, at most once a
+  minute, each name again after 30 min. No request of any kind.
+- On Dec 13's list (66 cards): 17 had a row, 6 an OG.

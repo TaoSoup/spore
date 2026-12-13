@@ -13,7 +13,7 @@
 // the busy coins) is listed like any other: unknown is not a small number. The status line says in words how many of the coins
 // shown have no count. Only one whose whole life is inside the 5-minute window, with fewer buyers in it than the minimum,
 // is left out: nobody else can hold it.
-import type { CoinHolders, CoinReward, CoinRow, NewCard, NewCoins, NewCopy, StoryCard, StoryRow } from "./api";
+import type { CoinHolders, CoinReward, CoinRow, NewCard, NewCoins, NewCopy, OlderCoin, StoryCard, StoryRow } from "./api";
 import {
   COIN_LINE_TITLE, NO_SOURCE_TEXT, carryLive, liveRows, originParts, relTime, rowAge, rowLine, subjectLine, storySplit, tfTotals,
   type LiveTrade, type OneEntry, type OriginPart, type SafetyChip, type StoryCardShown, type StoryShown, type SubjectLine,
@@ -170,7 +170,7 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
         return n ? mark(n, min) : { ...r, left: true, moved: listed.has(r.mint) };
       });
       // a header that said something never goes back to saying less while the list is in use
-      cards.push({ ...c, ...f, line: f ? f.line ?? c.line : c.line, uid: c.uid, coins, hidden: holdHidden(c.hidden, f, min, asOf) });
+      cards.push({ ...c, ...f, ...holdOlder(c, f), line: f ? f.line ?? c.line : c.line, uid: c.uid, coins, hidden: holdHidden(c.hidden, f, min, asOf) });
     }
   }
   for (const f of all) {
@@ -301,6 +301,47 @@ export function whyShown(shown: readonly NewRow[], hidden: HiddenLaunches | null
 export const copyWords = (k: NewCopy, nowS: number): string =>
   [finite(k.mcapUsd) && k.mcapUsd > 0 ? `${usd(k.mcapUsd)} market cap` : "market cap not known", finite(k.createdAt) && k.createdAt > 0 ? `launched ${relTime(k.createdAt, nowS)}` : ""].filter(Boolean).join(" · ");
 
+// ---- older coins of a New card's name
+
+/// A name as the server compares it (server/lib/stories.mjs twinPart): letters, marks and digits, lower-cased.
+export const nameKey = (s: unknown): string => (typeof s === "string" ? s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, "") : "");
+/// One row under the new coin: its tag ("OG", "Older", "Also trading") and its figures. `key`: the name it shares (nameKey).
+/// `name`: only on a card whose coins have several names, where the ticker alone does not say which of them this one is older than.
+export type OlderRow = { mint: string; key: string; tag: OlderCoin["tag"]; label: string; title: string; symbol: string; name: string | null; image: string | null; age: string; mcap: string; vol: string; quiet: boolean };
+const OLDER_TAG: Record<OlderCoin["tag"], { label: string; title: string }> = {
+  og: { label: "OG", title: "The most traded older coin with this name that Spore knows. Measured by volume, not checked." },
+  older: { label: "Older", title: "An older coin with this name. One is called the OG only while it clearly trades the most." },
+  also: { label: "Also trading", title: "Another older coin with this name that still trades" },
+};
+export const OLDER_QUIET_TITLE = "An older coin with this name that has gone quiet: little or no trading now";
+export const OLDER_MORE_TITLE = "Other coins with this name, launched more than an hour ago, that Spore knows";
+const olderOf = (c: Pick<NewCard, "older"> | undefined): OlderCoin[] => (Array.isArray(c?.older) ? c.older.filter((x) => !!x && typeof x.mint === "string" && Object.prototype.hasOwnProperty.call(OLDER_TAG, x.tag)) : []);
+export function olderRows(c: Pick<NewCard, "older" | "coins">, nowS: number): OlderRow[] {
+  const on = new Set(c.coins.map((r) => r.mint)), names = new Set(c.coins.map((r) => nameKey(r.name)));
+  // a card joined by one post can have several names, and the reader's minimums may leave out the coin this one is older than
+  return olderOf(c).filter((x) => !on.has(x.mint) && names.has(nameKey(x.name))).map((x) => {
+    const quiet = x.quiet === true, t = OLDER_TAG[x.tag], tick = plain(x.symbol, 20), age = rowAge({ createdAt: x.createdAt, firstSeenAt: x.firstSeenAt }, nowS).text.replace(/^seen /, "");
+    return {
+      mint: x.mint, key: nameKey(x.name), tag: x.tag, label: t.label, title: quiet ? OLDER_QUIET_TITLE : t.title, symbol: tick ? `$${tick}` : short(x.mint),
+      name: names.size > 1 ? plain(x.name, 60) || null : null, image: x.image ?? null, age: age === "—" ? "" : age,
+      mcap: finite(x.mcapUsd) && x.mcapUsd > 0 ? usd(x.mcapUsd) : "—", vol: finite(x.volume24hUsd) ? usd(x.volume24hUsd) : "—", quiet,
+    };
+  });
+}
+/// The older coins of the name that have no row: "40 older, quiet"; while some of them still trade, only how many there are.
+export function olderMore(c: Pick<NewCard, "olderN" | "olderLive">): string | null {
+  const n = whole(c.olderN);
+  return !n ? null : whole(c.olderLive) > 0 ? `${count(n)} more older` : `${count(n)} older, quiet`;
+}
+/// With the list in use no such row and no such line comes, goes or moves (a Buy button may be under the mouse): the rows on
+/// screen take the read's figures and tags, the rest waits.
+function holdOlder(was: NewCardShown, read: NewCard | undefined): Pick<NewCard, "older" | "olderN" | "olderLive"> {
+  const by = new Map(olderOf(read).map((x) => [x.mint, x] as const));
+  // one the read no longer has gives up the OG tag when another has it now: never two on a card
+  const og = [...by.values()].filter((x) => x.tag === "og").map((x) => nameKey(x.name));
+  return { older: was.older?.map((x) => by.get(x?.mint) ?? (x?.tag === "og" && og.includes(nameKey(x.name)) ? { ...x, tag: "older" as const } : x)), olderN: was.olderN, olderLive: was.olderLive };
+}
+
 // ---- a New card's header
 
 /// How long a card that joined the list on screen carries its "new" pill and its lime edge.
@@ -380,7 +421,7 @@ export const LAUNCH_AGE_TITLE = "When it launched";
 /// the minimums, only the card's own post stays as the source, and the launcher is the shown coin's own. `facts`: how many wallets launched this name, when at least
 /// LAUNCH_MIN_WALLETS did, and how many of them the card draws now (`open`: the reader opened its other rows). `saysDeployer`: the line itself is "launched 4m ago by 7xKp…3fAb", so the header and the row do
 /// not say that wallet again.
-export type NewHead = { hidden: HiddenLaunches | null; why: string | null; line: SubjectLine; age: string; origin: OriginPart[] | null; launch: { wallets: string; coins: string; shown: string } | null; saysDeployer: boolean; fresh: boolean; below: boolean; coinHref: string };
+export type NewHead = { older: OlderRow[]; olderMore: string | null; hidden: HiddenLaunches | null; why: string | null; line: SubjectLine; age: string; origin: OriginPart[] | null; launch: { wallets: string; coins: string; shown: string } | null; saysDeployer: boolean; fresh: boolean; below: boolean; coinHref: string };
 export type NewEntry = OneEntry & { nw: NewHead };
 export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000, open = false, min: NewMin = DEFAULT_MIN): NewEntry {
   const c = ownPost(card0);
@@ -401,6 +442,7 @@ export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000,
   return {
     key: `new:${c.uid}`, card, rows: c.coins, head: !one, ...t, left, moved: left && c.coins.every((x) => x.moved === true),
     nw: {
+      older: olderRows(c, nowS), olderMore: olderMore(c),
       hidden: card0.hidden ?? null, why: whyShown(card0.coins, card0.hidden ?? null, min), line, saysDeployer, age: newAge(c, nowS), origin,
       launch: w >= LAUNCH_MIN_WALLETS && n >= w ? { wallets: count(w), coins: count(n), shown: `${count(drawnRows(c, open).filter((x) => !x.left && !x.below).length)} shown` } : null,
       fresh: finite(c.newAt) && nowMs - c.newAt < NEW_PILL_MS, below: !left && ok.length === 0, coinHref: r.mint,

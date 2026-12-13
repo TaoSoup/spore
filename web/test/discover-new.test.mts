@@ -413,3 +413,34 @@ test("drawn: the headline alone (`plain`) leaves its chips to the facts line", (
   const h = html(createElement(SubjectLineBlock, { L, plain: true }));
   assert.ok(!h.includes("from $A") && h.includes("Coin a"));
 });
+
+const oldC = (mint: string, o = {}) => ({ mint, name: "Trump Accounts", symbol: "TA", image: null, createdAt: NOW - 147_000, mcapUsd: 260_000, volume24hUsd: 1_090_000, tag: "og" as const, ...o });
+test("older coins of the name: the tag, the figures in words, the rest counted; a broken one or one on the card left out", () => {
+  const v = N.mergeNew({ asOf: NOW, cards: [card("a", [row("a", { name: "Trump Accounts" })], { older: [oldC("x"), oldC("y", { tag: "also", mcapUsd: null, symbol: null }), oldC("a"), oldC("z", { tag: "toString" })] as never, olderN: 40, olderLive: 0 })] }, null, { hold: false, wait: false, min: MIN, nowMs: MS });
+  const e = N.newEntry(v.cards[0], NOW).nw;
+  assert.deepEqual(e.older.map((x) => [x.mint, x.label, x.symbol, x.age, x.mcap, x.vol, x.quiet, x.name]), [["x", "OG", "$TA", "1d", "$260K", "$1.09M", false, null], ["y", "Also trading", "y", "1d", "—", "$1.09M", false, null]]);
+  assert.equal(e.olderMore, "40 older, quiet");
+  assert.match(e.older[0].title, /that Spore knows/);
+  assert.equal(N.olderMore({ olderN: 7, olderLive: 2 }), "7 more older");
+  assert.equal(N.olderMore({}), null);
+  const none = N.newEntry(N.mergeNew({ asOf: NOW, cards: [card("a", [row("a", { name: "Trump Accounts" })])] }, null, { hold: false, wait: false, min: MIN, nowMs: MS }).cards[0], NOW).nw;
+  assert.deepEqual([none.older, none.olderMore], [[], null], "an older server, or none known: nothing is said");
+});
+test("older coins with the list in use: none comes, goes or moves; figures and tags are renewed", () => {
+  const read = (older: unknown, olderN?: number) => ({ asOf: NOW, cards: [card("a", [row("a", { name: "Trump Accounts" })], { older, olderN } as never)] });
+  const o = { wait: false, min: MIN, nowMs: MS }, was = N.mergeNew(read([oldC("x"), oldC("y", { tag: "also" })], 4), null, { ...o, hold: false });
+  const held = N.mergeNew(read([oldC("z"), oldC("y", { tag: "older", volume24hUsd: 5 })], 9), was, { ...o, hold: true }).cards[0];
+  assert.deepEqual([held.older?.map((x) => [x.mint, x.tag]), held.olderN], [[["x", "older"], ["y", "older"]], 4]);
+  const bare = N.mergeNew(read(undefined), null, { ...o, hold: false });
+  assert.equal(N.mergeNew(read([oldC("x")], 3), bare, { ...o, hold: true }).cards[0].older, undefined, "it waits until the list is idle");
+  assert.equal(N.mergeNew(read([oldC("x")], 3), bare, { ...o, hold: false }).cards[0].older?.length, 1);
+});
+test("older coins: never two OGs on a held card; only those named like a coin the card draws", () => {
+  const read = (older: unknown, coins = [row("a", { name: "Trump accounts!" })]) => ({ asOf: NOW, cards: [card("a", coins, { older } as never)] });
+  const o = { wait: false, min: MIN, nowMs: MS }, was = N.mergeNew(read([oldC("x"), oldC("y", { tag: "also" })]), null, { ...o, hold: false });
+  const held = N.mergeNew(read([oldC("y"), oldC("z", { tag: "also" })]), was, { ...o, hold: true }).cards[0];
+  assert.deepEqual(held.older?.map((x) => [x.mint, x.tag]), [["x", "older"], ["y", "og"]]);
+  assert.deepEqual(N.mergeNew(read([]), was, { ...o, hold: true }).cards[0].older?.map((x) => x.tag), ["og", "also"], "nobody else has it: as it was");
+  const two = N.mergeNew(read([oldC("x"), oldC("b1", { name: "Beta", symbol: "B" })], [row("a", { name: "Trump Accounts", mcapUsd: 3000 }), row("b", { name: "Beta" })]), null, { ...o, hold: false }).cards[0];
+  assert.deepEqual(N.newEntry(two, NOW).nw.older.map((x) => [x.mint, x.key]), [["b1", "beta"]], "the Trump Accounts coin is under the minimum");
+});

@@ -88,9 +88,9 @@ export function warmLines() {
 }
 
 export class NewCoins {
-  /** `model`: the index; `rows`: its CoinRows (with the rewards and the holder book attached as `facts`); `gate`: () → lib/trend-gate.mjs TrendGate or null; `details`: lib/meta.mjs MetaFetcher. */
-  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
-    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.now = now; this.log = log; this.later = later;
+  /** `model`: the index; `rows`: its CoinRows (with the rewards and the holder book attached as `facts`); `gate`: () → lib/trend-gate.mjs TrendGate or null; `details`: lib/meta.mjs MetaFetcher; `older`: lib/older-names.mjs OlderNames or null. */
+  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, older = null, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
+    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.older = older; this.now = now; this.log = log; this.later = later;
     // live crossings: mint → { cap: its cap in the last list built (0: not in it), at: per step, when it was last announced (ms) }, the last ask, the pending and the last announced build
     this.caps = new Map(); this.askedAt = -Infinity; this.timer = null; this.nudgedAt = -Infinity; this.stopped = false;
     // headers: mint → when its post may be asked for again (ms; Infinity: answered), and what the last list waits for: post id → its mints, metadata uri → its mint; `listed`: its mints; `reread`: the ones the tagger was told of
@@ -277,6 +277,9 @@ export class NewCoins {
     const launches = model.waves?.launchesSince?.(from) ?? null;
     const counts = launches ? yield* this.#namesGen(groups, launches) : null;
     const others = launches ? yield* this.#copiesGen(groups, launches, ctx, snap) : null;
+    let older = null;
+    // an extra of the cards: a fault in it must not take the list with it
+    if (this.older) try { older = yield* this.older.groupsGen(groups, snap, ctx, places.map((p) => p.key)); } catch (e) { this.older.stats.errors++; this.log.warn?.(`older names: ${e?.message ?? e}`); }
     const cards = [];
     for (const [i, coins] of groups.entries()) {
       yield "card";
@@ -289,6 +292,7 @@ export class NewCoins {
         origin: rows.listOrigin(coins, { lead: h.mint, post, ids: ctx.ids, nowS }),
         firstAt: Math.min(...at), lastAt: Math.max(...at),
         ...(others?.[i] ?? null),
+        ...(older?.[i] ?? null),
         launch: counts?.[i] ?? null, buyers5m: coins[0].buyers5m, order: places[i].order,
       });
     }
@@ -389,5 +393,5 @@ export class NewCoins {
     return missed;
   }
 
-  snapshot() { return { mode: "on", ...this.stats }; }
+  snapshot() { return { mode: "on", ...this.stats, ...(this.older ? { older: this.older.snapshot() } : null) }; }
 }

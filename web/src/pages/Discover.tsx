@@ -61,8 +61,8 @@ import {
 } from "../lib/discover";
 import {
   BOTH_MEDIA, LAUNCH_AGE_TITLE, MIN_HOLDERS, MIN_HOLDERS_KEY, MIN_MCAPS, MIN_MCAP_KEY, NEW_OFF, NEW_OFF_TEXT, ROW_LOGO_PX, TOP10_TITLE, VIEW_KEY, VIEW_SUB,
-  HIDDEN_TITLE, WHY_TITLE, bsBar, copyWords, drawnRows, emptyNew, hiddenText, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
-  type DscView, type NewEntry, type NewMin, type NewView,
+  HIDDEN_TITLE, OLDER_MORE_TITLE, WHY_TITLE, bsBar, copyWords, drawnRows, emptyNew, hiddenText, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, nameKey, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
+  type DscView, type NewEntry, type NewMin, type NewView, type OlderRow,
 } from "../lib/discover-new";
 import { count, plural, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
@@ -130,7 +130,8 @@ type Layout = "wide" | "new" | "two";
 /// phone-width list the numbers and Buy go on a line of their own under the picture (dsc.css container queries).
 /// `dup`: another row of the list has this ticker, so the start of the mint tells them apart; `runner`: the top row of a
 /// story (a thin accent mark; `runnerTitle` says by what); `noDep`: the header already names the deployer.
-function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under }: { under?: boolean; c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
+/// `isNew`: an older coin of this name stands under it, so the row says it is the new one (both can be $TA).
+function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew }: { isNew?: boolean; under?: boolean; c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
   const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c), pair = pairView(c);
   const held = holdersText(c.holders), bar = bsBar(c.tf, tfWords(tf));
   // the ten largest holders are said once; an amber chip always stays (top10Once)
@@ -151,6 +152,7 @@ function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under }: { under?: bo
           {dup && <span className="dsc-mintp" title={MINT_PREFIX_TITLE}>{mintPrefix(c.mint)}</span>}
           {nm && <span className="dsc-coin-nm">{nm}</span>}
           {c.graduated === true && <i className="dsc-tag" title={GRAD_TITLE}>grad</i>}
+          {isNew && <i className="dsc-tag is-new" title="Launched in the last hour. The older coin with this name is below.">new</i>}
           {/* the pair ("in $ZEC", what the coin is priced in) is plain text: it sits inside the row's link */}
           {pair && <span className="dsc-pair" title={pair.title}><Logo src={pair.image} label={pair.tick} size={12} /><span className="dsc-pair-t"><span className="dsc-vh">priced </span>{pair.text}</span></span>}
           <span className="dsc-age" title={ag.text.startsWith("seen ") ? `${ag.text}. ${ag.title}` : ag.title}>{ag.text.startsWith("seen ") ? <><span className="dsc-age-w">seen </span>{ag.text.slice(5)}</> : ag.text}</span>
@@ -200,6 +202,30 @@ function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under }: { under?: bo
   );
 }
 
+/// An older coin of a New card's name: one slim line under the new coin, in the same columns. The whole line opens the
+/// coin's page; it has no Buy of its own, so the one on the card is always the new coin's.
+function OlderCoinRow({ x, lay }: { x: OlderRow; lay: Layout }) {
+  return (
+    <li className={`dsc-old t-${x.tag}${x.quiet ? " quiet" : ""}`}>
+      <Link to={coinLink(x.mint)} title={x.title}>
+        <span className="dsc-old-lg" aria-hidden="true"><Logo src={x.image} label={x.symbol} size={26} style={{ borderRadius: 7 }} /></span>
+        <span className="dsc-old-id">
+          <em className="dsc-old-tag">{x.label}</em>
+          <b>{x.symbol}</b>
+          {x.name && <span className="dsc-coin-nm">{x.name}</span>}
+          {x.age && <span className="dsc-old-age">{x.age}<span className="w"> old</span></span>}
+          {x.quiet && <span className="dsc-old-age">quiet</span>}
+        </span>
+        {lay !== "two" && <span className="dsc-chart" />}
+        <span className="dsc-old-sp" />
+        <span className="dsc-old-n"><span className="dsc-vh">Market cap </span>{x.mcap}</span>
+        <span className="dsc-old-n v"><span className="dsc-vh">Volume </span>{x.vol}<small> 24h</small></span>
+        <span className="dsc-old-go"><span className="w">View </span>›</span>
+      </Link>
+    </li>
+  );
+}
+
 /// The column names over the cards (the cells carry their own names for screen readers and narrow lists).
 function Cols({ lay, tf }: { lay: Layout; tf: Tf }) {
   const over = `Over ${tfWords(tf)}`;
@@ -225,10 +251,10 @@ type RowOpts = { t: TradeCtl; tf: Tf; now: number; dups: ReadonlySet<string>; so
 /// One coin row and, under it, the coins folded into it (same ticker and image, or a dust coin of the story's name),
 /// one line each. A plain row: the story is said once, in its card's header. `runner`: the story's top row; `noDep`:
 /// the header's source line already names its deployer (a coin alone).
-function RowAndCopies({ r, o, runner, noDep }: { r: StoryShown; o: RowOpts; runner?: boolean; noDep?: boolean }) {
+function RowAndCopies({ r, o, runner, noDep, isNew }: { r: StoryShown; o: RowOpts; runner?: boolean; noDep?: boolean; isNew?: boolean }) {
   return (
     <>
-      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} runner={runner ? RUNNER_TITLE[o.sort] : undefined} noDep={noDep} lay={o.lay} />
+      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} runner={runner ? RUNNER_TITLE[o.sort] : undefined} noDep={noDep} lay={o.lay} isNew={isNew} />
       {copiesOf(r).map((k) => (
         <li key={k.mint} className="dsc-copyrow" title={COPIES_TITLE}>
           <span className="dsc-vh">Same ticker and image: </span>
@@ -405,17 +431,20 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
       {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} marks={upd ? upd.items.map((x) => x.at) : undefined} /></div>}
       {facts}
       <ul id={id} className="dsc-st-rows" aria-label={one ? `The coin of ${label}` : `Coins of ${label}`}>
-        {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={!one && !nw && i === 0 && !r.left} noDep={one && (originHasDeployer(origin) || nw?.saysDeployer === true)} /></Fragment>)}
+        {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={!one && !nw && i === 0 && !r.left} noDep={one && (originHasDeployer(origin) || nw?.saysDeployer === true)} isNew={nw?.older.some((x) => x.key === nameKey(r.name))} /></Fragment>)}
       </ul>
+      {!!nw?.older.length && <ul className="dsc-st-rows dsc-olds" aria-label={`Older coins named like ${label}`}>{nw.older.map((x) => <OlderCoinRow key={x.mint} x={x} lay={o.lay} />)}</ul>}
       {more > 0 && (
         <p className="dsc-st-more">
           <button type="button" className="linkish dsc-link" aria-expanded={open} aria-controls={id} onClick={onToggle}>{moreCoins(more, open)}</button>
         </p>
       )}
+      {nw?.olderMore && !nw.hidden && <p className="dsc-st-more dsc-others"><span className="dsc-old-more" title={OLDER_MORE_TITLE}>{nw.olderMore}</span></p>}
       {nw?.hidden && onOthers && (
         <>
           <p className="dsc-st-more dsc-others">
             <button type="button" className="linkish dsc-link" aria-expanded={others === true} aria-controls={othersId} title={HIDDEN_TITLE} onClick={onOthers}>{hiddenText(nw.hidden.n, others === true)}</button>
+            {nw.olderMore && <span className="dsc-old-more" title={OLDER_MORE_TITLE}>{nw.olderMore}</span>}
             {nw.why && <span className="dsc-others-why" title={WHY_TITLE}>{nw.why}</span>}
           </p>
           <ul id={othersId} className="dsc-st-rows" hidden={others !== true} aria-label={`Other launches of ${label}`}>

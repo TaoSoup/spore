@@ -457,7 +457,7 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // RPC_USER_URL or of an RPC_URL set to something else than the public default, is refused (`refused` says why, without
   // the URL: it may hold a key) and the reads stay off; nothing is used in its place. REWARD_NAMES=on|off (default on,
   // with REWARDS=on): charity names from donate.gg and logins from GitHub.
-  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]) };
+  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]), ogTag: oneOf("OG_TAG", "off", ["off", "on"]) === "on" };
   const rewards = { mode: oneOf("REWARDS", "off", ["off", "on"]), rpcUrl: url("REWARDS_RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]), names: oneOf("REWARD_NAMES", "on", ["on", "off"]) === "on", refused: null };
   const rewardHost = new URL(rewards.rpcUrl).hostname.toLowerCase(), hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return null; } };
   if (rewardHost.includes("helius")) rewards.refused = "its host is Helius";
