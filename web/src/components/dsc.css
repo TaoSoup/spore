@@ -491,14 +491,17 @@
 summary.dsc-ln-sum { cursor: pointer; border-radius: 6px; }
 summary.dsc-ln-sum:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 summary.dsc-ln-sum:hover .dsc-ln-h { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
-.dsc-ln-t { min-width: 0; font-size: var(--fs-md); line-height: 21px; color: var(--ink-2); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.dsc-ln-t { min-width: 0; font-size: 15px; line-height: 21px; letter-spacing: .004em; color: var(--ink-2); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
 summary .dsc-ln-h::after { content: "\00a0\203A"; color: var(--muted); }
 /* opened: the whole line, however long */
 .dsc-ln[open] > summary .dsc-ln-t { display: block; -webkit-line-clamp: unset; overflow: visible; }
-.dsc-ln-s { font-weight: 700; color: var(--accent); text-transform: none; }
+.dsc-ln-s { font-weight: 600; color: var(--accent); text-transform: none; }
 /* its key points (.dsc-key: names, the thing that is new; a model's pick or the page's own, lib/discover.ts keySpans)
    stand out in the brightest ink and a heavier weight, with a faint accent underline: one calm mark a glance catches */
-.dsc-ln-h { font-weight: 400; color: var(--ink-2); }
+.dsc-ln-h { font-weight: 500; color: #d3e0d6; }
+/* a post's own words are drawn in lowercase (the owner's choice, Dec 14 2026: no shouting); the opened post keeps them as
+   written, and a line of ours keeps its capitals */
+.dsc-ln-quote .dsc-ln-h { text-transform: lowercase; }
 .dsc-key { background: none; color: var(--ink); font-weight: 650; text-decoration: underline 2px rgba(var(--accent-rgb), .45); text-underline-offset: 3px; text-decoration-skip-ink: auto; }
 /* a post about an illness, a death or family: the subject is drawn quieter, not in the accent */
 .dsc-ln-personal .dsc-ln-s { color: var(--ink-2); }
