@@ -150,8 +150,8 @@ export class NewCoins {
   }
   /** Asks for the post `c` links, unless it was answered or asked for a moment ago; its details may not be read yet, so it is looked at again. */
   #askPost(c, now = this.now()) {
-    // a coin let in early spends none of the posts' budget, nor the tagger's time, before it passes (TREND_EARLY)
-    if (!this.posts || now < (this.postAt.get(c.mint) ?? -Infinity) || this.model.provisional?.has(c.mint)) return;
+    // a coin let in early (TREND_EARLY) too: the list shows it, and most of them never pass; only the tagger's time waits for that
+    if (!this.posts || now < (this.postAt.get(c.mint) ?? -Infinity)) return;
     let at = now + POST_ASK_MS;
     try {
       const meta = this.model.metaFor(c), id = postOf(meta);

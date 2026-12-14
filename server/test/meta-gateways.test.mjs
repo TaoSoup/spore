@@ -443,3 +443,26 @@ test("ipfs:// metadata uris (2026-11-11) are fetched through the gateway rotatio
     assert.ok(asked.length === 2 && asked.every((u) => u.startsWith("https://") && u.includes("/ipfs/Qm") === (u !== asked[0])), asked.join(" "));
   } finally { f.stop(); }
 });
+
+test("a file on Arweave (turbo-gateway.com) is asked for there, then at ardrive.net; what failed before is tried once more at boot, details and logos", async () => {
+  const id = "Hb5zCn8E3K3akQP1xxnp4rLpBbwO3gPe20fWHv02Mc0", T = `https://turbo-gateway.com/${id}`, two = (first) => [first, `https://ardrive.net/${id}`];
+  assert.equal(id.length, 43);
+  assert.deepEqual(gatewayCandidates(`${T}?ext=json`), two(`${T}?ext=json`)); assert.deepEqual(gatewayCandidates(T), two(T));
+  const sub = `https://${"v346grffo3efauf77xfljogffkruxrrbd5v7rq7hc36uh3rqykba"}.turbo-gateway.com/${id}`; assert.deepEqual(gatewayCandidates(sub), two(sub), "a logo's form");
+  for (const u of [`https://turbo-gateway.com/${id}/a.json`, "https://turbo-gateway.com/short", `https://turbo-gateway.com.evil.io/${id}`, `http://turbo-gateway.com/${id}`, `https://example.com/${id}`]) assert.deepEqual(gatewayCandidates(u), [u], u);
+  const asked = [], pacer = new HostPacer({ sleep: async () => {}, fetchImpl: async (u) => { asked.push(new URL(u).hostname); if (u.includes("turbo")) throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }); return json(); } });
+  const r = await pacer.fetchAny(`${T}?ext=json`, {}, { allow: isAllowedMetaUrl });
+  assert.equal((r.res ?? r).status, 200); assert.deepEqual(asked, ["turbo-gateway.com", "ardrive.net"]);
+  assert.equal(metaFailKind(T, "net turbo-gateway.com; 404 ardrive.net"), "transient"); assert.equal(isGatewayDeferral(T, "net turbo-gateway.com; net ardrive.net"), false);
+  const { db, model } = buildTree(), nowS = Math.floor(Date.now() / 1000), other = T.replace("Hb5", "Hb6");
+  model.setMeta(T, failedRow("read ECONNRESET", 6, nowS)); model.setMeta(other, failedRow("HTTP 404", 2, nowS)); model.setMeta(CDN, failedRow("read ECONNRESET", 2, nowS));
+  const f = new MetaFetcher(model, { concurrency: 0, pacer: { fetchAny: async () => null }, log: quiet });
+  assert.equal(f.queueArweaveRecheck(), 1); assert.deepEqual([...f.recheck], [T]); assert.equal(f.queueArweaveRecheck(), 0, "once");
+  const at = Date.now(), row = (url) => db.imgFailSet({ url, kind: "gone", error: "read ECONNRESET", attempts: 3, at, retryAt: at + 3600_000 });
+  row(T); row(cdn("a.png"));
+  const dir = mkdtempSync(join(tmpdir(), "spore-ar-")), work = new ImgWork({ inline: true, log: quiet });
+  try {
+    const c = new ImageCache(dir, { pacer, work, store: db, log: quiet });
+    assert.equal(c.failureOf(T), null); assert.ok(c.failureOf(cdn("a.png"))); c.close();
+  } finally { work.close(); db.close(); rmSync(dir, { recursive: true, force: true }); }
+});

@@ -47,6 +47,9 @@ export const META_IMAGE_RULE = 2;
 // (2026-11-10) added ipfs.filebase.io and 4everland.io, which served all 5 stuck CIDs probed while every old public
 // gateway answered 429 on sight. Bump it whenever the rotation gains a gateway.
 export const GATEWAY_RULE = 2;
+// The same for files on Arweave (arweaveCandidates): what failed while turbo-gateway.com was the only place asked is tried
+// once more at boot (kv "metaArweaveRule", "imgArweaveRule").
+export const ARWEAVE_RULE = 1;
 // Version of what the image proxy can turn into a logo. Rule 2 (2026-11-11) draws an SVG into a PNG original (img-worker.mjs
 // rasterizeSvg) where rule 1 refused it as "not an image: image/svg+xml", a permanent failure retried after a week: 124 logos
 // of the local index, 80 of them the family tops of Backpack's stock tokens (backpack.exchange/api/stock-logo/<SYMBOL>
@@ -182,7 +185,7 @@ function deferralSummary(t) {
  * that does not resolve is passed over), at least one of them that way; and when it is "HTTP 429" or "rate limited",
  * what is stored when HostPacer.fetchAny answered null (every candidate paused or rate-limited) without a summary, for
  * IPFS content (a lone host's 429 keeps the temporary rule). Never for a resolver in trouble (dnsTrouble: the temporary
- * rule backs off). A summary needs no look at `uri`: only IPFS content has more than one candidate (gatewayCandidates),
+ * rule backs off). A summary needs no look at `uri`: only IPFS content has gateways of the rotation among its candidates (gatewayCandidates),
  * and the sweep asks this of every failed row each minute.
  */
 export function isGatewayDeferral(uri, text) {
@@ -358,15 +361,31 @@ export function ipfsPathOf(u) {
 }
 
 /**
+ * A file on Arweave that a launch tool links through turbo-gateway.com (`https://turbo-gateway.com/<id>`, the id being 43
+ * characters of base64url), also at ardrive.net, or null for any other URL. The id names the bytes, so both hold the same
+ * file. Measured 2026-12-14, when a home internet provider blocked turbo-gateway.com and 0 of 41 coins' files were read in
+ * three hours: ardrive.net served 27 of 27 details and 27 of 27 logos of the last three days in about 0.2 s, and four of
+ * four of coins 11 to 47 s old. The creator's own URL stays first: a blocked connection is refused at once.
+ */
+export const ARWEAVE_SECOND = "https://ardrive.net/";
+export function arweaveCandidates(u) {
+  let url;
+  try { url = new URL(String(u).trim()); } catch { return null; }
+  if (url.protocol !== "https:" || url.port || !/^(?:[a-z0-9]{52}\.)?turbo-gateway\.com$/i.test(url.hostname)) return null; // a logo's url has the id in base32 before the host too
+  const id = url.pathname.match(/^\/(?:raw\/)?([A-Za-z0-9_-]{43})\/?$/)?.[1];
+  return id ? [url.href, ARWEAVE_SECOND + id] : null;
+}
+
+/**
  * Alternative URLs for the same content, in the order they are tried: the rotation for the URL's
  * IPFS path, preceded by the creator's own URL when it names a gateway outside the rotation (the
- * content may be pinned only there). A dead gateway is skipped. Anything that is not IPFS content
- * has exactly one candidate.
+ * content may be pinned only there). A dead gateway is skipped. A file on Arweave has two
+ * (arweaveCandidates); anything else has exactly one candidate.
  */
 export function gatewayCandidates(url) {
   const s = String(url);
   const path = ipfsPathOf(s);
-  if (!path) return [s];
+  if (!path) return arweaveCandidates(s) ?? [s];
   const out = []; const seen = new Set();
   const add = (u) => {
     let host; try { const x = new URL(u); if (x.protocol !== "https:") return; host = x.hostname.toLowerCase(); } catch { return; }
@@ -700,6 +719,16 @@ export class MetaFetcher {
     db.kvSet("metaGatewayRule", GATEWAY_RULE);
     return n;
   }
+  /** One-time re-check of the files on Arweave that failed for a passing reason while only one place was asked (ARWEAVE_RULE); returns how many were queued. */
+  queueArweaveRecheck() {
+    const db = this.model.db;
+    if (typeof db?.kvGet !== "function" || typeof db?.kvSet !== "function" || Number(db.kvGet("metaArweaveRule", 0)) >= ARWEAVE_RULE) return 0;
+    let n = 0;
+    for (const [uri, m] of this.model.meta ?? []) if (m && !m.ok && isTransientError(m.error) && arweaveCandidates(uri)) { this.recheck.add(uri); n++; }
+    this.log.info?.(`meta: arweave recheck queued ${n}`);
+    db.kvSet("metaArweaveRule", ARWEAVE_RULE);
+    return n;
+  }
   /**
    * Starts the periodic sweep: the first one right away (after the one-time re-checks are queued), at once or, with
    * `slicedBoot` (the server: it is already answering requests), on the shared scheduler like the later ones (sweepAsync),
@@ -708,6 +737,7 @@ export class MetaFetcher {
   start({ sweepMs = this.sweepMs, slicedBoot = false } = {}) {
     try { this.queueImageRecheck(); } catch (e) { this.log.warn?.(`meta: image recheck failed: ${e.message}`); }
     try { this.queueGatewayRecheck(); } catch (e) { this.log.warn?.(`meta: gateway recheck failed: ${e.message}`); }
+    try { this.queueArweaveRecheck(); } catch (e) { this.log.warn?.(`meta: arweave recheck failed: ${e.message}`); }
     if (slicedBoot) this.sweepAsync().catch((e) => this.log.warn?.(`meta: sweep failed: ${e.message}`));
     else try { this.sweep(); } catch (e) { this.log.warn?.(`meta: sweep failed: ${e.message}`); }
     this.timer = setInterval(() => { this.sweepAsync().catch((e) => this.log.warn?.(`meta: sweep failed: ${e.message}`)); }, sweepMs);
@@ -1184,6 +1214,14 @@ export class ImageCache {
         if (typeof this.store.transaction === "function") this.store.transaction(forget); else forget();
         this.store.kvSet?.("imgGatewayRule", GATEWAY_RULE);
         this.log.info?.(`img: gateway rule ${GATEWAY_RULE}: ${drop.length} IPFS failures of the old rotation forgotten`);
+      }
+      // the logos on Arweave that failed while only one place was asked (ARWEAVE_RULE): the same, once
+      if (typeof this.store.kvGet === "function" && Number(this.store.kvGet("imgArweaveRule", 0)) < ARWEAVE_RULE) {
+        const drop = this.store.imgFailAll().filter((f) => arweaveCandidates(f.url) && (f.kind === "temp" || f.kind === "gone"));
+        const forget = () => { for (const f of drop) this.store.imgFailDelete(f.url); };
+        if (typeof this.store.transaction === "function") this.store.transaction(forget); else forget();
+        this.store.kvSet?.("imgArweaveRule", ARWEAVE_RULE);
+        if (drop.length) this.log.info?.(`img: arweave rule ${ARWEAVE_RULE}: ${drop.length} failures forgotten`);
       }
       // a proxy that learned to draw SVG (IMG_TYPE_RULE) forgets, once, the SVG, plain-text and XML refusals an older rule
       // recorded (a week's wait each) and asks for those logos again at once, on the first-sight queue; every other failure

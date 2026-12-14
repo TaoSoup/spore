@@ -143,6 +143,8 @@ Design by Fable. This replaces the order of `line` in 3.4 and "the build asks th
 - **When the model answers**: its line, unless it is thin (coin-lines.mjs thinLine); then the quote stays.
 - A launch's post is asked for when a trade takes it to $4,000, the page open or not (xposts.mjs `low: "new"`: before the low asks,
   after the full ones, 8 in line, `XPOST_NEW_DAILY` 1,000 a UTC day inside `XPOST_DAILY`, none of the day's last 300). Keyless; no chain read.
+  A coin let in early (`TREND_EARLY`) is asked for as well since Dec 14 2026: before, its header said "not read yet" until it passed,
+  for most of them for good (measured: about 12 more posts an hour). The tagger still waits for the pass.
 - While the list is read, a post, a model's line or a coin's details arriving for a listed coin builds and announces it (`newcoins`).
 - The tagger waits up to 8 s for a post about to be read, so a coin is read once, with it. A coin answered without its post, with no
   line or one that says nothing its name does not, is read again for its line when the post comes. Coins at $4,000+ are offered as page coins.

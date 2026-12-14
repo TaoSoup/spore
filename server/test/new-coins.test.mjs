@@ -431,3 +431,22 @@ test("a header at once: the post asked for at $4k with nobody reading, the list 
   w.clock.t += WATCH_MS + 1; nc.lineCame(A); assert.equal(timers.length, 0);
   nc.stop(); w.close();
 });
+
+test("a coin let in early has its linked post asked for and shown before it passes the gate; the tagger is neither told nor offered it until then", async () => {
+  const w = world(), ID = "1990000000000000002", stored = new Map(), asks = [], told = [], offers = [];
+  const posts = { want: (id, o) => { asks.push([id, o]); return stored.has(id) ? "cached" : "ok"; }, peek: (id) => stored.get(id) ?? null, state: (id) => stored.get(id)?.state ?? "wait" };
+  const narr = { earlyBuyers: () => 5, offer: (m) => offers.push(m), postCame: (m) => told.push(m) };
+  w.model.wakeups.narrative = { posts };
+  const timers = [], nc = new NewCoins({ model: w.model, hub: { emit() {} }, posts, narr, now: w.clock.now, log: quiet, later: (ms, fn) => { timers.push(fn); return timers.length; } });
+  const build = async () => { w.clock.t += 6000; await nc.serve({ stale: true }); await nc.job; return nc.hit.body.cards[0]; };
+  const A = w.coin(mintN(1), "Chirin the Ram", { age: 20, usd: 5000, twitter: postUrl(ID) });
+  w.model.provisional.add(A);
+  nc.record({ mint: A, priceUsd: 5e-6 }); assert.deepEqual(asks, [[ID, { low: "new" }]], "at its first trade over $4k");
+  assert.equal((await build()).coins[0].has.text, "links an X post · reading it");
+  stored.set(ID, { state: "ok", handle: "zoo", text: "Chirin the Ram escaped a farm in Ohio and walked home", flagged: false });
+  nc.postCame(ID); assert.equal(timers.length, 1, "the open page is told");
+  assert.equal((await build()).line.quote, true);
+  assert.deepEqual([told, offers], [[], []]);
+  w.model.provisional.delete(A); await build(); assert.deepEqual([...new Set(offers)], [A], "offered once it passed");
+  nc.stop(); w.close();
+});
