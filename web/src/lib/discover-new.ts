@@ -16,7 +16,12 @@
 // the busy coins) is listed like any other: unknown is not a small number. The status line says in words how many of the coins
 // shown have no count. Only one whose whole life is inside the 5-minute window, with fewer buyers in it than the minimum,
 // is left out: nobody else can hold it.
-import type { CoinHolders, CoinReward, CoinRow, NewCard, NewCoins, NewCopy, OlderCoin, StoryCard, StoryRow } from "./api";
+//
+// Same-name coins on one card (a server with GROUP_ROWS=on sends `group`; a card without a valid one is as above): `coins`
+// holds one row, the lead: the first of the server's `leads` over the minimums. The second row, the footer and the opened
+// list are drawn from `group` (lib/discover-group.ts) and are never filtered. `hold` keeps the lead, the second row and the
+// pieces of the footer; only their figures follow the read.
+import type { CardGroup, CoinHolders, CoinReward, CoinRow, GroupRow, GroupSecond, NewCard, NewCoins, NewCopy, OlderCoin, StoryCard, StoryRow } from "./api";
 import {
   COIN_LINE_TITLE, NO_SOURCE_TEXT, carryLive, liveRows, originParts, relTime, rowAge, rowLine, subjectLine, storySplit, tfTotals,
   type LiveTrade, type OneEntry, type OriginPart, type SafetyChip, type StoryCardShown, type StoryShown, type SubjectLine,
@@ -26,7 +31,7 @@ import { count, plural, short, usd } from "./format";
 const finite = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
 const whole = (n: unknown): number => (finite(n) && n > 0 ? Math.floor(n) : 0);
 /// Outside text made plain: control, zero-width and direction-override characters dropped, blank runs cut to one space.
-const plain = (raw: unknown, max: number): string =>
+export const plain = (raw: unknown, max: number): string =>
   // eslint-disable-next-line no-control-regex -- control and format characters are what this strips
   (typeof raw === "string" ? raw.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : "");
 
@@ -88,7 +93,7 @@ export type NewRow = StoryShown & { below?: string };
 /// A card on screen. `uid`: its identity on the page (its first key), kept when the server's key moves to another of its
 /// coins; `newAt`: when it joined the list on screen (ms, this browser's clock), absent on the cards of the first read.
 /// `hidden`: the launches it does not show, as of the last read applied with the list idle (held with the rest of the list).
-export type NewCardShown = Omit<NewCard, "coins"> & { uid: string; coins: NewRow[]; newAt?: number; hidden?: HiddenLaunches | null };
+export type NewCardShown = Omit<NewCard, "coins" | "group"> & { group?: ShownGroup; uid: string; coins: NewRow[]; newAt?: number; hidden?: HiddenLaunches | null };
 /// `all`: the last read, whole (the minimums can change without a new read); `cards`: what is on screen, in order;
 /// `waiting`: keys of cards of `all` that would join but wait behind "Show 2 new".
 export type NewView = { off: boolean; asOf: number; launched: number | null; min: NewMin; all: NewCard[]; cards: NewCardShown[]; waiting: string[] };
@@ -130,13 +135,61 @@ function cleanCards(cards: unknown): NewCard[] {
   }
   return out;
 }
+/// A card's group when this page can draw it: version 1, naming one of the card's own coins as a lead; null otherwise, and the
+/// card is drawn as it always was.
+export function groupOf(c: Pick<NewCard, "coins" | "group"> | null | undefined): CardGroup | null {
+  const g = c?.group;
+  if (!g || typeof g !== "object" || g.v !== 1 || !Array.isArray(g.leads) || !g.of || typeof g.of !== "object") return null;
+  return c!.coins.some((r) => g.leads.includes(r.mint)) ? g : null;
+}
+/// A card's group as the page draws it. The server puts `leads[0]` first and leaves it and `second` out of "Show all"; when
+/// the reader's minimums put another coin first, `second`, `hourN` and `olderN` are set right for that coin, and `spare` holds
+/// the rows the server left out that are now on neither of the two lines: they stand first in the opened list.
+export type ShownGroup = CardGroup & { spare?: GroupRow[] };
+const TAGS: readonly unknown[] = ["og", "most", "also"];
+/// Broad volume: without the 3 biggest wallets; null when their share is not known.
+export const broad = (x: { volume24hUsd: number; top3Pct: number | null }): number | null => (finite(x.volume24hUsd) && finite(x.top3Pct) ? x.volume24hUsd * (1 - x.top3Pct / 100) : null);
+/// One of the card's own coins as a slim row; null when the group has no figures of it.
+function asRow(r: StoryRow | undefined, g: CardGroup): GroupRow | null {
+  const x = r && Object.prototype.hasOwnProperty.call(g.of, r.mint) ? g.of[r.mint] : null;
+  if (!r || !x) return null;
+  const h = holdersOf(r);
+  return {
+    ...x, mint: r.mint, name: r.name, symbol: r.symbol, image: r.image, createdAt: r.createdAt ?? null, ...(r.createdAt ? {} : { firstSeenAt: r.firstSeenAt ?? null }), mcapUsd: r.mcapUsd,
+    // the server's rule for a coin that trades: $5K in 24 h, $1K of it without the 3 biggest wallets
+    trading: x.live === true && x.volume24hUsd >= 5000 && (broad(x) ?? 0) >= 1000, pair: x.pair ?? null, fee: r.reward ?? null, holders: h, ...(r.holders?.approx === true ? { holdersApprox: true as const } : {}),
+  };
+}
+/// Launched, or first seen, in the hour before a read.
+const inHour = (x: Pick<GroupRow, "createdAt" | "firstSeenAt">, asOfS: number): boolean => (x.createdAt ?? x.firstSeenAt ?? 0) > asOfS - 3600;
+/// The group with `lead` on top. The second row is the server's, except where its own first coin is left out by the minimums:
+/// that one is second when it trades with more broad volume than the server's second (the minimums are for the top coin
+/// alone). It launched this hour, so it is never the OG; "most" only when no other coin can have more.
+function pageGroup(f: NewCard, g: CardGroup, lead: string, asOfS: number): ShownGroup {
+  const sec = g.second && typeof g.second.mint === "string" && TAGS.includes(g.second.tag) ? g.second : null;
+  if (g.leads[0] === lead) return sec === g.second ? g : { ...g, second: null };
+  const first = asRow(f.coins.find((r) => r.mint === g.leads[0]), g);
+  // its rival is the server's first coin, which is not the new coin on this page
+  let two: GroupSecond | null = sec && sec.mint !== lead ? (sec.why === "lead" ? { ...sec, why: "close" } : sec) : null;
+  if (first?.trading && nameKey(first.name) === nameKey(f.coins.find((r) => r.mint === lead)?.name) && broad(first)! > (two ? broad(two) ?? 0 : 0)) {
+    const most = Math.max(g.top?.volume24hUsd ?? 0, sec?.volume24hUsd ?? first.volume24hUsd);
+    two = { ...first, tag: broad(first)! > most ? "most" : "also", why: "young" };
+  }
+  const out = [first, sec].filter((x): x is GroupRow => !!x), spare = out.filter((x) => x.mint !== lead && x.mint !== two?.mint);
+  const back = spare.filter((x) => x.mint === g.leads[0] || inHour(x, asOfS)).length, gone = sec?.mint === lead ? 0 : 1; // the lead drawn left the others (it launched this hour)
+  return { ...g, second: two, spare: spare.map((x) => { const { tag: _t, why: _w, rivalUsd: _r, ...row } = x as GroupSecond; return row; }), hourN: Math.max(0, whole(g.hourN) + back - gone), olderN: whole(g.olderN) + spare.length - back };
+}
+/// "Show all N" has something to open: a coin beyond the lead and the second row.
+export const groupMore = (g: CardGroup): boolean => whole(g.n) > 1 + (g.second ? 1 : 0);
+/// From this many launches of a name in the hour the footer says how many, by how many wallets.
+export const GROUP_LAUNCH_MIN = 3;
 /// Which card on screen each card of the read is: the same key, else one sharing a coin (a key moves when the oldest coin leaves).
 function matchCards(all: readonly NewCard[], cards: readonly NewCardShown[]): Map<NewCard, NewCardShown> {
   const out = new Map<NewCard, NewCardShown>(), free = new Set(cards);
   const by = new Map(cards.map((c) => [c.key, c] as const));
   for (const f of all) { const c = by.get(f.key); if (c && free.delete(c)) out.set(f, c); }
   const coin = new Map<string, NewCardShown>();
-  for (const c of free) for (const r of c.coins) coin.set(r.mint, c);
+  for (const c of free) for (const m of [...(groupOf(c)?.leads ?? []), ...c.coins.map((r) => r.mint)]) coin.set(m, c);
   for (const f of all) {
     if (out.has(f)) continue;
     const c = f.coins.map((r) => coin.get(r.mint)).find((x) => x && free.has(x));
@@ -153,7 +206,17 @@ const newestFirst = (cards: NewCardShown[]): NewCardShown[] => {
   const at = new Map(cards.map((c) => [c, Math.max(0, ...c.coins.map(launched))] as const));
   return cards.sort((a, b) => at.get(b)! - at.get(a)!);
 };
+/// The one row of a grouped card: the first lead over the minimums; [] when none is (the card is not listed). `was`: the lead
+/// on screen, the list idle: fallen under a minimum it stays once, dimmed, like any row; after that it gives way.
+function leadRow(f: NewCard, g: CardGroup, min: NewMin, asOfS: number, was?: NewRow): NewRow[] {
+  const by = new Map(f.coins.map((r) => [r.mint, r] as const)), n = was && by.get(was.mint), m = n && mark(n, min);
+  if (m?.below && !was!.below && !was!.left) return [m];
+  const next = g.leads.map((x) => by.get(x)).find((r) => r && passesMin(r, min, asOfS));
+  return next ? [mark(next, min)] : m && !m.below ? [m] : [];
+}
 const enter = (f: NewCard, min: NewMin, asOfS: number): NewCardShown => {
+  const g = groupOf(f);
+  if (g) { const coins = leadRow(f, g, min, asOfS); return { ...f, uid: f.key, coins, hidden: null, ...(coins.length ? { group: pageGroup(f, g, coins[0].mint, asOfS) } : {}) }; }
   const coins = rowsNewest(f.coins.filter((r) => passesMin(r, min, asOfS)));
   return { ...f, uid: f.key, coins, hidden: hiddenLaunches({ coins }, f, min, asOfS) };
 };
@@ -181,21 +244,30 @@ export function mergeNew(fresh: (Partial<NewCoins> & { off?: boolean }) | null |
         return n ? mark(n, min) : { ...r, left: true, moved: listed.has(r.mint) };
       });
       // a header that said something never goes back to saying less while the list is in use
-      cards.push({ ...c, ...f, ...holdOlder(c, f), line: f ? f.line ?? c.line : c.line, uid: c.uid, coins, hidden: holdHidden(c.hidden, f, min, asOf) });
+      const { group: _read, ...rest } = f ?? ({} as Partial<NewCard>);
+      cards.push({ ...c, ...rest, ...holdOlder(c, f), ...holdGroup(c, f, asOf), line: f ? f.line ?? c.line : c.line, uid: c.uid, coins, hidden: holdHidden(c.hidden, f, min, asOf) });
     }
   }
   for (const f of all) {
     const c = of.get(f);
     if (c && !hold) {
       // idle: the server's rows, newest launch first. One on screen that fell under a minimum stays once, dimmed; dimmed already, it goes
+      const g = groupOf(f);
+      if (g) {
+        const coins = leadRow(f, g, min, asOf, groupOf(c) ? c.coins[0] : undefined);
+        if (coins.length) cards.push({ ...f, uid: c.uid, newAt: c.newAt, coins, hidden: null, group: pageGroup(f, g, coins[0].mint, asOf) });
+        continue;
+      }
       const prev = new Map(c.coins.map((r) => [r.mint, r] as const));
       const coins = rowsNewest(f.coins.flatMap((r): NewRow[] => {
         const p = prev.get(r.mint), m = mark(r, min);
         return passesMin(r, min, asOf) || (p && !(m.below && p.below)) ? [m] : [];
       }));
       if (coins.length) cards.push({ ...f, uid: c.uid, newAt: c.newAt, coins, hidden: hiddenLaunches({ coins }, f, min, asOf) });
-    } else if (!c && f.coins.some((r) => passesMin(r, min, asOf))) {
-      if (wait) waiting.push(f.key); else cards.push({ ...enter(f, min, asOf), newAt: nowMs });
+    } else if (!c) {
+      const e = enter(f, min, asOf);
+      if (!e.coins.length) continue;
+      if (wait) waiting.push(f.key); else cards.push({ ...e, newAt: nowMs });
     }
   }
   return { ...base, cards: hold ? cards : newestFirst(cards), waiting };
@@ -343,6 +415,28 @@ function holdOlder(was: NewCardShown, read: NewCard | undefined): Pick<NewCard, 
   return { older: was.older?.map((x) => by.get(x?.mint) ?? (x?.tag === "og" && og.includes(nameKey(x.name)) ? { ...x, tag: "older" as const } : x)), olderN: was.olderN, olderLive: was.olderLive };
 }
 
+/// A grouped card with the list in use: the same lead, the same second row and the same pieces in the footer, so nothing under
+/// the mouse moves; the figures and the tag of the same coins follow the read. Nothing for a card drawn the old way (a group
+/// that arrives meanwhile waits too). A second row that is another one in the read, or none, keeps its last figures but not its
+/// OG or "most": the server no longer says it. `read`: undefined when the read no longer has the card.
+function holdGroup(was: NewCardShown, read: NewCard | undefined, asOfS: number): Pick<NewCardShown, "group" | "launch"> {
+  const w: ShownGroup | null = groupOf(was), g = read ? groupOf(read) : null;
+  if (!w) return {};
+  if (!read || !g) return read ? { group: w, launch: was.launch } : {};
+  const p = pageGroup(read, g, was.coins[0].mint, asOfS), by = new Map([...(p.spare ?? []), ...(p.second ? [p.second] : [])].map((x) => [x.mint, x] as const));
+  const said = (c: Pick<NewCard, "launch">) => whole(c.launch?.coins) >= GROUP_LAUNCH_MIN;
+  const same = p.second?.mint === w.second?.mint;
+  // the two counts are of the coins on neither line: the read's second row is one of them now, the row drawn is not
+  const move = (k: (x: GroupRow) => boolean) => (same ? 0 : Number(!!p.second && k(p.second)) - Number(!!w.second && k(w.second)));
+  const next: ShownGroup = {
+    ...w, of: { ...w.of, ...g.of }, leadWhy: g.leads[0] === w.leads[0] ? g.leadWhy : w.leadWhy, n: p.n,
+    hourN: Math.max(0, p.hourN + move((x) => inHour(x, asOfS))), olderN: Math.max(0, p.olderN + move((x) => !inHour(x, asOfS))),
+    second: same ? p.second : w.second && w.second.tag !== "also" ? { ...w.second, tag: "also", why: undefined } : w.second,
+    ...(w.spare ? { spare: w.spare.map((x) => by.get(x.mint) ?? x) } : {}), top: w.top && g.top?.mint === w.top.mint ? g.top : w.top,
+  };
+  return { launch: said(was) === said(read) ? read.launch : was.launch, group: groupMore(next) === groupMore(w) ? next : { ...next, n: w.n, hourN: w.hourN, olderN: w.olderN } };
+}
+
 // ---- a New card's header
 
 /// How long a card that joined the list on screen carries its "new" pill and its lime edge.
@@ -422,7 +516,7 @@ export const LAUNCH_AGE_TITLE = "When it launched";
 /// the minimums, only the card's own post stays as the source, and the launcher is the shown coin's own. `facts`: how many wallets launched this name, when at least
 /// LAUNCH_MIN_WALLETS did, and how many of them the card draws now (`open`: the reader opened its other rows). `saysDeployer`: the line itself is "launched 4m ago by 7xKp…3fAb", so the header and the row do
 /// not say that wallet again.
-export type NewHead = { older: OlderRow[]; olderMore: string | null; hidden: HiddenLaunches | null; why: string | null; line: SubjectLine; age: string; origin: OriginPart[] | null; launch: { wallets: string; coins: string; shown: string } | null; saysDeployer: boolean; fresh: boolean; below: boolean; coinHref: string };
+export type NewHead = { older: OlderRow[]; olderMore: string | null; hidden: HiddenLaunches | null; why: string | null; line: SubjectLine; age: string; origin: OriginPart[] | null; launch: { wallets: string; coins: string; shown: string } | null; saysDeployer: boolean; fresh: boolean; below: boolean; coinHref: string; group?: { g: ShownGroup; key: string; launch: NewCard["launch"] } };
 export type NewEntry = OneEntry & { nw: NewHead };
 export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000, open = false, min: NewMin = DEFAULT_MIN): NewEntry {
   const c = ownPost(card0);
@@ -440,6 +534,15 @@ export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000,
   const left = c.coins.every((x) => x.left === true);
   // the story card the shared entry reads: no attention, updates or cue of its own
   const card = { kind: "post", key: c.key, post: c.post ?? null, family: null, buyers5m: t.buyers, coinsN: t.coinsN, coins: c.coins } as StoryCardShown;
+  // same-name coins: the card is its lead, as a coin alone is; the others, and how many launched, are said from the group
+  const g: ShownGroup | null = groupOf(c);
+  if (g) return {
+    key: `new:${c.uid}`, card, rows: c.coins, head: false, ...t, left, moved: left && r.moved === true,
+    nw: {
+      older: [], olderMore: null, hidden: null, why: null, launch: null, line, saysDeployer, age: newAge(c, nowS), origin,
+      fresh: finite(c.newAt) && nowMs - c.newAt < NEW_PILL_MS, below: !left && ok.length === 0, coinHref: r.mint, group: { g, key: c.key, launch: c.launch ?? null },
+    },
+  };
   return {
     key: `new:${c.uid}`, card, rows: c.coins, head: !one, ...t, left, moved: left && c.coins.every((x) => x.moved === true),
     nw: {

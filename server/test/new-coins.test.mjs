@@ -330,7 +330,7 @@ test("config: NEW_VIEW, REWARDS, REWARD_NAMES, REWARDS_RPC_URL; metered endpoint
   const dir = mkdtempSync(join(tmpdir(), "spore-new-cfg-"));
   try {
     const c = (env) => loadConfig({ DATA_DIR: join(dir, "d"), ...env }, { here: dir });
-    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, gapMs: 2000, settleMs: 150, announcePromoted: false }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
+    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, groupRows: false, gapMs: 2000, settleMs: 150, announcePromoted: false }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
     assert.deepEqual([c({ NEW_VIEW: "on", OG_TAG: "on" }).newView.ogTag, c({ REWARDS: "on", REWARD_NAMES: "off" }).rewards.names], [true, false]);
     assert.throws(() => c({ NEW_VIEW: "shadow" }), /NEW_VIEW="shadow" must be one of off, on/);
     assert.throws(() => c({ REWARDS_RPC_URL: "ftp://x" }), /REWARDS_RPC_URL must be a http\/https URL/);

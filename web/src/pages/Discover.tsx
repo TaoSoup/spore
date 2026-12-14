@@ -26,6 +26,10 @@
 // - New (NewList): coins of the last hour over two minimums the reader sets (market cap, holders). A card that joins
 //   slides in with a lime edge and a "new" pill for a minute; while the list is in use or scrolled past its top it waits
 //   behind "Show 2 new" instead; one that falls under a minimum is dimmed and goes once the list is idle.
+// - Same-name coins on one New card (a server with GROUP_ROWS=on sends `group`; a card without one is drawn as above): the
+//   card is its lead, the one big row with the one Buy, whose second line says in icons where the fee goes and what the coin
+//   is priced in; under it at most one slim row, the most traded other coin of the name, and "Show all N", which reads the
+//   others (GET /api/new/group/:key) and opens them in place (lib/discover-group.ts, components/DiscoverGroup.tsx).
 // - "N hidden as bot dust · Show": coins left out of the list (a market cap over 100 times the liquidity, or under $5
 //   bought a buyer), each with a "Paper cap" or "Tiny buys" chip once shown. A dust coin of a story's name is folded
 //   under that story's coin by the server, its copy line saying "paper cap" or "tiny buys".
@@ -50,7 +54,7 @@
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type FocusEvent as ReactFocusEvent, type KeyboardEvent as ReactKeyboardEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type ReactNode, type SetStateAction } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useConnection } from "@solana/wallet-adapter-react";
-import { ApiError, api, errorMessage, pumpUrl, type Coin, type CoinSpark, type NewCoins, type Stories, type Tf } from "../lib/api";
+import { ApiError, api, errorMessage, pumpUrl, type Coin, type CoinSpark, type NewCoins, type NewGroup, type Stories, type Tf } from "../lib/api";
 import {
   AGO_TICK_MS, ALERT_TITLE, COPIES_TITLE, DISCOVER_POLL_MS, DUST_NOTE, FOOT_NOTE, GRAD_TITLE, LEFT_PILL, LIQ_TITLE, MINT_PREFIX_TITLE, MODEL_NOTE, REGROUPED_PILL, REGROUPED_TITLE,
   ROW_SORTS, ROW_SORT_KEY, RUNNER_TITLE, TFS, TF_KEY, TF_TITLE, THIN_TEXT, THIN_TITLE, TOUCH_HOLD_MS, PAGE_ENTRIES,
@@ -64,10 +68,12 @@ import {
   HIDDEN_TITLE, OLDER_MORE_TITLE, WHY_TITLE, bsBar, copyWords, drawnRows, emptyNew, hiddenText, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, nameKey, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
   type DscView, type NewEntry, type NewMin, type NewView, type OlderRow,
 } from "../lib/discover-new";
+import { GROUP_FAIL, OPENED_GAP_MS, groupFoot, leadView, mergeOpened, openedView, slimView, type LeadView, type Opened } from "../lib/discover-group";
 import { count, plural, short, usd } from "../lib/format";
 import { chartKeyOf, glance } from "../lib/story-attention";
 import StoryChart from "../components/StoryChart";
 import { AlsoAbout, CuePill, EarlierLine, FactsLine, KindTag, RewardChip, RowTags, SubjectLineBlock, UpdatesLine } from "../components/DiscoverLine";
+import { GroupFooter, GroupLineButton, PairBadge, SlimRow } from "../components/DiscoverGroup";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
 import { useMediaQuery, useStats, useTick } from "../lib/hooks";
@@ -131,8 +137,10 @@ type Layout = "wide" | "new" | "two";
 /// `dup`: another row of the list has this ticker, so the start of the mint tells them apart; `runner`: the top row of a
 /// story (a thin accent mark; `runnerTitle` says by what); `noDep`: the header already names the deployer.
 /// `isNew`: an older coin of this name stands under it, so the row says it is the new one (both can be $TA).
-function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew }: { isNew?: boolean; under?: boolean; c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
-  const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c), pair = pairView(c);
+/// `lead`: the top coin of a grouped New card. Its second line is the card's whole width: the fee and the pair as icons (a
+/// button that says them in full, with what the reward chip, the pair and the top 10 say on another row), then the holders.
+function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew, lead }: { lead?: LeadView; isNew?: boolean; under?: boolean; c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
+  const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c), pair = lead ? null : pairView(c);
   const held = holdersText(c.holders), bar = bsBar(c.tf, tfWords(tf));
   // the ten largest holders are said once; an amber chip always stays (top10Once)
   const { chips: safe, text: top10 } = top10Once(safetyChips(c.safety), c.holders);
@@ -141,10 +149,11 @@ function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew }: { isN
   // a holder-rewards coin's creator is a program account, not a person: never "by ..."
   const dep = noDep || c.reward?.kind === "holders";
   const href = coinLink(c.mint);
+  const belowPill = c.below && <span className="dsc-pill sm st-left" title={under ? "Under the minimum set above" : "It fell under the minimum set above; the row goes once the list is idle"}>{c.below}</span>;
   return (
-    <li className={`dsc-coin${c.left || c.below ? " left" : ""}${runner ? " runner" : ""}${more ? " more" : ""}`} title={rowTitle(c) || undefined}>
+    <li className={`dsc-coin${lead ? " dsc-lead" : ""}${c.left || c.below ? " left" : ""}${runner ? " runner" : ""}${more ? " more" : ""}`} title={rowTitle(c) || undefined}>
       {/* the picture is the same link as the ticker beside it, so it is not a second tab stop */}
-      <Link to={href} className="dsc-lg" tabIndex={-1} aria-hidden="true"><Logo src={logoSrc(c.image)} label={c.symbol} size={ROW_LOGO_PX} style={{ borderRadius: 12 }} /></Link>
+      <Link to={href} className="dsc-lg" tabIndex={-1} aria-hidden="true"><Logo src={logoSrc(c.image)} label={c.symbol} size={ROW_LOGO_PX} style={{ borderRadius: 12 }} />{lead && <PairBadge p={lead.line.badge} size={18} />}</Link>
       <div className="dsc-id">
         <Link to={href} className="dsc-l1" title={nameOf(c)}>
           {runner && <span className="dsc-vh">{runner}: </span>}
@@ -157,18 +166,27 @@ function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew }: { isN
           {pair && <span className="dsc-pair" title={pair.title}><Logo src={pair.image} label={pair.tick} size={12} /><span className="dsc-pair-t"><span className="dsc-vh">priced </span>{pair.text}</span></span>}
           <span className="dsc-age" title={ag.text.startsWith("seen ") ? `${ag.text}. ${ag.title}` : ag.title}>{ag.text.startsWith("seen ") ? <><span className="dsc-age-w">seen </span>{ag.text.slice(5)}</> : ag.text}</span>
         </Link>
-        <div className="dsc-l2">
+        {!lead && <div className="dsc-l2">
           {/* the reward and the holders keep the line's start together: a long reward is cut so the holders still fit */}
           <span className="dsc-l2a">
             <RewardChip r={c.reward} />
             {held && <span className="dsc-held" title={holdersTitle(c.holders)}>{held}</span>}
           </span>
           {top10 && <span className="dsc-top10" title={TOP10_TITLE}>{top10}</span>}
-          {c.below && <span className="dsc-pill sm st-left" title={under ? "Under the minimum set above" : "It fell under the minimum set above; the row goes once the list is idle"}>{c.below}</span>}
+          {belowPill}
           <RowTags r={c} noDep={dep} />
           {safe.map((s) => <span key={s.key} className={`dsc-chip${s.amber ? " amber" : ""}${s.pending ? " pending" : ""}`} title={s.title}>{s.text}</span>)}
-        </div>
+        </div>}
       </div>
+      {lead && (
+        <div className="dsc-g-l2">
+          <GroupLineButton line={lead.line} name={sym(c)} what="the new coin" detail={lead.detail} />
+          {held && <span className="dsc-held" title={holdersTitle(c.holders)}>{held}</span>}
+          {belowPill}
+          <RowTags r={c} noDep={dep} />
+          {safe.filter((s) => s.amber).map((s) => <span key={s.key} className="dsc-chip amber" title={s.title}>{s.text}</span>)}
+        </div>
+      )}
       {lay !== "two" && <span className="dsc-chart"><PriceSpark s={c.spark} /></span>}
       {/* Buyers first: it is what the list is ranked by. The bar under it: wallets that bought against wallets that sold,
           said in words in its title and to a screen reader */}
@@ -251,10 +269,10 @@ type RowOpts = { t: TradeCtl; tf: Tf; now: number; dups: ReadonlySet<string>; so
 /// One coin row and, under it, the coins folded into it (same ticker and image, or a dust coin of the story's name),
 /// one line each. A plain row: the story is said once, in its card's header. `runner`: the story's top row; `noDep`:
 /// the header's source line already names its deployer (a coin alone).
-function RowAndCopies({ r, o, runner, noDep, isNew }: { r: StoryShown; o: RowOpts; runner?: boolean; noDep?: boolean; isNew?: boolean }) {
+function RowAndCopies({ r, o, runner, noDep, isNew, lead }: { lead?: LeadView; r: StoryShown; o: RowOpts; runner?: boolean; noDep?: boolean; isNew?: boolean }) {
   return (
     <>
-      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} runner={runner ? RUNNER_TITLE[o.sort] : undefined} noDep={noDep} lay={o.lay} isNew={isNew} />
+      <CoinRow c={r} t={o.t} tf={o.tf} now={o.now} dup={o.dups.has(normSym(r.symbol))} runner={runner ? RUNNER_TITLE[o.sort] : undefined} noDep={noDep} lay={o.lay} isNew={isNew} lead={lead} />
       {copiesOf(r).map((k) => (
         <li key={k.mint} className="dsc-copyrow" title={COPIES_TITLE}>
           <span className="dsc-vh">Same ticker and image: </span>
@@ -323,7 +341,7 @@ function WaveLead({ v }: { v: WaveLeadView }) {
 /// runner, no counts; its line is soloCardLine ("<Name>: No story yet" when there is nothing to say), the deployer said
 /// once (in the header, not again on the row). `nar`: narratives are shown. `onPage` / `goTo`: whether a card (by key)
 /// is drawn on the page, and scroll to it ("Also about ..."). `e.nw`: a New card's own words (lib/discover-new.ts newEntry).
-function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, onPage, goTo }: { e: OneEntry & Partial<Pick<NewEntry, "nw">>; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; others?: boolean; onOthers?: () => void; onPage?: (key: string) => boolean; goTo?: (key: string) => void }) {
+function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, onPage, goTo, read }: { read?: ListRead; e: OneEntry & Partial<Pick<NewEntry, "nw">>; o: RowOpts; nar: boolean; open: boolean; onToggle: () => void; chart: boolean; onChart: () => void; others?: boolean; onOthers?: () => void; onPage?: (key: string) => boolean; goTo?: (key: string) => void }) {
   const id = useId(), chartId = useId(), othersId = useId();
   const one = !e.head, nw = e.nw;
   const r0 = e.rows[0];
@@ -399,6 +417,8 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
   const subsTitle = e.card?.wave?.also?.length
     ? "Topic tags of this wave's coins, with how many coins carry each (a model's reading of each coin)"
     : "Topic tags inside this wave, with how many of its coins carry each (a model's reading of each coin)";
+  // same-name coins: the one row is the group's lead, with the others under it (GroupBlock)
+  const grp = nw?.group, lead = grp ? leadView(r0, grp.g, o.now) : undefined;
   const facts = nw ? (nw.launch && (
     <div className="dsc-hx-facts">
       <span title="Every launch of this name in the last hour, listed here or not, and the different wallets behind them"><b>{nw.launch.wallets}</b> wallets launched <b>{nw.launch.coins}</b> of these in the last hour</span>
@@ -431,8 +451,9 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
       {ck && chart && <div id={chartId}><StoryChart storyKey={ck} postAt={e.card?.post?.at ?? null} label={label} marks={upd ? upd.items.map((x) => x.at) : undefined} /></div>}
       {facts}
       <ul id={id} className="dsc-st-rows" aria-label={one ? `The coin of ${label}` : `Coins of ${label}`}>
-        {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={!one && !nw && i === 0 && !r.left} noDep={one && (originHasDeployer(origin) || nw?.saysDeployer === true)} isNew={nw?.older.some((x) => x.key === nameKey(r.name))} /></Fragment>)}
+        {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={!one && !nw && i === 0 && !r.left} noDep={one && (originHasDeployer(origin) || nw?.saysDeployer === true)} isNew={nw?.older.some((x) => x.key === nameKey(r.name))} lead={lead} /></Fragment>)}
       </ul>
+      {grp && lead && read && onOthers && <GroupBlock grp={grp} r0={r0} lead={lead} label={label} o={o} open={others === true} onToggle={onOthers} read={read} />}
       {!!nw?.older.length && <ul className="dsc-st-rows dsc-olds" aria-label={`Older coins named like ${label}`}>{nw.older.map((x) => <OlderCoinRow key={x.mint} x={x} lay={o.lay} />)}</ul>}
       {more > 0 && (
         <p className="dsc-st-more">
@@ -460,6 +481,52 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
         </>
       )}
     </li>
+  );
+}
+
+/// The list a grouped card is on: `asOf` names the read on screen, `paused` says it was applied with the list in use, `inUse`
+/// says whether it is in use at this moment.
+type ListRead = { asOf: number; paused: boolean; inUse: () => boolean };
+/// The rows behind "Show all N", read when the list is opened and again with the New list's own reads (at most every
+/// OPENED_GAP_MS), only while it is open. In use the rows on screen stay, in place, and take fresh figures; the last answer is
+/// laid out whole once the list is idle. A list closed and opened again within the gap shows the answer it had.
+function useGroupRows(key: string, open: boolean, { asOf, paused, inUse }: ListRead): { list: Opened | null; error: string | null; retry: () => void } {
+  const [list, setList] = useState<Opened | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const last = useRef<{ d: NewGroup; key: string; at: number } | null>(null);
+  const busy = useRef(false), alive = useRef(true), openRef = useRef(open);
+  openRef.current = open;
+  const inUseRef = useRef(inUse); inUseRef.current = inUse;
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(() => {
+    if (busy.current) return;
+    busy.current = true;
+    api.newGroup(key).then((d) => {
+      if (!alive.current) return;
+      last.current = { d, key, at: Date.now() };
+      setError(null);
+      if (openRef.current) setList((was) => mergeOpened(d, was, inUseRef.current()));
+    }, () => { if (alive.current) setError(GROUP_FAIL); }).finally(() => { busy.current = false; });
+  }, [key]);
+  useEffect(() => {
+    if (!open) { setList(null); setError(null); return; }
+    const l = last.current, fresh = l && l.key === key && Date.now() - l.at < OPENED_GAP_MS;
+    if (l && l.key === key) setList((was) => (was ? (paused ? was : mergeOpened(l.d, was, false)) : fresh ? mergeOpened(l.d, null, false) : null));
+    if (!fresh) load();
+  }, [open, key, asOf, paused, load]);
+  const retry = useCallback(() => { setError(null); load(); }, [load]);
+  return { list, error, retry };
+}
+/// Under a grouped card's lead: its second row, the footer and, opened, the other coins of the name.
+function GroupBlock({ grp, r0, lead, label, o, open, onToggle, read }: { grp: NonNullable<NewEntry["nw"]["group"]>; r0: StoryShown; lead: LeadView; label: string; o: RowOpts; open: boolean; onToggle: () => void; read: ListRead }) {
+  const { g, key, launch } = grp, two = g.second, foot = groupFoot(g, r0.mint, launch), chart = o.lay !== "two";
+  const opened = open && foot !== null;
+  const { list, error, retry } = useGroupRows(key, opened, read);
+  return (
+    <>
+      {two && <ul className="dsc-st-rows" aria-label={`Another coin named like ${label}`}><SlimRow v={slimView(two, lead.coin, r0.name, o.now)} chart={chart} /></ul>}
+      {foot && <GroupFooter foot={foot} open={opened} onToggle={onToggle} list={list ? openedView(list, g, r0, o.now) : null} error={error} onRetry={retry} chart={chart} label={label} />}
+    </>
   );
 }
 
@@ -506,6 +573,8 @@ type Held<S> = {
   shownKey: string | null;
   /// the last read was applied with the order held
   paused: boolean;
+  /// whether the list is in use now (or a ticket is open over it)
+  inUse: () => boolean;
   areaRef: (el: HTMLDivElement | null) => void;
   areaProps: { onPointerEnter: (e: ReactPointerEvent) => void; onPointerDown: (e: ReactPointerEvent) => void; onPointerLeave: (e: ReactPointerEvent) => void; onBlur: (e: ReactFocusEvent<HTMLDivElement>) => void };
 };
@@ -539,8 +608,8 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
   const areaEl = useRef<HTMLDivElement | null>(null);
   const areaRef = useCallback((el: HTMLDivElement | null) => { areaEl.current = el; if (!el) over.current = false; }, []);
   // only keyboard focus counts (a clicked button keeps focus on Windows, which would hold the order for good)
-  // (an open reward popover counts too: its row must not move from under it)
-  const held = () => over.current || !!areaEl.current?.querySelector(".dsc-rw[aria-expanded=true]") || Date.now() - touchedAt.current < TOUCH_HOLD_MS || !!areaEl.current?.querySelector(":focus-visible");
+  // (an open reward popover or detail panel counts too: its row must not move from under it)
+  const held = () => over.current || !!areaEl.current?.querySelector(".dsc-rw[aria-expanded=true], .dsc-g-d[aria-expanded=true]") || Date.now() - touchedAt.current < TOUCH_HOLD_MS || !!areaEl.current?.querySelector(":focus-visible");
   // the latest answer, with the key it was read for and when it arrived
   const lastBody = useRef<{ d: B; key: string; at: number } | null>(kept);
   // the latest read, applied: in the server's shape once idle, merged into what is on screen while still held (a read
@@ -586,6 +655,8 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
   }, [key, nonce]);
   const retry = useCallback(() => { setError(null); setNonce((n) => n + 1); }, []);
   const readNow = useCallback(() => loadRef.current(), []);
+  const heldRef = useRef(held); heldRef.current = held;
+  const inUse = useCallback(() => frozenRef.current || heldRef.current(), []);
   const areaProps: Held<S>["areaProps"] = {
     onPointerEnter: (e) => { if (e.pointerType === "mouse") over.current = true; },
     onPointerDown: (e) => {
@@ -597,7 +668,7 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
     onPointerLeave: (e) => { if (e.pointerType === "mouse") { over.current = false; settle(); } },
     onBlur: (e) => { if (!e.currentTarget.contains(e.relatedTarget)) queueMicrotask(() => settleRef.current()); },
   };
-  return { state, setState, error, stale: state !== null && loadedKey !== key, retry, readNow, shownKey: loadedKey, paused, areaRef, areaProps };
+  return { state, setState, error, stale: state !== null && loadedKey !== key, retry, readNow, shownKey: loadedKey, paused, inUse, areaRef, areaProps };
 }
 
 const Skel = ({ n = 3 }: { n?: number }) => (
@@ -823,6 +894,7 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
   const status = listStatus({ error: held.error, hasRows: view !== null, paused: held.paused, stale: held.stale });
   // the count is of the rows the page draws, so it grows with "Show 20 more" and an opened card
   const n = view ? newCount(view, page.shown.map((e) => drawnRows({ coins: e.rows }, opened.set.has(e.key)))) : null;
+  const groupRead: ListRead = { asOf: view?.asOf ?? 0, paused: held.paused, inUse: held.inUse };
   const line = useRef<HTMLDivElement>(null);
   // the button goes with the cards it showed: the focus stays on the status line it was in, outside the list (focus
   // inside the list would hold its order)
@@ -847,7 +919,7 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
           ) : view.off ? <p className="dsc-empty">{NEW_OFF_TEXT}</p> : entries.length === 0 ? <p className="dsc-empty">{emptyNew(view)}</p> : (
             <section className="dsc-sec" aria-label="Coins launched in the last hour, newest first">
               <Table lay={lay} tf="5m">
-                {page.shown.map((e) => <Entry key={e.key} e={e} o={o} nar={false} open={opened.set.has(e.key)} onToggle={() => opened.toggle(e.key)} chart={charts.set.has(e.key)} onChart={() => charts.toggle(e.key)} others={opened.set.has(`${e.key}:others`)} onOthers={() => opened.toggle(`${e.key}:others`)} />)}
+                {page.shown.map((e) => <Entry key={e.key} e={e} o={o} nar={false} open={opened.set.has(e.key)} onToggle={() => opened.toggle(e.key)} chart={charts.set.has(e.key)} onChart={() => charts.toggle(e.key)} others={opened.set.has(`${e.key}:others`)} onOthers={() => opened.toggle(`${e.key}:others`)} read={groupRead} />)}
               </Table>
               <More rest={page.rest} words={page.rest > 0 ? plural(page.rest, "more card") : ""} onMore={() => setLimit(page.shown.length + PAGE_ENTRIES)} />
             </section>

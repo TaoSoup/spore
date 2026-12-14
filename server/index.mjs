@@ -51,6 +51,8 @@ import { StoryGroups } from "./lib/story-groups-live.mjs";
 import { loadSubjects, TABLE_URL } from "./lib/subjects.mjs";
 import { HolderBook } from "./lib/holder-book.mjs";
 import { Rewards, rewardsRpc } from "./lib/rewards.mjs";
+import { GroupRows } from "./lib/group-rows.mjs";
+import { SpreadBook, SpreadWorker } from "./lib/wallet-spread.mjs";
 import { RewardNames } from "./lib/reward-names.mjs";
 import { NewCoins, warmLines } from "./lib/new-coins.mjs";
 import { OlderNames } from "./lib/older-names.mjs";
@@ -275,9 +277,9 @@ if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } })
 const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, gapMs: cfg.newView.gapMs, settleMs: cfg.newView.settleMs, announcePromoted: cfg.newView.announcePromoted, log }) : null;
 model.newCoins = newCoins; // told of each live trade: a new launch crossing a minimum is announced at once (SSE `newcoins`)
 if (newCoins) warmLines();
-if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);
 if (newCoins && narrative?.posts) narrative.posts.onStored = (id) => newCoins.postCame(id);
 if (newCoins && narrTags) narrTags.onLine = (mint) => newCoins.lineCame(mint);
+if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);
 if (newCoins) log.info(`new view: on (GET /api/new${waves ? "" : "; WAVES is off: launches are not counted"})`);
 const app = createApp({
   model, indexer, rpc, hub, images, meta, metahost, treasury, metaDir: cfg.metaDir, platformWallet: cfg.platformWallet, splitBps: cfg.splitBps, launchFeeSol: cfg.launchFeeSol,
@@ -285,6 +287,15 @@ const app = createApp({
   apiKeys, publicUrl: cfg.publicUrl, v1Limits: cfg.v1Limits, jupiter, pnl, tradeFill, chartHistory, narrative, holders, narrTags, postLines, storyLinks, burstLinks, newCoins, rewards, holderBook,
   agents: { registry: agentRegistry, runner: agentRunner, mode: cfg.agents.mode, cooldownMin: cfg.agents.cooldownMin, dataDir: cfg.dataDir, vault: agentVault, live: liveAgents, briefs: agentBriefs },
 });
+
+// GROUP_ROWS=on (docs/NEW-VIEW-SPEC.md 9, lib/group-rows.mjs; off by default: nothing is constructed): each New card also
+// carries `group` and GET /api/new/group/:key answers. The wallet spread of older coins is read by a worker thread of its own, started
+// with the first question; no request is added but the reward reader's note of one more coin a card.
+if (cfg.newView.groupRows) {
+  const miss = [cfg.newView.mode !== "on" && "NEW_VIEW", !cfg.newView.ogTag && "OG_TAG", cfg.rewards.mode !== "on" && "REWARDS"].filter(Boolean);
+  if (miss.length) log.warn(`group rows: off, GROUP_ROWS needs ${miss.join(", ")} on`);
+  else { newCoins.groups = new GroupRows({ model, older: newCoins.older, spreads: new SpreadBook({ reader: new SpreadWorker({ file: join(cfg.dataDir, "spore.sqlite") }), log }), log }); log.info("group rows: on (GET /api/new `group`, /api/new/group/:key)"); }
+}
 
 const server = app.listen(cfg.port, () => log.info(`spore api on :${cfg.port} → ${redact(cfg.rpcUrl)} (ws ${cfg.wsHelius ? `helius curve stream (budget ${Math.round(cfg.wsHelius.budgetBytes / 1e6)} MB), else ` : ""}${redact(cfg.wsUrl)}) data ${cfg.dataDir}${cfg.backfill ? (Number.isFinite(cfg.backfillLimit) ? ` backfill limit ${cfg.backfillLimit}` : "") : " backfill off"} mode ${cfg.show} agents ${cfg.agents.mode} fee ${cfg.launchFeeSol} SOL meta ${cfg.pagesDomain} trust-proxy ${JSON.stringify(cfg.trustProxy)}`));
 server.on("error", (e) => { log.error(`listen :${cfg.port} failed: ${e.message}`); process.exit(1); });

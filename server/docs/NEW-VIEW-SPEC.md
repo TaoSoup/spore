@@ -189,3 +189,34 @@ New launches came late for three reasons, measured on the live stream (12 minute
 Result: median 5.2 -> 1.4 s, 75th percentile 36 -> 3.4 s, 90th 42 -> 9.1 s; requests over 250 ms 6 % -> 0.7 %. The "before"
 run had 9 listed coins, the "after" run 58. Left out on purpose: the `processed` stream (saves 0.2 s) and rows inside the
 SSE event. Not built: a clean-up of coins let in early that never pass (about 3,500 a day).
+
+## 9. Same-name coins grouped on one card (Dec 14 2026, `GROUP_ROWS=on`)
+The owner: "just the new pair, OG / Also trading, then show all", with icons and few words. Design by Fable (sketch 6). The server works
+out everything that needs a judgement; the page compares rows with the lead it draws and writes the words. Only `group` is added to a card (README, `card.group`), so
+switching it off is the way back and an older page is untouched.
+- **Broad volume** is the measure: 24 h volume without the three biggest wallets. Plain volume named a coin three wallets traded with each other ($698K, 3 buyers).
+- **Lead**: the newest launch of the hour with real buying ($4K+, 12+ buyers, at most half its volume from 3 wallets), else the one most wallets
+  bought. Launches the page lists by default ($4K, 5 holders, or not counted) come before the others: the second row and its tag are worked out beside the first lead, so that
+  one should be the coin the page draws (Magic Computer Swarm: $4.06K and no buyer leads, the $3.73K one with 256 buyers is second).
+- **Second row**: the most broad volume among the others of that name that trade now, any age; under the page's minimums too. `OG`: over an hour old, $25K+
+  broad, twice every other coin of the group, the lead included. `Most traded`: the most broad volume of the group. `Also trading`: the rest.
+- **A launch Spore did not see** belongs by its first stored trade, under an hour ago too ("22m+"): it may be second, never lead, never be the OG in its first hour. That time is
+  `firstSeenOf` (lib/coinrows.mjs): one read of the index on (mint, time) per coin, remembered while the server runs.
+- **Holding still**: a new lead 20 s, the old one kept down to $2.4K and up to 60 %; another second row 3 min, at once when the shown one stopped trading;
+  a coin gains OG after 15 min, `Most traded` after 3, OG kept down to $15K and 1.2 times. Remembered 30 min per card, gone with a restart. **A tag is lost at once** when the
+  figures no longer bear it or are not known any more: held, the row said "Most traded" beside a new coin with more volume.
+- **"Quiet now"** is said from `live` alone (no trade for 30 min). `trading` also asks for volume beyond three wallets, so a coin three wallets trade right now has it false.
+- **"Most volume $X"** in the footer is said only of a coin with more than both coins on the card; `top` itself is measured against the second row, which is what the page needs when
+  the reader's minimums put another coin first.
+- **"Show all" while the page shows others**: the list stands still in use, so the page may draw a lead and a second row the server has moved on from. The route sends its own two as
+  `also`; the page puts them in their place and leaves out the two it draws.
+- **Wallets**: of coins under an hour old from the held trades, one stepped pass a build; a coin whose held trades miss a tenth of its volume counts as an older
+  one. Of older ones by a worker thread (lib/wallet-spread.mjs): per card the 4 with the most volume of the lead's name at $5K+, 6 more for an opened card, kept 5 min. A build waits up to 1.5 s for ones it
+  never asked for before. An answer over 20 min old (the worker does not answer) is not used. Not counted: never OG, `most` or real buying.
+- **The volume of a young coin** is the larger of lib/activity.mjs' and the held trades': what the trend gate kept of a launch before it passed is only in the second.
+- **`says`**: GitHub: "github" within three words of fee(s); charity: a word of its name (4+ letters, or the first 5+ of one) within three of fee(s), donate, charity,
+  proceeds. One sentence, its own stored post only, and nothing when a "no" or "not" stands before it.
+- **Fees**: the reward reader is told of the second row's coin (its own free endpoint and cap). Opened rows show what is stored (`rewards.peek`), never ask.
+- Cost on a made-up load (60 cards of 63 coins, 250,000 held trades, an older coin with 60,000 trades in 24 h): about 60 ms of CPU a build in slices, the
+  longest step 4 ms; the worker needs 0.1 s for the busy coin, 6 ms for one with 3,000 trades. About 1 KB a card with three coins, uncompressed.
+- Left out: "first launch of this name" (`first`): an undated coin of the name may be older, so it would not be sure.

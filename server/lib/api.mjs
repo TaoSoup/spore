@@ -788,6 +788,16 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
     // always asked again (the ETag answers 304): the page reads at once on a `newcoins` event, and a kept copy would be the list from before it
     return sendPrepared(req, res, prep, { cacheControl: "no-cache" });
   }));
+  // "Show all" of one of its cards (GROUP_ROWS=on, lib/group-rows.mjs; else 404 as any unknown route): the other coins of the name.
+  if (newCoins) app.get("/api/new/group/:key", wrap(async (req, res, next) => {
+    if (!newCoins.groups) return next();
+    if (!isMint(req.params.key)) return res.status(400).json({ error: "invalid key" });
+    const body = await newCoins.groups.open(req.params.key);
+    if (!body) return res.status(404).json({ error: "no such card" });
+    let prep = storyBytes.get(body);
+    if (!prep) storyBytes.set(body, prep = prepareJson(body));
+    return sendPrepared(req, res, prep, { cacheControl: "no-cache" });
+  }));
   // The inputs of the last stories grouping plus the tagger's texts (docs/STORY-LINKS-SPEC.md P4), for
   // scripts/story-snapshot.mjs and story-replay.mjs: loopback only (a direct local connection with no forwarding header;
   // 404 for anything else, so the public site never has it). Never cached.

@@ -88,16 +88,20 @@ export class RewardNames {
   want(kind, id) {
     const L = this.lanes[kind];
     if (this.stopped || !L || !SOURCES[kind].valid(id)) return;
-    const key = `${kind}:${id}`;
+    const r = this.#stored(`${kind}:${id}`, kind, id);
+    if (r && this.now() < r.next) return;
+    if (L.asking !== id && L.queue.size < QUEUE_MAX) L.queue.add(id);
+    this.#pump(kind);
+  }
+  /** An id's stored answer is put in memory (one indexed read the first time), so `get` has it; nothing is asked. */
+  peek(kind, id) { if (!this.stopped && this.lanes[kind] && SOURCES[kind].valid(id)) this.#stored(`${kind}:${id}`, kind, id); }
+  #stored(key, kind, id) {
     if (!this.mem.has(key)) {
       let r = null;
       try { const x = this.q?.get.get(kind, id); if (x) r = { name: x.name ?? null, type: x.type ?? null, ok: !!x.ok, at: Number(x.at) * 1000, next: Number(x.next) * 1000 }; } catch { r = null; }
       this.#keep(key, r);
     }
-    const r = this.mem.get(key);
-    if (r && this.now() < r.next) return;
-    if (L.asking !== id && L.queue.size < QUEUE_MAX) L.queue.add(id);
-    this.#pump(kind);
+    return this.mem.get(key);
   }
   #keep(key, r) { this.mem.delete(key); this.mem.set(key, r); while (this.mem.size > MEM_MAX) this.mem.delete(this.mem.keys().next().value); }
   #pump(kind) {

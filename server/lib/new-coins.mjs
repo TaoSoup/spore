@@ -95,6 +95,7 @@ export class NewCoins {
     this.caps = new Map(); this.askedAt = -Infinity; this.timer = null; this.nudgedAt = -Infinity; this.stopped = false;
     // headers: mint → when its post may be asked for again (ms; Infinity: answered), and what the last list waits for: post id → its mints, metadata uri → its mint; `listed`: its mints; `reread`: the ones the tagger was told of
     this.postAt = new Map(); this.waitPosts = new Map(); this.waitMeta = new Map(); this.listed = new Set(); this.reread = new Set();
+    this.groups = null; // lib/group-rows.mjs GroupRows (GROUP_ROWS=on, index.mjs): puts `group` on each card
     this.hit = null; this.job = null; this.memory = new CardMemory(); this.names = new WeakMap(); this.q = null;
     this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, nudgesText: 0, promoted: 0 };
   }
@@ -108,7 +109,7 @@ export class NewCoins {
     if (stale && hit && now - hit.builtAt < STALE_MS && now - hit.snap.at < STALE_SNAP_MAX_MS) return hit.body;
     return job;
   }
-  stop() { this.stopped = true; clearTimeout(this.timer); this.timer = null; }
+  stop() { this.stopped = true; clearTimeout(this.timer); this.timer = null; this.groups?.stop(); }
 
   /** A live trade (model.recordTrade): O(1). A launch of the last hour that is over one of STEPS while the last list built has it under is announced. */
   record(t) {
@@ -259,6 +260,11 @@ export class NewCoins {
       this.stats.wallMs = { snap: r2(t1 - t0), holders: r2(t2 - t1), build: r2(performance.now() - t2) }; // where the last build's time went, by the clock
       this.stats.builds++; this.stats.lastMs = r2(run.cpuMs); this.stats.lastStep = { ms: r2(run.maxStepMs), at: run.maxStepAt ?? null };
       if (run.maxSliceMs > this.stats.maxSliceMs) this.stats.maxSliceMs = r2(run.maxSliceMs);
+      if (this.groups) { // an extra of the cards, after everything else: it catches its own faults
+        const t3 = performance.now();
+        await this.groups.add(run.value, snap, ctx, this.model.waves?.launchesSince?.(snap.nowS - WINDOW_S) ?? null, this.names);
+        this.stats.wallMs.groups = r2(performance.now() - t3);
+      }
       this.hit = { snap, body: run.value, builtAt: this.now() };
       return run.value;
     }).finally(() => { this.job = null; });
@@ -415,5 +421,5 @@ export class NewCoins {
     return missed;
   }
 
-  snapshot() { return { mode: "on", ...this.stats, ...(this.older ? { older: this.older.snapshot() } : null) }; }
+  snapshot() { return { mode: "on", ...this.stats, ...(this.older ? { older: this.older.snapshot() } : null), ...(this.groups ? { groups: this.groups.snapshot() } : null) }; }
 }

@@ -301,6 +301,102 @@
 .dsc-old-n small { font: 11px/13px var(--sans); color: var(--muted); }
 .dsc-old-go { text-align: center; font-size: var(--fs-sm); color: var(--accent); }
 .dsc-old-more { flex: none; font-size: var(--fs-xs); color: var(--muted); }
+
+/* ---- same-name coins on one New card (a server with GROUP_ROWS=on; components/DiscoverGroup.tsx): the lead keeps the row
+   above with its second line as wide as the card, then one slim row of 48 px in the same columns, then "Show all N" */
+.dsc-coin.dsc-lead { grid-template-rows: auto auto; row-gap: 4px; }
+.dsc-coin.dsc-lead > .dsc-lg { grid-row: 1 / 3; }
+.dsc-coin.dsc-lead > .dsc-id, .dsc-coin.dsc-lead > .dsc-chart, .dsc-coin.dsc-lead > .dsc-num, .dsc-coin.dsc-lead > .dsc-act { grid-row: 1; }
+.dsc-coin.dsc-lead > .dsc-g-l2 { grid-column: 2 / -1; grid-row: 2; flex-wrap: wrap; gap: 4px 14px; height: 20px; overflow: hidden; overflow: clip; overflow-clip-margin: 3px; }
+.dsc-coin.dsc-lead.more > .dsc-g-l2 { height: auto; }
+.dsc-lg:has(.dsc-g-bdg), .dsc-g-lg { position: relative; }
+.dsc-g-l2 { display: flex; align-items: center; gap: 0 8px; min-width: 0; font-size: var(--fs-xs); line-height: 18px; color: var(--muted); white-space: nowrap; }
+.dsc-g-l2 > * { flex: none; }
+/* the line itself: at most two pieces, the fee and the pair, each an icon or a logo and a name. A button: the panel it opens
+   says both in full. Only a long fee name gives way */
+.dsc-g-d { cursor: help; }
+.dsc-g-l2 > .dsc-g-line { flex: 0 1 auto; display: inline-flex; align-items: center; gap: 14px; min-width: 0; max-width: 100%; margin: 0; padding: 0; border: 0; border-radius: 4px; background: none; font: 400 12px/17px var(--sans); text-align: left; }
+.dsc-g-sl { display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex: 0 1 auto; }
+.dsc-g-sl.pr, .dsc-g-sl.few { flex: none; }
+.dsc-g-tx { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dsc-g-line:hover .dsc-g-tx { text-decoration: underline; text-decoration-color: var(--line-2); text-underline-offset: 3px; }
+.dsc-g-ic, .dsc-g-ic svg { display: block; flex: none; width: 13px; height: 13px; }
+.dsc-g-pl, .dsc-g-pl svg { display: block; flex: none; }
+.dsc-g-pl .logo { border: 0; box-shadow: none; }
+/* compared with the new coin above: different is bright with a lime icon, the same is faint; both are also said in words */
+.dsc-g-sl.s-plain, .dsc-g-sl.few { color: var(--ink-2); }
+.dsc-g-sl.s-plain .dsc-g-ic { color: var(--muted); }
+.dsc-g-sl.s-faint, .dsc-g-sl.s-same { color: var(--faint); }
+.dsc-g-sl.s-same .dsc-g-pl { opacity: .6; }
+.dsc-g-sl.s-dif { color: var(--ink); font-weight: 500; }
+.dsc-g-sl.s-dif .dsc-g-ic { color: var(--accent); }
+/* the pair on the picture's corner, when the line has no room for it */
+.dsc-g-bdg { position: absolute; right: -3px; bottom: -3px; border-radius: 50%; background: var(--bg-0); box-shadow: 0 0 0 1.5px var(--bg-0); }
+.dsc-g-lg .dsc-g-bdg { right: -4px; bottom: -4px; }
+.dsc-tb .dsc-lg .dsc-g-bdg .logo { width: 18px !important; height: 18px !important; }
+/* a slim row: the same columns as the lead, its figures over 24 h. The whole row is the link, the line's button over it */
+.dsc-g-row { position: relative; display: grid; grid-template-columns: var(--dsc-cols); gap: 0 var(--dsc-gap); align-content: center; align-items: center; height: 48px; padding: 0 12px; border-top: 1px solid var(--line-soft); white-space: nowrap; color: var(--ink-2); }
+.dsc-g-row:hover { background: var(--accent-soft); }
+.dsc-g-row.t-og:not(:hover) { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+.dsc-g-lg { grid-row: 1 / 3; justify-self: center; display: block; }
+.dsc-g-lg .logo { display: grid; border: 0; box-shadow: none; }
+.dsc-g-row > .dsc-g-id, .dsc-g-row > .dsc-chart, .dsc-g-row > .dsc-g-n, .dsc-g-row > .dsc-g-go { grid-row: 1; }
+.dsc-g-id { display: flex; align-items: center; gap: 7px; min-width: 0; height: 20px; margin-right: -14px; overflow: hidden; overflow: clip; }
+.dsc-g-a { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--ink); }
+.dsc-g-a:hover { text-decoration: none; }
+.dsc-g-a b { font: 600 14px/20px var(--mono); }
+.dsc-g-a::after { content: ""; position: absolute; inset: 0; }
+.dsc-g-a:focus-visible { outline: none; }
+.dsc-g-a:focus-visible::after { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 4px; }
+.dsc-g-row:hover .dsc-g-a b { color: var(--accent); }
+.dsc-g-row .dsc-g-d { position: relative; z-index: 1; }
+.dsc-g-age { flex: none; font: 12px/16px var(--mono); color: var(--muted); }
+.dsc-g-n { justify-self: end; font: 500 13px/17px var(--mono); font-variant-numeric: tabular-nums; color: var(--ink); }
+.dsc-g-n small { display: none; }
+.dsc-g-go { display: flex; align-items: center; justify-content: space-between; color: var(--accent); }
+.dsc-g-go small, .dsc-g-ord small { font: 11px/13px var(--sans); color: var(--muted); }
+.dsc-g-go i { font-style: normal; font-size: 15px; line-height: 17px; padding-right: 6px; }
+.dsc-g-row > .dsc-g-l2 { grid-column: 2 / -1; grid-row: 2; }
+/* a coin that has gone quiet: its picture and figures a step back */
+.dsc-g-row.quiet .dsc-g-lg .logo { opacity: .65; }
+.dsc-g-row.quiet .dsc-g-a b, .dsc-g-row.quiet .dsc-g-n { color: var(--ink-2); font-weight: 500; }
+/* the second row's tag: after the age, or on a phone at the start of the second line */
+.dsc-g-tag { flex: none; display: inline-block; margin: 0; padding: 0 6px; border: 1px solid var(--line-2); border-radius: 5px; background: none; font: 600 11px/15px var(--sans); color: var(--ink-2); white-space: nowrap; }
+.dsc-g-tag.t-og { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+.dsc-g-tag.l2 { display: none; }
+.dsc-g-id .dsc-g-d:focus-visible { outline-offset: -2px; outline-color: var(--accent-ink); }
+/* the footer, and the list it opens */
+/* what it says goes on to a second line where the card is too narrow, never off its edge; the button stays with the first */
+.dsc-g-foot { min-height: 36px; padding-top: 8px; padding-bottom: 8px; white-space: normal; }
+.dsc-g-foot > .dsc-link { min-width: 60px; font-size: 12px; text-align: left; color: var(--ink); }
+.dsc-g-parts { display: flex; flex-wrap: wrap; gap: 0 12px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--muted); }
+.dsc-g-parts > span { min-width: 0; }
+.dsc-g-ord { display: grid; grid-template-columns: var(--dsc-cols); gap: 0 var(--dsc-gap); align-items: center; padding: 5px 12px; border-top: 1px solid var(--line-soft); }
+.dsc-g-ord > button { grid-column: 2 / -2; justify-self: start; padding: 0; border: 0; background: none; font: 400 12px/18px var(--sans); color: var(--muted); text-align: left; }
+.dsc-g-ord > small { grid-column: -2; }
+.dsc-g-note { padding: 7px 12px 7px calc(68px + var(--dsc-gap)); border-top: 1px solid var(--line-soft); font-size: 12px; line-height: 18px; color: var(--muted); }
+.dsc-g-note .dsc-link { margin-left: 6px; font-size: 12px; }
+/* what a line says in full: a small panel beside it, on a phone a sheet from the bottom (on the page's body) */
+.dsc-g-tip { position: fixed; z-index: 60; left: 0; top: 0; width: 300px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow: auto; padding: 12px 14px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--bg-2); color: var(--ink); font-size: 13px; line-height: 18px; white-space: normal; box-shadow: 0 12px 32px #000a; }
+.dsc-g-tip p, .dsc-g-tip dl, .dsc-g-tip dd { margin: 0; }
+.dsc-g-h { overflow-wrap: anywhere; }
+.dsc-g-h b { font: 600 14px/20px var(--mono); }
+.dsc-g-h span { margin-left: 4px; font-size: 12px; color: var(--muted); }
+.dsc-g-p { color: var(--ink-2); }
+.dsc-g-h + .dsc-g-p { margin-top: 4px; }
+.dsc-g-p .dsc-g-tag { margin-right: 3px; }
+.dsc-g-tip dl { margin-top: 6px; }
+.dsc-g-tip dl > div { display: grid; grid-template-columns: 104px minmax(0, 1fr); gap: 10px; padding: 3px 0; }
+.dsc-g-tip dl > div.one { grid-template-columns: minmax(0, 1fr); }
+.dsc-g-tip dt { color: var(--muted); }
+.dsc-g-tip dd { overflow-wrap: anywhere; }
+.dsc-g-tip dd small { display: block; font-size: 12px; line-height: 16px; color: var(--muted); }
+.dsc-g-back { position: fixed; inset: 0; z-index: 59; background: #000a; }
+.dsc-g-tip.sheet { inset: auto 0 0 0; width: auto; max-width: none; max-height: 85vh; overscroll-behavior: contain; padding: 18px 18px calc(20px + env(safe-area-inset-bottom)); border-width: 1px 0 0; border-radius: 18px 18px 0 0; font-size: 15px; line-height: 21px; }
+.dsc-g-tip.sheet dl > div { grid-template-columns: 124px minmax(0, 1fr); padding: 5px 0; }
+.dsc-g-tip.sheet dl > div.one { grid-template-columns: minmax(0, 1fr); }
+.dsc-g-x { display: flex; justify-content: center; width: 100%; height: 44px; margin-top: 14px; font-size: 15px; }
+
 .dsc-x { flex: none; color: var(--muted); }
 
 /* the story's chart, inside the card between its header and its rows: a fixed height in every state (reading, failed,
@@ -352,8 +448,8 @@
   .k-wide .lq { display: none; }
 }
 @container dsc-rows (max-width: 820px) {
-  .k-wide .dsc-cols, .k-wide .dsc-coin, .k-new .dsc-cols, .k-new .dsc-coin { --dsc-cols: 56px minmax(0, 1fr) 52px 64px 64px 104px; --dsc-gap: 10px; }
-  .dsc-cols .dsc-chart, .dsc-coin .dsc-chart { display: none; }
+  .k-wide .dsc-cols, .k-wide .dsc-coin, .k-new .dsc-cols, .k-new .dsc-coin, .k-new .dsc-g-row, .k-new .dsc-g-ord { --dsc-cols: 56px minmax(0, 1fr) 52px 64px 64px 104px; --dsc-gap: 10px; }
+  .dsc-cols .dsc-chart, .dsc-coin .dsc-chart, .dsc-g-row .dsc-chart { display: none; }
   .dsc-age-w, .dsc-cue-full { display: none; }
   .dsc-cue-short { display: inline; }
   /* an older coin's line no longer follows the columns: who it is at the left, its two figures and the arrow at the right */
@@ -366,7 +462,7 @@
    the same columns, closer, and the holders under the reward when they do not fit beside it (the row stays 72 px);
    "Chart" in words in place of the small shape */
 @container dsc-rows (max-width: 600px) {
-  .k-wide .dsc-cols, .k-wide .dsc-coin, .k-new .dsc-cols, .k-new .dsc-coin, .k-two .dsc-cols, .k-two .dsc-coin { --dsc-cols: 56px minmax(0, 1fr) 46px 58px 58px 96px; --dsc-gap: 8px; }
+  .k-wide .dsc-cols, .k-wide .dsc-coin, .k-new .dsc-cols, .k-new .dsc-coin, .k-two .dsc-cols, .k-two .dsc-coin, .dsc-tb .dsc-g-row, .dsc-tb .dsc-g-ord { --dsc-cols: 56px minmax(0, 1fr) 46px 58px 58px 96px; --dsc-gap: 8px; }
   .dsc-coin { padding-top: 7px; padding-bottom: 6px; }
   .dsc-id { gap: 3px; }
   .dsc-l2 { height: auto; row-gap: 0; }
@@ -380,7 +476,7 @@
   .dsc-hx-chart.narrow { display: inline; }
 }
 @container dsc-rows (max-width: 540px) {
-  .k-wide .dsc-cols, .k-wide .dsc-coin, .k-new .dsc-cols, .k-new .dsc-coin, .k-two .dsc-cols, .k-two .dsc-coin { --dsc-cols: 44px minmax(0, 1fr) 46px 58px 58px 96px; }
+  .k-wide .dsc-cols, .k-wide .dsc-coin, .k-new .dsc-cols, .k-new .dsc-coin, .k-two .dsc-cols, .k-two .dsc-coin, .dsc-tb .dsc-g-row, .dsc-tb .dsc-g-ord { --dsc-cols: 44px minmax(0, 1fr) 46px 58px 58px 96px; }
   .dsc-lg, .dsc-lg .logo { width: 44px !important; height: 44px !important; }
   .dsc-l1 { gap: 5px; }
   .dsc-tag { display: none; }
@@ -427,6 +523,33 @@
   /* the older ones are said; why this coin is the one shown gives way */
   .dsc-old-more + .dsc-others-why { display: none; }
   .dsc-st-more { padding: 7px 10px; }
+  /* same-name coins: the lead's second line under its ticker, its numbers and Buy below; a slim row has its labelled figures
+     at the right of the first line, its tag and its line on the second, which is a tap target of 32 px over the whole width */
+  .dsc-coin.dsc-lead { grid-template-rows: auto auto auto; row-gap: 0; }
+  .dsc-coin.dsc-lead > .dsc-id { grid-row: 1; align-self: end; }
+  .dsc-coin.dsc-lead > .dsc-g-l2 { grid-column: 2 / -1; grid-row: 2; }
+  .dsc-coin.dsc-lead > .dsc-num, .dsc-coin.dsc-lead > .dsc-act { grid-row: 3; margin-top: 8px; }
+  .dsc-coin.dsc-lead > .dsc-g-l2 { align-self: start; height: 32px; row-gap: 0; margin: -2px 0 -4px; }
+  .dsc-g-l2 > .dsc-g-line { min-height: 32px; }
+  .dsc-coin.dsc-lead > .dsc-g-l2 > .dsc-g-line::after { content: ""; position: absolute; inset: 0 -240px 0 0; }
+  .dsc-coin.dsc-lead > .dsc-g-l2 > .dsc-g-line { position: relative; }
+  .dsc-tb .dsc-g-row { grid-template-columns: 26px minmax(0, 1fr) auto auto auto; gap: 0 9px; height: auto; min-height: 48px; padding: 7px 10px 2px; }
+  .dsc-g-lg { align-self: start; margin-top: 4px; }
+  .dsc-g-id { gap: 6px; margin-right: 0; }
+  .dsc-g-a b { font-size: 13px; }
+  .dsc-g-n { font-size: 12px; }
+  .dsc-g-n.b, .dsc-g-go small { display: none; }
+  .dsc-g-n small { display: inline; margin-right: 4px; font: 11px/13px var(--sans); color: var(--muted); }
+  .dsc-g-go i { padding: 0; }
+  .dsc-g-row > .dsc-g-l2 > .dsc-g-line { flex: 1 1 auto; }
+  .dsc-g-tag.l1 { display: none; }
+  .dsc-g-tag.l2 { display: inline-block; line-height: 17px; }
+  .dsc-g-tag.l2.dsc-g-d::before { content: ""; position: absolute; inset: -8px 0; }
+  .dsc-tb .dsc-g-ord { display: block; padding: 6px 10px 6px 45px; }
+  .dsc-g-ord > small { display: none; }
+  .dsc-g-note { padding: 7px 10px 7px 45px; }
+  .dsc-g-foot { gap: 10px; }
+  .dsc-g-tx { max-width: 180px; }
   .dsc-sc { padding: 8px 10px; }
 }
 /* a small phone (360 px): the figures keep their last digit */
@@ -478,7 +601,7 @@
   .dsc-bar2 { forced-color-adjust: none; background: GrayText; }
   .dsc-bar2 > i { background: CanvasText; box-shadow: 1px 0 0 Canvas; }
   .dsc-story.fresh, .dsc-coin.runner { border-left: 3px solid Highlight; }
-  .dsc-newp, .dsc-shownew, .dsc-seg button.on { border: 1px solid Highlight; }
+  .dsc-newp, .dsc-shownew, .dsc-seg button.on, .dsc-g-tag.t-og { border: 1px solid Highlight; }
 }
 
 /* The subject line (components/DiscoverLine.tsx SubjectLineBlock): "Subject: what happened", the same on a single coin's

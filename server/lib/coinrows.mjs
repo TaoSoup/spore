@@ -1180,6 +1180,31 @@ export class CoinRows {
   }
   /** Sets `buyers` on each of `cards`: the distinct $1+ buyers over all its coins (#cardBuyersGen). */
   cardBuyersGen(snap, tf, cards) { return this.#cardBuyersGen(snap, tf, cards); }
+  /**
+   * The wallet spread of `mints` over the held trades (the last hour, so the whole life of a younger coin), one stepped
+   * pass: Map<mint, { usd, last, top3Usd, buyers }>, the same $1 rule as `buyers` (lib/group-rows.mjs, GROUP_ROWS).
+   */
+  *spreadGen(mints) {
+    const of = new Map(), a = this.a, end = a.length; // a swap during a yield leaves this array as it was: read on
+    for (const m of mints) of.set(m, { usd: 0, last: 0, v: new Map(), b: new Set() });
+    if (!of.size) return of;
+    for (let i = this.h, n = 0; i < end; i++) {
+      if ((++n & 1023) === 0) yield "spread";
+      const e = a[i], x = e ? of.get(e.m) : null;
+      if (!x) continue;
+      x.usd += e.v; if (e.t > x.last) x.last = e.t;
+      if (!e.u) continue;
+      if (e.v > 0) x.v.set(e.u, (x.v.get(e.u) ?? 0) + e.v);
+      if (e.b && e.v >= MIN_USD) x.b.add(e.u);
+    }
+    for (const [m, x] of of) {
+      yield "spread coin";
+      let p = 0, q = 0, r = 0, n = 0;
+      for (const v of x.v.values()) { if ((++n & 4095) === 0) yield "spread coin"; if (v > p) { r = q; q = p; p = v; } else if (v > q) { r = q; q = v; } else if (v > r) r = v; }
+      of.set(m, { usd: x.usd, last: x.last, top3Usd: p + q + r, buyers: x.b.size });
+    }
+    return of;
+  }
 
   /**
    * An undated coin's first stored trade (unix s; null when it has none), one indexed read per coin, then remembered.

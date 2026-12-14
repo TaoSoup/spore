@@ -211,6 +211,22 @@ export class Rewards {
     while (this.coins.size > COINS_MAX) { const m = this.coins.keys().next().value; this.coins.delete(m); this.check.delete(m); this.want.delete(m); this.open.delete(m); }
     this.#schedule(this.gatherMs);
   }
+  /**
+   * Makes `rewardOf` say what is stored of `mints` without asking for anything (the opened rows of a New card, GROUP_ROWS):
+   * their config addresses in steps, as #work, their stored rows and the names read before. Never reads the chain, never queues.
+   */
+  async peek(mints) {
+    let n = 0;
+    for (const mint of mints) {
+      const c = this.model.coins.get(mint);
+      if (!c || c.holderReward || !(c.createdAt >= REWARDS_SINCE)) continue;
+      let e = this.coins.get(mint);
+      if (!e) this.coins.set(mint, e = { asked: -Infinity, pda: null, cfg: null, next: 0, fails: 0, unsure: 0, loaded: false });
+      if (!e.pda) { if (++n % PDA_STEP === 0) await tick(); if (this.stopped) return; try { e.pda = feeSharingConfigPda(pk(mint)).toBase58(); } catch { continue; } }
+      if (!e.loaded) { e.loaded = true; if (c.creator === e.pda) this.#load(mint, e); }
+      for (const r of e.cfg?.recipients ?? []) { if (r.k === "donation") this.names?.peek?.("donate", r.id); else if (r.k === "social" && r.p === GITHUB) this.names?.peek?.("github", r.id); }
+    }
+  }
   /** Puts a coin with a config in line when that is due, and asks for the names its label shows. */
   #due(mint, c, e, t) {
     if (c.creator !== e.pda) return;

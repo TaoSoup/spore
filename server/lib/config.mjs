@@ -459,8 +459,10 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // read from the chain through REWARDS_RPC_URL only. That is never a metered endpoint: a Helius host, or the endpoint of
   // RPC_USER_URL or of an RPC_URL set to something else than the public default, is refused (`refused` says why, without
   // the URL: it may hold a key) and the reads stay off; nothing is used in its place. REWARD_NAMES=on|off (default on,
-  // with REWARDS=on): charity names from donate.gg and logins from GitHub.
-  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]), ogTag: oneOf("OG_TAG", "off", ["off", "on"]) === "on",
+  // with REWARDS=on): charity names from donate.gg and logins from GitHub. GROUP_ROWS=off|on (lib/group-rows.mjs; default
+  // off): each card of GET /api/new also says how the coins of its name relate (`group`); index.mjs leaves it off, with one log line, unless
+  // NEW_VIEW, OG_TAG and REWARDS are on.
+  const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]), ogTag: oneOf("OG_TAG", "off", ["off", "on"]) === "on", groupRows: oneOf("GROUP_ROWS", "off", ["off", "on"]) === "on",
     gapMs: num("NEW_NUDGE_GAP_MS", 2000, { min: 250, max: 60_000, integer: true }), settleMs: num("NEW_NUDGE_SETTLE_MS", 150, { min: 0, max: 5000, integer: true }), announcePromoted: oneOf("NEW_ANNOUNCE_PROMOTED", "off", ["off", "on"]) === "on" };
   const rewards = { mode: oneOf("REWARDS", "off", ["off", "on"]), rpcUrl: url("REWARDS_RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]), names: oneOf("REWARD_NAMES", "on", ["on", "off"]) === "on", refused: null };
   const rewardHost = new URL(rewards.rpcUrl).hostname.toLowerCase(), hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return null; } };

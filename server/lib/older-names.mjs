@@ -27,6 +27,8 @@ export const OG_HOLD_MS = 15 * 60_000;
 /** Rows a card names at most. */
 export const OLDER_MAX = 2;
 const RANK = { og: 0, older: 1, also: 2 };
+/** With `keepMints` (GROUP_ROWS) a count also keeps this many of the name's coins at most. */
+export const MINTS_MAX = 500;
 export const INDEX_MS = 30_000, COUNT_GAP_MS = 60_000, COUNT_AGAIN_MS = 30 * 60_000, COUNT_KEEP_MS = 2 * 3_600_000, FORGET_MS = 30 * 60_000;
 
 export class OlderNames {
@@ -35,6 +37,7 @@ export class OlderNames {
     this.model = model; this.rows = rows; this.now = now; this.log = log;
     this.by = new Map(); this.indexedAt = -Infinity;  // name → mints traded in 24 h
     this.counts = new Map();                          // name → { n, at (ms), before (unix s) }: every coin of the name launched before that time
+    this.keepMints = false;                           // lib/group-rows.mjs sets it: the counts keep their coins too (`mints`)
     this.want = new Set(); this.countedAt = -Infinity; this.counting = null;
     this.tags = new Map();                            // name → { og, next: { mint, at } | null (a change that must hold first), near: Set of the mints that were near each other, shown: [mint], seen (ms) }
     this.cards = new Map();                           // card key → { shown: [mint], seen (ms) }: the places its rows have
@@ -64,18 +67,20 @@ export class OlderNames {
     return this.counting;
   }
   *#countGen(want, before) {
-    const n = new Map([...want].map((k) => [k, 0]));
+    const n = new Map([...want].map((k) => [k, 0])), mints = this.keepMints ? new Map([...want].map((k) => [k, []])) : null;
     let i = 0;
     for (const m of this.model.mints.values()) {
       if ((++i & 255) === 0) yield "older count";
       if (!m.name) continue;
       const k = twinPart(m.name);
       const c = n.has(k) ? this.model.coins.get(m.mint) : null;
-      if (c && c.createdAt != null && c.createdAt < before) n.set(k, n.get(k) + 1);
+      if (c && c.createdAt != null && c.createdAt < before) { n.set(k, n.get(k) + 1); const l = mints?.get(k); if (l && l.length < MINTS_MAX) l.push(m.mint); }
     }
     const at = this.now();
-    for (const [k, v] of n) this.counts.set(k, { n: v, at, before });
+    for (const [k, v] of n) this.counts.set(k, { n: v, at, before, ...(mints ? { mints: mints.get(k) } : null) });
   }
+  /** What is known of name `k` (lib/group-rows.mjs): `traded`, its coins with a trade in 24 h (as last indexed), and `count`, `{ n, before, mints? }` or null while not counted. */
+  namesOf(k) { return { traded: this.by.get(k) ?? [], count: this.counts.get(k) ?? null }; }
 
   /**
    * What each group of the list (its rows) says of older coins: `{ older: [row], olderN, olderLive }` or null. `older`: at most
