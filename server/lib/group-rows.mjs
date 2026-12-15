@@ -15,14 +15,19 @@
 // - wallets of an older coin: lib/wallet-spread.mjs, a worker thread. Never a trades query over a coin on the main thread.
 // No request of any kind but one: the free reward reader is told of the second row's coin (lib/rewards.mjs note, capped there).
 // All of it only adds `group` to a card: a fault in it drops that field, never the card or the list.
+// SAME_TICKER=on (`ticks`, lib/same-ticker.mjs; docs/NEW-VIEW-SPEC.md 9.1) adds coins of another name with the lead's ticker that rule D
+// links to the card: the second row only when no coin of the name trades, "Show all" after the coins of the name. A fault in it drops only those.
 import { runSliced } from "./sliced.mjs";
 import { twinPart } from "./stories.mjs";
 import { imageProxyUrl } from "./meta.mjs";
 import { postOf } from "./narrative.mjs";
 import { TF_KEYS } from "./coinrows.mjs";
 import { SOL_MINT } from "./jupiter.mjs";
+import { fold, matchD, postIdOf, cidOf, pairOf, POOL_MAX, OPEN_TICK_MAX } from "./same-ticker.mjs";
 
-const HOUR = 3600;
+const HOUR = 3600, DAY_S = 86_400;
+/** A same-ticker candidate launched more than this after the card's first coin is left out (s): the window rule D was judged on. */
+const LATE_S = 15 * 60;
 /** Trading: a trade in the last LIVE_S, TRADING_VOL of 24 h volume and TRADING_BROAD of it without the three biggest wallets. */
 export const LIVE_S = 30 * 60, TRADING_VOL = 5_000, TRADING_BROAD = 1_000;
 /** Real buying: this market cap, this many $1+ buyers, at most this share of the volume from three wallets (%). */
@@ -160,10 +165,11 @@ export function saysOf(fee, text) {
 // ---------------------------------------------------------------- the list's groups
 export class GroupRows {
   /** `model`: the index (its coinRows with the rewards and the holder book as `facts`); `older`: the list's OlderNames; `spreads`: lib/wallet-spread.mjs SpreadBook. */
-  constructor({ model, rows = model?.coinRows, older, spreads, now = Date.now, log = console } = {}) {
+  constructor({ model, rows = model?.coinRows, older, spreads, ticks = null, now = Date.now, log = console } = {}) {
     this.model = model; this.rows = rows; this.older = older; this.spreads = spreads; this.now = now; this.log = log;
+    this.ticks = ticks;      // lib/same-ticker.mjs SameTicker (SAME_TICKER=on, index.mjs) or null: nothing of it runs
     older.keepMints = true;
-    this.state = new Map();  // card key → { seen (ms), lead: leadOrder's, second: secondRow's, tag: holdTag's with its mint }
+    this.state = new Map();  // card key → { seen (ms), lead: leadOrder's, second: secondRow's, tag: holdTag's with its mint, tick?: secondRow's over the same-ticker coins }
     this.views = new Map();  // card key → { seen (ms), lead, second, n, members }: what "Show all" opens
     this.opened = new Map(); // card key → { at (ms), lead, second, body }, oldest first
     this.jobs = new Map();   // card key → its answer under way
@@ -217,7 +223,9 @@ export class GroupRows {
       if (x && L.t > from) this.#member(x, L.mint, k, { launch: L });
     }
     for (const x of sets) for (const k of x.keys) for (const mint of this.older.namesOf(k).traded) if (this.#member(x, mint, k) || (++n & 31) === 0) yield "group traded";
+    if (this.ticks) yield* this.#tickPoolsGen(cards, sets);
     for (const x of sets) for (const m of x.all.values()) { if ((++n & 255) === 0) yield "group young"; if (m.born > from && m.c?.tracked) young.push(m); }
+    for (const x of sets) for (const m of x.tick ?? []) { if ((++n & 255) === 0) yield "group young"; if (m.born > from && m.c?.tracked) young.push(m); }
     yield* this.#ringGen(young);
     const want = [];
     for (const [i, c] of cards.entries()) {
@@ -227,8 +235,103 @@ export class GroupRows {
       const old = [...sets[i].all.values()].filter((m) => m.usd >= TRADING_VOL && m.key === key && this.#asks(m, from)).sort((a, b) => b.usd - a.usd || byMint(a, b));
       // a listed coin the held trades do not cover is asked for whatever it trades: its place among the launches rests on it
       want.push(...old.filter((m, j) => j < ASK_PER_CARD || m.mint === s?.second?.mint), ...[...sets[i].all.values()].filter((m) => m.row && m.gap && !old.includes(m)));
+      if (sets[i].tick) want.push(...(yield* this.#tickAsksGen(c, sets[i], sets[i].all.get(lead), old, s, snap.nowS, from)));
     }
+    this.ticks?.count();
     return { sets, first: this.spreads.want(want) };
+  }
+
+  // ---------------------------------------------------------------- SAME_TICKER (lib/same-ticker.mjs)
+  /**
+   * Each card's coins of another name traded in 24 h with the ticker of one of its coins: the lead is not known yet, and the young
+   * ones join the held-trades pass. A launch not seen is dated by its first stored trade only when that was read before: no read here.
+   */
+  *#tickPoolsGen(cards, sets) {
+    const T = this.ticks;
+    try {
+      yield* T.indexGen();
+      let n = 0;
+      for (const [i, c] of cards.entries()) {
+        const x = sets[i], pool = new Map();
+        for (const r of c.coins) {
+          const s = fold(this.model.mints.get(r.mint)?.symbol);
+          if (!s) continue;
+          for (const mint of T.tradedOf(s)) {
+            if ((++n & 127) === 0) yield "tick pool";
+            if (x.all.has(mint) || pool.has(mint)) continue;
+            const k = fold(this.model.mints.get(mint)?.name), cc = this.model.coins.get(mint);
+            if (!cc || x.keys.has(k)) continue; // a coin of the card's names is the same-name path's
+            const at = cc.createdAt ?? null, seen = at === null ? this.rows.firstSeen?.get(mint) ?? null : null;
+            pool.set(mint, { mint, key: k, tick: s, c: cc, row: null, at, seen, born: at ?? seen, ring: null, gap: false, usd: 0, last: 0, top3Pct: null, buyers: null, broad: null, live: false, trading: false, d: null, reasons: [] });
+          }
+        }
+        // POOL_MAX per ticker: the lead is not known yet, and a busy ticker of another coin must not push the lead's out
+        const vol = (m) => this.model.activity.get(m.mint)?.usd ?? 0, per = new Map();
+        for (const m of pool.values()) { const l = per.get(m.tick); if (l) l.push(m); else per.set(m.tick, [m]); }
+        x.tick = [...per.values()].flatMap((l) => (l.length > POOL_MAX ? l.sort((a, b) => vol(b) - vol(a) || byMint(a, b)).slice(0, POOL_MAX) : l));
+        yield "tick pool";
+      }
+    } catch (e) { for (const x of sets) x.tick = null; T.fail(e); }
+  }
+  /** Rule D's fields of the candidates with the lead's ticker; their wallets are asked for within the card's ASK_PER_CARD, only when no coin of the name can be second. */
+  *#tickAsksGen(card, x, L, old, s, nowS, from) {
+    try {
+      yield* this.#tickFieldsGen(card, x, L);
+      if (!x.tickC) return [];
+      for (const m of x.tick) { this.#figures(m, nowS); m.reasons = matchD({ ...m.d, usd: m.usd }, x.tickC); }
+      if ([...x.all.values()].some((m) => m !== L && m.trading && m.key && m.key === L.key && m.c && m.born !== null)) return [];
+      const room = ASK_PER_CARD - Math.min(old.length, ASK_PER_CARD);
+      return x.tick.filter((m) => m.reasons.length && m.usd >= TRADING_VOL && this.#asks(m, from)).sort((a, b) => b.usd - a.usd || byMint(a, b)).filter((m, j) => j < room || m.mint === s?.tick?.mint);
+    } catch (e) { x.tick = null; this.ticks.fail(e, card.key); return []; }
+  }
+  /**
+   * The fields rule D reads (lib/same-ticker.mjs matchD), as the backtest made them: the card's first launch (`first`), the lead's
+   * post, picture, launch wallet and pair; `x.tickC` stays null while the lead's ticker, post or picture is not counted yet.
+   */
+  *#tickFieldsGen(card, x, L) {
+    const T = this.ticks, { model } = this;
+    x.tickC = null; x.tickLead = L.mint;
+    const tick = fold(model.mints.get(L.mint)?.symbol), born = L.c?.createdAt ?? L.born;
+    if (!tick || born == null) { x.tick = []; return; }
+    const lm = model.metaFor({ mint: L.mint }), post = postIdOf(lm), img = cidOf(lm?.image), wallet = L.c ? L.c.launcher ?? L.c.creator ?? null : null, pair = pairOf(L.c);
+    const got = T.need(tick, post, img);
+    x.tick = x.tick.filter((m) => m.tick === tick);
+    if (!got.tick || got.postFan === null || got.imgFan === null) return;
+    let first = null;
+    for (const r of card.coins) if (Number.isFinite(r.createdAt) && (first === null || r.createdAt < first)) first = r.createdAt;
+    first ??= born;
+    // the backtest judged candidates launched up to 15 min after the card's first coin (it looked at T = first + 15 min): later ones are left out
+    x.tick = x.tick.filter((m) => m.born === null || m.born <= first + LATE_S);
+    // a wallet's launches are walked only when a candidate shares it: a serial launcher's list is long
+    const launches = wallet && x.tick.some((m) => (m.c.launcher ?? m.c.creator) === wallet) ? yield* T.launchesGen(wallet, first) : 0;
+    x.tickC = { tickLen: tick.length, ...T.oldOf(got.tick, born - DAY_S) };
+    let i = 0;
+    for (const m of x.tick) {
+      if ((++i & 63) === 0) yield "tick fields";
+      const mt = model.metaFor({ mint: m.mint }), mp = !!post && postIdOf(mt) === post, mi = !!img && cidOf(mt?.image) === img, mc = !!wallet && (m.c.launcher ?? m.c.creator) === wallet;
+      m.d = { tick: true, pair: pairOf(m.c) === pair, post: mp, postFan: mp ? Math.max(1, got.postFan) : 0, img: mi, imgFan: mi ? Math.max(1, got.imgFan) : 0, creator: mc, creatorLaunches: mc ? launches : 0, ageH: m.born === null ? Infinity : (first - m.born) / HOUR, tickIsLeadName: m.tick === L.key };
+    }
+  }
+  /**
+   * The candidates D links now (trading, or TRADING_VOL in 24 h) and, when no coin of the name could be second (`named` false; one
+   * waiting for its wallets counts), the second row from them: the most broad volume, as secondRow holds it. Never "og".
+   */
+  *#tickGen(x, L, others, named, row, tag, was, nowS, now, ctx) {
+    const list = [];
+    let i = 0;
+    for (const m of x.tick) {
+      if ((++i & 63) === 0) yield "tick figures";
+      this.#figures(m, nowS); m.reasons = matchD({ ...m.d, usd: m.usd }, x.tickC);
+      if (m.reasons.length && (m.trading || m.usd >= TRADING_VOL)) list.push(m);
+    }
+    if (named) return { tick: null, list, row, tag };
+    const tick = secondRow(list.filter((m) => m.trading && m.born !== null), was?.tick ?? null, now), K = tick.mint ? list.find((m) => m.mint === tick.mint) : null;
+    if (!K) return { tick, list, row, tag };
+    // "most traded": more broad volume than the lead, every coin of the name and the other linked ones; held as tagOf's "most" is
+    const top = [L, ...others, ...list].reduce((a, m) => (m === K ? a : Math.max(a, boundOf(m))), 0);
+    const held = { mint: K.mint, ...holdTag(K.broad === null ? { tag: "also", why: "unknown" } : { tag: K.broad > top ? "most" : "also" }, was?.tag?.mint === K.mint ? was.tag : null, now) };
+    yield "tick second";
+    return { tick, list, tag: held, row: { ...this.#row(K, ctx.px), tag: "tick", reasons: K.reasons, ...(held.tag === "most" ? { most: true } : null) } };
   }
   /** Adds a coin to a card's set; true when that took a read. */
   #member(x, mint, key, { row = null, launch = null } = {}) {
@@ -272,16 +375,19 @@ export class GroupRows {
   }
 
   *#groupsGen(cards, sets, snap, ctx) {
-    const now = this.now(), note = [], n = { cards: 0, second: 0, og: 0, most: 0 };
+    const now = this.now(), note = [], n = { cards: 0, second: 0, og: 0, most: 0 }, t = { cards: cards.length, ready: 0, tickCards: 0, tickRows: 0 };
     for (const [i, card] of cards.entries()) {
       yield "group card";
       try {
         const g = yield* this.#cardGen(card, sets[i], snap, ctx, now);
         card.group = g; n.cards++;
-        if (g.second) { note.push(g.second.mint); n.second++; if (g.second.tag in n) n[g.second.tag]++; }
+        // a same-ticker row is not one more coin for the reward reader: SAME_TICKER adds no request
+        if (g.second) { if (g.second.tag !== "tick") note.push(g.second.mint); n.second++; if (g.second.tag in n) n[g.second.tag]++; }
+        if (g.tickN !== undefined) { t.ready++; if (g.tickN) t.tickCards++; if (g.second?.tag === "tick") t.tickRows++; }
       } catch (e) { this.views.delete(card.key); this.#fail(e, card.key); }
     }
     Object.assign(this.stats, n);
+    if (this.ticks) Object.assign(this.ticks.stats, t);
     if (note.length) this.rows.facts?.rewards?.note(note);
   }
   *#cardGen(card, x, snap, ctx, now) {
@@ -289,7 +395,7 @@ export class GroupRows {
     let i = 0;
     for (const m of all) { if ((++i & 63) === 0) yield "group figures"; this.#figures(m, nowS); }
     const was = this.state.get(card.key), lead = this.#leads(card, x, snap, was?.lead, now), L = x.all.get(lead.mint), others = all.filter((m) => m !== L);
-    const second = secondRow(others.filter((m) => m.trading && m.key && m.key === L.key && m.c && m.born !== null), was?.second, now), S = second.mint ? x.all.get(second.mint) : null;
+    const named = others.filter((m) => m.trading && m.key && m.key === L.key && m.c && m.born !== null), second = secondRow(named, was?.second, now), S = second.mint ? x.all.get(second.mint) : null;
     let row = null, tag = null;
     if (S) {
       const rest = others.filter((m) => m !== S), same = was?.tag?.mint === S.mint ? was.tag : null, ageS = nowS - S.born;
@@ -298,7 +404,11 @@ export class GroupRows {
       row = { ...this.#row(S, ctx.px), tag: tag.tag, ...(tag.tag !== "og" && t.why ? { why: t.why, ...(t.rivalUsd !== undefined ? { rivalUsd: t.rivalUsd } : null) } : null) };
       yield "group second";
     }
-    this.state.set(card.key, { seen: now, lead, second, tag });
+    let tick = null, list = null;
+    if (this.ticks && x.tick && x.tickC && x.tickLead === L.mint) {
+      try { ({ tick, list, row, tag } = yield* this.#tickGen(x, L, others, named.length > 0, row, tag, was, nowS, now, ctx)); } catch (e) { tick = list = null; this.ticks.fail(e, card.key); }
+    }
+    this.state.set(card.key, { seen: now, lead, second, tag, ...(tick ? { tick } : null) });
     // every coin known now: the ones above, and the counted older ones nobody traded in 24 h
     let quiet = 0;
     const mixes = [];
@@ -317,10 +427,11 @@ export class GroupRows {
     const T = rest.reduce((a, b) => (b.usd > (a?.usd ?? (S ?? L).usd) ? b : a), null);
     const of = {};
     for (const r of card.coins) { yield "group of"; const m = x.all.get(r.mint); of[r.mint] = { ...this.#facts(m), pair: this.#pair(m.c) }; }
-    this.views.set(card.key, { seen: now, lead: L.mint, second: S?.mint ?? null, n: total, all: x.all });
+    const K = row?.tag === "tick" ? row.mint : null;
+    this.views.set(card.key, { seen: now, lead: L.mint, second: S?.mint ?? K, n: total, all: x.all, ...(list ? { tick: list, tickC: x.tickC, tickSecond: K !== null } : null) });
     return {
       v: 1, leads: lead.order, leadWhy: lead.why, of, second: row, n: total, hourN, olderN: rest.length - hourN + quiet, feesDiffer: fees.size > 1, pairsDiffer: pairs.size > 1,
-      top: T && { mint: T.mint, volume24hUsd: T.usd, live: T.live, buyers24h: T.buyers, top3Pct: T.top3Pct },
+      top: T && { mint: T.mint, volume24hUsd: T.usd, live: T.live, buyers24h: T.buyers, top3Pct: T.top3Pct }, ...(list ? { tickN: list.length } : null),
     };
   }
   /** Adds a coin's pair and, when it is known, its fee label to the group's. */
@@ -378,12 +489,19 @@ export class GroupRows {
     this.stats.opens++;
     const nowS = Math.floor(this.now() / 1000), from = nowS - HOUR, known = [...v.all.values()].filter((m) => m.c).map((m) => ({ ...m, row: null }));
     const own = (m) => m.mint === v.lead || m.mint === v.second, all = known.filter((m) => !own(m)), two = known.filter(own).sort((a, b) => (b.mint === v.lead) - (a.mint === v.lead));
-    const first = await this.#run(this.#openGen(all, two, nowS, from));
+    // SAME_TICKER: the linked coins of another name, the second row among them when it is one (the page leaves out the one it draws)
+    const tk = this.ticks && v.tick ? v.tick.map((m) => ({ ...m, row: null })) : null;
+    const first = await this.#run(this.#openGen(tk ? [...all, ...tk] : all, two, nowS, from));
     if (first.length) await this.spreads.settled(first, SPREAD_WAIT_MS);
     const picked = await this.#run(this.#pickGen(all, nowS, from)), shown = picked.slice(0, OPEN_MAX);
-    await this.rows.facts?.rewards?.peek?.([...two, ...shown].map((m) => m.mint));
+    let tick = null;
+    if (tk) try { this.ticks.stats.opens++; tick = await this.#run(this.#tickOpenGen(tk, v.tickC, nowS, from)); } catch (e) { this.ticks.fail(e, key); }
+    const ticked = tick ? tick.slice(0, OPEN_TICK_MAX) : [];
+    await this.rows.facts?.rewards?.peek?.([...two, ...shown, ...ticked].map((m) => m.mint));
     const made = await this.#run(this.#rowsGen([...two, ...shown])), also = made.slice(0, two.length), rows = made.slice(two.length);
-    const body = { key, asOf: nowS, rows, also, rest: Math.max(0, v.n - 1 - (v.second ? 1 : 0) - rows.length), cut: picked.length > OPEN_MAX };
+    const body = { key, asOf: nowS, rows, also, rest: Math.max(0, v.n - 1 - (v.second && !v.tickSecond ? 1 : 0) - rows.length), cut: picked.length > OPEN_MAX };
+    // the same-ticker rows apart: a fault in one of them leaves `tick` off the body, the rows of the name stand
+    if (tick) try { const tr = await this.#run(this.#rowsGen(ticked)); Object.assign(body, { tick: tr.map((r, i) => ({ ...r, reasons: ticked[i].reasons })), tickCut: tick.length > OPEN_TICK_MAX }); } catch (e) { this.ticks.fail(e, key); }
     this.opened.delete(key); this.opened.set(key, { at: this.now(), lead: v.lead, second: v.second, body });
     while (this.opened.size > OPEN_KEPT) this.opened.delete(this.opened.keys().next().value);
     return body;
@@ -411,6 +529,17 @@ export class GroupRows {
     }
     return [...tier.keys()].sort((a, b) => tier.get(a) - tier.get(b) || (tier.get(a) === 0 ? b.born - a.born : (b.broad ?? -1) - (a.broad ?? -1) || b.usd - a.usd) || byMint(a, b));
   }
+  /** The linked coins of another name D still links with the figures of now, trading or TRADING_VOL in 24 h, in "Show all"'s order. */
+  *#tickOpenGen(tk, c, nowS, from) {
+    let n = 0;
+    const on = [];
+    for (const m of tk) {
+      if ((++n & 63) === 0) yield "open tick";
+      this.#figures(m, nowS); m.reasons = matchD({ ...m.d, usd: m.usd }, c);
+      if (m.reasons.length && (m.trading || m.usd >= TRADING_VOL)) on.push(m);
+    }
+    return yield* this.#pickGen(on, nowS, from);
+  }
   *#rowsGen(shown) {
     const px = new Map(), out = [];
     for (const m of shown) { out.push(this.#row(m, px)); yield "open row"; }
@@ -418,5 +547,5 @@ export class GroupRows {
   }
 
   /** Health `newView.groups`. */
-  snapshot() { return { ...this.stats, views: this.views.size, spreads: this.spreads.snapshot() }; }
+  snapshot() { return { ...this.stats, views: this.views.size, spreads: this.spreads.snapshot(), ...(this.ticks ? { ticks: this.ticks.snapshot() } : null) }; }
 }

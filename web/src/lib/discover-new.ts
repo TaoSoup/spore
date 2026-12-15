@@ -144,9 +144,10 @@ export function groupOf(c: Pick<NewCard, "coins" | "group"> | null | undefined):
 }
 /// A card's group as the page draws it. The server puts `leads[0]` first and leaves it and `second` out of "Show all"; when
 /// the reader's minimums put another coin first, `second`, `hourN` and `olderN` are set right for that coin, and `spare` holds
-/// the rows the server left out that are now on neither of the two lines: they stand first in the opened list.
-export type ShownGroup = CardGroup & { spare?: GroupRow[] };
-const TAGS: readonly unknown[] = ["og", "most", "also"];
+/// the rows the server left out that are now on neither of the two lines: they stand first in the opened list. `tickOff`: the
+/// server's same-ticker links are not drawn (they were made against its own first coin, not the one on top here).
+export type ShownGroup = CardGroup & { spare?: GroupRow[]; tickOff?: true };
+const TAGS: readonly unknown[] = ["og", "most", "also", "tick"];
 /// Broad volume: without the 3 biggest wallets; null when their share is not known.
 export const broad = (x: { volume24hUsd: number; top3Pct: number | null }): number | null => (finite(x.volume24hUsd) && finite(x.top3Pct) ? x.volume24hUsd * (1 - x.top3Pct / 100) : null);
 /// One of the card's own coins as a slim row; null when the group has no figures of it.
@@ -164,23 +165,29 @@ function asRow(r: StoryRow | undefined, g: CardGroup): GroupRow | null {
 const inHour = (x: Pick<GroupRow, "createdAt" | "firstSeenAt">, asOfS: number): boolean => (x.createdAt ?? x.firstSeenAt ?? 0) > asOfS - 3600;
 /// The group with `lead` on top. The second row is the server's, except where its own first coin is left out by the minimums:
 /// that one is second when it trades with more broad volume than the server's second (the minimums are for the top coin
-/// alone). It launched this hour, so it is never the OG; "most" only when no other coin can have more.
+/// alone). It launched this hour, so it is never the OG; "most" only when no other coin can have more. A same-ticker second row
+/// (tag "tick", a server with SAME_TICKER=on) is dropped with the rest of the same-ticker part (`tickOff`): its ticker, post,
+/// picture and wallet were matched against the server's first coin, which a card grouped by post or with two tickers can differ from.
 function pageGroup(f: NewCard, g: CardGroup, lead: string, asOfS: number): ShownGroup {
   const sec = g.second && typeof g.second.mint === "string" && TAGS.includes(g.second.tag) ? g.second : null;
   if (g.leads[0] === lead) return sec === g.second ? g : { ...g, second: null };
-  const first = asRow(f.coins.find((r) => r.mint === g.leads[0]), g);
+  const first = asRow(f.coins.find((r) => r.mint === g.leads[0]), g), tick = sec?.tag === "tick";
   // its rival is the server's first coin, which is not the new coin on this page
-  let two: GroupSecond | null = sec && sec.mint !== lead ? (sec.why === "lead" ? { ...sec, why: "close" } : sec) : null;
-  if (first?.trading && nameKey(first.name) === nameKey(f.coins.find((r) => r.mint === lead)?.name) && broad(first)! > (two ? broad(two) ?? 0 : 0)) {
-    const most = Math.max(g.top?.volume24hUsd ?? 0, sec?.volume24hUsd ?? first.volume24hUsd);
+  let two: GroupSecond | null = sec && !tick && sec.mint !== lead ? (sec.why === "lead" ? { ...sec, why: "close" } : sec) : null;
+  if (first?.trading && nameKey(first.name) === nameKey(f.coins.find((r) => r.mint === lead)?.name) && (tick || broad(first)! > (two ? broad(two) ?? 0 : 0))) {
+    const most = Math.max(g.top?.volume24hUsd ?? 0, (tick ? null : sec?.volume24hUsd) ?? first.volume24hUsd);
     two = { ...first, tag: broad(first)! > most ? "most" : "also", why: "young" };
   }
-  const out = [first, sec].filter((x): x is GroupRow => !!x), spare = out.filter((x) => x.mint !== lead && x.mint !== two?.mint);
+  // a same-ticker coin left out is not one of the name's: it stays in its own part of "Show all"
+  const out = [first, tick ? null : sec].filter((x): x is GroupRow => !!x), spare = out.filter((x) => x.mint !== lead && x.mint !== two?.mint);
   const back = spare.filter((x) => x.mint === g.leads[0] || inHour(x, asOfS)).length, gone = sec?.mint === lead ? 0 : 1; // the lead drawn left the others (it launched this hour)
-  return { ...g, second: two, spare: spare.map((x) => { const { tag: _t, why: _w, rivalUsd: _r, ...row } = x as GroupSecond; return row; }), hourN: Math.max(0, whole(g.hourN) + back - gone), olderN: whole(g.olderN) + spare.length - back };
+  return {
+    ...g, second: two, spare: spare.map((x) => { const { tag: _t, why: _w, rivalUsd: _r, ...row } = x as GroupSecond; return row; }), hourN: Math.max(0, whole(g.hourN) + back - gone), olderN: whole(g.olderN) + spare.length - back,
+    ...(g.tickN !== undefined || tick ? { tickN: 0, tickOff: true as const } : {}),
+  };
 }
-/// "Show all N" has something to open: a coin beyond the lead and the second row.
-export const groupMore = (g: CardGroup): boolean => whole(g.n) > 1 + (g.second ? 1 : 0);
+/// "Show all N" has something to open: a coin beyond the lead and the second row (`tickN`: the linked coins of another name, the second row among them when it is one).
+export const groupMore = (g: CardGroup): boolean => whole(g.n) + whole(g.tickN) > 1 + (g.second ? 1 : 0);
 /// From this many launches of a name in the hour the footer says how many, by how many wallets.
 export const GROUP_LAUNCH_MIN = 3;
 /// Which card on screen each card of the read is: the same key, else one sharing a coin (a key moves when the oldest coin leaves).
@@ -427,14 +434,21 @@ function holdGroup(was: NewCardShown, read: NewCard | undefined, asOfS: number):
   const said = (c: Pick<NewCard, "launch">) => whole(c.launch?.coins) >= GROUP_LAUNCH_MIN;
   const same = p.second?.mint === w.second?.mint;
   // the two counts are of the coins on neither line: the read's second row is one of them now, the row drawn is not
-  const move = (k: (x: GroupRow) => boolean) => (same ? 0 : Number(!!p.second && k(p.second)) - Number(!!w.second && k(w.second)));
+  // a same-ticker row is in neither count
+  const named = (x: GroupSecond | null): x is GroupSecond => !!x && x.tag !== "tick";
+  const move = (k: (x: GroupRow) => boolean) => (same ? 0 : Number(named(p.second) && k(p.second)) - Number(named(w.second) && k(w.second)));
   const next: ShownGroup = {
     ...w, of: { ...w.of, ...g.of }, leadWhy: g.leads[0] === w.leads[0] ? g.leadWhy : w.leadWhy, n: p.n,
     hourN: Math.max(0, p.hourN + move((x) => inHour(x, asOfS))), olderN: Math.max(0, p.olderN + move((x) => !inHour(x, asOfS))),
-    second: same ? p.second : w.second && w.second.tag !== "also" ? { ...w.second, tag: "also", why: undefined } : w.second,
-    ...(w.spare ? { spare: w.spare.map((x) => by.get(x.mint) ?? x) } : {}), top: w.top && g.top?.mint === w.top.mint ? g.top : w.top,
+    second: same ? p.second : w.second?.tag === "tick" ? (w.second.most ? { ...w.second, most: undefined } : w.second) : w.second && w.second.tag !== "also" ? { ...w.second, tag: "also", why: undefined } : w.second,
+    ...(w.spare ? { spare: w.spare.map((x) => by.get(x.mint) ?? x) } : {}), top: w.top && g.top?.mint === w.top.mint ? g.top : w.top, ...(p.tickN !== undefined ? { tickN: p.tickN } : {}),
   };
-  return { launch: said(was) === said(read) ? read.launch : was.launch, group: groupMore(next) === groupMore(w) ? next : { ...next, n: w.n, hourN: w.hourN, olderN: w.olderN } };
+  // the read's same-ticker part follows the read's first coin: drawn or not as the read says
+  if (p.tickOff) next.tickOff = true; else delete next.tickOff;
+  if (groupMore(next) === groupMore(w)) return { launch: said(was) === said(read) ? read.launch : was.launch, group: next };
+  const kept: ShownGroup = { ...next, n: w.n, hourN: w.hourN, olderN: w.olderN, tickN: w.tickN };
+  if (w.tickN === undefined) delete kept.tickN;
+  return { launch: said(was) === said(read) ? read.launch : was.launch, group: kept };
 }
 
 // ---- a New card's header

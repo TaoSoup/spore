@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import { GROUP_TAG, OPENED_TEXT, type DetailLine, type FeeIcon, type GroupFoot, type GroupLine, type PairSlot, type SlimView } from "../lib/discover-group";
+import { GROUP_TAG, OPENED_TEXT, TICK_OPENED_TEXT, tagLabel, type DetailLine, type FeeIcon, type GroupFoot, type GroupLine, type OpenedTick, type PairSlot, type SlimView, type TickView } from "../lib/discover-group";
 import { logoSrc } from "../lib/discover-new";
 import { useDialog } from "../lib/dialog";
 import { Logo } from "./Bits";
@@ -22,6 +22,8 @@ const ICON: Record<FeeIcon, ReactNode> = {
   split: <path d="M8 14.2V9.4L3.6 5.8V2M8 9.4l4.4-3.6V2" />,
   unread: <circle cx="8" cy="8" r="5.8" strokeDasharray="2.9 3.17" />,
 };
+/// A same-ticker row's link (SAME_TICKER).
+const LINK = <path d="M6.6 9.4a3 3 0 0 0 4.2 0l2.1-2.1a3 3 0 0 0-4.2-4.2l-.9.9M9.4 6.6a3 3 0 0 0-4.2 0L3.1 8.7a3 3 0 0 0 4.2 4.2l.9-.9" />;
 const FeeMark = ({ icon, title }: { icon: FeeIcon; title?: string }) => (
   <span className="dsc-g-ic" aria-hidden="true" title={title}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{ICON[icon]}</svg></span>
 );
@@ -116,11 +118,11 @@ function Detail({ className, label, name, body, children }: { className: string;
 }
 
 /// The panel's words: whose they are, what its tag means, then one fact a line.
-function Facts({ name, what, tag, lines }: { name: string; what: string; tag?: SlimView["tag"]; lines: readonly DetailLine[] }) {
+function Facts({ name, what, tag, most, lines }: { name: string; what: string; tag?: SlimView["tag"]; most?: boolean; lines: readonly DetailLine[] }) {
   return (
     <>
       <p className="dsc-g-h"><b>{name}</b> <span>{what}</span></p>
-      {tag && <p className="dsc-g-p"><em className={`dsc-g-tag t-${tag}`}>{GROUP_TAG[tag].label}</em> {GROUP_TAG[tag].text}</p>}
+      {tag && <p className="dsc-g-p"><em className={`dsc-g-tag t-${tag}`}>{tagLabel(tag, most)}</em> {GROUP_TAG[tag].text}</p>}
       <dl>
         {lines.map((x, i) => (
           <div key={i} className={x.k === null ? "one" : undefined}>
@@ -149,27 +151,42 @@ export function GroupLineButton({ line, name, what, tag, detail }: { line: Group
   );
 }
 
+/// A same-ticker row's second line (a server with SAME_TICKER=on): the first link, "+N" more, and what it is priced in when that
+/// differs from the new coin. Its title says the links in full and that they are no verdict; the panel the same in lines.
+export function TickLineButton({ t, name, what, tag, most, detail }: { t: TickView; name: string; what: string; tag?: SlimView["tag"]; most?: boolean; detail: readonly DetailLine[] }) {
+  return (
+    <Detail className="dsc-g-line" label={`${t.title} Details`} name={name} body={<Facts name={name} what={what} tag={tag} most={most} lines={detail} />}>
+      {(open) => (
+        <>
+          <span className="dsc-g-sl s-dif tk-why" title={open ? undefined : t.title}><span className="dsc-g-ic" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">{LINK}</svg></span><span className="dsc-g-tx">{t.first}{t.more > 0 && <> <span className="tk-more">+{t.more}</span></>}</span></span>
+          {t.pair && <span className="dsc-g-sl pr s-dif"><PairMark p={t.pair} size={14} title={open ? undefined : `Priced in ${t.pair.text}`} /><span className="dsc-g-tx">priced in {t.pair.text}</span></span>}
+        </>
+      )}
+    </Detail>
+  );
+}
+
 /// The second row's tag, drawn twice: after the age, or on a phone at the start of the second line (dsc.css shows one). OG
 /// is a button that says what it means.
-function Tag({ tag, at }: { tag: NonNullable<SlimView["tag"]>; at: "l1" | "l2" }) {
+function Tag({ tag, most, at }: { tag: NonNullable<SlimView["tag"]>; most?: boolean; at: "l1" | "l2" }) {
   const t = GROUP_TAG[tag], cls = `dsc-g-tag t-${tag} ${at}`;
   return tag === "og"
     ? <Detail className={cls} label="OG: what it means" name="the OG tag" body={<p className="dsc-g-p">{t.text}</p>}>{() => t.label}</Detail>
-    : <em className={cls} title={t.text}>{t.label}</em>;
+    : <em className={cls} title={t.text}>{tagLabel(tag, most)}</em>;
 }
 
 /// One slim row: the second coin of the name, or a coin of the opened list. `chart`: the list has a sparkline column to leave empty.
 export function SlimRow({ v, chart }: { v: SlimView; chart: boolean }) {
   return (
-    <li className={`dsc-g-row${v.tag ? ` t-${v.tag}` : ""}${v.quiet ? " quiet" : ""}`}>
+    <li className={`dsc-g-row${v.tag ? ` t-${v.tag}` : ""}${v.tick ? " tk" : ""}${v.quiet ? " quiet" : ""}`}>
       <span className="dsc-g-lg"><Logo src={logoSrc(v.image, 26)} label={v.symbol} size={26} style={{ borderRadius: 7 }} /><PairBadge p={v.line.badge} size={12} /></span>
       <span className="dsc-g-id">
-        {v.tag && <span className="dsc-vh">Other coin of this name: </span>}
+        {v.tag && <span className="dsc-vh">{v.tag === "tick" ? "Other name, same ticker: " : "Other coin of this name: "}</span>}
         {/* the link's hit area is the whole row (dsc.css); the two buttons stand over it */}
         <Link to={`/c/${encodeURIComponent(v.mint)}`} className="dsc-g-a"><b>{v.symbol}</b></Link>
         {v.name && <span className="dsc-coin-nm">{v.name}</span>}
         <span className="dsc-g-age" title={v.ageTitle}>{v.age}</span>
-        {v.tag && <Tag tag={v.tag} at="l1" />}
+        {v.tag && <Tag tag={v.tag} most={v.most} at="l1" />}
       </span>
       {chart && <span className="dsc-chart" />}
       <span className="dsc-g-n b"><span className="dsc-vh">Buyers in 24 hours </span>{v.buyers}</span>
@@ -177,8 +194,10 @@ export function SlimRow({ v, chart }: { v: SlimView; chart: boolean }) {
       <span className="dsc-g-n v"><span className="dsc-vh">Volume in 24 hours </span><small aria-hidden="true">24h</small>{v.vol}</span>
       <span className="dsc-g-go" aria-hidden="true"><small>{v.tag ? "24h" : ""}</small><i>›</i></span>
       <div className="dsc-g-l2">
-        {v.tag && <Tag tag={v.tag} at="l2" />}
-        <GroupLineButton line={v.line} name={v.symbol} what={v.age && v.age !== "—" ? `${v.age} old` : "age not known"} tag={v.tag} detail={v.detail} />
+        {v.tag && <Tag tag={v.tag} most={v.most} at="l2" />}
+        {v.tick
+          ? <TickLineButton t={v.tick} name={v.symbol} what={v.age && v.age !== "—" ? `${v.age} old` : "age not known"} tag={v.tag ?? undefined} most={v.most} detail={v.detail} />
+          : <GroupLineButton line={v.line} name={v.symbol} what={v.age && v.age !== "—" ? `${v.age} old` : "age not known"} tag={v.tag} detail={v.detail} />}
       </div>
     </li>
   );
@@ -186,7 +205,7 @@ export function SlimRow({ v, chart }: { v: SlimView; chart: boolean }) {
 
 /// The footer of a grouped card and the list it opens. `list`: the opened rows (null while they are read the first time);
 /// `error`: that read failed.
-export function GroupFooter({ foot, open, onToggle, list, error, onRetry, chart, label }: { foot: GroupFoot; open: boolean; onToggle: () => void; list: { rows: SlimView[]; head: string; end: string | null } | null; error: string | null; onRetry: () => void; chart: boolean; label: string }) {
+export function GroupFooter({ foot, open, onToggle, list, error, onRetry, chart, label }: { foot: GroupFoot; open: boolean; onToggle: () => void; list: { rows: SlimView[]; head: string; end: string | null; tick?: OpenedTick | null } | null; error: string | null; onRetry: () => void; chart: boolean; label: string }) {
   const id = useId();
   return (
     <>
@@ -202,6 +221,13 @@ export function GroupFooter({ foot, open, onToggle, list, error, onRetry, chart,
             {list.head && <li className="dsc-g-ord"><Detail className="dsc-g-ordb" name="the order of this list" body={<p className="dsc-g-p">{OPENED_TEXT}</p>}>{() => list.head}</Detail><small>24h</small></li>}
             {list.rows.map((v) => <SlimRow key={v.mint} v={v} chart={chart} />)}
             {list.end && <li className="dsc-g-note">{list.end}</li>}
+            {list.tick && (
+              <>
+                <li className="dsc-g-ord tk-div"><Detail className="dsc-g-ordb" name="coins with the same ticker" body={<p className="dsc-g-p">{TICK_OPENED_TEXT}</p>}>{() => list.tick!.head}</Detail><small>24h</small></li>
+                {list.tick.rows.map((v) => <SlimRow key={v.mint} v={v} chart={chart} />)}
+                {list.tick.end && <li className="dsc-g-note">{list.tick.end}</li>}
+              </>
+            )}
           </>
         )}
       </ul>

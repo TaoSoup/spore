@@ -595,17 +595,23 @@ export type OlderCoin = { mint: string; name: string | null; symbol: string | nu
 /// `live`: its last trade is under 30 min old, whatever its volume; `trading` also asks for $5K, $1K of it beyond its 3 biggest
 /// wallets. `says`: the fee words of the coin's own post. `leads`: every mint of `coins`, best first (the page draws the first over the
 /// reader's minimums); `of`: their figures; `second.why`: why that row is not the OG (`rivalUsd`: the volume it is close to);
-/// `top`: a coin that is neither `leads[0]` nor `second` and has more volume than it.
-export type GroupTag = "og" | "most" | "also";
+/// `top`: a coin that is neither `leads[0]` nor `second` and has more volume than it. A server with SAME_TICKER=on also says
+/// `tickN`, the coins of another name with the lead's ticker that its rule links to the card (once counted), and may make one of
+/// them `second` when no coin of the name trades: tag "tick", `reasons` the links in their order, `most` with more broad volume
+/// than every other coin of the card.
+export type GroupTag = "og" | "most" | "also" | "tick";
+export type TickReason = "post" | "picture" | "launcher" | "rare" | "hour" | "name";
 export type GroupWhy = "young" | "small" | "close" | "lead" | "quiet" | "unknown";
 export type GroupPair = { mint: string; symbol: string | null; name: string | null; image: string | null };
 export type GroupFacts = { volume24hUsd: number; buyers24h: number | null; top3Pct: number | null; live: boolean; says?: string | null };
 export type GroupRow = GroupFacts & { mint: string; name: string | null; symbol: string | null; image: string | null; createdAt: number | null; firstSeenAt?: number | null; mcapUsd: number | null; trading: boolean; pair: GroupPair | null; fee: CoinReward | null; holders?: number | null; holdersApprox?: true; first?: true };
-export type GroupSecond = GroupRow & { tag: GroupTag; why?: GroupWhy; rivalUsd?: number };
-export type CardGroup = { v: 1; leads: string[]; leadWhy: "real" | "kept" | "buyers"; of: Record<string, GroupFacts & { pair: GroupPair | null }>; second: GroupSecond | null; n: number; hourN: number; olderN: number; feesDiffer: boolean; pairsDiffer: boolean; top: { mint: string; volume24hUsd: number; live: boolean; buyers24h: number | null; top3Pct: number | null } | null };
+export type GroupSecond = GroupRow & { tag: GroupTag; why?: GroupWhy; rivalUsd?: number; reasons?: TickReason[]; most?: true };
+export type TickRow = GroupRow & { reasons: TickReason[] };
+export type CardGroup = { v: 1; leads: string[]; leadWhy: "real" | "kept" | "buyers"; of: Record<string, GroupFacts & { pair: GroupPair | null }>; second: GroupSecond | null; n: number; hourN: number; olderN: number; feesDiffer: boolean; pairsDiffer: boolean; top: { mint: string; volume24hUsd: number; live: boolean; buyers24h: number | null; top3Pct: number | null } | null; tickN?: number };
 /// `GET /api/new/group/:key`: the other coins behind a card's "Show all N" (never `leads[0]` nor `second`), at most 20, in the
 /// order to show them; `also`: those two, as of now (the page may still draw the ones before them); `rest` the ones with no row, `cut` when some of those would have had one but for the 20.
-export type NewGroup = { key: string; asOf: number; rows: GroupRow[]; also?: GroupRow[]; rest: number; cut: boolean };
+/// `tick` (SAME_TICKER=on): the linked coins of another name, the second row among them when it is one, at most 10 (`tickCut`: more).
+export type NewGroup = { key: string; asOf: number; rows: GroupRow[]; also?: GroupRow[]; rest: number; cut: boolean; tick?: TickRow[]; tickCut?: boolean };
 export type NewCard = { group?: CardGroup; older?: OlderCoin[]; olderN?: number; olderLive?: number; copies?: NewCopy[]; copiesN?: number; key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
 export type NewCoins = { asOf: number; tf?: Tf; windowS?: number; floorMcap?: number; launched?: number | null; coins?: number; cards: NewCard[] };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last

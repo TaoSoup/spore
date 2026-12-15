@@ -271,3 +271,64 @@ test("9. the markup: a button for the line, one link for the row, loading and fa
   const evil = html(createElement(SlimRow, { v: { ...v, symbol: "$<img src=x>", name: "<b>x</b>" }, chart: false }));
   assert.doesNotMatch(evil, /<img src=x|<b>x<\/b>/);
 });
+
+// ---- same ticker (a server with SAME_TICKER=on): coins of another name with the lead's ticker that its rule links
+const tickSecond = (o: F & Partial<GroupSecond> = {}): GroupSecond => ({ ...second("T", 3 * D, "tick", undefined, { name: "OpenAI Skydive", symbol: "SKY", v: 900_000, b: 500, t3: 0, ...o }), reasons: o.reasons ?? ["picture", "rare", "hour"], ...(o.most ? { most: true as const } : {}) });
+const SKY = (o: Partial<CardGroup> = {}, s: GroupSecond | null = tickSecond({ most: true })) => card("sky", [coin("L", 10 * M, 6000, { name: "Skydive", symbol: "SKY" })], group(["L"], { L: { v: 9000, b: 90, t3: 10 } }, { second: s, n: 1, tickN: 3, ...o }));
+
+test("10. same ticker: the second row says it, its first link and how many more, the full name, the title; never OG", () => {
+  const v = merge([SKY()]), r = row2(v);
+  assert.deepEqual([two(v), r.tag, r.most, G.tagLabel(r.tag!, r.most), r.name, r.tick!.first, r.tick!.more, r.tick!.pair], ["T", "tick", true, "Same ticker · most traded", "OpenAI Skydive", "uses the same picture", 2, null]);
+  assert.equal(r.tick!.title, "Different name, same ticker $SKY. Linked because it uses the same picture, has a ticker rarely used before and was launched in the same hour. Spore does not know if the two are about the same thing.");
+  assert.deepEqual([cell(r.detail, "Same ticker")!.v, cell(r.detail, "Same ticker")!.sub, cell(r.detail, "Not marked OG")], ["$SKY, another name", ["uses the same picture", "ticker rarely used before", "launched in the same hour"], undefined]);
+  // another pair is said on the line; an unknown reason is dropped; none known: no link to show
+  const p = G.slimView(tickSecond({ pair: WBTC, reasons: ["name", "zap" as never] }), lead(v).coin, "Skydive", NOW);
+  assert.deepEqual([p.tick!.first, p.tick!.more, p.tick!.pair!.text, p.most, G.tagLabel("tick", false)], ["its ticker is this card's name", 0, "Bitcoin", false, "Same ticker"]);
+  assert.equal(G.slimView(tickSecond({ reasons: [] }), lead(v).coin, "Skydive", NOW).tick, null);
+  // "Show all" counts the linked coins too
+  assert.deepEqual(words(v), ["Show all 4"]);
+  assert.equal(foot(merge([SKY({ tickN: 1 })])), null, "the one linked coin is on the card: nothing to open");
+  const h = html(createElement(SlimRow, { v: r, chart: false }));
+  assert.match(h, /class="dsc-g-row t-tick tk"/); assert.match(h, /<em class="dsc-g-tag t-tick l1"[^>]*>Same ticker · most traded<\/em>/);
+  assert.match(h, /Other name, same ticker: /); assert.match(h, /class="dsc-coin-nm">OpenAI Skydive</);
+  assert.match(h, /title="Different name, same ticker \$SKY\. Linked because it uses the same picture/); assert.match(h, /uses the same picture <span class="tk-more">\+2<\/span>/);
+  assert.equal(h.match(/<a /g)!.length, 1);
+  for (const t of [...Object.values(G.TICK_WHY), G.TICK_OPENED_TEXT, G.GROUP_TAG.tick.text, r.tick!.title]) assert.doesNotMatch(t, /\b(right|real|safe|official|fake|scam)\b/i);
+});
+
+test("10b. same ticker only fills: under the reader's minimums the coin of the name that trades takes the row; in use the row keeps, without \"most\"", () => {
+  const c = card("sky", [coin("A", 30 * M, 9000, { name: "Skydive" }), coin("B", 5 * M, 2000, { name: "Skydive", holders: { n: 2, top10Pct: 90 } })],
+    group(["B", "A"], { A: { v: 30_000, b: 300, t3: 5 }, B: { v: 9000, b: 20, t3: 10 } }, { second: tickSecond({ most: true }), n: 2, hourN: 1, tickN: 1 }));
+  const v = merge([c]), g = v.cards[0].group!;
+  assert.deepEqual([leads(v), g.second!.mint, g.second!.tag, g.spare?.map((x) => x.mint), g.tickN, g.tickOff], [["A"], "B", "also", [], 0, true], "the server's first coin is second; the links, made against it, are not drawn");
+  // a card of two tickers (grouped by post): the drawn lead is $BAR, the server's linked $SKY row was matched against B; B does not trade
+  const two2 = card("sky", [coin("A", 30 * M, 9000, { name: "Bar", symbol: "BAR" }), coin("B", 5 * M, 2000, { name: "Skydive", holders: { n: 2, top10Pct: 90 } })],
+    group(["B", "A"], { A: { v: 30_000, b: 300, t3: 5 }, B: { v: 900, b: 2, t3: 10 } }, { second: tickSecond({ reasons: ["post"] }), n: 2, hourN: 1, tickN: 2 }));
+  const v2 = merge([two2]), g2 = v2.cards[0].group!;
+  assert.deepEqual([leads(v2), g2.second, g2.tickN, g2.tickOff, G.groupFoot(g2, "A", null)?.n], [["A"], null, 0, true, 2], "no same-ticker row nor count for a lead the links are not about");
+  const o2 = G.mergeOpened({ key: "sky", asOf: NOW, rows: [], rest: 0, cut: false, tick: [{ ...slim("U", 2 * D, { name: "Sky U", v: 8000 }), reasons: ["post"] } as never], tickCut: false }, null, false);
+  assert.equal(G.openedView(o2, g2, v2.cards[0].coins[0], NOW).tick, null, "nor in the opened list");
+  // in use the read gives the row to another: the drawn same-ticker row stays, its "most" goes
+  const was = merge([SKY()]), x = merge([SKY({}, second("S", 2 * D, "also", "small", { name: "Skydive", v: 20_000, t3: 5 }))], was, { hold: true });
+  assert.deepEqual([two(x), x.cards[0].group!.second!.tag, x.cards[0].group!.second!.most, x.cards[0].group!.hourN, x.cards[0].group!.olderN], ["T", "tick", undefined, 0, 1], "the read's row is a coin of the name: one more on neither line");
+});
+
+test("10c. the opened list: the name's rows, then the linked coins under their own line, the one the card draws left out", () => {
+  const v = merge([SKY({ n: 3, olderN: 2, tickN: 4 })]), c = v.cards[0];
+  const t = (mint: string, reasons: string[]) => ({ ...slim(mint, 2 * D, { name: `Sky ${mint}`, v: 8000 }), reasons }) as never;
+  const read: NewGroup = { key: "sky", asOf: NOW, rows: [slim("p", 2 * D, { v: 6000 }), slim("q", 3 * D, { v: 5500 })], rest: 0, cut: false, tick: [t("T", ["picture"]), t("u", ["post", "rare"]), t("bad", [])], tickCut: false };
+  const o = G.mergeOpened(read, null, false), w = G.openedView(o, c.group!, c.coins[0], NOW);
+  assert.deepEqual([o.tick!.map((r) => r.mint), w.rows.map((r) => r.mint), w.tick!.rows.map((r) => [r.mint, r.tag, r.name, r.tick!.first, r.tick!.more]), w.tick!.head, w.tick!.end, w.end],
+    [["T", "u"], ["p", "q"], [["u", null, "Sky u", "links the same X post", 1]], "Same ticker, other names · 3", "2 more, less traded", null]);
+  // in use the rows stay and take the read's figures; a server without the switch sends none and the list is as before
+  const h = G.mergeOpened({ ...read, tick: [{ ...(read.tick![1] as object), volume24hUsd: 9999 } as never, t("new", ["hour"])] }, o, true);
+  assert.deepEqual(h.tick!.map((r) => [r.mint, r.volume24hUsd]), [["T", 8000], ["u", 9999]]);
+  // the server's same-ticker part failed: the coins the card counts are said
+  const lost = G.openedView(G.mergeOpened({ ...read, tick: undefined }, null, false), c.group!, c.coins[0], NOW);
+  assert.deepEqual([lost.tick, lost.end], [null, "3 with the same ticker not loaded"]);
+  const off = G.mergeOpened({ key: "sky", asOf: NOW, rows: read.rows, rest: 0, cut: false }, null, false);
+  assert.deepEqual([off, G.openedView(off, merge([REX()]).cards[0].group!, merge([REX()]).cards[0].coins[0], NOW).tick], [{ rows: read.rows, cut: false }, null]);
+  const f = html(createElement(GroupFooter, { foot: G.groupFoot(c.group!, "L", null)!, open: true, onToggle: () => {}, list: w, error: null, onRetry: () => {}, chart: false, label: "Skydive" }));
+  assert.match(f, /class="dsc-g-ord tk-div"><button[^>]*>Same ticker, other names · 3<\/button>.*class="dsc-g-row tk"/);
+  assert.match(f, /Show all|Hide/);
+});

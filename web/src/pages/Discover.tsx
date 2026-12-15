@@ -524,7 +524,7 @@ function GroupBlock({ grp, r0, lead, label, o, open, onToggle, read }: { grp: No
   const { list, error, retry } = useGroupRows(key, opened, read);
   return (
     <>
-      {two && <ul className="dsc-st-rows" aria-label={`Another coin named like ${label}`}><SlimRow v={slimView(two, lead.coin, r0.name, o.now)} chart={chart} /></ul>}
+      {two && <ul className="dsc-st-rows" aria-label={two.tag === "tick" ? `A coin of another name with the ticker of ${label}` : `Another coin named like ${label}`}><SlimRow v={slimView(two, lead.coin, r0.name, o.now)} chart={chart} /></ul>}
       {foot && <GroupFooter foot={foot} open={opened} onToggle={onToggle} list={list ? openedView(list, g, r0, o.now) : null} error={error} onRetry={retry} chart={chart} label={label} />}
     </>
   );

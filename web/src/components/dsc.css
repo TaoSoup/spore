@@ -363,6 +363,13 @@
 /* the second row's tag: after the age, or on a phone at the start of the second line */
 .dsc-g-tag { flex: none; display: inline-block; margin: 0; padding: 0 6px; border: 1px solid var(--line-2); border-radius: 5px; background: none; font: 600 11px/15px var(--sans); color: var(--ink-2); white-space: nowrap; }
 .dsc-g-tag.t-og { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
+/* a coin of another name with the lead's ticker (SAME_TICKER): teal, its full name as any (slimView gives it), the link's words quiet */
+.dsc-g-tag.t-tick { border-color: color-mix(in srgb, var(--teal) 55%, transparent); color: var(--teal-2); }
+.dsc-g-sl.tk-why .dsc-g-ic { color: var(--teal); }
+.dsc-g-sl.tk-why .dsc-g-tx { color: var(--muted); font-weight: 400; }
+.tk-more { color: var(--faint); }
+.dsc-g-ord.tk-div { border-top: 1px dashed color-mix(in srgb, var(--teal) 45%, transparent); }
+.dsc-g-ord.tk-div > button { color: var(--teal-2); }
 .dsc-g-tag.l2 { display: none; }
 .dsc-g-id .dsc-g-d:focus-visible { outline-offset: -2px; outline-color: var(--accent-ink); }
 /* the footer, and the list it opens */

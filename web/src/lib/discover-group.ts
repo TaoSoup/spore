@@ -7,7 +7,7 @@
 // that differs is bright, one that is the same is faint, one that cannot be compared is in the normal ink. Two "other wallet"
 // or two "split" fees can be different wallets, so they are never called the same; a fee not read yet is never compared.
 // Facts only: no word here says a coin is right, safe or real. Every name, ticker and quote is outside text (plain()).
-import type { CardGroup, CoinHolders, CoinReward, GroupFacts, GroupPair, GroupRow, GroupSecond, GroupTag, NewCard, NewGroup } from "./api";
+import type { CardGroup, CoinHolders, CoinReward, GroupFacts, GroupPair, GroupRow, GroupSecond, GroupTag, NewCard, NewGroup, TickReason, TickRow } from "./api";
 import { rowAge, safetyChips, type StoryShown } from "./discover";
 import { GROUP_LAUNCH_MIN, broad, groupMore, holdersText, nameKey, plain, top10Text, type ShownGroup } from "./discover-new";
 import { count, plural, short, usd } from "./format";
@@ -98,7 +98,35 @@ export const GROUP_TAG: Record<GroupTag, { label: string; text: string }> = {
   og: { label: "OG", text: OG_TEXT },
   most: { label: "Most traded", text: "The most 24 h volume of this name, with each coin's 3 biggest wallets left out." },
   also: { label: "Also trading", text: "Another coin of this name that trades now." },
+  tick: { label: "Same ticker", text: "Another name with this card's ticker, linked by what the two share. Spore does not know if the two are about the same thing." },
 };
+/// The tag as drawn: a same-ticker row with more broad volume than every other coin of the card says so too.
+export const tagLabel = (tag: GroupTag, most?: boolean): string => (tag === "tick" && most ? "Same ticker · most traded" : GROUP_TAG[tag].label);
+
+// ---- same ticker (a server with SAME_TICKER=on): why a coin of another name is linked
+
+/// The links on the row, short, in the server's order; and as part of a sentence ("Linked because it ...").
+export const TICK_WHY: Record<TickReason, string> = {
+  post: "links the same X post", picture: "uses the same picture", launcher: "launched by the same wallet",
+  rare: "ticker rarely used before", hour: "launched in the same hour", name: "its ticker is this card's name",
+};
+const TICK_BECAUSE: Record<TickReason, string> = {
+  post: "links the same X post", picture: "uses the same picture", launcher: "was launched by the same wallet",
+  rare: "has a ticker rarely used before", hour: "was launched in the same hour", name: "has this card's name as its ticker",
+};
+const isReason = (r: unknown): r is TickReason => typeof r === "string" && Object.prototype.hasOwnProperty.call(TICK_WHY, r);
+/// "a", "a and b", "a, b and c".
+const list = (a: string[]): string => (a.length < 2 ? a.join("") : `${a.slice(0, -1).join(", ")} and ${a.at(-1)}`);
+/// A same-ticker row's second line: the first link and how many more, what it is priced in when that differs, the sentence for its title.
+export type TickView = { first: string; more: number; why: string[]; pair: PairSlot | null; title: string };
+export function tickView(reasons: unknown, symbol: string, line: GroupLine): TickView | null {
+  const r = (Array.isArray(reasons) ? reasons : []).filter(isReason);
+  if (!r.length) return null;
+  return {
+    first: TICK_WHY[r[0]], more: r.length - 1, why: r.map((x) => TICK_WHY[x]), pair: line.pair?.state === "dif" ? line.pair : null,
+    title: `Different name, same ticker ${symbol}. Linked because it ${list(r.map((x) => TICK_BECAUSE[x]))}. Spore does not know if the two are about the same thing.`,
+  };
+}
 /// Why the second row is not marked OG. `createdAt` null: its launch was not seen, so its age is only the time since its first trade here.
 export function whyNotOg(s: Pick<GroupSecond, "tag" | "why" | "rivalUsd"> & { createdAt?: number | null }): string | null {
   if (s.tag === "og") return null;
@@ -161,17 +189,22 @@ export function leadView(r: StoryShown, g: CardGroup, nowS: number): LeadView {
   return { coin, line: groupLine(coin, null), detail: detailLines({ ...coin, createdAt: r.createdAt ?? null, firstSeenAt: r.firstSeenAt ?? null }, null, { nowS, holders: r.holders, extra: shares, shownFirst }) };
 }
 /// One slim row, the second or one of the opened list. `tag`: the second row only. `name`: only when it is not the lead's name.
-export type SlimView = { mint: string; symbol: string; name: string | null; image: string | null; age: string; ageTitle: string; tag: GroupTag | null; buyers: string; mcap: string; vol: string; quiet: boolean; line: GroupLine; detail: DetailLine[] };
-export function slimView(x: GroupRow | GroupSecond, lead: GroupCoin, leadName: string | null | undefined, nowS: number): SlimView {
+/// `tick`: a coin of another name with the lead's ticker (its links); `most`: its tag says "most traded" too.
+export type SlimView = { mint: string; symbol: string; name: string | null; image: string | null; age: string; ageTitle: string; tag: GroupTag | null; most: boolean; tick: TickView | null; buyers: string; mcap: string; vol: string; quiet: boolean; line: GroupLine; detail: DetailLine[] };
+export function slimView(x: GroupRow | GroupSecond | TickRow, lead: GroupCoin, leadName: string | null | undefined, nowS: number): SlimView {
   const tick = plain(x.symbol, 20), ag = rowAge({ createdAt: x.createdAt, firstSeenAt: x.firstSeenAt }, nowS), tag = "tag" in x ? x.tag : null;
+  const reasons = "reasons" in x ? x.reasons : undefined, sym = tick ? `$${tick}` : short(x.mint);
   const at = finite(x.createdAt) ? x.createdAt : finite(x.firstSeenAt) ? x.firstSeenAt : 0, pair = x.pair ?? null, fee = x.fee ?? null;
   const coin: GroupCoin = { mint: x.mint, pair, fee, volume24hUsd: x.volume24hUsd, buyers24h: x.buyers24h ?? null, top3Pct: x.top3Pct ?? null, says: x.says ?? null };
+  const line = groupLine(coin, lead), tk = reasons !== undefined || tag === "tick" ? tickView(reasons, sym, line) : null;
+  // the links as two lines of the panel: what they are, and what they do not say
+  const extra: DetailLine[] = tk ? [{ k: "Same ticker", v: `${sym}, another name`, sub: tk.why }, { k: null, v: "Spore does not know if the two are about the same thing" }] : [];
   return {
-    mint: x.mint, symbol: tick ? `$${tick}` : short(x.mint), name: nameKey(x.name) !== nameKey(leadName) ? plain(x.name, 60) || null : null, image: typeof x.image === "string" && x.image ? x.image : null,
-    age: ag.text.replace(/^seen /, ""), ageTitle: ag.title, tag,
+    mint: x.mint, symbol: sym, name: nameKey(x.name) !== nameKey(leadName) ? plain(x.name, 60) || null : null, image: typeof x.image === "string" && x.image ? x.image : null,
+    age: ag.text.replace(/^seen /, ""), ageTitle: ag.title, tag, most: tag === "tick" && "most" in x && x.most === true, tick: tk,
     buyers: finite(x.buyers24h) ? count(x.buyers24h) : "—", mcap: finite(x.mcapUsd) && x.mcapUsd > 0 ? dollars(x.mcapUsd) : "—", vol: finite(x.volume24hUsd) ? dollars(x.volume24hUsd) : "—",
-    quiet: tag === null && x.trading !== true && nowS - at > 3600, line: groupLine(coin, lead),
-    detail: detailLines({ ...coin, createdAt: x.createdAt, firstSeenAt: x.firstSeenAt, first: x.first }, lead, { nowS, holders: finite(x.holders) ? { n: x.holders, top10Pct: null, ...(x.holdersApprox === true ? { approx: true } : {}) } : null, second: tag ? (x as GroupSecond) : null }),
+    quiet: tag === null && x.trading !== true && nowS - at > 3600, line,
+    detail: detailLines({ ...coin, createdAt: x.createdAt, firstSeenAt: x.firstSeenAt, first: x.first }, lead, { nowS, holders: finite(x.holders) ? { n: x.holders, top10Pct: null, ...(x.holdersApprox === true ? { approx: true } : {}) } : null, extra, second: tag ? (x as GroupSecond) : null }),
   };
 }
 
@@ -186,7 +219,8 @@ export type GroupFoot = { n: number; parts: { key: string; text: string; title: 
 export function groupFoot(g: ShownGroup, lead: string, launch: NewCard["launch"]): GroupFoot | null {
   if (!groupMore(g)) return null;
   // named only with more volume than either coin shown: the server's `top` can have less than the lead
-  const parts: GroupFoot["parts"] = [], on = Math.max(g.second?.volume24hUsd ?? 0, Object.prototype.hasOwnProperty.call(g.of, lead) ? g.of[lead].volume24hUsd : 0);
+  // a same-ticker second row is of another name: its volume does not hide a bigger coin of this one
+  const parts: GroupFoot["parts"] = [], on = Math.max((g.second?.tag !== "tick" ? g.second?.volume24hUsd : 0) ?? 0, Object.prototype.hasOwnProperty.call(g.of, lead) ? g.of[lead].volume24hUsd : 0);
   // a coin the reader's minimums took off the top counts here too (`spare`)
   const t = [g.top, ...(g.spare ?? [])].filter((x): x is NonNullable<CardGroup["top"]> => !!x && x.mint !== lead && x.mint !== g.second?.mint && x.volume24hUsd >= TOP_MIN_USD && x.volume24hUsd > on).sort((a, b) => b.volume24hUsd - a.volume24hUsd)[0];
   if (t) {
@@ -197,13 +231,14 @@ export function groupFoot(g: ShownGroup, lead: string, launch: NewCard["launch"]
   if (k >= GROUP_LAUNCH_MIN && w > 0) parts.push({ key: "launch", text: `${count(k)} launched this hour by ${plural(w, "wallet")}`, title: "Every launch of this name in the last hour, listed here or not, and the different wallets behind them" });
   if (g.pairsDiffer === true) parts.push({ key: "pairs", text: "pairs differ", title: "The coins of this name are not all priced in the same token" });
   if (g.feesDiffer === true) parts.push({ key: "fees", text: "fees differ", title: "The creator fees of the coins of this name do not all go to the same place" });
-  return { n: whole(g.n), parts };
+  return { n: whole(g.n) + whole(g.tickN), parts };
 }
 
 // ---- the opened list (GET /api/new/group/:key)
 
-/// `late`: coins the last read had and the rows on screen have not (the list was in use).
-export type Opened = { rows: GroupRow[]; cut: boolean; late?: string[] };
+/// `late`: coins the last read had and the rows on screen have not (the list was in use). `tick`: the same-ticker rows (SAME_TICKER=on).
+export type Opened = { rows: GroupRow[]; cut: boolean; late?: string[]; tick?: TickRow[]; tickCut?: boolean };
+const goodTicks = (a: unknown): TickRow[] => goodRows(a).filter((r) => Array.isArray((r as TickRow).reasons) && (r as TickRow).reasons.some(isReason)) as TickRow[];
 const goodRows = (a: unknown): GroupRow[] => {
   const on = new Set<string>();
   return (Array.isArray(a) ? (a as GroupRow[]) : []).filter((r) => r && typeof r.mint === "string" && !on.has(r.mint) && !!on.add(r.mint));
@@ -225,21 +260,30 @@ function allRows(read: NewGroup): GroupRow[] {
 /// A read laid over the opened rows. `hold` (the list is in use): the rows stay, in place, and take the read's figures; what is
 /// new in the read waits, one it no longer has keeps its last figures.
 export function mergeOpened(read: NewGroup, was: Opened | null, hold: boolean): Opened {
-  const rows = allRows(read), cut = read?.cut === true;
-  if (!was || !hold) return { rows, cut };
+  const rows = allRows(read), cut = read?.cut === true, tick = read && Array.isArray(read.tick) ? { tick: goodTicks(read.tick), tickCut: read.tickCut === true } : {};
+  if (!was || !hold) return { rows, cut, ...tick };
   const by = new Map(rows.map((r) => [r.mint, r] as const)), here = new Set(was.rows.map((r) => r.mint)), late = rows.filter((r) => !here.has(r.mint)).map((r) => r.mint);
-  return { rows: was.rows.map((r) => by.get(r.mint) ?? r), cut, ...(late.length ? { late } : {}) };
+  // the same-ticker rows stay too, in place, and take the read's figures; a new one waits
+  const tb = new Map((tick.tick ?? []).map((r) => [r.mint, r] as const)), held = was.tick ? { tick: was.tick.map((r) => tb.get(r.mint) ?? r), tickCut: tick.tickCut ?? was.tickCut === true } : tick;
+  return { rows: was.rows.map((r) => by.get(r.mint) ?? r), cut, ...(late.length ? { late } : {}), ...held };
 }
 /// The opened list as the page draws it: the read's rows without the two the card shows, before them any `spare` the read has no row
 /// for (it was made beside another lead), then how many coins of the group have no row.
-export function openedView(o: Opened, g: ShownGroup, lead: StoryShown, nowS: number): { rows: SlimView[]; head: string; end: string | null } {
+export type OpenedTick = { rows: SlimView[]; head: string; end: string | null };
+export function openedView(o: Opened, g: ShownGroup, lead: StoryShown, nowS: number): { rows: SlimView[]; head: string; end: string | null; tick: OpenedTick | null } {
   const me = leadCoin(lead, g), on = new Set([lead.mint, g.second?.mint]), read = new Set(o.rows.map((r) => r.mint)), out = [...(g.spare ?? []).filter((r) => !read.has(r.mint)), ...o.rows].filter((r) => !on.has(r.mint) && !!on.add(r.mint));
+  // the same-ticker coins after the name's, under their own line; the one the card draws is not repeated
+  const tk = g.tickOff ? [] : (o.tick ?? []).filter((r) => !on.has(r.mint) && !!on.add(r.mint)), tickN = Math.max(tk.length, whole(g.tickN) - (g.second?.tag === "tick" ? 1 : 0));
+  const tick: OpenedTick | null = tk.length ? { rows: tk.map((r) => slimView(r, me, lead.name, nowS)), head: `Same ticker, other names · ${count(tickN)}`, end: tickN > tk.length ? `${count(tickN - tk.length)} more, less traded` : null } : null;
   // those that wait for the list to be out of use are said apart: the reason the others have no row is not theirs
-  const left = Math.max(0, whole(g.n) - 1 - (g.second ? 1 : 0) - out.length), late = Math.min(left, (o.late ?? []).filter((m) => !on.has(m)).length), rest = left - late, hour = whole(g.hourN), old = whole(g.olderN);
+  const left = Math.max(0, whole(g.n) - 1 - (g.second && g.second.tag !== "tick" ? 1 : 0) - out.length), late = Math.min(left, (o.late ?? []).filter((m) => !on.has(m)).length), rest = left - late, hour = whole(g.hourN), old = whole(g.olderN);
   const head = [hour > 0 && `${count(hour)} this hour`, old > 0 && `${count(old)} older`].filter(Boolean).join(" · ");
-  return { rows: out.map((r) => slimView(r, me, lead.name, nowS)), head, end: [late > 0 && `${count(late)} new since you opened this`, rest > 0 && (o.cut ? `${count(rest)} more, less traded` : `${count(rest)} more: no buyers this hour, or under $5K in 24 h`)].filter(Boolean).join(" · ") || null };
+  // the server's same-ticker part failed while the card counts its coins: said, so "Show all N" adds up
+  const lost = !g.tickOff && o.tick === undefined ? Math.max(0, whole(g.tickN) - (g.second?.tag === "tick" ? 1 : 0)) : 0;
+  return { tick, rows: out.map((r) => slimView(r, me, lead.name, nowS)), head, end: [late > 0 && `${count(late)} new since you opened this`, rest > 0 && (o.cut ? `${count(rest)} more, less traded` : `${count(rest)} more: no buyers this hour, or under $5K in 24 h`), lost > 0 && `${count(lost)} with the same ticker not loaded`].filter(Boolean).join(" · ") || null };
 }
 export const OPENED_TEXT = "This hour's launches with a buyer come first, newest on top. Then the older coins: those that trade now beyond their 3 biggest wallets, then the rest, each by 24 h volume without those wallets. The figures are for 24 h.";
+export const TICK_OPENED_TEXT = "Coins of another name with this card's ticker that share its post, picture or launch wallet, or that launched on its pair in the same hour or with a ticker rarely used before, or whose ticker is this card's name. Spore does not know if they are about the same thing.";
 export const GROUP_FAIL = "Could not load the other coins";
 /// An opened list is read again with the list's own reads, at most this often.
 export const OPENED_GAP_MS = 15_000;

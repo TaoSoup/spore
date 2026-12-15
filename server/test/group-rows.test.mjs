@@ -338,3 +338,93 @@ test("config: GROUP_ROWS is off by default", () => {
     assert.deepEqual([c({}), c({ GROUP_ROWS: "on" }), WINDOW_S], [false, true, 3600]); assert.throws(() => c({ GROUP_ROWS: "yes" }), /GROUP_ROWS="yes" must be one of off, on/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ---------------------------------------------------------------- SAME_TICKER (lib/same-ticker.mjs; docs/NEW-VIEW-SPEC.md 9.1)
+/** A card "Skydive" ($SKY, a new launch with buyers) beside coins of other names: rule D's counts come with the list after the first. */
+const tickWorld = (o = {}) => {
+  const w = world({ ticks: true, ...o });
+  w.lead = w.put(1, "Skydive", { age: 10 * M, cap: 6000, v: 9000, t3: 10, b: 90, symbol: "SKY", twitter: "https://x.com/a/status/42", extra: { launcher: "L1", creator: "L1" } });
+  for (let i = 0; i < 5; i++) w.coin(100 + i, `Sky old ${i}`, { age: 5 * D, symbol: "SKY" }); // five older coins of the ticker: it is rare
+  return w;
+};
+const two = async (w, name = "Skydive", s = 31) => { await w.card(name, 1); return w.card(name, s); };
+
+test("same ticker: with no coin of the name trading, the coin D links is the second row, tagged \"tick\" with its reasons, never OG", async () => {
+  const w = tickWorld();
+  const o = w.put(2, "OpenAI Skydive", { age: 3 * D, cap: 900_000, v: 900_000, t3: 0, b: 500, symbol: "sky", extra: { launcher: "L2", creator: "L2" } });
+  w.put(3, "Noise", { age: 3 * H, cap: 50_000, v: 80_000, t3: 10, b: 400, symbol: "SKY", quote: WBTC, extra: { launcher: "L3", creator: "L3" } }); // another pair, nothing shared
+  const first = await w.card("Skydive", 1); assert.deepEqual([first.group.second, "tickN" in first.group], [null, false], "not counted yet: nothing said");
+  const { group: g } = await w.card("Skydive", 31);
+  assert.deepEqual([g.second.mint, g.second.tag, g.second.reasons, g.second.most, "why" in g.second, g.tickN, g.n], [o, "tick", ["rare"], true, false, 1, 1]);
+  assert.deepEqual(Object.keys(g.second).slice(-3), ["tag", "reasons", "most"]);
+  assert.ok(!w.noted.flat().includes(o), "the reward reader is not told of a same-ticker row");
+  const h = w.g.snapshot().ticks; assert.deepEqual([h.ready, h.tickCards, h.tickRows, h.errors, h.ticks, h.index], [1, 1, 1, 0, 1, 1]);
+  // a fault in a same-ticker row of "Show all" leaves `tick` off; the rows of the name stand
+  const nameOf = w.model.nameOf.bind(w.model); w.model.nameOf = (m) => { if (m === o) throw new Error("row fault"); return nameOf(m); };
+  const b = await w.g.open(first.key);
+  assert.deepEqual([b.also.map((x) => x.mint), "tick" in b, w.t.stats.lastError], [[w.lead], false, "row fault"]);
+  await w.close();
+});
+
+test("same ticker: fill-only: a coin of the name that trades keeps the second row; the linked coin is only in \"Show all\", after the name's", async () => {
+  const w = tickWorld();
+  const s = w.put(2, "Skydive", { age: 2 * D, cap: 20_000, v: 20_000, t3: 10, b: 60, symbol: "SKYD" });
+  const o = w.put(3, "OpenAI Skydive", { age: 3 * D, cap: 900_000, v: 900_000, t3: 0, b: 500, symbol: "SKY", extra: { launcher: "L2", creator: "L2" } });
+  const c = await two(w), g = c.group;
+  assert.deepEqual([g.second.mint, g.second.tag, "reasons" in g.second, g.tickN, g.n], [s, "most", false, 1, 2], "chosen and tagged as without the switch: among the coins of the name");
+  const b = await w.g.open(c.key);
+  assert.deepEqual([b.rows.length, b.also.map((x) => x.mint).sort(), b.tick.map((x) => [x.mint, x.reasons]), b.tickCut, b.rest], [0, [w.lead, s].sort(), [[o, ["rare"]]], false, 0]);
+  await w.close();
+});
+
+test("same ticker: \"most\" only with more broad volume than the lead and every other coin; the reasons in their order", async () => {
+  const cid = "QmXoypizjW3WknFiJnKLwHCnL72vedxjQkDDP1mXWo6uco", w = tickWorld();
+  w.model.setMeta(`https://ipfs.io/ipfs/${w.lead}`, { ...w.model.metaFor({ mint: w.lead }), image: `https://ipfs.io/ipfs/${cid}` });
+  // the lead's picture (another gateway) and launch wallet, launched in its hour on its pair: picture, launcher, rare, hour
+  const y = w.put(2, "Sky Dive Official", { age: 30 * M, cap: 7000, v: 7000, t3: 10, b: 50, symbol: "$SKY", image: `https://cf-ipfs.com/ipfs/${cid}?img=1`, extra: { launcher: "L1", creator: "L1" } });
+  // the lead's post, two hours old (a launch of the hour linking it would be on the card): post, rare
+  const z = w.put(3, "Sky Fan", { age: 2 * H, cap: 7000, v: 6000, t3: 10, b: 50, symbol: "SKY", twitter: "https://twitter.com/b/status/42?s=20", extra: { launcher: "L3", creator: "L3" } });
+  const c = await two(w), g = c.group;
+  assert.deepEqual([g.second.mint, g.second.tag, g.second.reasons, "most" in g.second, g.tickN], [y, "tick", ["picture", "launcher", "rare", "hour"], false, 2], "the lead has $9K");
+  const b = await w.g.open(c.key); assert.deepEqual(b.tick.map((x) => [x.mint, x.reasons]), [[y, ["picture", "launcher", "rare", "hour"]], [z, ["post", "rare"]]], "this hour's launch first");
+  await w.close();
+});
+
+test("same ticker: the switch: off nothing of it is constructed or said; a fault drops only the same-ticker part", async () => {
+  const run = async (ticks) => {
+    const w = world({ ticks }); w.put(1, "Skydive", { age: 10 * M, cap: 6000, v: 9000, t3: 10, b: 90, symbol: "SKY" });
+    w.put(2, "OpenAI Skydive", { age: 3 * D, cap: 900_000, v: 900_000, t3: 0, b: 500, symbol: "SKY" });
+    const a = await w.card("Skydive", 1), b = await w.card("Skydive", 31);
+    return { w, a, b, open: await w.g.open(b.key) };
+  };
+  const off = await run(false), on = await run(true);
+  for (const x of [off.a, off.b, off.open]) assert.ok(!/"(tickN|reasons|tick|tickCut|most)"/.test(JSON.stringify(x)), "no new field");
+  assert.deepEqual([off.b.group.second, off.w.g.ticks, "ticks" in off.w.g.snapshot()], [null, null, false]);
+  assert.deepEqual([on.b.group.second.tag, on.b.group.tickN, on.open.tick.length], ["tick", 1, 1]);
+  // the same list with the switch on but nothing linked: the body is the one the switch off makes, `tickN` aside
+  const strip = (b) => JSON.parse(JSON.stringify(b, (k, v) => (k === "tickN" ? undefined : v)));
+  const w = on.w; w.t.need = () => { throw new Error("tick fault"); };
+  const c = await w.card("Skydive", 31);
+  assert.deepEqual([c.group.second, "tickN" in c.group, c.group.n, w.t.stats.errors, w.t.stats.lastError, w.g.stats.errors], [null, false, 1, 1, "tick fault", 0]);
+  assert.deepEqual(strip(c), strip((await off.w.card("Skydive", 31))));
+  await on.w.close(); await off.w.close();
+});
+
+test("config: SAME_TICKER is off by default", () => {
+  const dir = mkdtempSync(join(tmpdir(), "spore-tick-cfg-"));
+  try {
+    const c = (env) => loadConfig({ DATA_DIR: join(dir, "d"), ...env }, { here: dir }).newView.sameTicker;
+    assert.deepEqual([c({}), c({ SAME_TICKER: "on" })], [false, true]); assert.throws(() => c({ SAME_TICKER: "yes" }), /SAME_TICKER="yes" must be one of off, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("same ticker: a coin of the name still waiting for its wallets holds the place: no linked row meanwhile", async () => {
+  const w = tickWorld();
+  const s = w.put(2, "Skydive", { age: 2 * D, cap: 20_000, v: 20_000, t3: 10, b: 60, symbol: "SKYD" });
+  w.put(3, "OpenAI Skydive", { age: 3 * D, cap: 900_000, v: 900_000, t3: 0, b: 500, symbol: "SKY", extra: { launcher: "L2", creator: "L2" } });
+  w.hang = new Promise(() => {}); // the worker does not answer
+  const c = await two(w, "Skydive", 10);
+  assert.deepEqual([c.group.second, c.group.tickN], [null, 1], "the name's coin waits UNKNOWN_WAIT_MS; the linked one does not fill in");
+  const c2 = await w.card("Skydive", UNKNOWN_WAIT_MS / 1000); assert.deepEqual([c2.group.second.mint, c2.group.second.why], [s, "unknown"]);
+  await w.close();
+});

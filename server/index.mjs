@@ -56,6 +56,7 @@ import { SpreadBook, SpreadWorker } from "./lib/wallet-spread.mjs";
 import { RewardNames } from "./lib/reward-names.mjs";
 import { NewCoins, warmLines } from "./lib/new-coins.mjs";
 import { OlderNames } from "./lib/older-names.mjs";
+import { SameTicker } from "./lib/same-ticker.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const log = {
@@ -297,6 +298,13 @@ if (cfg.newView.groupRows) {
   else { newCoins.groups = new GroupRows({ model, older: newCoins.older, spreads: new SpreadBook({ reader: new SpreadWorker({ file: join(cfg.dataDir, "spore.sqlite") }), log }), log }); log.info("group rows: on (GET /api/new `group`, /api/new/group/:key)"); }
 }
 
+// SAME_TICKER=on (docs/NEW-VIEW-SPEC.md 9.1, lib/same-ticker.mjs; off by default: nothing is constructed): coins of another name with the
+// lead's ticker that rule D links fill a card's second row when no coin of its name trades, and follow the name's coins in "Show all".
+// Counted from memory in steps; no request of any kind.
+if (cfg.newView.sameTicker) {
+  if (!newCoins?.groups) log.warn("same ticker: off, SAME_TICKER needs GROUP_ROWS on");
+  else { newCoins.groups.ticks = new SameTicker({ model, log }); log.info("same ticker: on (rule D, fills the second row only when no coin of the name trades)"); }
+}
 const server = app.listen(cfg.port, () => log.info(`spore api on :${cfg.port} → ${redact(cfg.rpcUrl)} (ws ${cfg.wsHelius ? `helius curve stream (budget ${Math.round(cfg.wsHelius.budgetBytes / 1e6)} MB), else ` : ""}${redact(cfg.wsUrl)}) data ${cfg.dataDir}${cfg.backfill ? (Number.isFinite(cfg.backfillLimit) ? ` backfill limit ${cfg.backfillLimit}` : "") : " backfill off"} mode ${cfg.show} agents ${cfg.agents.mode} fee ${cfg.launchFeeSol} SOL meta ${cfg.pagesDomain} trust-proxy ${JSON.stringify(cfg.trustProxy)}`));
 server.on("error", (e) => { log.error(`listen :${cfg.port} failed: ${e.message}`); process.exit(1); });
 // Longer than a typical proxy's upstream keep-alive (nginx 60 s) so the proxy never reuses a socket we just closed.

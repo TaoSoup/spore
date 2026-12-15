@@ -220,3 +220,44 @@ switching it off is the way back and an older page is untouched.
 - Cost on a made-up load (60 cards of 63 coins, 250,000 held trades, an older coin with 60,000 trades in 24 h): about 60 ms of CPU a build in slices, the
   longest step 4 ms; the worker needs 0.1 s for the busy coin, 6 ms for one with 3,000 trades. About 1 KB a card with three coins, uncompressed.
 - Left out: "first launch of this name" (`first`): an undated coin of the name may be older, so it would not be sure.
+
+### 9.1 Same ticker, another name (Dec 15 2026, `SAME_TICKER=on`, needs `GROUP_ROWS`)
+The owner approved coins with **another name but the lead's ticker** on a card when rule D links them ("Skydive" and "OpenAI Skydive",
+both $SKY). The ticker alone is noise ($FUD: 120 older coins of 27 names), so D asks for more. Built in lib/same-ticker.mjs (the rule and
+its counts) and lib/group-rows.mjs (the rows); the page in web/src/lib/discover-group.ts and components/DiscoverGroup.tsx.
+- **Rule D**, as tested (`m` a candidate, `c` the card):
+  `m.tick && ((m.post && m.postFan <= 20) || (m.img && m.imgFan <= 5) || (m.creator && m.creatorLaunches <= 10) || (c.tickLen >= 3 && m.ageH <= 72 && (((m.post || m.img || m.creator) && (m.pair || c.old24 <= 30)) || (m.pair && c.old24 <= 10) || (m.pair && m.ageH <= 1 && (c.old24 <= 30 || c.old24names <= 5 || (c.old24 <= 100 && c.old24names <= 10))) || (m.tickIsLeadName && m.usd >= 50000 && m.ageH <= 24 && m.pair && c.old24names <= 5))))`.
+  `matchD(m, c)` returns its clauses that hold as `reasons`, in this order: `post`, `picture`, `launcher` (the first three clauses and
+  the shared-link part of the fourth), `rare` (same pair, 10 or fewer older coins of the ticker), `hour` (same pair, launched within the
+  hour), `name` (the ticker is the card's name). Some reason holds exactly when D does: checked against the backtest's expression over all
+  13,683 candidates of its 19,675 cards, 0 differences, 1,820 matches.
+- **Fields.** fold = NFKC, lower case, letters, marks and digits (twinPart). L = the card's lead. `tick`: the folded tickers are equal
+  and not empty; the folded name differs from the card's names (those are the same-name path). `pair`: the same quote (SOL when none).
+  `post`: the same X status id (twitter link, else website); `postFan`: coins linking it. `img`: the same picture, IPFS CID-folded (else the
+  URL without query); `imgFan`: coins using it. `creator`: the same launcher (else curve creator); `creatorLaunches`: its launches in the
+  day up to the card's first launch. `ageH`: hours from the candidate's launch (else its first stored trade, only when already read) to
+  the card's first launch; unknown: no age-bound clause holds. `tickLen`: the lead's folded ticker length. `old24` / `old24names`: coins of
+  the ticker launched over 24 h before L (an unknown launch counts as old) and their names; kept exact up to 100 and 10, which is all D asks.
+  `usd`: 24 h volume. A candidate must trade as 9 defines it (or did $5,000 in 24 h, for "Show all").
+- **Fill-only.** A card with any trading coin of the lead's name keeps its second row exactly as before; the linked coins are then in
+  "Show all" only. Without one, the second row may be the linked coin with the most broad volume (the same hold and wait as 9), tag
+  `tick` ("Same ticker"; never OG), `most` ("Same ticker · most traded") with more broad volume than the lead and every other coin of the card
+  (held like "most": 3 min to gain, lost at once). When the reader's minimums put another coin first, the page drops the same-ticker
+  row and section (they were matched against the server's first coin); a trading first coin of the name may take the row as in 9.
+- **Page** (owner-approved sketch): teal tag, the coin's full name, a link icon and the first reason in words (+N more), "priced in X" when
+  the pair differs; the title says "Different name, same ticker $SYM. Linked because it …. Spore does not know if the two are about the same
+  thing." "Show all N" counts them; they follow the name's coins under "Same ticker, other names · N", at most 10.
+- **Counts, from memory only.** A traded-ticker index (24 h volume) at most once a minute; one sliced pass over every coin held for the tickers,
+  posts and pictures the leads ask for, at most once a minute, a ticker again after 30 min, a post or picture after 2 min (copies come fast);
+  a wallet's launches from model.creators, kept 10 min. About 0.9 s of CPU a pass on 860,000 coins (synthetic), in 8 ms slices. Wallet spreads
+  of linked coins through the SpreadBook within the card's 4 (only when they can be second) and the 6 of an opened card. No request of any
+  kind, no DB query: the reward reader is not told of a linked row (its fee may read "not read"), a launch not seen is dated only when its first
+  trade was read before. A fault drops only these fields (health `newView.groups.ticks`). A card waits one list for its first counts.
+- **Backtest** (8 days, Dec 7-15 2026, 19,675 cards, blind-judged): fill-only 91 cards a day, 91% good, 1.2% wrong; on held-back tickers 0 wrong of 135.
+- **Known gaps.** The backtest counted `postFan` / `imgFan` over 8 days of coins; memory holds every coin (but idle untracked ones), so fans
+  can be larger and D a little stricter. A post or picture count can be up to 2 min old, so a fast-copied post can pass with a fan a
+  little low. Only coins traded in the last 24 h are candidates, and at most 200 a ticker on a card. A coin with the lead's ticker and the
+  name of another coin of the card (a card grouped by post) is not a candidate: it stands in "Show all" as a coin of that name. A card lives an
+  hour, so a coin can launch up to an hour after the card's first coin; the backtest only saw ones up to 15 min after, so a
+  candidate launched later than that is left out (LATE_S). A launch not seen whose first trade was never read
+  has no age. The linked coins are not part of `n`, `hourN`, `olderN`, `top` or "pairs differ". Spore does not know every coin on Solana.
