@@ -198,3 +198,16 @@ test("loreQuote: a sentence its link was cut from mid-way is not quoted; the nex
   const r = loreQuote("The first-ever LLM model for https://t.co/P9RJRdsPey.\n\nWhat if you could recreate the entire https://t.co/P9RJRdsPey ecosystem inside an artificial intelligence?", [{ name: "Pillax", symbol: "PILLAX" }]);
   assert.match(r.quote, /^… What if you could recreate the entire ecosystem/);
 });
+
+test("disclaimers say what a coin is not: never its header (UFC COIN), whatever their length; NFA and DYOR only alone", async () => {
+  const { disclaimer } = await import("../lib/lore.mjs");
+  for (const t of ["It isn't affiliated with, endorsed by, or connected to the UFC or any fighter.", "Not financial advice.", "Not affiliated with Polymarket or Kalshi.", "NOPE is a meme coin created for entertainment purposes only.", "No intrinsic value.", "NFA.", "DYOR"]) {
+    assert.equal(disclaimer(t), true, t); assert.equal(sideFact(t), true, t);
+  }
+  for (const t of ["Meet DYOR 1.0.2, our AI model for checking coins", "Introducing NFA, Non Fungible Agent.", "animals aren't ours to exploit for entertainment", "The cat is connected to the internet", "UFC fans celebrate the champion"]) assert.equal(disclaimer(t), false, t);
+  const { loreLine } = await import("../lib/coin-lines.mjs");
+  const ufc = loreLine({ name: "UFC COIN", symbol: "ufc", post: null, description: "The UFC fan coin for fight nights. It isn't affiliated with, endorsed by, or connected to the UFC or any fighter." });
+  assert.equal(ufc?.line.happened.includes("affiliated"), false, JSON.stringify(ufc));
+  const only = loreLine({ name: "UFC COIN", symbol: "ufc", post: null, description: "It isn't affiliated with, endorsed by, or connected to the UFC or any fighter." });
+  assert.equal(only, null, "a disclaimer alone is no story");
+});

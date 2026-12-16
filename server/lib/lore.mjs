@@ -96,6 +96,26 @@ function feeSide(t) {
 }
 const wordCount = (s) => (String(s ?? "").match(/[\p{L}\p{N}]+(?:['’][\p{L}]+)?/gu) ?? []).length;
 
+// A disclaimer says what a coin is NOT ("it isn't affiliated with, endorsed by, or connected to the ufc or any fighter",
+// "Not financial advice", "for entertainment purposes only"): no lore, whatever its length (up to DISCLAIMER_WORDS_MAX).
+const DISCLAIMER_RE = any([
+  String.raw`(?:is\s*n['’]?t|is\s+not|are\s*n['’]?t|are\s+not|not|never|in\s+no\s+way)\s+(?:officially\s+|directly\s+|in\s+any\s+way\s+)?(?:affiliated|associated|endorsed|sponsored|connected)\s+(?:with|by|to)`,
+  String.raw`no\s+(?:official\s+)?(?:affiliation|association|endorsement|partnership)s?\s+(?:with|to)`,
+  String.raw`not\s+(?:a\s+)?(?:financial|investment)\s+advice`,
+  String.raw`(?:for|purely\s+for)\s+entertainment(?:\s+purposes(?:\s+only)?|\s+only)`, String.raw`no\s+intrinsic\s+value`,
+  String.raw`no\s+expectation\s+of\s+(?:financial\s+)?(?:return|profit)s?`, String.raw`trademarks?\s+(?:belong|belongs|are\s+(?:the\s+)?property)`,
+]);
+export const DISCLAIMER_WORDS_MAX = 40;
+/** Whether `text` is a disclaimer (DISCLAIMER_RE): what the coin is not, never what it is. */
+export function disclaimer(text) {
+  if (typeof text !== "string") return false;
+  let t = text;
+  try { t = t.normalize("NFKC"); } catch { /* as written */ }
+  const n = wordCount(t);
+  // "NFA" / "DYOR" alone are disclaimers; inside a sentence they may be a product's name ("Meet DYOR 1.0.2")
+  return n > 0 && ((n <= DISCLAIMER_WORDS_MAX && DISCLAIMER_RE.test(t)) || (n <= 3 && /(?<![\p{L}\p{N}])(?:nfa|dyor)(?![\p{L}\p{N}])/iu.test(t)));
+}
+
 /**
  * Whether `text` (one line or sentence, a stranger's or a model's) is only a side fact (the list at the head of the file):
  * SIDE_WORDS_MAX words or fewer with a plumbing phrase (some only beside a word of a coin's launch, a spelling fix only
@@ -106,6 +126,7 @@ export function sideFact(text) {
   if (typeof text !== "string") return false;
   let t = text;
   try { t = t.normalize("NFKC"); } catch { /* as written */ }
+  if (disclaimer(t)) return true;
   const n = wordCount(t.replace(/(?:https?:\/\/|pic\.(?:twitter|x)\.com\/)\S*/giu, " "));
   if (n === 0 || n > SIDE_WORDS_MAX) return false;
   const lead = REASON_LEAD_RE.exec(t);
