@@ -460,6 +460,8 @@ export const NEW_PILL_TITLE = "Joined this list in the last minute";
 export const LAUNCH_MIN_WALLETS = 5;
 export const OWN_WORDS_CHIP = { text: "coin's own words", title: "Copied from the coin's description. Not checked." };
 export const POST_WORDS_CHIP = { text: "from the linked post", title: "Copied from the X post this coin links. Not checked." };
+export const QUOTED_WORDS_TITLE = "Copied from the X post that the coin's linked post quotes. Not checked.";
+export const LINK_CHIP_TITLE = "What the coin links";
 
 /// Whether a coin is among the rows the card shows: the server writes a card's line and origin from its lead coin, which
 /// the reader's minimums may have left out.
@@ -502,7 +504,10 @@ export function newLine(card0: NewCardShown, nowS: number): SubjectLine {
   const name = plain(r?.name, 60) || (plain(r?.symbol, 20) ? `$${plain(r.symbol, 20)}` : "") || short(r?.mint);
   const base = { subject: name, auto: false, badge: null, tone: "light" as const, quote: false, chips: [], who: null, when: "", old: null, href: null, words: null, quoted: null, keys: [] };
   const has = c.coins.map((x) => x.has).filter((x) => !!x && finite(x.k) && !!plain(x.text, 90)).sort((a, b) => a!.k - b!.k)[0];
-  if (has) return { ...base, happened: plain(has.text, 90) };
+  // a newer server (LORE_FALLBACK on) says "No story told" and names the link as a chip
+  // an X post or account is named under the header already ("X account @a", "From @a's post"): no chip twice
+  const link = has && !String(has.linkKind ?? "").startsWith("x_") ? plain(has.link, 40) : "";
+  if (has) return { ...base, happened: plain(has.text, 90), ...(link ? { chips: [{ text: link, title: LINK_CHIP_TITLE }] } : {}) };
   const who = walletOf(r), by = who && c.coins.every((x) => walletOf(x) === who) ? ` by ${short(who)}` : "";
   const at = oldest(c), ago = at === null ? "" : `${rowAge({ createdAt: at }, nowS).text} ago`;
   const happened = one ? (ago ? `launched ${ago}` : "just launched") : `${plural(c.coins.length, "coin")}, ${ago ? `first launched ${ago}` : "just launched"}`;
@@ -512,6 +517,7 @@ export function newLine(card0: NewCardShown, nowS: number): SubjectLine {
 /// when no row says (a source is never guessed).
 function wordsChip(c: NewCardShown, words: string): { text: string; title: string } | null {
   const l = c.coins.map((r) => r.storyLine).find((x) => x?.quote === true && plain(x.happened, 400) === words);
+  if (l?.from === "quoted") { const h = plain(l.handle, 15); return { text: h ? `from @${h}'s post it quotes` : "from the post it quotes", title: QUOTED_WORDS_TITLE }; }
   return l?.source === "description" ? OWN_WORDS_CHIP : l?.source === "post" ? POST_WORDS_CHIP : null;
 }
 const times = (c: NewCardShown): number[] => c.coins.map((r) => r.createdAt).filter((t): t is number => finite(t) && t > 0);

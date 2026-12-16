@@ -912,6 +912,10 @@ test("29. the New list's asks: before every low ask and after every full one, ei
   assert.equal(b.x.want(id(2), { low: "new" }), "budget", "those in line count");
   await b.x.idle();
   assert.deepEqual([b.x.snapshot().newUsed, b.x.snapshot().callsToday, b.x.want(id(2), { low: "new" }), b.x.canQueue(id(2))], [2, 2, "budget", "ok"]);
+  assert.equal(b.x.newLeft(), 0, "newLeft: none of the New cap left");
+  const e = make({ opts: { daily: 1000, newDaily: 500 } }); e.x.budget.used = 600; e.x.budget.newUsed = 100;
+  assert.equal(e.x.newLeft(), 100, "the day's cap less its 300 for the rest of the site binds first"); e.x.budget.used = 100; assert.equal(e.x.newLeft(), 400);
+  e.x.newDaily = 0; e.x.daily = 0; assert.equal(e.x.newLeft(), Infinity); e.x.stop();
   const c = make({ opts: { daily: 301, newDaily: 0 } });
   c.x.want(id(0)); await c.x.idle();
   assert.equal(c.x.want(id(1), { low: "new" }), "budget", "the last 300 of the day are for the rest of the site");

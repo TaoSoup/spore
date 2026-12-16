@@ -469,3 +469,21 @@ test("older coins: never two OGs on a held card; only those named like a coin th
   const two = N.mergeNew(read([oldC("x"), oldC("b1", { name: "Beta", symbol: "B" })], [row("a", { name: "Trump Accounts", mcapUsd: 3000 }), row("b", { name: "Beta" })]), null, { ...o, hold: false }).cards[0];
   assert.deepEqual(N.newEntry(two, NOW).nw.older.map((x) => [x.mint, x.key]), [["b1", "beta"]], "the Trump Accounts coin is under the minimum");
 });
+
+test("LORE_FALLBACK (a newer server): \"No story told\" with the link as a chip; a quote says whose post it is from; an older server's payload as before", () => {
+  const told = N.newEntry(merge([card("a", [row("a", { has: { k: 4, text: "No story told", linkKind: "instagram", link: "Instagram" } })])]).cards[0], NOW).nw.line;
+  const xAcct = N.newEntry(merge([card("a", [row("a", { has: { k: 4, text: "No story told", linkKind: "x_account", link: "X @zoo" } })])]).cards[0], NOW).nw.line;
+  assert.deepEqual([xAcct.happened, xAcct.chips], ["No story told", []], "the X account is named under the header already");
+  assert.deepEqual([told.happened, told.quote, told.chips], ["No story told", false, [{ text: "Instagram", title: N.LINK_CHIP_TITLE }]]);
+  const old = N.newEntry(merge([card("a", [row("a", { has: { k: 4, text: "links an Instagram post" } })])]).cards[0], NOW).nw.line;
+  assert.deepEqual([old.happened, old.chips], ["links an Instagram post", []]);
+  const q = (extra: object) => {
+    const sl = { subject: "Coin a", happened: "We brought the trenches to Roblox.", keys: [], by: "server", quote: true, source: "post", ...extra } as never;
+    const l = { subject: "Coin a", happened: "We brought the trenches to Roblox.", kind: "thin", by: "server", quote: true, chips: ["coin_line"], of: { mint: "a", symbol: "A" } } as never;
+    return N.newEntry(merge([card("a", [row("a", { storyLine: sl })], { line: l })]).cards[0], NOW).nw.line.chips.map((c) => c.text);
+  };
+  assert.deepEqual(q({}), ["from the linked post"], "an older server: as before");
+  assert.deepEqual(q({ from: "post", handle: "pumpsblox" }), ["from the linked post"], "the card's own line already says From @pumpsblox's post");
+  assert.deepEqual(q({ from: "quoted", handle: "dogimus_ai" }), ["from @dogimus_ai's post it quotes"]);
+  assert.deepEqual(q({ from: "quoted" }), ["from the post it quotes"]);
+});

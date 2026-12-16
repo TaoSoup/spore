@@ -61,6 +61,7 @@ import { accessSync, constants as FS } from "node:fs";
 import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
 import { flagText } from "./narrative.mjs";
 import { knownReader } from "./posters.mjs";
+import { sideFact } from "./lore.mjs";
 export { sayText };
 
 /**
@@ -763,10 +764,10 @@ export function plainQuote(text) {
  * plain form first (plainQuote: full-width and styled letters as ordinary ones, "Ｂｉｌｌｉｏｎｓ" and "𝐁𝐢𝐥𝐥𝐢𝐨𝐧𝐬" as
  * "Billions", one space between words), so it is checked and shown as a reader would type it. Never throws.
  */
-export function quoteText(text, coins = [], { flag = flagText } = {}) {
+export function quoteText(text, coins = [], { flag = flagText, min = QUOTE_MIN_WORDS } = {}) {
   text = plainQuote(text);
   const say = postText(text), wc = countWords(say);
-  if (wc < QUOTE_MIN_WORDS || (wc <= THIN_WORDS && isNoise(say))) return null;
+  if (wc < min || (wc <= THIN_WORDS && isNoise(say))) return null;
   const shown = cutTo(say, QUOTE_MAX);
   try {
     if (quoteRefused(sayText(text)) || flag(shown) || HYPE_RE.test(stripNames(shown, ownNamesOf({ coins }).filter((nm) => wordsOf(nm).length >= 2))) || PRICE_RE.test(shown)) return null;
@@ -794,14 +795,14 @@ const CALL_RE = /(?<![\p{L}\p{N}])(?:sell\s+(?:your|ur|the|everything)|put\s+(?:
  * those words in view, and one led in by a colon from its start ("He never said this: ..."). "… " leads when words before it were left out.
  * The refusals are quoteText's own, over the WHOLE text as ever (QUOTE_REFUSE), then over the words shown. Never throws.
  */
-export function tellingQuote(text, coins = [], { flag = flagText } = {}) {
+export function tellingQuote(text, coins = [], { flag = flagText, min = QUOTE_MIN_WORDS } = {}) {
   if (typeof text !== "string") return null;
   try {
     const raw = text.replace(GLUED_RE, " ").replace(TOOL_WORDS_RE, "\n");
     const whole = sayText(plainQuote(raw));
     if (quoteRefused(whole) || CALL_RE.test(whole)) return null;
     const all = raw.split(PIECE_RE).map((p) => postText(plainQuote(p))).filter(hasWords);
-    const good = (p) => countWords(p) >= QUOTE_MIN_WORDS && /\p{Ll}|\p{Lo}/u.test(p) && !(countWords(p) <= THIN_WORDS && isNoise(p));
+    const good = (p) => countWords(p) >= min && /\p{Ll}|\p{Lo}/u.test(p) && !(countWords(p) <= THIN_WORDS && isNoise(p));
     const own = new Set((coins ?? []).flatMap((c) => wordsOf(`${c?.name ?? ""} ${c?.symbol ?? ""}`)).map((w) => w.toLowerCase()).filter((w) => len(w) >= 3 && !SMALL.has(w) && !GENERIC.has(w)));
     let i = all.findIndex((p) => good(p) && wordsOf(p).some((w) => own.has(w.toLowerCase())));
     const led = (k) => all.slice(0, k).some((p) => /[:：]$/u.test(p) && !OPENER_RE.test(p));
@@ -810,9 +811,72 @@ export function tellingQuote(text, coins = [], { flag = flagText } = {}) {
     if (i < 0) return null;
     let say = all[i];
     for (let j = i + 1; j < all.length && countWords(say) < 5 && len(say) + 1 + len(all[j]) <= QUOTE_MAX; j++) say += ` ${all[j]}`;
-    const shown = quoteText(say.replace(/[\s:;,–—-]+$/u, ""), coins, { flag });
+    const shown = quoteText(say.replace(/[\s:;,–—-]+$/u, ""), coins, { flag, min });
     if (shown && DENY_RE.test(whole) && !DENY_RE.test(shown)) return null;
     return shown && i > 0 ? `… ${shown}` : shown;
+  } catch { return null; }
+}
+
+/** A launch tool's lead-in with its link or site ("Created on https://rapidlaunch.io", "Deployed using j7tracker.io",
+ * "Launched via pump.fun", "Made with bonk"): no words of the coin's own, taken out before a lore quote is read. "Made
+ * with love", "Built on Solana" have no link or launch site and stay. */
+const LAUNCH_LEAD_RE = new RegExp(String.raw`${B0}(?:created|deployed|launched|launch|made|minted|built|generated|powered|issued)\s+(?:on|with|via|using|through|by|at|in|from)\s+(?:https?:\/\/\S+|www\.\S+|${SITE}\S*)[.!]?`, "giu");
+/** A short quote (BARE_CALL_WORDS or fewer words) that is a bare instruction to act on the coin ("hold it", "Trade
+ * Attention", "send believ edrop!"): a call to act, not lore, never quoted as a coin's story. Longer lore that only
+ * holds these words ("Bought the top. Sold the bottom.") is not one. */
+const BARE_CALL_WORDS = 5;
+const BARE_CALL_RE = /^[^\p{L}\p{N}]*(?:(?:just|pls|plz|please|go|now|lets|let['’]s|everyone|guys)\s+)?(?:hold(?:ing)?|buy(?:ing)?|sell(?:ing)?|trade|trading|send(?:ing)?|ape|aping|hodl(?:ing)?|pump(?!\.fun)|bid(?:ding)?)(?![\p{L}\p{N}])/iu;
+/** Whether a quote is a bare call to act (BARE_CALL_RE, BARE_CALL_WORDS words or fewer). */
+export const bareCall = (q) => typeof q === "string" && countWords(q.replace(/^… /u, "")) <= BARE_CALL_WORDS && BARE_CALL_RE.test(q.replace(/^… /u, ""));
+
+/**
+ * LORE_FALLBACK (lib/coin-lines.mjs loreLine): the part of a stranger's text that tells its story, with the sentences that
+ * may not be quoted LEFT OUT instead of the whole text refused. `{ quote, trimmed }` or null.
+ * - First tellingQuote as ever; its answer stands unless it is only a side fact (`skip`, lib/lore.mjs sideFact).
+ * - Else the text's sentences (tellingQuote's own split) that hold a prediction, a call to buy, a promise (QUOTE_REFUSE,
+ *   CALL_RE), hype or price words, block-list words (`flag`), or are a side fact, are dropped; the rest falls into runs
+ *   of sentences that stood next to each other, and tellingQuote is asked of each run in turn, first to last. The first
+ *   answer wins (`trimmed: true`), marked "… " when words before it were left out. Sentences are never joined across a
+ *   dropped one, nor out of order.
+ * - Every rule of tellingQuote still holds over the WHOLE text: a text that denies something (DENY_RE) is quoted only with
+ *   those words in view, and nothing after a colon lead-in ("He never said this: ...") is quoted; the words shown pass
+ *   quoteText's checks themselves (block list, hype, price, length) and are no side fact.
+ * `min`: the fewest words a quote has (QUOTE_MIN_WORDS; a description may say "Solana wojak": 2). Never throws.
+ */
+/** A sentence its link was cut from mid-way ("The first-ever LLM model for https://t.co/x." reads "The first-ever LLM model for"): it ends in a small word that needs another after it. */
+const DANGLING_RE = /(?<![\p{L}\p{N}])(?:for|of|with|by|into|from|via|the|a|an|and|or|our|my|your|their)\s*[.!?…]*\s*$/iu;
+export const dangling = (q) => typeof q === "string" && DANGLING_RE.test(q.replace(/^… /u, ""));
+export function loreQuote(text, coins = [], { flag = flagText, skip = sideFact, min = QUOTE_MIN_WORDS } = {}) {
+  if (typeof text !== "string") return null;
+  try {
+    text = text.replace(GLUED_RE, " ").replace(LAUNCH_LEAD_RE, "\n");
+    const first = tellingQuote(text, coins, { flag, min });
+    if (first && !skip(first.replace(/^… /u, "")) && !bareCall(first) && !dangling(first)) return { quote: first, trimmed: false };
+    const raw = text.replace(GLUED_RE, " ").replace(TOOL_WORDS_RE, "\n");
+    const whole = sayText(plainQuote(raw));
+    // each sentence cut to CAPS.text as tellingQuote reads it (`all`), and whole for the checks (`full`): a refused word past the cut still drops it
+    const pieces = raw.split(PIECE_RE).map((p) => ({ cut: postText(plainQuote(p)), full: sayText(plainQuote(p)) })).filter((x) => hasWords(x.cut));
+    const all = pieces.map((x) => x.cut), full = pieces.map((x) => x.full);
+    const multi = ownNamesOf({ coins }).filter((nm) => wordsOf(nm).length >= 2);
+    const bad = all.map((p, k) => { const w = full[k] ?? p; try { return quoteRefused(w) || CALL_RE.test(w) || HYPE_RE.test(stripNames(w, multi)) || PRICE_RE.test(w) || !!flag(w) || !!skip(p) || bareCall(p) || dangling(p); } catch { return true; } });
+    if (!bad.some(Boolean)) return null; // nothing to leave out: tellingQuote's answer was the whole story
+    const led = (k) => all.slice(0, k).some((p) => /[:：]$/u.test(p) && !OPENER_RE.test(p));
+    const denies = DENY_RE.test(whole);
+    for (let s = 0; s < all.length;) {
+      if (bad[s]) { s++; continue; }
+      let e = s;
+      while (e < all.length && !bad[e]) e++;
+      if (led(s)) return null;
+      // a colon lead-in ending the run led in a sentence that was dropped: never quoted on its own ("He never said this:")
+      let t = e;
+      while (t > s && /[:：]$/u.test(all[t - 1]) && !OPENER_RE.test(all[t - 1])) t--;
+      if (t === s) return null;
+      const q = tellingQuote(all.slice(s, t).join("\n"), coins, { flag, min });
+      const body = q ? q.replace(/^… /u, "") : null;
+      if (body && !(denies && !DENY_RE.test(body)) && !skip(body) && !bareCall(body) && !dangling(body)) return { quote: s > 0 || body !== q ? `… ${body}` : body, trimmed: true };
+      s = e;
+    }
+    return null;
   } catch { return null; }
 }
 

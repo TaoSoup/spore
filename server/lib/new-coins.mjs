@@ -34,6 +34,8 @@ export const STEPS = [2_500, 4_000, 10_000];
 export const WATCH_MS = 45_000, NUDGE_GAP_MS = 2_000, NUDGE_SETTLE_MS = 150, NUDGE_COIN_MS = 6_000;
 /** A launch's linked post is read from this market cap on, asked for again at most every POST_ASK_MS while it is refused; it and its line are the page's default minimum's business. */
 export const POST_MCAP = 4_000, POST_ASK_MS = 6_000, POST_NONE_MS = 10 * 60_000;
+/** NEW_POST_MCAP below POST_MCAP: a launch under POST_MCAP is asked for only while more than this many of the day's New reads are left, kept for the launches over it. */
+export const LOW_POST_KEEP = 500;
 /** A card names at most this many unlisted launches (`copies`); `copiesN` counts them all. */
 export const COPIES_MAX = 20;
 const newCap = (cap) => ({ cap, at: STEPS.map(() => -Infinity) });
@@ -89,15 +91,15 @@ export function warmLines() {
 
 export class NewCoins {
   /** `model`: the index; `rows`: its CoinRows (with the rewards and the holder book attached as `facts`); `gate`: () → lib/trend-gate.mjs TrendGate or null; `details`: lib/meta.mjs MetaFetcher; `older`: lib/older-names.mjs OlderNames or null. */
-  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, older = null, gapMs = NUDGE_GAP_MS, settleMs = NUDGE_SETTLE_MS, announcePromoted = false, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
-    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.older = older; this.gapMs = gapMs; this.settleMs = settleMs; this.announcePromoted = announcePromoted; this.now = now; this.log = log; this.later = later;
+  constructor({ model, rows = model?.coinRows, gate = () => null, hub = null, posts = null, narr = null, details = null, older = null, gapMs = NUDGE_GAP_MS, settleMs = NUDGE_SETTLE_MS, announcePromoted = false, postMcap = POST_MCAP, now = Date.now, log = console, later = (ms, fn) => { const t = setTimeout(fn, ms); t.unref?.(); return t; } } = {}) {
+    this.model = model; this.rows = rows; this.gate = gate; this.hub = hub; this.posts = posts; this.narr = narr; this.details = details; this.older = older; this.gapMs = gapMs; this.settleMs = settleMs; this.announcePromoted = announcePromoted; this.postMcap = postMcap; this.now = now; this.log = log; this.later = later;
     // live crossings: mint → { cap: its cap in the last list built (0: not in it), at: per step, when it was last announced (ms) }, the last ask, the pending and the last announced build
     this.caps = new Map(); this.askedAt = -Infinity; this.timer = null; this.nudgedAt = -Infinity; this.stopped = false;
     // headers: mint → when its post may be asked for again (ms; Infinity: answered), and what the last list waits for: post id → its mints, metadata uri → its mint; `listed`: its mints; `reread`: the ones the tagger was told of
     this.postAt = new Map(); this.waitPosts = new Map(); this.waitMeta = new Map(); this.listed = new Set(); this.reread = new Set();
     this.groups = null; // lib/group-rows.mjs GroupRows (GROUP_ROWS=on, index.mjs): puts `group` on each card
     this.hit = null; this.job = null; this.memory = new CardMemory(); this.names = new WeakMap(); this.q = null;
-    this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, nudgesText: 0, promoted: 0 };
+    this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, postLowPaused: false, nudgesText: 0, promoted: 0 };
   }
 
   /** The body, built when the snapshot moved on; with `stale` the last one is served while its rebuild runs (CoinRows.stories). */
@@ -121,7 +123,7 @@ export class NewCoins {
     if (!watched && !ask) return;
     const cap = this.rows.capAt(c, t.priceUsd);
     if (cap === null) return;
-    if (ask && cap >= POST_MCAP) this.#askPost(c, now);
+    if (ask && this.#readsPost(cap)) this.#askPost(c, now);
     if (watched) this.#crossed(t.mint, cap, now);
   }
   /**
@@ -135,7 +137,7 @@ export class NewCoins {
     if (!c?.tracked || !(c.createdAt > now / 1000 - WINDOW_S)) return;
     const cap = this.rows.capAt(c, this.model.priceOf(mint)?.priceUsd ?? null);
     if (cap === null) return;
-    if (cap >= POST_MCAP) this.#askPost(c, now);
+    if (this.#readsPost(cap)) this.#askPost(c, now);
     if (this.#crossed(mint, cap, now)) this.stats.promoted++;
   }
   /** `mint` is at `cap` now: announced when that is over one of STEPS and the last list built has it under; whether it was. */
@@ -148,6 +150,16 @@ export class NewCoins {
     STEPS.forEach((s, i) => { if (e.cap < s && cap >= s && now - e.at[i] >= NUDGE_COIN_MS) { e.at[i] = now; say = true; } });
     if (say) this.#nudge();
     return say;
+  }
+  /**
+   * Whether the post of a launch at market cap `cap` is read: from postMcap (NEW_POST_MCAP) on; under POST_MCAP only while
+   * more than LOW_POST_KEEP of the day's New reads are left (lib/xposts.mjs newLeft), so the bigger launches keep theirs.
+   */
+  #readsPost(cap) {
+    if (!(cap >= this.postMcap)) return false;
+    if (cap >= POST_MCAP) return true;
+    this.stats.postLowPaused = this.posts?.newLeft?.() <= LOW_POST_KEEP;
+    return !this.stats.postLowPaused;
   }
   /** Asks for the post `c` links, unless it was answered or asked for a moment ago; its details may not be read yet, so it is looked at again. */
   #askPost(c, now = this.now()) {
@@ -189,7 +201,7 @@ export class NewCoins {
     if (!mint) return;
     this.waitMeta.delete(uri);
     const c = this.model.coins.get(mint);
-    if (c) { this.postAt.delete(mint); if (this.caps.get(mint)?.cap >= POST_MCAP) this.#askPost(c); }
+    if (c) { this.postAt.delete(mint); if (this.#readsPost(this.caps.get(mint)?.cap)) this.#askPost(c); }
     this.#text();
   }
   /**
@@ -206,7 +218,7 @@ export class NewCoins {
     for (const r of list) {
       yield "header";
       const l = r.storyLine, c = this.model.coins.get(r.mint), id = ctx.ids.get(r.mint);
-      n[l?.by === "model" ? "model" : l ? (l.source === "post" ? "post" : "desc") : r.has && r.has.k < 5 ? "link" : "none"]++;
+      n[l?.by === "model" ? "model" : l ? (l.source === "post" || l.source === "quoted" ? "post" : "desc") : r.has && r.has.k < 5 ? "link" : "none"]++;
       if (!c) continue;
       const meta = this.model.metaFor(c), uri = this.model.mints.get(r.mint)?.uri;
       if (uri && (!meta || meta.ok === false)) { metas.set(uri, r.mint); this.#hurry(c); }
@@ -214,8 +226,8 @@ export class NewCoins {
       const st = id && this.posts ? this.posts.state(id) : null;
       if (st && st !== "ok" && st !== "none") { if (!posts.has(id)) posts.set(id, []); posts.get(id).push(r.mint); }
       else if (st === "ok" && (r.has?.k === 1 || r.has?.k === 2)) { late = true; this.#tellPost(r.mint); } // as its post
+      if (st !== "ok" && st !== "none" && this.#readsPost(r.mcapUsd)) this.#askPost(c);
       if (!(r.mcapUsd >= POST_MCAP)) continue;
-      if (st !== "ok" && st !== "none") this.#askPost(c);
       if (early && !this.model.provisional?.has(r.mint)) this.narr.offer(r.mint, snap.per.get(r.mint)?.tf[h1]?.buyers ?? 0, { hot: true });
     }
     this.stats.headers = n; this.waitPosts = posts; this.waitMeta = metas;
@@ -329,6 +341,8 @@ export class NewCoins {
     if (many.length) { yield* rows.cardBuyersGen(snap, NEW_TF, many); for (const c of many) { c.buyers5m = c.buyers ?? c.buyers5m; delete c.buyers; } }
     cards.sort((a, b) => b.order - a.order || (a.key < b.key ? -1 : 1));
     for (const c of cards) delete c.order;
+    // LORE_FALLBACK shadow / on (lib/coinrows.mjs listRow): each card's header before and after the lore ladder, counted for health
+    if (rows.lore !== "off") rows.loreNoteNew?.(cards, nowS);
     yield "facts";
     yield* rows.factsGen(list, snap, NEW_TF);
     const missed = yield* this.#missedGen();

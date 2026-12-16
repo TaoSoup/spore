@@ -53,7 +53,8 @@ import { StoryMemory } from "./story-memory.mjs";
 import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
-import { coinStoryLine, headerLine, lineVisual, linkFact, newStoryLine, burstHeader, twinHeader, NO_STORY } from "./coin-lines.mjs";
+import { coinStoryLine, headerLine, lineVisual, linkFact, newStoryLine, burstHeader, twinHeader, NO_STORY, nameOnly, thinLine, loreLine, lorePlaceholder, linkKindOf, honestFact } from "./coin-lines.mjs";
+import { sideFact, LORE_MODES, LORE_RING, LORE_RUNGS } from "./lore.mjs";
 import { hasPicture } from "./xposts.mjs";
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
@@ -78,6 +79,8 @@ export const TF_DEFAULT = "5m";
 const TWIN_LINES = new WeakSet();
 /** Lines taken as they are from a post's stored line in a build (#cardLineOf, #viaPostLine) → that post's id (KIND_NEWS). */
 const POST_LINES = new WeakMap();
+/** LORE_FALLBACK: a row of a build → `{ old, next, rung, trimmed }` (its line or `has` before and after the lore ladder; #loreNew, #loreRow), for the health counts. */
+const LORE_ROWS = new WeakMap();
 /**
  * KIND_NEWS (docs/KIND-TAG-SPEC.md Part A): a headline that is a post line is News when the post's line was stored as kind
  * "event" (never "announce", "claim", "pitch", "personal"), under line rules NEWS_RULES_MIN or later (rows from before the
@@ -446,6 +449,9 @@ export class CoinRows {
     // coinRows.lineFallback: the last served 5m build's read coins with no model line, by what the fallback gives them
     // (filled with the switch off too: what "on" would show)
     this.lineFallback = "off"; this.fallbackStats = { mode: "off", description: 0, post: 0, filed: 0, none: 0 };
+    // LORE_FALLBACK (setLore, lib/lore.mjs): "off", "shadow" or "on". Health `lore` (loreSnapshot): the last New build's and
+    // the last served 5m stories build's headers before and after the lore ladder, and the last changed ones
+    this.lore = "off"; this.loreStats = { mode: "off", new: null, stories: null, last: [] };
     // KIND_NEWS (attach({ kindNews }), docs/KIND-TAG-SPEC.md Part A): "on" or "off". Health coinRows.kindNews: the last
     // served 5m build's listed cards and single coins whose headline is News (`news`), and those whose narrative kind
     // "news_event" says "News" today but whose headline is not (`newsEventHidden`); filled with the switch off too
@@ -1151,6 +1157,8 @@ export class CoinRows {
     const posts = wk?.narrative?.posts ?? null;
     try { r.storyLine = this.#newLine(r, ctx.ids, nt, posts); } catch { r.storyLine = null; }
     if (!r.storyLine) { try { r.has = this.#linkFactOf(c, ctx.ids.get(c.mint), posts); } catch { /* the page says when it launched */ } }
+    // LORE_FALLBACK shadow / on: the lore ladder below the row's model line (#loreNew); on, its line and `has` are the ladder's
+    if (this.lore !== "off") { try { this.#loreNew(r, c, ctx.ids.get(c.mint), posts); } catch (e) { this.log.warn?.(`coinrows: lore ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); } }
     try { r.deployer = this.#deployerOf(c.mint, snap.nowS, ctx.dep); } catch { r.deployer = null; }
     return r;
   }
@@ -1916,7 +1924,6 @@ export class CoinRows {
     return shown;
   }
 
-  /** A row's own line `own` (#rowStoryLine), or its linked post's stored line in its place (below). */
   /** A New row's line (lib/coin-lines.mjs newStoryLine): its model's, its post's stored one, or a quote of its post or description. Nothing is asked. */
   #newLine(r, ids, nt, posts) {
     const c = this.model.coins.get(r.mint), id = ids.get(r.mint), meta = c ? this.model.metaFor(c) : null, p = id ? posts?.peek?.(id) : null;
@@ -1935,6 +1942,7 @@ export class CoinRows {
     if (id) { const p = posts?.peek?.(id); post = p ? { state: p.state, handle: p.handle, text: p.text, flagged: p.flagged, picture: hasPicture(p.text ?? "") } : { state: posts?.state?.(id) ?? "idle" }; }
     return linkFact({ meta, waiting: !bare && !tired && (!meta || meta.ok === false && (tired === false || !(meta.attempts >= 3))), failed: !!tired || meta?.ok === false, post, account: xAccountOf(meta?.twitter)?.handle ?? null });
   }
+  /** A row's own line `own` (#rowStoryLine), or its linked post's stored line in its place (below). */
   #viaPostLine(own, r, id, post, parody, pl, posts) {
     // No model line and no words quoted from the coin's description or post: its linked post's stored line (the post lines read
     // the post, its quoted post included), so a coin whose post is only a link is not "No story stated". Never a
@@ -1952,6 +1960,156 @@ export class CoinRows {
       } catch { /* the coin's own */ }
     }
     return own;
+  }
+
+  // ---------------------------------------------------------------- LORE_FALLBACK (lib/lore.mjs, lib/coin-lines.mjs loreLine)
+  /** LORE_FALLBACK=off|shadow|on (index.mjs; anything else is off). Off: nothing is computed and every body is as before. */
+  setLore(mode) { this.lore = LORE_MODES.includes(mode) ? mode : "off"; this.loreStats = { mode: this.lore, new: null, stories: null, last: [] }; }
+  /** Health `lore`: `{ mode, new, stories, last }` (each list's last counted build, the last changed headers). */
+  loreSnapshot() { return structuredClone(this.loreStats); }
+  #loreCounts(at) { return { at, cards: 0, changed: 0, placeholdersBefore: 0, placeholdersAfter: 0, rows: 0, rowsChanged: 0, trimmed: 0, sideFacts: 0, rungs: Object.fromEntries(LORE_RUNGS.map((k) => [k, 0])) }; }
+  #loreRing(x) { const L = this.loreStats.last; L.push(x); while (L.length > LORE_RING) L.shift(); }
+  /**
+   * What the ladder reads of a row (lib/coin-lines.mjs loreLine `f`), stored only, never fetched: its metadata (memory),
+   * its X post's stored text and poster (lib/xposts.mjs peek: memory, else one indexed read), the post that one quotes
+   * when its link row and its text are stored (linkOf, peek: the same), the kind of link it has.
+   */
+  #loreFacts(r, c, id, posts, filedTitle, { quoted: wantQuoted = true } = {}) {
+    let meta = null, p = null, post = null, handle = null, quoted = null, quotedHandle = null;
+    try { meta = c ? this.model.metaFor(c) : null; } catch { meta = null; }
+    if (id && (posts?.peek || posts?.look)) {
+      // shadow only counts: a read-only look (lib/xposts.mjs look: no touch, no cache move); on reads as the page does
+      const read = (x) => (this.lore === "on" ? posts.peek(x) : posts.look ? posts.look(x) : null);
+      try { p = read(id); } catch { p = null; }
+      if (p?.state === "ok" && !p.flagged && typeof p.text === "string") {
+        post = p.text; handle = p.handle ?? null;
+        if (wantQuoted) try {
+          const l = posts.linkOf?.(id);
+          const q = l?.state === "ok" && l.kind === "post" && l.toId && l.toId !== id ? read(l.toId) : null;
+          if (q?.state === "ok" && !q.flagged && typeof q.text === "string") { quoted = q.text; quotedHandle = q.handle ?? null; }
+        } catch { quoted = null; }
+      }
+    }
+    let kind = null;
+    try { kind = linkKindOf({ meta, post: id ? { handle: p?.handle ?? null } : null, account: xAccountOf(meta?.twitter)?.handle ?? null }); } catch { kind = null; }
+    return { name: r.name ?? null, symbol: r.symbol ?? null, post, handle, quoted, quotedHandle, description: meta?.description ?? null, filedTitle: typeof filedTitle === "string" && filedTitle ? filedTitle : null, linkKind: kind?.kind ?? null, kind };
+  }
+  /**
+   * A New row through the lore ladder: its model's line (or its post's stored one) when not thin stays; else the first of its
+   * post, the post that quotes, its description (lib/coin-lines.mjs loreLine: sentences that may not be quoted left out,
+   * side facts skipped) in quote marks; else a thin model line; else the narrative it is filed under (`has`, k -1); else
+   * the honest words (honestFact: "No story told", with the link as a chip). Recorded for the counts (LORE_ROWS); on, the
+   * row carries the result.
+   */
+  #loreNew(r, c, id, posts) {
+    const old = { storyLine: r.storyLine ?? null, has: r.has ?? null }, sl = old.storyLine;
+    let next = old, rung = sl?.by === "model" ? "model" : sl?.quote === true ? "quote" : "none", trimmed = false;
+    const side = sl?.quote === true && sideFact(String(sl.happened ?? "").replace(/^… /u, ""));
+    if (!(sl?.by === "model" && !thinLine(sl))) {
+      const f = this.#loreFacts(r, c, id, posts, r.narrative?.title ?? null);
+      const got = loreLine(f);
+      if (got?.line.quote === true) { next = { storyLine: got.line, has: null }; rung = got.rung; trimmed = got.trimmed; }
+      else if (sl?.by === "model") { next = old; rung = "model"; }
+      else {
+        let fact = old.has;
+        if (!fact) { try { fact = this.#linkFactOf(c, id, posts); } catch { fact = null; } }
+        const chip = f.kind ? { linkKind: f.kind.kind, link: f.kind.text } : null;
+        if (got) { next = { storyLine: null, has: { k: -1, text: got.line.happened, ...chip } }; rung = "narrative"; }
+        else { next = { storyLine: null, has: honestFact(fact, f.kind) }; rung = "none"; }
+      }
+    }
+    LORE_ROWS.set(r, { old, next, rung, trimmed, side });
+    if (this.lore === "on" && next !== old) {
+      r.storyLine = next.storyLine;
+      if (next.has) r.has = next.has; else delete r.has;
+    }
+  }
+  /**
+   * A stories row whose line only stands in for a story (lib/coin-lines.mjs lorePlaceholder: "No story yet", "Not read yet:
+   * its ...", "Filed under: ...", a quote that is only a side fact) through the ladder (loreLine). A model's line, the
+   * post's stored line and any other quote are never touched. With nothing better a side-fact quote stays on its row
+   * marked `side`, so it never heads a card (lib/coin-lines.mjs headerLine). Recorded (LORE_ROWS); on, the row carries it.
+   */
+  #loreRow(r, ids, posts, filedTitle) {
+    const sl = r.storyLine;
+    if (!lorePlaceholder(sl)) return;
+    const side = sl.quote === true, id = ids?.get?.(r.mint) ?? null;
+    // no quoted-post rung here: the card names its own post (X post @A) under its header, so @B's quoted words would read as @A's
+    const got = loreLine({ ...this.#loreFacts(r, this.model.coins.get(r.mint), id, posts, filedTitle, { quoted: false }), quoted: null });
+    const same = got?.rung === "narrative" && sl.filed === true && sl.happened === got.line.happened;
+    const next = got && !same ? got.line : side ? { ...sl, side: true } : sl;
+    LORE_ROWS.set(r, { old: sl, next, rung: next === got?.line ? got.rung : "none", trimmed: next === got?.line && !!got.trimmed, side });
+    if (this.lore === "on") r.storyLine = next;
+  }
+  /** The rung a header line stands for (LORE_RUNGS). */
+  static loreRungOf(l) { return !l ? "none" : l.by === "model" ? "model" : typeof l.from === "string" && LORE_RUNGS.includes(l.from) ? l.from : l.quote === true ? "quote" : String(l.happened ?? "").startsWith("Filed under") ? "narrative" : "none"; }
+  static #lorePh(l) { return !l || (l.by !== "model" && l.quote !== true && !String(l.happened ?? "").startsWith("Filed under")); }
+  #loreRowCount(r, LS) {
+    const e = LORE_ROWS.get(r);
+    LS.rows++;
+    if (!e) return;
+    const t = (x) => JSON.stringify(x?.storyLine !== undefined || x?.has !== undefined ? [x.storyLine?.happened ?? null, x.has?.text ?? null] : [x?.happened ?? null]);
+    if (t(e.next) !== t(e.old)) LS.rowsChanged++;
+    if (e.trimmed) LS.trimmed++;
+    if (e.side) LS.sideFacts++;
+  }
+  #loreCount(LS, list, key, before, after) {
+    const txt = (l) => (l ? `${l.subject ?? ""}: ${l.happened ?? ""}${l.link ? ` · ${l.link}` : ""}` : "");
+    LS.cards++;
+    if (CoinRows.#lorePh(before)) LS.placeholdersBefore++;
+    if (CoinRows.#lorePh(after)) LS.placeholdersAfter++;
+    const rung = after?.has ? (after.k === -1 ? "narrative" : "none") : CoinRows.loreRungOf(after);
+    LS.rungs[rung] = (LS.rungs[rung] ?? 0) + 1;
+    const a = txt(before), b = txt(after);
+    if (a !== b) { LS.changed++; this.#loreRing({ list, key, old: a, new: b, rung, at: LS.at }); }
+  }
+  /** A stories card's header before and after the ladder: shadow, its line and what its coins' ladder lines would head it with in its place (headerLine) while it is a placeholder; on, the line it has and the one its coins' old lines give. */
+  #loreNoteCard(card, LS) {
+    const rows = card.coins ?? [];
+    for (const r of rows) this.#loreRowCount(r, LS);
+    const opts = { title: card.subject?.title ?? card.narrative?.title ?? null, familySymbol: card.family?.symbol ?? null, grouped: card.kind === "narrative" && !card.subject };
+    const rowsWith = (which) => rows.map((r) => { const e = LORE_ROWS.get(r); return e ? { ...r, storyLine: e[which] } : r; });
+    const line = card.line ?? null;
+    if (this.lore === "on") {
+      const e = line?.of?.mint ? LORE_ROWS.get(rows.find((r) => r.mint === line.of.mint)) : null;
+      const before = e && e.next !== e.old ? headerLine(rowsWith("old"), opts).line : line;
+      this.#loreCount(LS, "stories", card.key, before, line);
+    } else {
+      const h = CoinRows.#lorePh(line) ? headerLine(rowsWith("next"), opts) : null;
+      this.#loreCount(LS, "stories", card.key, line, h?.mint && !CoinRows.#lorePh(h.line) ? h.line : line);
+    }
+  }
+  /** A coin alone (a loose row): its own line before and after. */
+  #loreNoteLoose(r, LS) {
+    this.#loreRowCount(r, LS);
+    const e = LORE_ROWS.get(r), cur = r.storyLine ?? null;
+    const line = (l) => (l ? headerLine([{ ...r, storyLine: l }]).line : null);
+    this.#loreCount(LS, "stories", r.mint, line(e ? e.old : cur), line(e ? e.next : cur));
+  }
+  /**
+   * LORE_FALLBACK, a New build's cards (lib/new-coins.mjs): each card's header before and after the ladder, as the page
+   * reads it (lib/web discover-new.ts newLine): the card's line from its coins (headerLine), else a row's own line, else
+   * the `has` that says most. Counted on health `lore.new`, the changed ones kept in `lore.last`.
+   */
+  loreNoteNew(cards, nowS) {
+    if (this.lore === "off") return;
+    const LS = this.#loreCounts(nowS);
+    const head = (rows, which) => {
+      const ls = rows.map((r) => { const e = LORE_ROWS.get(r); return e ? { ...r, storyLine: e[which].storyLine, has: e[which].has } : r; });
+      const h = headerLine(ls.filter((x) => !nameOnly(x.storyLine)));
+      if (h.mint) return h.line;
+      const s = ls.find((x) => x.storyLine && (x.storyLine.by === "model" || x.storyLine.quote === true));
+      if (s) return s.storyLine;
+      const x = ls.filter((y) => y.has && Number.isFinite(y.has.k)).sort((a, b) => a.has.k - b.has.k)[0];
+      return x ? { subject: x.name ?? x.symbol ?? "", happened: x.has.text, has: true, k: x.has.k, ...(x.has.link ? { link: x.has.link } : null) } : null;
+    };
+    try {
+      for (const card of cards ?? []) {
+        for (const r of card.coins ?? []) this.#loreRowCount(r, LS);
+        this.#loreCount(LS, "new", card.key, head(card.coins ?? [], "old"), head(card.coins ?? [], "next"));
+      }
+    } catch (e) { this.log.warn?.(`coinrows: lore new: ${e?.code ?? e?.name ?? "error"}`); }
+    this.loreStats.new = LS;
   }
 
   /**
@@ -2276,6 +2434,9 @@ export class CoinRows {
       const put = (r, reline, count = fb, listed = true) => {
         // the title of the narrative the tagger filed it under: this build's tag (`tags`, as the row's own narrative)
         try { r.storyLine = this.#rowStoryLine(r, ids, nt, posts, { filedTitle: tags.get(r.mint)?.title ?? null, count }); } catch (e) { r.storyLine = coinStoryLine(null, { name: r.name, symbol: r.symbol }); this.log.warn?.(`coinrows: story line ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); }
+        // LORE_FALLBACK: a listed row whose line only stands in for a story gets the lore ladder (#loreRow); on, every
+        // timeframe; shadow, the 5m build only (counted, the row unchanged)
+        if (listed && (this.lore === "on" || (this.lore === "shadow" && tf === TF_DEFAULT))) { try { this.#loreRow(r, ids, posts, tags.get(r.mint)?.title ?? null); } catch (e) { this.log.warn?.(`coinrows: lore ${r.mint}: ${e?.code ?? e?.name ?? "error"}`); } }
         try { r.deployer = this.#deployerOf(r.mint, snap.nowS, dep); } catch { r.deployer = null; }
         if (reline && nt) { try { nt.reline(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
         if (listed && nt?.tp) { try { nt.topicsAsk(r.mint, r.buyers5m ?? 0); } catch { /* next build */ } }
@@ -2347,6 +2508,8 @@ export class CoinRows {
       if (CS) CS.builds++;
       // KIND_NEWS: this build's counts (the 5m build only), set on health once the single coins are counted too
       const KN = tf === TF_DEFAULT ? { news: 0, newsEventHidden: 0 } : null;
+      // LORE_FALLBACK: this build's header counts (the 5m build only), set on health once the single coins are counted too
+      const LS = this.lore !== "off" && tf === TF_DEFAULT ? this.#loreCounts(snap.nowS) : null;
       if (EV) {
         try {
           const list = EV.source.headers();
@@ -2401,6 +2564,7 @@ export class CoinRows {
             }
           } catch (e) { ES.errors++; this.log.warn?.(`coinrows: event header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         }
+        if (LS) { try { this.#loreNoteCard(card, LS); } catch (e) { this.log.warn?.(`coinrows: lore ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         const evPost = card.event?.postId ? { id: card.event.postId, handle: card.event.handle, at: card.event.postedAt ?? null, url: postUrl(card.event.postId) } : null;
         try { card.origin = this.#originOf(card.coins ?? [], { lead: card.line?.of?.mint ?? null, post: evPost ?? (card.post?.id ? card.post : null), ids, nowS: snap.nowS }); }
         catch (e) { card.origin = { source: null, deployer: null, deployers: 0, lead: null }; this.log.warn?.(`coinrows: origin ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
@@ -2468,6 +2632,7 @@ export class CoinRows {
         r.head = { line, origin, storyKind };
       }
       if (KN) this.kindNewsStats = { mode: this.kindNews, ...KN };
+      if (LS) { try { for (const r of g.loose) this.#loreNoteLoose(r, LS); } catch (e) { this.log.warn?.(`coinrows: lore loose: ${e?.code ?? e?.name ?? "error"}`); } this.loreStats.stories = LS; }
     }
     // Wave cards (WAVE_CARDS shadow / on, lib/wave-cards.mjs): the 5m build's cards and single coins as grouped, ranked and
     // headed above (the story memory recorded the grouping before: it never sees a "v:" key, and the members' paid

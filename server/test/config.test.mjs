@@ -443,6 +443,16 @@ test("COIN_LINE_FALLBACK: off by default, on, anything else refused", () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("LORE_FALLBACK: off by default, shadow, on, anything else refused", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).lore, { mode: "off" });
+    for (const mode of ["shadow", "on", "off"]) assert.deepEqual(loadConfig({ ...base, LORE_FALLBACK: mode }, { here: dir }).lore, { mode });
+    assert.throws(() => loadConfig({ ...base, LORE_FALLBACK: "yes" }, { here: dir }), /LORE_FALLBACK="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("KIND_NEWS: off by default, on, anything else refused", () => {
   const dir = tmp();
   try {

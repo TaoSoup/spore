@@ -147,6 +147,9 @@ if (cfg.sameName.mode !== "off") { model.coinRows?.attach({ sameName: cfg.sameNa
 // COIN_LINE_FALLBACK=on (docs/HEADER-FALLBACK-SPEC.md): a read coin with no line of its own is quoted, else named by
 // the narrative it is filed under, before "No story yet" (health coinRows.lineFallback counts it in both modes)
 if (cfg.lineFallback.mode === "on") { model.coinRows?.attach({ lineFallback: "on" }); log.info("coin line fallback: on (read coins with no line: quote, else Filed under)"); }
+// LORE_FALLBACK=shadow|on (lib/lore.mjs): headers with no model line say what the coin is from stored text (post, quoted
+// post, description, narrative), else "No story told"; shadow counts it in health `lore`, the page unchanged
+if (cfg.lore.mode !== "off") { model.coinRows?.setLore(cfg.lore.mode); log.info(`lore fallback: ${cfg.lore.mode}${cfg.lore.mode === "shadow" ? " (counted in health lore; no card changes)" : " (headers from stored post, quoted post, description, narrative)"}`); }
 // KIND_NEWS=on (docs/KIND-TAG-SPEC.md Part A): a headline that is a fresh post line of kind "event" carries `news`, and
 // the page draws "News" from it alone (health coinRows.kindNews counts it in both modes)
 if (cfg.kindNews.mode === "on") { model.coinRows?.attach({ kindNews: "on" }); log.info("kind news: on (News from the post line, not the narrative kind)"); }
@@ -275,7 +278,7 @@ const rewards = cfg.rewards.mode === "on"
   : null;
 model.holderBook = holderBook;
 if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } });
-const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, gapMs: cfg.newView.gapMs, settleMs: cfg.newView.settleMs, announcePromoted: cfg.newView.announcePromoted, log }) : null;
+const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, gapMs: cfg.newView.gapMs, settleMs: cfg.newView.settleMs, announcePromoted: cfg.newView.announcePromoted, postMcap: cfg.newView.postMcap, log }) : null;
 model.newCoins = newCoins; // told of each live trade: a new launch crossing a minimum is announced at once (SSE `newcoins`)
 if (newCoins) warmLines();
 if (newCoins && narrative?.posts) narrative.posts.onStored = (id) => newCoins.postCame(id);

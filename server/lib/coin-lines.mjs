@@ -32,7 +32,8 @@
 // COIN_LINE_VERSION names the rules and instructions a stored line was made under (coin_tags.line_v). A coin whose
 // stored answer is older (0: made before lines existed) is read once more for its line when it is listed on Discover
 // (lib/narrtags.mjs NarrTags reline): its tag is kept, only its line is written.
-import { checkLine, cleanField, isNoise, keepKeys, quoteText, quoteRefused, tellingQuote, THIN_WORDS, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
+import { checkLine, cleanField, isNoise, keepKeys, quoteText, quoteRefused, tellingQuote, loreQuote, THIN_WORDS, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
+import { sideFact, NO_STORY_TOLD, NO_STORY_TOLD_YET } from "./lore.mjs";
 import { flagText } from "./narrative.mjs";
 import { cleanText } from "./narrtags.mjs";
 
@@ -394,7 +395,8 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
   const g = grouped ? ["ai_group"] : [];
   const bought = (r) => [Number(r.tf?.buyers) || 0, Number(r.buyers5m) || 0];
   const ownOf = (r) => `${r.name ?? ""} ${r.symbol ?? ""}`;
-  const rank = [...list].filter((r) => (!from || from.has(r.mint)) && !nameOnly(r.storyLine) && !lineVisual(r.storyLine, { own: ownOf(r) })).sort((a, b) => {
+  // `side` (LORE_FALLBACK on, lib/coinrows.mjs): a quote that is only a side fact ("spelt wrong mb") stays on its row, never heads a card
+  const rank = [...list].filter((r) => (!from || from.has(r.mint)) && !nameOnly(r.storyLine) && r.storyLine.side !== true && !lineVisual(r.storyLine, { own: ownOf(r) })).sort((a, b) => {
     const ma = a.storyLine.by === "model" ? 1 : 0, mb = b.storyLine.by === "model" ? 1 : 0;
     const [ba, fa] = bought(a), [bb, fb] = bought(b);
     return mb - ma || bb - ba || fb - fa;
@@ -403,12 +405,12 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
     const kept = keep ? rank.find((r) => r.mint === keep && r.storyLine.by === rank[0].storyLine.by) : null;
     const r = kept ?? rank[0], l = r.storyLine, of = { mint: r.mint, symbol: r.symbol ?? null };
     if (l.by === "model") return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "event", by: "model", quote: false, chips: ["ai", "coin_line", ...g], ...(l.keys?.length ? { keys: [...l.keys] } : null), of } };
-    return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: true, chips: ["coin_line", ...g], of } };
+    return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: true, chips: ["coin_line", ...g], of, ...loreExtra(l) } };
   }
   if (!list.length) return { mint: null, line: null };
   // one row: its own line; a filed line ("Filed under: ...", COIN_LINE_FALLBACK=on) is a model's grouping, so "ai_group"
   if (list.length === 1) {
-    const l0 = list[0].storyLine, l = lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY, filed: false } : l0;
+    const l0 = list[0].storyLine, l = l0.side === true ? { ...l0, happened: NO_STORY_TOLD, filed: false } : lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY, filed: false } : l0;
     return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: l.filed === true && !g.length ? ["ai_group"] : g } };
   }
   const w = sharedWord(list.map((r) => ({ name: r.name, symbol: r.symbol })), flag);
@@ -420,6 +422,88 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
   // every coin not read yet (or with nothing at all), at least one not read: "Not read yet"; else "No story stated"
   const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : noStoryMany(list.length);
   return { mint: null, line: { subject, happened, kind: "thin", by: "server", quote: false, chips: g } };
+}
+
+// ---------------------------------------------------------------- LORE_FALLBACK (lib/lore.mjs, server/README.md)
+// Words that say nothing of a story on their own: a lore quote needs one word beyond these and the coin's own names.
+const LORE_EMPTY = new Set([...STOP, "solana", "sol", "memecoin", "memecoins", "crypto", "official", "community", "launch", "launched", "new", "just", "now", "real", "first", "our", "your", "you", "we", "all", "a", "an", "of", "on", "in", "to", "at", "by", "is", "be", "or", "my", "i"]);
+/** The optional fields a lore line carries for the page (`from`, `handle`, `linkKind`): copied onto a header made from it; none on any other line. */
+const loreExtra = (l) => (l && typeof l.from === "string" ? { from: l.from, ...(typeof l.handle === "string" ? { handle: l.handle } : null), ...(typeof l.linkKind === "string" ? { linkKind: l.linkKind } : null) } : null);
+/**
+ * The lore ladder (LORE_FALLBACK) below a coin's model line: the first rung that yields a line that is no side fact
+ * (lib/lore.mjs sideFact) wins. `f`: `{ name, symbol, post (its X post's stored text, or null), handle (that post's
+ * poster), quoted (the stored text of the post it quotes, or null), quotedHandle, description (raw), filedTitle (the title
+ * of the narrative the tagger filed it under, or null), linkKind (lib/coin-lines.mjs linkKindOf, or null) }`.
+ * 1. its post: loreQuote (tellingQuote, with sentences that may not be quoted left out), source "post", `from: "post"`;
+ * 2. the post it quotes, the same way, source "quoted" (not "post": a page that knows no `from` would credit these words to
+ *    the coin's own linked post and its poster), `from: "quoted"`, `handle` the quoted poster's; the New list only
+ *    (lib/coinrows.mjs: a Trending card names its own post under its header, so it never gets this rung);
+ * 3. its description, the same way (two words may do: "Solana wojak"), source "description", `from: "description"`;
+ * 4. the narrative it is filed under (filedLine: "Filed under: <title>", source "name", `filed: true`, `from: "narrative"`).
+ * A quote passes the coin lines' own checks too: no picture description (lineVisual), no promise (linePromises), and a
+ * word beyond the coin's names and empty words. Returns `{ line, rung, trimmed }` (`rung`: "post" | "quoted" |
+ * "description" | "narrative") or null when no rung qualifies. The line: `{ subject, happened, keys: [], by: "server",
+ * source, quote: true, from, handle?, linkKind? }`. Pure but for the block list.
+ */
+export function loreLine(f, { flag = flagText } = {}) {
+  const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }], names = new Set(wordsOf(`${f?.name ?? ""} ${f?.symbol ?? ""}`));
+  const subject = nameSubject(f?.name, f?.symbol, flag);
+  const kind = typeof f?.linkKind === "string" && f.linkKind ? { linkKind: f.linkKind } : null;
+  const okHandle = (h) => (typeof h === "string" && /^[A-Za-z0-9_]{1,15}$/.test(h) ? { handle: h } : null);
+  const rung = (text, source, from, handle, min) => {
+    const r = typeof text === "string" && text ? loreQuote(text, coins, { flag, ...(min ? { min } : null) }) : null;
+    const q = r?.quote;
+    if (!q || lineVisual(q) || linePromises({ happened: q }) || sideFact(q.replace(/^… /u, ""))) return null;
+    if (!wordsOf(q).some((w) => !LORE_EMPTY.has(w) && !names.has(w) && /\p{L}/u.test(w))) return null;
+    return { line: { subject, happened: q, keys: [], by: "server", source, quote: true, from, ...okHandle(handle), ...kind }, rung: from, trimmed: !!r.trimmed };
+  };
+  const out = rung(f?.post, "post", "post", f?.handle) ?? rung(f?.quoted, "quoted", "quoted", f?.quotedHandle) ?? rung(f?.description, "description", "description", null, 2);
+  if (out) return out;
+  const fl = filedLine(f?.filedTitle, coins[0], flag);
+  return fl ? { line: { subject, happened: fl, keys: [], by: "server", source: "name", filed: true, from: "narrative", ...kind }, rung: "narrative", trimmed: false } : null;
+}
+
+/**
+ * What a coin's server line says when it only stands in for a story (LORE_FALLBACK: the ladder may take its place): "No
+ * story yet", "Not read yet: its ...", "Filed under: ..." (a rung below the coin's own words), or a quote that is only a
+ * side fact ("spelt wrong mb"). A model's line, any other quote, a joke-ticker fact are not.
+ */
+export function lorePlaceholder(l) {
+  if (!l || l.by === "model" || typeof l.happened !== "string") return false;
+  if (l.quote === true) return sideFact(l.happened.replace(/^… /u, ""));
+  return l.happened === NO_STORY || l.happened.startsWith(NOT_READ) || l.filed === true;
+}
+
+/** The kind of the link a coin has, for the chip beside its header: `{ kind, text }` (text "X post @h", "Instagram", "site example.com") or null. Read from addresses only, as linkFact. */
+export function linkKindOf(f, { flag = flagText } = {}) {
+  const p = f?.post ?? null, m = f?.meta ?? null;
+  const h = (x) => (/^[A-Za-z0-9_]{1,15}$/.test(x ?? "") ? x : null);
+  if (p) { const by = h(p.handle); return { kind: "x_post", text: by ? `X post @${by}` : "X post" }; }
+  if (h(f?.account)) return { kind: "x_account", text: `X @${f.account}` };
+  for (const url of [m?.website, m?.twitter, m?.telegram]) {
+    const w = linkWords(url, flag);
+    if (!w) continue;
+    const k = /TikTok/.test(w) ? ["tiktok", "TikTok"] : /YouTube/.test(w) ? ["youtube", "YouTube"] : /Reddit/.test(w) ? ["reddit", "Reddit"] : /Instagram/.test(w) ? ["instagram", "Instagram"]
+      : /Telegram/.test(w) ? ["telegram", "Telegram"] : /GitHub/.test(w) ? ["github", "GitHub"] : /Wikipedia/.test(w) ? ["wikipedia", "Wikipedia"] : /X community/.test(w) ? ["x_community", "X community"]
+      : /page on X/.test(w) ? ["x_page", "X"] : ["site", w.replace(/^the site /, "site ").replace(/^a website$/, "website")];
+    return { kind: k[0], text: k[1] };
+  }
+  return null;
+}
+
+/**
+ * What a New coin with no lore says (LORE_FALLBACK), in place of its link fact (`fact`: linkFact's `{ k, text }`): "No
+ * story told" (NO_STORY_TOLD), or "No story told yet" while its X post is not read yet (k 2, but not one that cannot be
+ * read: X refused it or it was deleted); the waiting states ("· reading
+ * it", "reading its details") stay as they are while they last. `{ k, text, linkKind?, link? }` (`link`: the chip's
+ * words, linkKindOf). `k` is linkFact's, so a card of several coins still shows the one that says most.
+ */
+export function honestFact(fact, kind = null) {
+  if (!fact || typeof fact.text !== "string") return fact ?? null;
+  const k = fact.k;
+  // k 2 is also a post that can never be read (refused, deleted: linkFact's "cannot be read"): no "yet" for that one
+  const text = k === 1 || k === 5 ? fact.text : k === 2 && !/cannot be read$/u.test(fact.text) ? NO_STORY_TOLD_YET : NO_STORY_TOLD;
+  return { k, text, ...(kind ? { linkKind: kind.kind, link: kind.text } : null) };
 }
 
 /**

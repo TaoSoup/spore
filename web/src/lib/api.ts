@@ -356,7 +356,11 @@ export type NarrativeRef = { id: number; title: string; theme: string; kind?: Na
 /// tagger filed a read coin under when nothing of its own could be quoted (source "name"); a model's grouping, so a coin
 /// alone headed by it carries the "AI group" chip. Never in quote marks.
 export type CoinLineSource = "description" | "picture" | "post" | "name";
-export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean; filed?: boolean };
+/// A newer server with LORE_FALLBACK on adds `from` (whose words a quote is: the coin's post, the post that one quotes, its
+/// description, the narrative it is filed under), `handle` (that post's poster) and `linkKind`; `side`: a quote that is only a side fact.
+export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean; filed?: boolean; from?: "post" | "quoted" | "description" | "narrative"; handle?: string; linkKind?: string; side?: boolean };
+/// What a New coin with no line has (a row's `has`). A newer server with LORE_FALLBACK on adds the link as a chip: `link` (its words, "X post @h") and `linkKind`.
+export type CoinHas = { k: number; text: string; link?: string; linkKind?: string };
 /// Where a story comes from (a newer server: StoryCard.origin, a loose row's `head.origin`), facts only.
 /// `source`: the card's post (`kind` "post": its handle, `at` unix s, `url`), else the post the lead coin links, else
 /// the lead coin's metadata X account (`kind` "account", a profile, never a post or a community), else null. The web
@@ -393,7 +397,7 @@ export type StoryWhy = { how: StoryWhyHow; ref: string | null };
 /// newer server, a loose row): its place on the one list of cards and single coins (0 first). `topics` (a server with
 /// WAVE_CARDS=on; absent otherwise and on a coin with none): the coin's topic tags as the tagger's model gave them.
 /// `reward` (a server with REWARDS=on) and `holders` (REWARDS=on or NEW_VIEW=on); absent otherwise. Both null when not known.
-export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; has?: { k: number; text: string } | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[]; reward?: CoinReward | null; holders?: CoinHolders | null };
+export type StoryRow = TrendRow & { copies?: StoryCopy[]; narrative?: NarrativeRef | null; isNew?: boolean; byName?: boolean; storyLine?: CoinStoryLine | null; has?: CoinHas | null; head?: StoryRowHead | null; why?: StoryWhy | null; deployer?: StoryDeployer | null; rank?: number; topics?: string[]; reward?: CoinReward | null; holders?: CoinHolders | null };
 /// Where a coin's creator fee goes (server lib/rewards.mjs), read from the chain; null when unknown, never guessed. `name`:
 /// the charity or the GitHub login when it was resolved (outside text: drawn as text); `pct`: a split's donation share;
 /// `title`: the one plain sentence the chip's popover says.

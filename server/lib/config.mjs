@@ -449,6 +449,12 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // "Filed under: <its narrative's title>", before "No story yet". off: the lines as before; health
   // coinRows.lineFallback counts what on would show either way.
   const lineFallback = { mode: oneOf("COIN_LINE_FALLBACK", "off", ["off", "on"]) };
+  // LORE_FALLBACK=off|shadow|on (lib/lore.mjs, lib/coin-lines.mjs loreLine; default off): a Discover header with no model
+  // line says what the coin is from text already stored (its post, the post that one quotes, its description, the
+  // narrative it is filed under; sentences that may not be quoted left out, side facts skipped), else "No story told"
+  // with the link as a chip, instead of a link description or "Not read yet". shadow: computed and counted (health `lore`),
+  // the page unchanged. No request, no model.
+  const lore = { mode: oneOf("LORE_FALLBACK", "off", ["off", "shadow", "on"]) };
   // KIND_NEWS=off|on (lib/coinrows.mjs newsLine, docs/KIND-TAG-SPEC.md Part A; default off): a Discover headline that is
   // a post line stored as kind "event" under line rules 4 or later, of a post under 24 h old, carries `news: true`, and
   // the page draws "News" from it alone (a narrative's "news_event" kind no longer does). off: the body as before; health
@@ -464,7 +470,10 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // NEW_VIEW, OG_TAG and REWARDS are on. SAME_TICKER=off|on (lib/same-ticker.mjs; default off; needs GROUP_ROWS on, else one log line and
   // off): coins of another name with the lead's ticker that rule D links to the card fill the second row when no coin of the name trades.
   const newView = { mode: oneOf("NEW_VIEW", "off", ["off", "on"]), ogTag: oneOf("OG_TAG", "off", ["off", "on"]) === "on", groupRows: oneOf("GROUP_ROWS", "off", ["off", "on"]) === "on", sameTicker: oneOf("SAME_TICKER", "off", ["off", "on"]) === "on",
-    gapMs: num("NEW_NUDGE_GAP_MS", 2000, { min: 250, max: 60_000, integer: true }), settleMs: num("NEW_NUDGE_SETTLE_MS", 150, { min: 0, max: 5000, integer: true }), announcePromoted: oneOf("NEW_ANNOUNCE_PROMOTED", "off", ["off", "on"]) === "on" };
+    gapMs: num("NEW_NUDGE_GAP_MS", 2000, { min: 250, max: 60_000, integer: true }), settleMs: num("NEW_NUDGE_SETTLE_MS", 150, { min: 0, max: 5000, integer: true }), announcePromoted: oneOf("NEW_ANNOUNCE_PROMOTED", "off", ["off", "on"]) === "on",
+    // NEW_POST_MCAP (default 4000, lib/new-coins.mjs POST_MCAP): a New launch's linked X post is read from this market cap
+    // on; under 4000 only while more than 500 of the day's New reads (XPOST_NEW_DAILY) are left (LOW_POST_KEEP)
+    postMcap: num("NEW_POST_MCAP", 4000, { min: 0, max: 10_000_000 }) };
   const rewards = { mode: oneOf("REWARDS", "off", ["off", "on"]), rpcUrl: url("REWARDS_RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]), names: oneOf("REWARD_NAMES", "on", ["on", "off"]) === "on", refused: null };
   const rewardHost = new URL(rewards.rpcUrl).hostname.toLowerCase(), hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return null; } };
   if (rewardHost.includes("helius")) rewards.refused = "its host is Helius";
@@ -598,5 +607,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { NewCoins, CardMemory, groupNew, CARD_KEEP_MS, FLOOR_MCAP, HOLDERS_WAIT_MS, NUDGE_SETTLE_MS, NUDGE_GAP_MS, NUDGE_COIN_MS, WATCH_MS } from "../lib/new-coins.mjs";
+import { NewCoins, CardMemory, groupNew, CARD_KEEP_MS, FLOOR_MCAP, HOLDERS_WAIT_MS, NUDGE_SETTLE_MS, NUDGE_GAP_MS, NUDGE_COIN_MS, WATCH_MS, POST_ASK_MS, LOW_POST_KEEP } from "../lib/new-coins.mjs";
 import { HolderBook, CURVE_TOKENS } from "../lib/holder-book.mjs";
 import { NameWaves } from "../lib/waves.mjs";
 import { Db } from "../lib/db.mjs";
@@ -330,7 +330,7 @@ test("config: NEW_VIEW, REWARDS, REWARD_NAMES, REWARDS_RPC_URL; metered endpoint
   const dir = mkdtempSync(join(tmpdir(), "spore-new-cfg-"));
   try {
     const c = (env) => loadConfig({ DATA_DIR: join(dir, "d"), ...env }, { here: dir });
-    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, groupRows: false, sameTicker: false, gapMs: 2000, settleMs: 150, announcePromoted: false }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
+    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, groupRows: false, sameTicker: false, gapMs: 2000, settleMs: 150, announcePromoted: false, postMcap: 4000 }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
     assert.deepEqual([c({ NEW_VIEW: "on", OG_TAG: "on" }).newView.ogTag, c({ REWARDS: "on", REWARD_NAMES: "off" }).rewards.names], [true, false]);
     assert.throws(() => c({ NEW_VIEW: "shadow" }), /NEW_VIEW="shadow" must be one of off, on/);
     assert.throws(() => c({ REWARDS_RPC_URL: "ftp://x" }), /REWARDS_RPC_URL must be a http\/https URL/);
@@ -449,4 +449,70 @@ test("a coin let in early has its linked post asked for and shown before it pass
   assert.deepEqual([told, offers], [[], []]);
   w.model.provisional.delete(A); await build(); assert.deepEqual([...new Set(offers)], [A], "offered once it passed");
   nc.stop(); w.close();
+});
+
+test("LORE_FALLBACK: off as before; shadow counts the lore headers in health with the body unchanged; on sends them (quote, quoted post, description, honest words with a link chip)", async () => {
+  const id = (n) => `199000000000000010${n}`, url = (n) => `https://x.com/someone/status/${id(n)}`;
+  const stored = new Map([
+    [id(1), { state: "ok", handle: "FrFrFrFrrFrFrF", text: "Since Boomers are the majority holders in crypto now.\n\nThey love to invest in their \"401k\"\n\nWe can finally run 401k paired to SPY for the boomers to retire on.", flagged: false }],
+    [id(2), { state: "ok", handle: "FolkPepe200", text: "he has wallet https://t.co/Qmt7NPsXN0", flagged: false }],
+    [id(3), { state: "ok", handle: "dogimus_ai", text: "Meet Dogimus our official AI robot dog, built 100% with Grok. Feed him, pet him", flagged: false }],
+  ]);
+  const peeked = { shadow: [], on: [] };
+  const make = (mode) => {
+    const w = world();
+    w.model.wakeups.narrative = {
+      postState: (p) => { const r = stored.get(p); return r ? { state: r.state, handle: r.handle, text: r.text } : { state: "idle", handle: null, text: null }; },
+      posts: { peek: (p) => { peeked[mode]?.push(p); return stored.get(p) ?? null; }, look: (p) => stored.get(p) ?? null, state: (p) => stored.get(p)?.state ?? "idle", linkOf: (p) => (p === id(2) ? { state: "ok", kind: "post", toId: id(3), host: null } : { state: "none", kind: null, toId: null, host: null }) },
+    };
+    if (mode) w.rows.setLore(mode);
+    w.coin(mintN(1), "buy and retire", { age: 50, twitter: url(1) });
+    w.coin(mintN(2), "Dogimus", { age: 40, twitter: url(2) });
+    w.coin(mintN(3), "Dog In Bag", { age: 30, extra: {} });
+    w.model.setMeta(`https://ipfs.io/ipfs/${mintN(3)}`, { image: null, description: null, twitter: null, telegram: null, website: "https://www.instagram.com/p/Dg-GDsLiK2I/", fetchedAt: 1, ok: true });
+    w.coin(mintN(4), "Soljack", { age: 20, description: "Solana wojak" });
+    w.coin(mintN(5), "Freefall", { age: 10, description: "spelt wrong mb" });
+    return w;
+  };
+  const heads = (b) => Object.fromEntries(b.cards.map((c) => [c.coins[0].name, { line: c.line, sl: c.coins[0].storyLine, has: c.coins[0].has ?? null }]));
+  const off = make(null), sh = make("shadow"), on = make("on");
+  const [bOff, bSh, bOn] = [await off.body(), await sh.body(), await on.body()];
+  // off: today's headers, nothing counted
+  const o = heads(bOff);
+  assert.deepEqual([o["buy and retire"].has.text, o["Dog In Bag"].has.text, o.Soljack.has.text, o.Freefall.line.happened], ["links an X post by @FrFrFrFrrFrFrF", "links an Instagram post", "no post or link, only a description", "spelt wrong mb"]);
+  assert.deepEqual(off.rows.loreSnapshot(), { mode: "off", new: null, stories: null, last: [] });
+  // shadow: the body byte for byte as off; health counts what on would send
+  assert.equal(JSON.stringify(bSh), JSON.stringify(bOff));
+  const s = sh.rows.loreSnapshot();
+  assert.deepEqual([s.mode, s.new.cards, s.new.changed, s.new.placeholdersBefore, s.new.placeholdersAfter, s.new.rungs.post, s.new.rungs.quoted, s.new.rungs.description, s.new.rungs.none], ["shadow", 5, 5, 3, 2, 1, 1, 1, 2]);
+  assert.ok(s.last.some((x) => x.list === "new" && x.old === "buy and retire: links an X post by @FrFrFrFrrFrFrF" && x.new === "buy and retire: Since Boomers are the majority holders in crypto now." && x.rung === "post"));
+  assert.ok(s.last.some((x) => x.new === "Freefall: No story told" && x.old === "Freefall: spelt wrong mb"), "a side fact is no header");
+  // on: the ladder's lines are sent; the old page draws them as quotes
+  const n = heads(bOn);
+  assert.deepEqual([n["buy and retire"].line.happened, n["buy and retire"].line.quote, n["buy and retire"].line.from, n["buy and retire"].line.handle, n["buy and retire"].sl.source], ["Since Boomers are the majority holders in crypto now.", true, "post", "FrFrFrFrrFrFrF", "post"]);
+  assert.deepEqual([n.Dogimus.line.from, n.Dogimus.line.handle, n.Dogimus.sl.source], ["quoted", "dogimus_ai", "quoted"], "not source \"post\": an old page would credit @dogimus_ai's words to the linked post");
+  // shadow reads the quoted post read-only (look: no touch, no cache move); on reads it as the page does
+  assert.deepEqual([peeked.shadow.includes(id(3)), peeked.on.includes(id(3))], [false, true]);
+  assert.match(n.Dogimus.line.happened, /^Meet Dogimus our official AI robot dog/);
+  assert.deepEqual([n.Soljack.line.happened, n.Soljack.line.from], ["Solana wojak", "description"]);
+  assert.deepEqual([n["Dog In Bag"].line, n["Dog In Bag"].has], [null, { k: 4, text: "No story told", linkKind: "instagram", link: "Instagram" }]);
+  assert.deepEqual([n.Freefall.line, n.Freefall.sl, n.Freefall.has.text], [null, null, "No story told"]);
+  assert.equal(on.rows.loreSnapshot().new.placeholdersAfter, 2);
+  for (const w of [off, sh, on]) w.close();
+});
+
+test("NEW_POST_MCAP: the post of a launch under $4k is read from that cap on, only while more than LOW_POST_KEEP New reads are left; over $4k always", async () => {
+  const w = world(), ID = "1990000000000000002", asks = [];
+  let left = 2000;
+  const posts = { want: (id, o) => { asks.push([id, o]); return "ok"; }, peek: () => null, state: () => "wait", newLeft: () => left };
+  const nc = new NewCoins({ model: w.model, hub: null, posts, postMcap: 2500, now: w.clock.now, log: quiet });
+  const A = w.coin(mintN(1), "Low Cap", { age: 20, usd: 3000, twitter: postUrl(ID) });
+  nc.record({ mint: A, priceUsd: 2.4e-6 }); assert.equal(asks.length, 0, "under NEW_POST_MCAP");
+  nc.record({ mint: A, priceUsd: 3e-6 }); assert.equal(asks.length, 1, "between $2.5k and $4k with reads left");
+  assert.equal(nc.stats.postLowPaused, false);
+  left = LOW_POST_KEEP; w.clock.t += POST_ASK_MS;
+  nc.record({ mint: A, priceUsd: 3e-6 }); assert.deepEqual([asks.length, nc.stats.postLowPaused], [1, true], "the last reads are kept for the bigger launches");
+  nc.record({ mint: A, priceUsd: 4.1e-6 }); assert.equal(asks.length, 2, "over $4k it is read anyway");
+  const off = new NewCoins({ model: w.model, hub: null, posts: { ...posts, want: (id, o) => { asks.push([id, o]); return "ok"; } }, now: w.clock.now, log: quiet });
+  left = 2000; off.record({ mint: A, priceUsd: 3e-6 }); assert.equal(asks.length, 2, "default: from $4k only");
 });

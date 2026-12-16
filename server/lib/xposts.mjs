@@ -174,6 +174,13 @@ export class XPosts {
   #rollDay() { const day = this.#day(); if (day !== this.budget.day) this.budget = { day, used: 0, newUsed: 0 }; }
   #save() { try { this.db?.kvSet("xpostCalls", this.budget); } catch { /* kept in memory */ } }
   /** The day's requests but the New list's, which have a cap of their own: what the low and link shares are counted from. */
+  /** How many New reads (`low: "new"`) today's caps still allow, the ones in line counted; Infinity with no cap. */
+  newLeft() {
+    this.#rollDay();
+    const n = this.newDaily > 0 ? this.newDaily - this.budget.newUsed - this.newIds.size : Infinity;
+    const all = this.daily > 0 ? this.daily - NEW_RESERVE - this.budget.used - this.newIds.size : Infinity;
+    return Math.max(0, Math.min(n, all));
+  }
   #others() { return this.budget.used - this.budget.newUsed; }
   #paused() { return this.pausedUntil > this.now(); }
   /** The day's requests are used up (logged once a day). */
@@ -286,6 +293,19 @@ export class XPosts {
     const nowS = this.#nowS();
     if (nowS - r.askedAt >= XPOST_TOUCH_S) { r.askedAt = nowS; if (this.db) this.touches.set(id, nowS); }
     return r;
+  }
+  /**
+   * The stored record of post `id` as peek gives it, or null, read only: the row is not marked as asked for (no touch,
+   * nothing held back from the prune) and memory is not reordered or filled (LORE_FALLBACK shadow counts with it,
+   * lib/coinrows.mjs). Memory first, else one primary-key read.
+   */
+  look(id) {
+    if (!isId(id)) return null;
+    const m = this.lru.get(id);
+    if (m) return m;
+    let r = null;
+    try { r = this.db?.xpostGet(id) ?? null; } catch { r = null; }
+    return r ? { id, state: r.state === "ok" ? "ok" : "none", handle: r.handle ?? null, text: r.flagged ? "" : r.text ?? null, flagged: !!r.flagged, fetchedAt: r.fetchedAt, askedAt: r.askedAt, recheckAt: r.recheckAt } : null;
   }
   /** "ok" | "none" from the record; else "wait" while the fetch is in flight or near the head of the line; else "idle" (not being fetched now). */
   state(id) {
