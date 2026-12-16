@@ -511,13 +511,20 @@ test("a coin answered none is asked once more when the text of its linked post h
   await t.pump();
   assert.deepEqual([client.calls.length, sentCoins(client.calls[1].req).map((c) => [c.symbol, c.post?.text])], [2, [["A", "the story behind it"]]]);
   assert.deepEqual([db.tagGet("a"), t.tagOf("a").title, db.tagCounts(), t.pageStats().tagged], [{ mint: "a", narrativeId: 1, at: db.tagGet("a").at, model: DEFAULT_MODEL, asks: 2, hadPost: true, bare: false, hadImg: false, line: null, lineV: LINE_V }, "post story", { tagged: 1, none: 1 }, 1]);
-  // a flagged post's text is never sent
+  // a post with no text sends no post
   model.add("f", { twitter: "https://x.com/who/status/1700000000000000002" });
-  stored.set("1700000000000000002", { id: "1700000000000000002", state: "ok", handle: "rude", text: "", flagged: true });
+  stored.set("1700000000000000002", { id: "1700000000000000002", state: "ok", handle: "rude", text: "" });
   t.offer("f", 15, { hot: true });
   clock.t += 1000;
   await t.pump();
   assert.equal(sentCoins(client.calls[2].req)[0].post, undefined);
+  // a post with crude words is sent in full: no word check (owner rule)
+  model.add("g", { twitter: "https://x.com/who/status/1700000000000000003" });
+  stored.set("1700000000000000003", { id: "1700000000000000003", state: "ok", handle: "rude", text: "this shit is fucking wild" });
+  t.offer("g", 15, { hot: true });
+  clock.t += 1000;
+  await t.pump();
+  assert.equal(sentCoins(client.calls[3].req)[0].post?.text, "this shit is fucking wild");
   t.stop(); db.close();
 });
 

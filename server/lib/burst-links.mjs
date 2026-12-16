@@ -10,7 +10,7 @@
 //     n >= minCreators, n >= 3 max(e, 1) and P(X >= n | e) <= 1e-4 (lib/waves.mjs poissonTail),
 //     the stem is not a stop word (stemOk) nor only a word ending (AFFIX_STEMS: ized, ing, tion, ness, maxx ...), at least
 //     half of its creators (and two) wrote it as a whole name word or a camelCase part (a stem cut only out of longer
-//     words, "tokenized" -> token + ized, never opens: counter `split`), and it passes flagText;
+//     words, "tokenized" -> token + ized, never opens: counter `split`); no stem is ever refused for its words (owner rule);
 //     a stem inside a longer stem that passes too or is open ("maxx" in "govmaxx"), whose creators are mostly that
 //     longer stem's, does not open (counter `sub`; an open one closes): only the longer one does.
 //   Short stems (3 letters: ADA, ASI; lib/name-features.mjs counts no 2-letter word, so a 2-letter stem has no baseline
@@ -188,11 +188,11 @@ export function stemShare(base, stem) {
 
 /**
  * The open bursts. `words`: lib/word-bursts.mjs WordBursts with stems on (`stemCandidates`, `launchesIn`);
- * `baseline()`: the current lib/name-counts.mjs Baseline or null; `flag(text)`: flagText.
+ * `baseline()`: the current lib/name-counts.mjs Baseline or null. (A `flag` option is ignored: no word is ever refused.)
  */
 export class BurstBook {
-  constructor({ words = null, baseline = () => null, flag = () => false, cfg = {}, now = Date.now } = {}) {
-    this.words = words; this.baseline = baseline; this.flag = flag; this.now = now;
+  constructor({ words = null, baseline = () => null, cfg = {}, now = Date.now } = {}) {
+    this.words = words; this.baseline = baseline; this.now = now;
     this.cfg = { ...BURST_LINK_DEFAULTS, ...cfg };
     this.bursts = new Map(); // stem → { since, lastPassAt, creators, launches, share }
     this.spent = new Map(); // stem → last pass (s): ran out its life, still passing
@@ -226,9 +226,7 @@ export class BurstBook {
       const e = share * Math.max(N, n);
       if (n < c.ratio * Math.max(e, 1) || poissonTail(n, e) > c.tailMax) return "lift";
     }
-    let bad = false;
-    try { const shown = this.words?.stemShown?.(stem); bad = !!this.flag(stem) || (typeof shown === "string" && shown !== stem && !!this.flag(shown)); } catch { bad = true; }
-    return bad ? "flagged" : null;
+    return null;
   }
   /** Re-tests every stem with minCreators+ creators in the window (at most once per `tickS`, unless `force`). */
   tick(nowS = Math.floor(this.now() / 1000), { force = false } = {}) {

@@ -7,7 +7,7 @@
 // generator: theme words with nouns that fit the root's tone, portmanteaus, rhymes on the root's
 // ticker. The filters are the same whatever wrote the idea:
 //   - name 1-32 characters of plain text, ticker 2-10 of A-Z/0-9, description 1-280, no links
-//   - no real person or brand (blocklist.mjs), no slur
+//   - no real person or brand (blocklist.mjs); no word is ever refused for being crude or offensive (owner rule)
 //   - not a ticker one of the root's children already uses, nor one of the 2 000 biggest coins
 //     the index knows, nor a child's exact name
 //   - not a near-duplicate of the root's own ticker (GTA → GTA2, GTAX, GPA)
@@ -22,7 +22,7 @@
 // ticker, a person already launched under the root is refused by ticker, by name and by person key
 // (people.mjs), people known for atrocities never pass, and the fallback is a list of ~350 people.
 import { createHash } from "node:crypto";
-import { namedEntity, hasSlur, normalizeWord, wordsOf } from "./blocklist.mjs";
+import { namedEntity, normalizeWord, wordsOf } from "./blocklist.mjs";
 import { familyOf } from "./profile.mjs";
 import { FAMOUS_PEOPLE, CATEGORY_LINES, HYPE_LINES, neverPerson, personKey } from "./people.mjs";
 import { units } from "../pricing.mjs";
@@ -91,7 +91,7 @@ export function normalizeIdea(raw) {
 /**
  * Why an idea is refused, or null when it passes. `ctx`: `rootSymbol`, `childSymbols` / `topSymbols` /
  * `proposedSymbols` (Sets of uppercase tickers; the last one is the agent's own recent proposals),
- * `childNames` (Set of squashed lowercase names), `slurs` (optional index for tests); for a briefed
+ * `childNames` (Set of squashed lowercase names); for a briefed
  * root `brief` ({ text, mode }) and, in people mode, `childPersons` / `proposedNames` (Sets of personKey).
  */
 export function checkIdea(idea, ctx) {
@@ -112,7 +112,6 @@ export function checkIdea(idea, ctx) {
     }
     const hit = people ? (field === "description" ? null : namedEntity(text, { symbol: symbolMode, people: [] })) : namedEntity(text, { symbol: symbolMode });
     if (hit) return `${field} names a ${hit.kind} (${hit.term})`;
-    if (hasSlur(text, ctx.slurs)) return `${field} contains a blocked word`;
   }
   if (ctx.childSymbols?.has(symbol)) return `ticker $${symbol} is already used by a child of this root`;
   if (ctx.proposedSymbols?.has(symbol)) return `this agent already proposed $${symbol}`;
@@ -328,7 +327,7 @@ export function ideaPrompt(profile, ctx) {
     existingChildTickers: [...(ctx.childSymbols ?? [])].slice(0, 80),
     rules: [
       `name at most ${NAME_MAX} characters, plain text`, `symbol ${SYMBOL_MIN}-${SYMBOL_MAX} uppercase letters or digits, not an existing child ticker and not a variant of $${R}`,
-      `description at most ${DESC_MAX} characters, no links, no hashtags`, "never name real people, brands or trademarks; no slurs; no price promises",
+      `description at most ${DESC_MAX} characters, no links, no hashtags`, "never name real people, brands or trademarks; no price promises",
       `every coin exists to pump its parent $${R}: each trade of the child routes through the parent and parks parent tokens in the child's curve — the why line must say how this coin pushes $${R}`,
     ],
     reply: { ideas: [{ name: "string", symbol: "string", description: "string", why: "one punchy sentence, at most 140 characters: why this coin belongs under the parent right now — the hype line a trader would repeat" }], count: 8 },
@@ -345,8 +344,8 @@ export function ideaPrompt(profile, ctx) {
       "name = the person's full real name as the world knows it (\"Elon Musk\", \"Donald Trump\", \"Lionel Messi\"), at most 32 characters, plain text",
       `symbol = the name they are known by (ELON, TRUMP, MESSI), ${SYMBOL_MIN}-${SYMBOL_MAX} uppercase letters or digits`,
       "never anyone in takenPeople: they already have a coin under this parent (the same person under another spelling counts)",
-      `description = one punchy line, at most ${DESC_MAX} characters, on why this human matters — meme tone, playful or admiring, never hateful`,
-      "no slurs, no sexual content, no claims presented as facts about anyone's private life (health, relationships, family, crimes); no price promises",
+      `description = one punchy line, at most ${DESC_MAX} characters, on why this human matters — meme tone, playful or admiring`,
+      "no sexual content, no claims presented as facts about anyone's private life (health, relationships, family, crimes); no price promises",
       "never say or imply that the person made, owns, endorses or is connected to the coin: it is a tribute",
       "never private individuals, minors, or people known mainly for atrocities, terrorism or violent or sexual crimes",
       "no links, no hashtags, no brand names in the name or symbol",
@@ -360,7 +359,7 @@ export function ideaPrompt(profile, ctx) {
     existingChildTickers: [...(ctx.childSymbols ?? [])].slice(0, 80),
     rules: [
       `name at most ${NAME_MAX} characters, plain text`, `symbol ${SYMBOL_MIN}-${SYMBOL_MAX} uppercase letters or digits, not an existing child ticker`,
-      `description at most ${DESC_MAX} characters, no links, no hashtags`, "no slurs; no price promises; no brand names or trademarks unless the brief asks for them",
+      `description at most ${DESC_MAX} characters, no links, no hashtags`, "no price promises; no brand names or trademarks unless the brief asks for them",
       `every coin exists to pump its parent $${R}: the why line says why this coin belongs under it`,
       "list the best idea first",
     ],

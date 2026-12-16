@@ -1,10 +1,10 @@
-// Root agents: the designer's filters (lengths and format, people/brands, slurs via the hashed list,
+// Root agents: the designer's filters (lengths and format, people/brands (no word list: nothing is refused for crude words),
 // tickers already used by the root's children or the biggest coins, near-duplicates of the root's
 // ticker), the rubric, the deterministic generator and the model path.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { checkIdea, normalizeIdea, nearDuplicate, rubric, design, designContext, fallbackIdeas, symbolFor, blend, rhyme, rng, lev, CANDIDATES } from "../lib/agents/designer.mjs";
-import { namedEntity, hasSlur, slurIndex, digest, normalizeWord, wordsOf, SLURS, NSFW, PEOPLE, BRANDS } from "../lib/agents/blocklist.mjs";
+import { namedEntity, normalizeWord, wordsOf, PEOPLE, BRANDS } from "../lib/agents/blocklist.mjs";
 import { fallbackProfile, profileInput } from "../lib/agents/profile.mjs";
 import { agentTree, fakeLlm, K, quiet } from "./helpers/agents.mjs";
 
@@ -42,24 +42,12 @@ test("filters: real people and brands (blocklist) in name, ticker or description
   assert.deepEqual(namedEntity("Grand Theft Auto VI"), { kind: "brand", term: "grand theft auto" });
 });
 
-test("filters: slurs and vulgar words through the hashed lists (plain text never appears in the source)", () => {
-  // The mechanism, with a list built here: whole words, substrings of the squashed text, leetspeak and accents folded.
-  const idx = slurIndex({ whole: [digest("badword")], stems: [`${"longbadterm".length}:${digest("longbadterm")}`] });
-  assert.equal(hasSlur("Badword Cat", idx), true);
-  assert.equal(hasSlur("B4dw0rd Cat", idx), true, "leetspeak folded");
-  assert.equal(hasSlur("BÁDWORD", idx), true, "accents folded");
-  assert.equal(hasSlur("Badwordish", idx), false, "whole-word entries need a word boundary");
-  assert.equal(hasSlur("TheLongBadTermInu", idx), true, "stem entries match inside words");
-  assert.equal(hasSlur("Gentle Cat", idx), false);
-  assert.match(checkIdea(idea({ name: "Badword Crew" }), { ...ctx0, slurs: idx }), /name contains a blocked word/);
-  assert.match(checkIdea(idea({ description: "the longbadterm club" }), { ...ctx0, slurs: idx }), /description contains a blocked word/);
-  // The shipped lists: digests only (16 hex), stems with their length.
-  for (const list of [SLURS, NSFW]) {
-    assert.ok(list.whole.length > 10 && list.stems.length >= 3);
-    for (const h of list.whole) assert.match(h, /^[0-9a-f]{16}$/);
-    for (const e of list.stems) assert.match(e, /^\d+:[0-9a-f]{16}$/);
-  }
-  assert.equal(hasSlur("Glowing Mushroom Grove"), false);
+test("filters: no word is ever refused for being crude, rude or offensive (owner rule); there is no word list", async () => {
+  // Crude words pass the designer's filters like any other word; only people, brands and format rules refuse.
+  for (const name of ["Shit Coin", "Retarded Frog", "Fuck Off Cat"]) assert.equal(checkIdea(idea({ name }), ctx0), null, name);
+  assert.equal(checkIdea(idea({ description: "a shit, retarded little coin" }), ctx0), null);
+  const mod = await import("../lib/agents/blocklist.mjs");
+  for (const gone of ["hasSlur", "slurIndex", "digest", "SLURS", "NSFW"]) assert.equal(mod[gone], undefined, `${gone} is removed`);
   assert.deepEqual(wordsOf("ElonDoge s3x"), ["elon", "doge", "sex"]);
 });
 

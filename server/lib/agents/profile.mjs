@@ -5,11 +5,11 @@
 // The language model writes it when one is configured; otherwise, or when its answer does not
 // validate, a deterministic fallback extracts keywords and picks a tone and palette from them.
 import { createHash } from "node:crypto";
-import { namedEntity, entityWords, hasSlur, wordsOf } from "./blocklist.mjs";
+import { namedEntity, entityWords, wordsOf } from "./blocklist.mjs";
 
 export const SUMMARY_MAX = 280;
 const THEMES_MIN = 3, THEMES_MAX = 8, THEME_LEN = 24;
-export const BASE_AVOID = ["real people's names", "brand names and trademarks", "slurs or hateful language", "price promises or financial advice"];
+export const BASE_AVOID = ["real people's names", "brand names and trademarks", "price promises or financial advice"];
 
 /** Tone families: the words that suggest one, the tone line and the base palette (accent, second, deep). */
 export const FAMILIES = [
@@ -59,13 +59,13 @@ export function keywords(input) {
   const score = new Map();
   // Words that only appear as part of a named brand or person ("grand theft auto") are not themes.
   const banned = new Set([input.name, input.description, ...(input.children ?? [])].flatMap((t) => [...entityWords(t ?? "")]));
-  const add = (w, k) => { if (w.length < 3 || STOP.has(w) || NOT_THEMES.has(w) || banned.has(w) || /^\d+$/.test(w) || namedEntity(w) || hasSlur(w)) return; score.set(w, (score.get(w) ?? 0) + k); };
+  const add = (w, k) => { if (w.length < 3 || STOP.has(w) || NOT_THEMES.has(w) || banned.has(w) || /^\d+$/.test(w) || namedEntity(w)) return; score.set(w, (score.get(w) ?? 0) + k); };
   const desc = String(input.description ?? "").slice(0, 600);
   for (const m of desc.matchAll(/(^|[.!?]\s+|\s)((?:[A-Z][a-z]+\s+){1,2}[A-Z][a-z]+)/g)) {
     // A phrase that opens a sentence carries the sentence's first word ("Making Los Santos"): drop it.
     let words = m[2].split(/\s+/);
     if (m[1] === "" || /[.!?]/.test(m[1])) words = words.slice(1);
-    if (words.length >= 2) { const p = words.join(" ").toLowerCase(); if (!namedEntity(p) && !hasSlur(p)) score.set(p, (score.get(p) ?? 0) + 3); }
+    if (words.length >= 2) { const p = words.join(" ").toLowerCase(); if (!namedEntity(p)) score.set(p, (score.get(p) ?? 0) + 3); }
   }
   for (const w of wordsOf(input.name)) add(w, 3);
   const sym = String(input.symbol ?? "").toLowerCase();
@@ -142,7 +142,7 @@ export function cleanProfile(raw, fallback) {
   let fromModel = 0;
   if (typeof raw?.summary === "string" && raw.summary.trim().length >= 20) { out.summary = clip(raw.summary, SUMMARY_MAX); fromModel++; }
   if (Array.isArray(raw?.themes)) {
-    const t = [...new Set(raw.themes.filter((x) => typeof x === "string").map((x) => x.toLowerCase().replace(/[^a-z0-9 '-]/g, "").replace(/\s+/g, " ").trim()).filter((x) => x.length >= 2 && x.length <= THEME_LEN && !namedEntity(x) && !hasSlur(x) && !x.split(" ").some((w) => NOT_THEMES.has(w))))].slice(0, THEMES_MAX);
+    const t = [...new Set(raw.themes.filter((x) => typeof x === "string").map((x) => x.toLowerCase().replace(/[^a-z0-9 '-]/g, "").replace(/\s+/g, " ").trim()).filter((x) => x.length >= 2 && x.length <= THEME_LEN && !namedEntity(x) && !x.split(" ").some((w) => NOT_THEMES.has(w))))].slice(0, THEMES_MAX);
     if (t.length >= THEMES_MIN) { out.themes = t; fromModel++; }
   }
   if (typeof raw?.tone === "string" && raw.tone.trim() && raw.tone.length <= 80) out.tone = clip(raw.tone, 60);

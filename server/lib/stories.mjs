@@ -110,7 +110,7 @@
 //    `keys`; a coin held only by its prior card counts there when the series files it under one of them). A narrative
 //    card keeps the post it shows while a coin of the card still links it. Stickiness ends when a coin has not been in
 //    a card for 60 min, when the card's key has carried no label for 6 h, or, for a post card, as soon as its post may
-//    not be shown any more (flagged, gone): those coins are placed afresh. Dust leaves cards as always (1). Without
+//    not be shown any more (gone): those coins are placed afresh. Dust leaves cards as always (1). Without
 //    memory (or an empty one) the result is exactly as described above.
 // The numbers state what was measured. A card's `buyers5m` is the sum of its coins' 5-minute buyers (a wallet that
 // bought two of them counts twice), copies included; `coinsN` counts every coin of the card, copies included.
@@ -257,7 +257,7 @@ const GUARDED = new Set(["narrative", "subject", "entity", "burst", "twin", "chi
 /**
  * The stories of `rows` (coin rows in rank order, each with `parent: { mint } | null`).
  * `postIdOf(row)`: the id of the X post the coin links, or null. `postOf(id)`: `{ handle, text }` when that post's
- * handle and text are stored and may be shown, else null (not fetched, gone, flagged). `wakes`: parent mint →
+ * handle and text are stored and may be shown, else null (not fetched, gone). `wakes`: parent mint →
  * `{ mint, symbol, image, startedAt, postId }` for the families waking up now (live, not silent; `postId`: the post the
  * family's card shows, or null). `nowMs`: the clock a post's time is checked against.
  *
@@ -339,7 +339,7 @@ export const GROUP_STEP_MS = 4;
 export const HEAD_OLD_S = 86_400;
 /**
  * STORY_POST_UNREAD (`unreadPosts`): coins that link the same X post nothing is stored of yet (`unreadPostOf`: never
- * fetched, so neither gone nor flagged) are one story once this many of them (copies folded) are on the page: "on" labels
+ * fetched, so not gone) are one story once this many of them (copies folded) are on the page: "on" labels
  * them as that post's story (its key, so the card keeps it once the text is read); "shadow" only counts what would be
  * (`stats.unread`).
  */
@@ -671,7 +671,7 @@ function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wak
     try { h = sticky.holdOf(row.mint) ?? null; c = typeof h?.key === "string" ? sticky.cardOf(h.key) ?? null : null; } catch { h = null; c = null; }
     if (!h) continue;
     if (!headOk(c?.head)) continue;
-    // a post that may not be shown any more (flagged, gone) holds nothing; nor does a reason that no longer stands
+    // a post that may not be shown any more (gone) holds nothing; nor does a reason that no longer stands
     let ok = false;
     try { ok = stands(h, row); } catch { ok = false; }
     if ((c.head.kind === "post" && !post(c.head.id) && !unreadOk.has(String(c.head.id))) || !ok) { released++; continue; }

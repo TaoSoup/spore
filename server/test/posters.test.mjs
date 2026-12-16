@@ -69,13 +69,14 @@ test("known posters: the repo's file is valid; any bad entry makes the whole lis
     [{ handle: "h", label: "x", type: "kol" }, /type must be/],
     [{ handle: "OK_1", label: "x", type: "news" }, /twice/],
   ]) { const r = one(p); assert.equal(r.map.size, 0); assert.match(r.error, why); }
-  const flagged = parseKnown(JSON.stringify({ version: 1, posters: [{ handle: "h", label: "blocked", type: "news" }] }), { flag: (t) => t === "blocked" });
-  assert.deepEqual([flagged.map.size, flagged.error], [0, "entry 0: label refused"]);
+  // no word check: a crude label is kept, a `flag` option is ignored
+  const crude = parseKnown(JSON.stringify({ version: 1, posters: [{ handle: "h", label: "shit news", type: "news" }] }), { flag: () => true });
+  assert.deepEqual([crude.map.size, crude.error, crude.map.get("h").label], [1, null, "shit news"]);
   assert.match(parseKnown("{").error, /not JSON/);
   assert.match(parseKnown(JSON.stringify({ version: 2, posters: [] })).error, /version: 1/);
 });
 
-test("recording: one row per coin with a readable stored post; handle lower case; own account; flagged and unreadable posts skipped", () => {
+test("recording: one row per coin with a readable stored post; handle lower case; own account; unreadable posts skipped; a row the old word check blanked is still recorded (its handle is real)", () => {
   const w = world();
   try {
     const a = w.coin({ handle: "ElonMusk", launcher: "W1" });
@@ -86,15 +87,16 @@ test("recording: one row per coin with a readable stored post; handle lower case
     const later = w.coin({ post: postId(), launcher: "W5" }); // linked post not stored yet
     const none = w.coin({ launcher: "W6" });
     for (const c of [a, own, fl, gone, later, none]) w.p.note(c.mint);
-    assert.equal(w.p.tick(), 2);
+    assert.equal(w.p.tick(), 3);
     assert.deepEqual(w.db.db.prepare("SELECT mint, handle, post_id, creator, own FROM poster_coins ORDER BY mint").all().map((r) => ({ ...r })), [
       { mint: a.mint, handle: "elonmusk", post_id: a.id, creator: "W1", own: 0 },
       { mint: own.mint, handle: "coinacct", post_id: own.id, creator: "W2", own: 1 },
-    ]);
+      { mint: fl.mint, handle: "bad", post_id: fl.id, creator: "W3", own: 0 },
+    ].sort((x, y) => (x.mint < y.mint ? -1 : x.mint > y.mint ? 1 : 0)));
     assert.equal(stats(w.db, "elonmusk").shown, "ElonMusk");
     assert.equal(stats(w.db, "coinacct").role, "coin_account");
-    assert.equal(stats(w.db, "bad"), null, "a flagged post is never recorded");
-    assert.equal(w.p.stats.flagged, 1);
+    assert.ok(stats(w.db, "bad"), "nothing is skipped for its words");
+    assert.equal(w.p.stats.flagged, undefined, "no flagged counter");
     // the unreadable post is not looked at again before the retry time, then is once it is stored
     w.db.xpostSet({ id: later.id, state: "ok", handle: "Later", text: "t", flagged: false, fetchedAt: 1, askedAt: 1, recheckAt: 2 });
     w.p.note(later.mint); w.p.tick();

@@ -3,7 +3,7 @@
 // subject that is what the poster does; a sentence about the post itself; "Quoted post" without a quoted post), the
 // reply reader, the request (cards as data, the quoted and the chain post, the schema, no temperature), when the model
 // is not asked at all, the lines the server writes itself (quotes, counted sentences also for a post without words, nothing for
-// a single coin; a blocked coin name is never repeated), the chips, the spend shared with the tagger (a spent ledger
+// a single coin; a crude coin name is shown like any other), the chips, the spend shared with the tagger (a spent ledger
 // blocks requests), batching (6 cards, or the oldest waited 20 s; 2 requests a minute), the re-ask-alone-then-reject
 // flow (with the reason as a hint), that one failing post cannot hold up the line, that a card with an instruction-like
 // text (also in the quoted post or a coin's text) is asked alone, a mismatch line only on its own coin's card, the
@@ -144,7 +144,7 @@ test("checks: a plain line passes; every rejection reason is named; the caps are
   assert.equal(g({ subject: "The cat of wizards" }, "a wizard cat"), null, "small words are not looked for");
   assert.equal(g({ happened: "Users can see the cat" }, "a wizard cat"), null, "an ordinary first word needs no source");
   assert.equal(g({ kind: "claim", happened: "Poster says the cat is real" }, "a wizard cat"), null);
-  assert.deepEqual(Object.keys(FIX_HINTS).sort(), ["attribution", "blocked", "day", "empty", "hype", "kind", "link", "long", "meta", "number", "price", "repeat", "source", "subject", "ungrounded"], "a hint for every reason");
+  assert.deepEqual(Object.keys(FIX_HINTS).sort(), ["attribution", "day", "empty", "hype", "kind", "link", "long", "meta", "number", "price", "repeat", "source", "subject", "ungrounded"], "a hint for every reason");
 });
 
 test("subject: what the poster does, a percent or a bare number is refused; whole words only", () => {
@@ -554,7 +554,7 @@ test("a post settled without its quoted post is asked once more when that post c
   assert.deepEqual([1, 2, 3, 4].map((n) => [l.stateOf(id(n)), db.lineGet(id(n)).quotedId]), [["thin", null], ["rejected", null], ["ok", null], ["ok", null]]);
   assert.deepEqual([1, 2, 3, 4].map((n) => l.lacksQuote(id(n), quoted(40 + n))), [true, true, true, true]);
   const before = client.calls.length;
-  // offered again as it was (no quoted post, or one without words, or one the block list flags): nothing happens
+  // offered again as it was (no quoted post, or one without words): nothing happens
   assert.equal(l.offer(id(1), post(T("thin"))), "known");
   assert.equal(l.offer(id(1), post(T("thin"), { link: { state: "ok", kind: "post" }, quoted: { id: id(41), handle: "q", text: "https://t.co/x", at: T0 } })), "known");
   assert.deepEqual([l.lacksQuote(id(1), null), l.lacksQuote(id(1), { id: id(41), text: "pic.twitter.com/x" }), l.lacksQuote(id(9), quoted(49))], [false, false, false]);
@@ -619,7 +619,9 @@ test("the server's own lines: the poster's words in quote marks or nothing; no c
   // a short post that says something: the poster's own words in quote marks, no model, no AI chip
   assert.deepEqual(sl({ post: { text: "the bears are done for this week https://t.co/x" }, coins: one }), { subject: "$Slingoor", happened: "the bears are done for this week", kind: "thin", by: "server", quote: true, chips: [] });
   // a quote must pass the block list and the hype and price checks, as shown
-  for (const text of ["this one is a 100x gem for sure", "it will hit a 2M market cap", "a badword walks into a bar"]) assert.equal(sl({ post: { text }, coins: one }), null, text);
+  for (const text of ["this one is a 100x gem for sure", "it will hit a 2M market cap"]) assert.equal(sl({ post: { text }, coins: one }), null, text);
+  // no word check (owner rule): a crude post is quoted like any other, a `flag` option is ignored
+  assert.equal(sl({ post: { text: "a badword walks into a shit bar" }, coins: one }).happened, "a badword walks into a shit bar");
   const cut = sl({ post: { text: "word ".repeat(40) }, coins: one });
   assert.ok(cut.quote && [...cut.happened].length <= 80 && cut.happened.endsWith("…"));
   // a prediction, a promise of gain or a call to buy is never put in quote marks, whatever the post's length: no model
@@ -651,14 +653,14 @@ test("the server's own lines: the poster's words in quote marks or nothing; no c
   for (const c of [{ post: null, coins: copy }, { post: null, coins: veto, title: "veto", titleAi: true, grouped: true }, { post: { text: "https://t.co/oAQHWDkJWU" }, linkKind: "article", coins: two },
     { post: { text: "pic.twitter.com/NOfAoq90Wx" }, linkKind: "picture", coins: veto }, { post: { text: "https://t.co/XuCyuPCzYc" }, linkKind: "website", linkHost: "ansemmas.fun", coins: two },
     { post: { text: "Sending 10%https://t.co/Ig0v1Mdtkc" }, linkKind: "post", coins: [{ name: "ZeroSumEnjoyer", symbol: "Zero" }, { name: "ZeroSumEnjoyer", symbol: "SOLACE" }], title: "zerosumenjoyer", titleAi: true, grouped: true }]) assert.equal(sl(c), null, JSON.stringify(c).slice(0, 80));
-  // sharedWord still names what most coins share (the coin lines' name-only header uses it), never a flagged word
+  // sharedWord still names what most coins share (the coin lines' name-only header uses it), crude words included
   const ansem = [{ name: "Badword Stealing Money", symbol: "ANSEM", parent: "Slingoor" }, { name: "The Black Badword", symbol: "ANSEM ", parent: "Slingoor" }, { name: "hacked", symbol: "hacked", parent: null }, { name: "Ansem Wasted", symbol: "ANSEM", parent: "WASTED" }];
   assert.deepEqual(sharedWord(ansem, flag), { word: "Ansem", n: 3 });
-  assert.equal(sharedWord([{ name: "badword", symbol: "badword" }, { name: "badword", symbol: "badword" }], flag), null);
-  // a slur in a coin name: never the subject of a quote
-  const slur = [{ name: "Badword Inu", symbol: "BADWORD" }, { name: "badword cat", symbol: "BWC" }];
-  assert.equal(sl({ post: { text: "the bears are done for this week" }, coins: slur }).subject, "$BWC");
-  assert.equal(serverLine({ post: { text: "the bears are done for this week" }, coins: [{ name: "Wizard Cat" }, { name: "Wizard Hat" }] }).subject, "Wizard", "the real block list by default");
+  assert.deepEqual(sharedWord([{ name: "shitcoin", symbol: "shitcoin" }, { name: "shitcoin", symbol: "shitcoin" }], flag), { word: "Shitcoin", n: 2 });
+  // a crude word in a coin name: the subject like any other
+  const crude = [{ name: "Retard Inu", symbol: "RETARD" }, { name: "retard cat", symbol: "RC" }];
+  assert.equal(sl({ post: { text: "the bears are done for this week" }, coins: crude }).subject, "Retard");
+  assert.equal(serverLine({ post: { text: "the bears are done for this week" }, coins: [{ name: "Wizard Cat" }, { name: "Wizard Hat" }] }).subject, "Wizard");
   // quoteText is the one quote rule (lib/coin-lines.mjs quotes a coin's description by it too)
   assert.equal(quoteText("the bears are done for this week https://t.co/x"), "the bears are done for this week");
   for (const t of ["lol", "this will pump hard soon", "a 100x gem", "it will hit a 2M market cap", "Sending 10%"]) assert.equal(quoteText(t), null, t);
@@ -886,7 +888,8 @@ test("a card that reads like an instruction never shares a request: it is asked 
   // an instruction in a coin's DESCRIPTION can make the model write it, but a coin's text is no evidence: refused
   assert.equal(db.lineGet(id(6)).state, "rejected");
   assert.equal(l.lineOf(id(6)), null);
-  // a field the block list flags is not sent at all
+  // no field is held back for its words: a crude coin name is sent like any other
+  assert.deepEqual(postBlock({ text: "x", coins: [{ name: "Shit Cat", symbol: "SHIT" }] }, 1, T0).coins, [{ name: "Shit Cat", symbol: "SHIT" }]);
   assert.deepEqual(postBlock({ text: "x", coins: [{ name: "Wizard Cat", symbol: "WIZ" }] }, 1, T0).coins, [{ name: "Wizard Cat", symbol: "WIZ" }]);
 });
 
@@ -1034,9 +1037,9 @@ test("key phrases: asked for in the schema and the instructions; kept only when 
   assert.deepEqual(keepKeys(["stream", "Cupsey", "name", "Top Floor Boss"], H), ["Cupsey", "name", "stream"]);
   // cleaned like the other fields: wrapping quotes, spaces, a final stop
   assert.deepEqual(keepKeys(["  \"Cupsey\"  ", "stream."], H), ["Cupsey", "stream"]);
-  // a phrase the block list flags is dropped, and a failing block list keeps nothing
-  assert.deepEqual(keepKeys(["Cupsey", "stream"], H, { flag: (t) => t === "Cupsey" }), ["stream"]);
-  assert.deepEqual(keepKeys(["Cupsey"], H, { flag: () => { throw new Error("x"); } }), []);
+  // no word check: a `flag` option is ignored, every phrase written in the sentence is kept
+  assert.deepEqual(keepKeys(["Cupsey", "stream"], H, { flag: () => true }), ["Cupsey", "stream"]);
+  assert.deepEqual(keepKeys(["Cupsey"], H, { flag: () => { throw new Error("x"); } }), ["Cupsey"]);
   // nothing to mark: no array, an empty sentence
   assert.deepEqual([keepKeys(undefined, H), keepKeys("Cupsey", H), keepKeys(["Cupsey"], ""), keepKeys(["Cupsey"], null)], [[], [], [], []]);
   // regex characters in a phrase are plain text

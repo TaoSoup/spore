@@ -359,7 +359,7 @@ CREATE TABLE IF NOT EXISTS wave_cands (mint TEXT NOT NULL, key TEXT NOT NULL, r 
 CREATE INDEX IF NOT EXISTS wave_cands_t ON wave_cands(t);
 CREATE TABLE IF NOT EXISTS wave_hours (h INTEGER NOT NULL, key TEXT NOT NULL, n6 INTEGER, n24 INTEGER, all6 INTEGER, all24 INTEGER, e6 REAL, e24 REAL, members INTEGER, pending INTEGER, unconfirmed INTEGER, PRIMARY KEY (h, key)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS wave_tests (h INTEGER NOT NULL, feature TEXT NOT NULL, v INTEGER NOT NULL, win INTEGER, n INTEGER, ctx INTEGER, e REAL, c_base INTEGER, c_missing INTEGER, tail REAL, fail TEXT, PRIMARY KEY (h, feature)) WITHOUT ROWID;
--- Poster roles (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md): one row per coin that links a readable, unflagged
+-- Poster roles (lib/posters.mjs, docs/NARRATIVE-PROFILES-SPEC.md): one row per coin that links a readable
 -- stored post (handle lower case; creator: the coin's launching wallet; own: the coin's own X account is the post's
 -- author; at: the coin's creation time, else when it was recorded), kept 90 days by at; and one row per handle counted
 -- from them (rewritten for the handles a pass touched; role: lib/posters.mjs roleOf).
@@ -511,7 +511,7 @@ export class Db {
     // when absent, like gone_attempts. So did `mig_at` (a graduated coin's row: the bucket where its pool's candles meet
     // its curve's, the migration's, once the curve was fetched; null otherwise or in rows written before it).
     // `x_posts` (the linked posts' texts, lib/xposts.mjs) is a new table only too: one row per X post id with what X's
-    // embed API answered, `state` 'ok' (with `handle` and `text`; `flagged` 1 = the text is withheld and stored empty) or
+    // embed API answered, `state` 'ok' (with `handle` and `text`; `flagged` 1 = a row the removed word check blanked; no text is withheld for its words now, and such a row reads as not stored and is re-read through the normal line and budgets) or
     // 'none' (no such post, or not shown to us), the unix s of the fetch, of the next recheck and of the last ask
     // (`asked_at`, written at most hourly, by which rows are pruned).
     // `launch_flow` (lib/wakeups.mjs, the "creator sold its buy within 10 min" fact) is a new table only too: per coin the

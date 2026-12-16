@@ -39,7 +39,7 @@ test("fallback profile from the root's own words: themes from name/description/r
   assert.notDeepEqual(fallbackProfile({ ...input, mint: K.B }).palette, p.palette);
 });
 
-test("fallback keywords skip stop words, brands, people, slurs and one-off child names; short inputs are padded to 3 themes", () => {
+test("fallback keywords skip stop words, brands, people and one-off child names; short inputs are padded to 3 themes", () => {
   const kw = keywords({ name: "Nike Moon", symbol: "NMOON", description: "The official coin. Buy now!", children: ["Elon Cat", "Lonely Dog", "Grand Theft Auto VI Cat", "Moon Cat"] });
   assert.ok(kw.includes("moon") && kw.includes("cat"), kw.join());
   for (const bad of ["nike", "elon", "official", "coin", "buy", "lonely", "grand", "theft", "auto"]) assert.ok(!kw.includes(bad), `${bad} in ${kw}`);

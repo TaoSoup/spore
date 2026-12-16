@@ -790,7 +790,7 @@ export class CoinRows {
         const id = ids.get(r.mint);
         if (!id || seen.has(id) || !xp?.peek) continue;
         seen.add(id);
-        try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text, at: atOf(id), ...readOf(id, r.mint, p.text) }, id, r.mint)); } catch { /* not stored */ }
+        try { const p = xp.peek(id); if (p?.state === "ok" && typeof p.text === "string") out.push(mark({ handle: p.handle ?? null, text: p.text, at: atOf(id), ...readOf(id, r.mint, p.text) }, id, r.mint)); } catch { /* not stored */ }
       }
       return out;
     };
@@ -1394,7 +1394,7 @@ export class CoinRows {
     const ids = {}, posts = {}, wakes = {}, tags = {}, answered = {}, subjects = {}, newCoins1h = {}, texts = {}, refs = {}, specific = {}, parody = {}, started = {};
     const post = (id) => { if (id != null && !(id in posts)) posts[id] = this.#storyPost(id, { queue: false }); };
     for (const [m, id] of s.ids) { ids[m] = id; post(id); }
-    // the linked posts nothing is stored of (never fetched: not gone, not flagged), for scripts/head-replay.mjs
+    // the linked posts nothing is stored of (never fetched: not gone), for scripts/head-replay.mjs
     const unread = [];
     { const xs = this.model.wakeups?.narrative?.posts; for (const id of new Set(s.ids.values())) { let st = null; try { st = xs?.state?.(id) ?? null; } catch { st = null; } if (st === "wait" || st === "idle") unread.push(id); } }
     for (const [m, w] of s.wakes ?? new Map()) { wakes[m] = w; post(w?.postId ?? null); }
@@ -1433,8 +1433,8 @@ export class CoinRows {
   }
 
   /**
-   * `{ handle, text }` of post `id` when both are stored and may be shown, else null (not fetched yet, gone, refused,
-   * flagged). Asking queues the text's fetch: at low priority (lib/xposts.mjs: such asks stop at half its line and half
+   * `{ handle, text }` of post `id` when both are stored and may be shown, else null (not fetched yet, gone, refused).
+   * Asking queues the text's fetch: at low priority (lib/xposts.mjs: such asks stop at half its line and half
    * its day), so a post nobody opened a coin page for still gets its card a little later; with `first` (the head of the
    * list, FIRST_ROWS) at full priority, leaving POST_RESERVE requests of the day to others.
    */
@@ -1443,7 +1443,7 @@ export class CoinRows {
     if (!n?.postState) return null;
     try {
       const s = n.postState(id, first ? { low: false, reserve: POST_RESERVE, mayQueue: () => queue } : { low: true, mayQueue: () => queue });
-      if (s.state !== "ok" || !s.handle || n.posts?.peek?.(id)?.flagged) return null;
+      if (s.state !== "ok" || !s.handle) return null;
       // A post without words of its own may still lead a grouped card when its link is a post that has words (the
       // card then gets "Quoted post says ..."): read from what is stored, never queued.
       let quotes = false;
@@ -1729,7 +1729,7 @@ export class CoinRows {
     if (post?.handle) source = { kind: "post", handle: post.handle, at: post.at ?? null, url: post.url ?? postUrl(post.id) };
     if (!source && L) {
       const id = ids?.get(L.mint), xp = model.wakeups?.narrative?.posts;
-      if (id && xp?.peek) { try { const p = xp.peek(id); if (p?.state === "ok" && !p.flagged && p.handle) source = { kind: "post", handle: p.handle, at: postTime(id, nowS * 1000), url: postUrl(id) }; } catch { /* no source */ } }
+      if (id && xp?.peek) { try { const p = xp.peek(id); if (p?.state === "ok" && p.handle) source = { kind: "post", handle: p.handle, at: postTime(id, nowS * 1000), url: postUrl(id) }; } catch { /* no source */ } }
     }
     if (!source && c) {
       let meta = null;
@@ -1899,7 +1899,7 @@ export class CoinRows {
     let meta = null, post = null;
     try { meta = c ? this.model.metaFor(c) : null; } catch { meta = null; }
     const id = ids.get(r.mint);
-    if (id && posts?.peek) { try { const p = posts.peek(id); if (p?.state === "ok" && !p.flagged && typeof p.text === "string") post = p.text; } catch { post = null; } }
+    if (id && posts?.peek) { try { const p = posts.peek(id); if (p?.state === "ok" && typeof p.text === "string") post = p.text; } catch { post = null; } }
     let m = null;
     try { m = nt ? nt.storyLineOf(r.mint) : null; } catch { m = null; }
     // a coin whose name spells out a known ticker as a joke (story links shadow or on: parody_of, lib/entities.mjs): that fact, not "No story"
@@ -1931,7 +1931,7 @@ export class CoinRows {
   /** A New row's line (lib/coin-lines.mjs newStoryLine): its model's, its post's stored one, or a quote of its post or description. Nothing is asked. */
   #newLine(r, ids, nt, posts) {
     const c = this.model.coins.get(r.mint), id = ids.get(r.mint), meta = c ? this.model.metaFor(c) : null, p = id ? posts?.peek?.(id) : null;
-    const post = p?.state === "ok" && !p.flagged && typeof p.text === "string" ? p.text : null;
+    const post = p?.state === "ok" && typeof p.text === "string" ? p.text : null;
     const f = { name: r.name ?? null, symbol: r.symbol ?? null, description: meta?.description ?? null, post };
     let own = nt ? coinStoryLine(nt.storyLineOf(r.mint), { name: f.name, symbol: f.symbol }) : null;
     if (own?.by !== "model") own = this.#viaPostLine(null, r, id, post, null, this.lines?.on ? this.lines : null, posts);
@@ -1943,7 +1943,7 @@ export class CoinRows {
     // no details yet: being tried for (lib/meta.mjs hurry), or not any more for now
     const tired = m?.uri && !(meta && meta.ok !== false) ? this.model.metaTired?.(m.uri) ?? null : null;
     let post = null;
-    if (id) { const p = posts?.peek?.(id); post = p ? { state: p.state, handle: p.handle, text: p.text, flagged: p.flagged, picture: hasPicture(p.text ?? "") } : { state: posts?.state?.(id) ?? "idle" }; }
+    if (id) { const p = posts?.peek?.(id); post = p ? { state: p.state, handle: p.handle, text: p.text, picture: hasPicture(p.text ?? "") } : { state: posts?.state?.(id) ?? "idle" }; }
     return linkFact({ meta, waiting: !bare && !tired && (!meta || meta.ok === false && (tired === false || !(meta.attempts >= 3))), failed: !!tired || meta?.ok === false, post, account: xAccountOf(meta?.twitter)?.handle ?? null });
   }
   /** A row's own line `own` (#rowStoryLine), or its linked post's stored line in its place (below). */
@@ -1952,7 +1952,7 @@ export class CoinRows {
     // the post, its quoted post included), so a coin whose post is only a link is not "No story stated". Never a
     // "mismatch" line (written for another coin, or saying the post does not name this one), one describing a picture,
     // or a "Quoted post says" line whose quoted post can no longer be shown (#quoteGone). Only while the post itself is
-    // stored and readable (not flagged).
+    // stored and readable.
     if (own?.by !== "model" && own?.quote !== true && own?.source !== "description" && !parody && id && post != null && pl) {
       try {
         const l = pl.lineOf(id, r.mint);
@@ -2016,12 +2016,12 @@ export class CoinRows {
       // shadow only counts: a read-only look (lib/xposts.mjs look: no touch, no cache move); on reads as the page does
       const read = (x) => (this.lore === "on" ? posts.peek(x) : posts.look ? posts.look(x) : null);
       try { p = read(id); } catch { p = null; }
-      if (p?.state === "ok" && !p.flagged && typeof p.text === "string") {
+      if (p?.state === "ok" && typeof p.text === "string") {
         post = p.text; handle = p.handle ?? null;
         if (wantQuoted) try {
           const l = posts.linkOf?.(id);
           const q = l?.state === "ok" && l.kind === "post" && l.toId && l.toId !== id ? read(l.toId) : null;
-          if (q?.state === "ok" && !q.flagged && typeof q.text === "string") { quoted = q.text; quotedHandle = q.handle ?? null; }
+          if (q?.state === "ok" && typeof q.text === "string") { quoted = q.text; quotedHandle = q.handle ?? null; }
         } catch { quoted = null; }
       }
     }
@@ -2291,7 +2291,7 @@ export class CoinRows {
   }
   /**
    * Whether post `id`'s line `l` was written from a quoted post ("via_quoted") that can no longer be shown: the read is
-   * settled without it (deleted, withheld, flagged), or it is another post than the one the line was written with
+   * settled without it (deleted, withheld), or it is another post than the one the line was written with
    * (as #cardLineOf). Only what is stored is read; a read not settled yet ("wait") or not known keeps the line.
    */
   #quoteGone(pl, xp, id, l) {
@@ -2354,7 +2354,7 @@ export class CoinRows {
     else if (spend && pl.restyles?.(post.id)) offer();
     const line = pl.lineOf(post.id, lead?.mint ?? null);
     // A line written from the quoted post ("Quoted post says ...") is carried only while that post can be shown: once
-    // the read is settled without it (deleted, withheld, flagged), or it is another post than the one the line was
+    // the read is settled without it (deleted, withheld), or it is another post than the one the line was
     // written with, a summary of a post nobody can open is not shown and the server's own line takes its place.
     const gone = !!line && line.chips.includes("via_quoted") && !!q && q.state !== "wait" && (!q.quoted || q.quoted.id !== pl.refsOf(post.id).quotedId);
     // A post's line that describes a picture instead of the story (lib/coin-lines.mjs lineVisual) never heads the card.
@@ -2467,7 +2467,7 @@ export class CoinRows {
       // story updates (NARRATIVE_UPDATES): a narrative card showing updates keeps its latest update's post first
       ...(nt?.updates ? { updatePostOf: (id) => nt.updates.latestPostId(id), subjectUpdates: nt.subjectUpdates === true } : null),
       // story heads (STORY_HEAD_FRESH, STORY_POST_UNREAD): a young post over an old one; coins sharing an unread post (no
-      // record of it stored: never fetched, so neither gone nor flagged; xposts state "wait" or "idle")
+      // record of it stored: never fetched, so not gone; xposts state "wait" or "idle")
       ...(this.heads ? { headFresh: this.heads.fresh, unreadPosts: this.heads.unread, unreadPostOf: (id) => { const s = this.model.wakeups?.narrative?.posts?.state?.(id); return s === "wait" || s === "idle"; } } : null),
       // BURST_DATED; STANDING_AFFAIRS (a standing figure's subject: lib/subject-join.mjs standingKey of its title; when each
       // narrative was made: the tagger's store, memoised for this build)

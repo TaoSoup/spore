@@ -47,7 +47,7 @@ stem, stem+s, stem+es), e = share x N:
 
 - share <= `maxShare` (a week-common word never links, whatever its burst);
 - n >= `minCreators`, n >= 3 max(e, 1), and `poissonTail(n, e) <= 1e-4` (lib/waves.mjs, reused);
-- `flagText(stem)` clear.
+- (Was: `flagText(stem)` clear. Removed Dec 16: no word is ever refused for being crude or offensive.)
 
 Fixes of Nov 29 (seen in shadow, before `on`):
 
@@ -70,7 +70,7 @@ Fixes of Nov 29 (seen in shadow, before `on`):
   never opens. In a text a short stem counts only as a ticker: written in capitals ("ADA") or after a $ ("$ada");
 - what a reader sees is the word as written, never the stem: card title, `burst.word`, the header, part titles, the
   rows' `why.ref` (the memory keeps the stem as its `ref`; a held coin's row shows its card's word) and health
-  `top[].word` (lib/word-bursts.mjs `stemShown`). `flagText` is applied to the stem and to that word.
+  `top[].word` (lib/word-bursts.mjs `stemShown`). (No word check: removed Dec 16, owner rule.)
 
 A burst stays open `holdS` after it last passed, at most `maxLifeS` from `since`. No baseline ready: no burst
 (counter `noBaseline`). Live check of the guard: "buy" (20 creators) and "domain" (32) are bursting words now and

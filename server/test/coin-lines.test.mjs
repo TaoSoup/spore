@@ -124,9 +124,9 @@ test("the server's own line: never blank; a quote of the coin's own text while t
   assert.equal(f({ description: "a cat wearing sunglasses drawn in neon pink and purple" }).happened, "Not read yet: its description");
   // read, but its line failed the checks: the coin's own words may still be quoted
   assert.equal(f({ read: true, dropped: true, description: "a cat that bonks people on the head" }).quote, true);
-  // a name the block list refuses is never the subject
-  assert.equal(coinServerLine({ name: "badword", symbol: "OKAY" }, { flag }).subject, "OKAY");
-  assert.equal(coinServerLine({ name: "badword", symbol: "badword" }, { flag }).subject, "This coin");
+  // no word is ever refused (owner rule): a crude name is the subject, a `flag` option is ignored
+  assert.equal(coinServerLine({ name: "badword", symbol: "OKAY" }, { flag }).subject, "badword");
+  assert.equal(coinServerLine({ name: "Shit Retarded", symbol: "SHIT" }).subject, "Shit Retarded");
 });
 
 test("a coin's story line: the model's stored line when it wrote one under this version, else the server's", () => {
@@ -345,7 +345,7 @@ test("quotes in full-width or styled letters are shown and checked in their plai
   assert.equal(quoteText("Ｂｉｌｌｉｏｎｓ Ｍｕｓｔ Ｍｉｄｃｕｒｖｅ", [], { flag }), "Billions Must Midcurve");
   // the checks read the plain form: a call to buy in full-width letters is refused like the plain one
   assert.equal(quoteText("ｂｕｙ ｎｏｗ ｂｅｆｏｒｅ ｉｔ ｉｓ ｔｏｏ ｌａｔｅ", [], { flag }), null);
-  assert.equal(quoteText("ａ ｃａｔ ｔｈａｔ ｉｓ ａ ｂａｄｗｏｒｄ", [], { flag }), null, "the block list reads the plain form");
+  assert.equal(quoteText("ａ ｃａｔ ｔｈａｔ ｉｓ ａ ｓｈｉｔ ｗｏｒｄ", [], { flag }), "a cat that is a shit word", "no word check: a crude word is quoted in its plain form");
   // the server's coin line quotes the plain form
   const l = coinServerLine({ name: "Billions", symbol: "BMM", description: "Ｂｉｌｌｉｏｎｓ Ｍｕｓｔ Ｍｉｄｃｕｒｖｅ" }, { flag });
   assert.deepEqual([l.happened, l.quote, l.source], ["Billions Must Midcurve", true, "description"]);
@@ -557,7 +557,7 @@ test("a joke ticker: a coin read with no story of its own gets the fact that its
   const { parodyLine, coinServerLine: line, coinStoryLine: story, headerLine: header, NO_STORY: none } = await import("../lib/coin-lines.mjs");
   assert.deepEqual([parodyLine("usd1"), parodyLine("$BTC"), parodyLine("XMAS "), parodyLine(""), parodyLine("TOOLONG1"), parodyLine("U"), parodyLine(null)], ["Ticker USD1 re-expanded as a joke name", "Ticker BTC re-expanded as a joke name", "Ticker XMAS re-expanded as a joke name", null, null, null, null]);
   const usd1 = { name: "Useless Shitty Dollar 1", symbol: "USD1", description: null, post: null, image: true, read: true };
-  assert.deepEqual(line({ ...usd1, parody: { ticker: "USD1" } }), { subject: "USD1", happened: "Ticker USD1 re-expanded as a joke name", keys: [], by: "server", source: "name" }, "the name is on the block list, so the subject is the ticker");
+  assert.deepEqual(line({ ...usd1, parody: { ticker: "USD1" } }), { subject: "Useless Shitty Dollar 1", happened: "Ticker USD1 re-expanded as a joke name", keys: [], by: "server", source: "name" }, "a crude word never hides the name: it is the subject");
   assert.equal(line(usd1).happened, none, "no parody: no story stated, as before");
   assert.equal(line({ ...usd1, parody: { ticker: "" } }).happened, none);
   // a quotable description of its own is still quoted while the model's line is missing or dropped
@@ -602,8 +602,8 @@ test("fallback on: a read coin with no line is quoted (description, then post), 
   assert.equal(line({ name: "Fiona the Hippo", symbol: "FIONA", read: true, filedTitle: "fiona the hippo" }, { flag, fallback: true }).happened, NO_STORY);
   assert.equal(line({ name: "Fiona Hippo", symbol: "FIONA", read: true, filedTitle: "the fiona" }, { flag, fallback: true }).happened, NO_STORY, "a stop word adds nothing");
   assert.equal(filedLine("fiona the hippo tribute", { name: "Fiona the Hippo", symbol: "FIONA" }, flag), "Filed under: fiona the hippo tribute");
-  // 5. a flagged title, an empty one: "No story yet"
-  assert.equal(on({ filedTitle: "badword tribute" }).happened, NO_STORY);
+  // 5. a crude title is filed like any other (no word check); an empty one: "No story yet"
+  assert.equal(on({ filedTitle: "shit coin tribute" }).happened, "Filed under: shit coin tribute");
   for (const filedTitle of [undefined, null, "", "  ", "!!"]) assert.equal(on({ filedTitle }).happened, NO_STORY, String(filedTitle));
   // 6. the parody fact beats the filed line
   assert.deepEqual([on({ parody: { ticker: "USD1" }, filedTitle: "warren buffett tribute" }).happened, on({ parody: { ticker: "USD1" }, filedTitle: "warren buffett tribute" }).filed], ["Ticker USD1 re-expanded as a joke name", undefined]);

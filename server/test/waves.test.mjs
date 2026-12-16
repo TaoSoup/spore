@@ -117,14 +117,14 @@ test("a one-stem residual does not form: X Corleone with leone known splits into
   db.close();
 });
 
-test("a flagged anchor records nothing: no wave, no near miss; it is counted", () => {
-  const { w, db } = world({ flag: (f) => f === "veto" });
+test("a crude anchor forms a wave like any other: no word check, a `flag` option is ignored (owner rule)", () => {
+  const { w, db } = world({ flag: () => true });
   fill(w, 1000);
-  ["Mr Veto", "Veto Cat", "Don Veto", "Veto King", "Veto Moon"].forEach((n, i) => feed(w, n, `V${i}`));
+  ["Mr Shit", "Shit Cat", "Don Shit", "Shit King", "Shit Moon"].forEach((n, i) => feed(w, n, `V${i}`));
   flushAll(w);
-  assert.equal(w.open.size, 0);
-  assert.equal(all(db, "SELECT COUNT(*) AS n FROM waves")[0].n + all(db, "SELECT COUNT(*) AS n FROM wave_tests WHERE feature = 'veto'")[0].n, 0);
-  assert.equal(w.snapshot().waves.flagged, 1);
+  assert.deepEqual([...w.open.keys()], ["shit"]);
+  assert.ok(all(db, "SELECT COUNT(*) AS n FROM waves")[0].n >= 1);
+  assert.equal(w.snapshot().waves.flagged, 0);
   db.close();
 });
 

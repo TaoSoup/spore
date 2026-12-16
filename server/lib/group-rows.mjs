@@ -459,7 +459,7 @@ export class GroupRows {
     try {
       const fee = this.rows.facts?.rewards?.rewardOf(m.mint), id = fee?.kind === "github" || fee?.kind === "charity" ? postOf(this.model.metaFor(m)) : null;
       const p = id ? this.model.wakeups?.narrative?.posts?.peek?.(id) : null;
-      if (p?.state === "ok" && !p.flagged) says = saysOf(fee, p.text);
+      if (p?.state === "ok") says = saysOf(fee, p.text);
     } catch { /* nothing to quote */ }
     return { volume24hUsd: m.usd, buyers24h: m.buyers, top3Pct: m.top3Pct, live: m.live, ...(says ? { says } : null) };
   }

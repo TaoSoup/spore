@@ -42,13 +42,12 @@ import { DUST0 } from "./swarm.js";
 // ---------- formatting ----------
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 // (round 2 final) ticker hygiene: symbols are user data. Pictographs / emoji (no glyph in the site faces: they rendered as
-// '$(' fragments) are stripped; a slur is never printed on the map (masked in the tooltip).
+// '$(' fragments) are stripped. No ticker is ever masked or hidden for its words (owner rule: nothing is blocked for
+// crude or offensive text).
 const PICTO = /[\p{Extended_Pictographic}\u{FE0F}\u{FE0E}\u{200D}\u{20E3}\u{1F1E6}-\u{1F1FF}\u{1F3FB}-\u{1F3FF}]/gu;
-const SLUR = /n[i1!|l]gg|f[a@4]gg?[o0e]t|\bk[i1]ke|ch[i1]nk|tr[a@]nn(y|ie)|\bsp[i1]c\b/i;
-const blockedSym = (s) => SLUR.test(String(s ?? ""));
 const cleanSym = (s) => String(s ?? "").replace(/^\$+/, "").replace(PICTO, "").replace(/\s+/g, " ").trim();
-const unlabelable = (s) => blockedSym(s) || !/[\p{L}\p{N}]/u.test(cleanSym(s));   // never placed as a map label
-const tickerBody = (s) => { const c = cleanSym(s); const b = [...(blockedSym(s) ? (c[0] || "?") + "•••" : c || "?")]; return b.length > 14 ? b.slice(0, 13).join("") + "…" : b.join(""); };
+const unlabelable = (s) => !/[\p{L}\p{N}]/u.test(cleanSym(s));   // never placed as a map label
+const tickerBody = (s) => { const c = cleanSym(s); const b = [...(c || "?")]; return b.length > 14 ? b.slice(0, 13).join("") + "…" : b.join(""); };
 export const fmtTicker = (s) => "$" + tickerBody(s);
 const tickerHTML = (s) => `<span class="d">$</span>${esc(tickerBody(s))}`;
 const fmtCount = (n) => n >= 1e4 ? (n / 1e3).toFixed(1).replace(/\.0$/, "") + "k" : fmtN(n);
@@ -457,7 +456,7 @@ export async function buildLabels(S) {
   // fam >= 0: a family's label; -2: the dust caption (dims with the dust); -3: an unassigned annotation (never dims)
   const applyDim = (L) => setCls(L, "dimc", (dimState.on && L.fam !== dimState.fam && L.fam !== -3) || hlDimmed(L) ? "dim" : "");
   // (round 2 final) event labels (births, whale trades): toast(coin | {x, y, r, sym}, text, ms). At most 4 at once, oldest
-  // dropped. kind "evt"; ticker hygiene applies (a blocked ticker is masked).
+  // dropped. kind "evt"; ticker hygiene applies (pictographs stripped).
   const toasts = [];
   function toast(who, text, ms = 2000) {
     if (!readyDone) return false;

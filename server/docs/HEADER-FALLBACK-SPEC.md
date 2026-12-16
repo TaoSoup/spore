@@ -31,7 +31,7 @@ In `coinServerLine`, for a coin the model read that has no line to show, try in 
 3. **The parody fact** (unchanged).
 4. **The narrative it is filed under**: `happened` = `Filed under: <title>`, source "name", plus `filed: true`. Only the
    title is used, never the narrative's `about` or `kind` (on Dec 4 "trump one dollar coin" carried about "Elon Musk"
-   and "fiona the hippo" about "Ezemvelo"). The title goes through `cleanField` / the flag check like any shown text.
+   and "fiona the hippo" about "Ezemvelo"). The title goes through `cleanField` like any shown text (no word is withheld for being crude or offensive).
    Not when the title says nothing beyond the coin's own name (every title word is a word of the name or ticker).
 5. **"No story yet"** (unchanged).
 
@@ -66,7 +66,7 @@ effect can be read before turning it on.
 3. Read coin, nothing quotable, filed under "warren buffett tribute": `Filed under: warren buffett tribute`, source
    "name", `filed: true`; the single-coin header carries `ai_group`.
 4. Title that only repeats the name (coin "Fiona the Hippo", title "fiona the hippo"): "No story yet".
-5. A flagged title: "No story yet".
+5. A crude or offensive title is shown as written (no word check; owner rule).
 6. Parody beats the filed line.
 7. A multi-coin card whose coins only have filed lines: header unchanged from today (shared-name header).
 8. Switch off: every existing coin-lines / coinrows test passes unchanged and output is deep-equal; counters filled.

@@ -28,7 +28,7 @@ import { PnlTracker } from "./lib/pnl-tracker.mjs";
 import { TradeFiller } from "./lib/trade-fill.mjs";
 import { Gecko } from "./lib/gecko.mjs";
 import { ChartHistory } from "./lib/chart-history.mjs";
-import { Narrative, flagText } from "./lib/narrative.mjs";
+import { Narrative } from "./lib/narrative.mjs";
 import { XPosts } from "./lib/xposts.mjs";
 import { SiteMeta } from "./lib/site-meta.mjs";
 import { Posters, knownReader } from "./lib/posters.mjs";
@@ -115,12 +115,12 @@ if (launchLog) log.info(`launch log: every curve launch and trade → ${cfg.laun
 // baseline read in a worker) and the waves they form recorded in their own tables. Nothing reaches a card, the page or a
 // model. With WAVES=off nothing is constructed and no timer runs.
 const nameCounts = cfg.waves.mode !== "off" ? new NameCounts({ db, file: join(cfg.dataDir, "spore.sqlite"), launchLogFile: cfg.waves.bootstrap ? cfg.launchLog?.file ?? null : null, keepDays: cfg.waves.keepDays, log }) : null;
-const waves = nameCounts ? new NameWaves({ db, model, counts: nameCounts, flag: (text) => flagText(text), log }) : null;
+const waves = nameCounts ? new NameWaves({ db, model, counts: nameCounts, log }) : null;
 model.waves = waves; // health
 nameVocab = () => nameCounts?.vocab?.() ?? null;
 // Burst links (lib/burst-links.mjs, BURST_LINKS=shadow|on, needs WAVES=shadow): the open bursts, memory only, re-tested
 // by the stories build (at most every 15 s) against the name baseline. off: nothing is constructed.
-const burstBook = burstOn && wordBursts ? new BurstBook({ words: wordBursts, baseline: () => nameCounts?.base ?? null, flag: (text) => flagText(text), cfg: cfg.burstLinks.cfg }) : null;
+const burstBook = burstOn && wordBursts ? new BurstBook({ words: wordBursts, baseline: () => nameCounts?.base ?? null, cfg: cfg.burstLinks.cfg }) : null;
 const burstLinks = burstBook ? { mode: cfg.burstLinks.mode, book: burstBook, vocab: () => nameCounts?.vocab?.() ?? null } : null;
 if (burstLinks) log.info(`burst links: ${burstLinks.mode} (${cfg.burstLinks.cfg.minCreators}+ creators in ${cfg.burstLinks.cfg.windowS} s, share at most ${cfg.burstLinks.cfg.maxShare})`);
 // Story events (lib/story-events.mjs, STORY_EVENTS=shadow, needs WAVES=shadow): every launch's subject words against the
@@ -231,9 +231,9 @@ const chartHistory = cfg.history.enabled
     rpc: cfg.history.sample ? rpc.lane("fill") : null, fill: tradeFill, cfg: cfg.history, log })
   : null;
 // Linked posts: the X posts a family's coins link in their metadata (GET /api/narrative/:mint); their texts come from
-// X's public embed API, a few a minute, each stored once (a text with a blocked word is stored empty).
+// X's public embed API, a few a minute, each stored once (no text is ever withheld for its words).
 const narrative = cfg.narrative.enabled
-  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, db, log, flag: (text) => flagText(text) }) : null, log })
+  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, db, log }) : null, log })
   : null;
 // Poster roles (lib/posters.mjs, POSTER_STATS, default on): the handles of the stored posts coins link, counted from
 // stored rows only (no network, no model): a measured role per handle and the curated labels of data/known-posters.json

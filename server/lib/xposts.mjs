@@ -20,7 +20,11 @@
 // budget and stops at a quarter of it (LINK_SHARE), as do the quoted posts it leads to (`low: "link"`); what it found
 // is kept in sqlite (`post_links`). A link that could not be read is
 // tried again after 10 min, 1 h and 6 h, then left. A failing t.co pauses the link reads only, never the post reads.
-// Whatever a quoted post says is a stranger's text like any other: stored through the same flag, shown and sent as data.
+// Whatever a quoted post says is a stranger's text like any other: stored, shown and sent as data.
+// No post is ever withheld, blanked or hidden for crude, rude or offensive words (owner rule, Dec 3 and Dec 16). Rows
+// stored by the old word check (x_posts.flagged = 1, text stored empty) read as not stored (fromRow), so the next ask
+// for one queues it like any post never read: through the same line, per-minute gap, New cap and day's budget.
+// A low:"new" ask for such a row re-reads it instead of answering "cached", so it counts against XPOST_NEW_DAILY.
 import { performance } from "node:perf_hooks";
 import { readText } from "./rpc.mjs";
 import { abortableSleep } from "./tx-events.mjs";
@@ -135,15 +139,25 @@ export function classifyTarget(location, ownId = null) {
   return { kind: "website", host };
 }
 
+/**
+ * A stored x_posts row as a record, or null. A row the old word check blanked (flagged 1, its text stored empty) is null:
+ * as never read, so the next ask for it reads it again through the normal line and budgets (no burst: one at a time,
+ * when something asks for it).
+ */
+function fromRow(id, r) {
+  if (!r || r.flagged) return null;
+  return { id, state: r.state === "ok" ? "ok" : "none", handle: r.handle ?? null, text: r.text ?? null, fetchedAt: r.fetchedAt, askedAt: r.askedAt, recheckAt: r.recheckAt };
+}
+
 export class XPosts {
   /**
    * `perMin`: requests a minute (XPOST_PER_MIN); `daily`: requests a UTC day (0 = no cap); `db`: where the answers
-   * (x_posts) and the day's count (kv xpostCalls) are kept, null = memory only; `flag(text)`: true for a text that
-   * must not be shown (asked once, when a post is stored). `fetch`, `now` (ms), `sleep(ms, signal)` and `timeoutMs` are
+   * (x_posts) and the day's count (kv xpostCalls) are kept, null = memory only. (A `flag` option is ignored: no
+   * text is ever withheld for its words.) `fetch`, `now` (ms), `sleep(ms, signal)` and `timeoutMs` are
    * injectable for tests.
    */
-  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS, flag = () => false } = {}) {
-    this.perMin = perMin; this.daily = daily; this.newDaily = newDaily; this.db = db; this.fetch = fetch; this.now = now; this.sleep = sleep; this.log = log; this.timeoutMs = timeoutMs; this.flag = flag;
+  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS } = {}) {
+    this.perMin = perMin; this.daily = daily; this.newDaily = newDaily; this.db = db; this.fetch = fetch; this.now = now; this.sleep = sleep; this.log = log; this.timeoutMs = timeoutMs;
     this.gapMs = Math.ceil(60_000 / perMin);
     // `queue`: the ids in line, in arrival order; `inFlight`: the one being fetched; `lastAt`: when the last request went out.
     this.queue = []; this.inFlight = null; this.running = false; this.lastAt = -Infinity; this.pausedUntil = 0; this.backoffMs = 0;
@@ -163,7 +177,7 @@ export class XPosts {
     this.spentLogged = null;
     this.touches = new Map(); this.flushTimer = null; // post id → asked-for time not yet written (flushTouches)
     this.ac = new AbortController(); this.started = false; this.stopped = false; this.idleWaiters = [];
-    this.stats = { calls: 0, ok: 0, notFound: 0, denied: 0, unparsed: 0, rateLimited: 0, errors: 0, timeouts: 0, tooLarge: 0, badJson: 0, flagged: 0, tripped: 0, pruned: 0, touched: 0, touchErrors: 0, pruneDeferred: 0, lastFlushMs: null, maxFlushMs: 0, lastError: null, lastMs: null };
+    this.stats = { calls: 0, ok: 0, notFound: 0, denied: 0, unparsed: 0, rateLimited: 0, errors: 0, timeouts: 0, tooLarge: 0, badJson: 0, tripped: 0, pruned: 0, touched: 0, touchErrors: 0, pruneDeferred: 0, lastFlushMs: null, maxFlushMs: 0, lastError: null, lastMs: null };
     // Link reading: `linkQueue` the starting posts whose link waits to be resolved (behind `queue`), `linkInFlight` the
     // one being resolved, `links` post id → its link row (least recently used first), and the link reads' own pause.
     this.linkQueue = []; this.linkInFlight = null; this.links = new Map(); this.linkPausedUntil = 0; this.linkBackoffMs = 0; this.linkBad = 0;
@@ -262,7 +276,8 @@ export class XPosts {
     if (r) { this.lru.delete(id); this.lru.set(id, r); return r; }
     try { r = this.db?.xpostGet(id) ?? null; } catch { r = null; }
     if (!r) return null;
-    r = { id, state: r.state === "ok" ? "ok" : "none", handle: r.handle ?? null, text: r.flagged ? "" : r.text ?? null, flagged: !!r.flagged, fetchedAt: r.fetchedAt, askedAt: r.askedAt, recheckAt: r.recheckAt };
+    r = fromRow(id, r);
+    if (!r) return null;
     this.#remember(r);
     return r;
   }
@@ -275,15 +290,15 @@ export class XPosts {
     try { this.db?.xpostDel(id); } catch { /* gone from memory; the row is rechecked when due */ }
   }
   /** Writes the answer for `id` and returns the record it replaced (or null). It was asked for just now. */
-  #store(id, state, recheckS, { handle = null, text = null, flagged = false } = {}) {
+  #store(id, state, recheckS, { handle = null, text = null } = {}) {
     const prev = this.#rec(id), nowS = this.#nowS();
     this.failed.delete(id);
-    this.#put({ id, state, handle, text, flagged, fetchedAt: nowS, askedAt: nowS, recheckAt: nowS + recheckS });
+    this.#put({ id, state, handle, text, fetchedAt: nowS, askedAt: nowS, recheckAt: nowS + recheckS });
     return prev;
   }
   /**
-   * The stored record of post `id`, `{ id, state: "ok" | "none", handle, text, flagged, fetchedAt, askedAt, recheckAt }`
-   * (unix s; `text` "" for a flagged post), or null. A record due a recheck is still given. Reading it marks the row
+   * The stored record of post `id`, `{ id, state: "ok" | "none", handle, text, fetchedAt, askedAt, recheckAt }`
+   * (unix s), or null (also for a row the old word check blanked: it is read again). A record due a recheck is still given. Reading it marks the row
    * as asked for (what the prune goes by), at most once per XPOST_TOUCH_S, written by the next flushTouches.
    */
   peek(id) {
@@ -305,7 +320,7 @@ export class XPosts {
     if (m) return m;
     let r = null;
     try { r = this.db?.xpostGet(id) ?? null; } catch { r = null; }
-    return r ? { id, state: r.state === "ok" ? "ok" : "none", handle: r.handle ?? null, text: r.flagged ? "" : r.text ?? null, flagged: !!r.flagged, fetchedAt: r.fetchedAt, askedAt: r.askedAt, recheckAt: r.recheckAt } : null;
+    return fromRow(id, r);
   }
   /** "ok" | "none" from the record; else "wait" while the fetch is in flight or near the head of the line; else "idle" (not being fetched now). */
   state(id) {
@@ -481,11 +496,8 @@ export class XPosts {
       this.badRows.push({ id, prev: this.#store(id, "none", RECHECK_DENIED_S) });
       return this.#badAnswer();
     }
-    let flagged = false;
-    try { flagged = !!this.flag(post.text); } catch { flagged = true; }
-    if (flagged) this.stats.flagged++;
     const at = postTime(id, this.now());
-    this.#store(id, "ok", at != null && this.#nowS() - at < RECHECK_YOUNG_S ? RECHECK_NEW_S : RECHECK_OLD_S, { handle: post.handle, text: flagged ? "" : post.text, flagged });
+    this.#store(id, "ok", at != null && this.#nowS() - at < RECHECK_YOUNG_S ? RECHECK_NEW_S : RECHECK_OLD_S, { handle: post.handle, text: post.text });
     this.stats.ok++;
     this.#good();
   }
@@ -614,11 +626,11 @@ export class XPosts {
    *   "website", "picture"), and for a post that can be shown `quoted` is `{ id, handle, text, at }` (`at` from its id).
    * - "wait": the link, or the quoted post's text, is still to be read. "unread": it could not be read (for now);
    *   `retry` then says whether another try is scheduled (a link with tries left, a quoted post whose fetch failed
-   *   a moment ago), so a caller may wait for it. A quoted post that is gone, withheld or flagged has none.
+   *   a moment ago), so a caller may wait for it. A quoted post that is gone or withheld has none.
    * - `chain`: the post the quoted post itself quotes, `{ id, handle, text, at }`, ONLY when both its link row and its
    *   text are stored already (the quoted post is a starting post we hold too); nothing is ever fetched for it.
    * With `queue` (the default) a link not read yet, one whose retry is due, and a quoted post without stored text are
-   * asked for (`low: "link"`: the shared line, LINK_SHARE of the day); without it nothing is queued. A flagged text is never given.
+   * asked for (`low: "link"`: the shared line, LINK_SHARE of the day); without it nothing is queued.
    */
   quoteOf(id, { queue = true } = {}) {
     const out = { state: "none", kind: null, host: null, quoted: null, chain: null, retry: false };
@@ -627,7 +639,7 @@ export class XPosts {
     out.state = l.state; out.kind = l.kind; out.host = l.host; out.retry = l.state === "unread" && l.retry === true;
     if (l.state === "wait" || l.state === "unread") { if (queue) this.wantLink(id); return out; }
     if (l.kind !== "post" || !isId(l.toId)) return out;
-    const shown = (pid) => { const r = this.peek(pid); return r && r.state === "ok" && !r.flagged && r.handle && typeof r.text === "string" ? { id: pid, handle: r.handle, text: r.text, at: postTime(pid, this.now()) } : null; };
+    const shown = (pid) => { const r = this.peek(pid); return r && r.state === "ok" && r.handle && typeof r.text === "string" ? { id: pid, handle: r.handle, text: r.text, at: postTime(pid, this.now()) } : null; };
     if (!this.peek(l.toId)) {
       const w = queue ? this.want(l.toId, { low: "link" }) : this.canQueue(l.toId, { low: "link" });
       out.state = w === "retry" || w === "stopped" ? "unread" : "wait"; out.retry = w === "retry";

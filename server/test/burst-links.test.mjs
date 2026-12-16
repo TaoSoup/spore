@@ -82,21 +82,20 @@ test("word-bursts keeps name stems by creator over the window and all launches p
   assert.ok(gate.byWord.size > 0);
 });
 
-test("the book: a rare word from 4+ creators opens; a week-common one never does, whatever its burst; stop words, flags and a weak lift are refused", () => {
+test("the book: a rare word from 4+ creators opens; a week-common one never does, whatever its burst; stop words and a weak lift are refused; a crude word opens like any other (no word check)", () => {
   const ls = [];
   for (let i = 0; i < 8; i++) ls.push([`Pump Stocks ${i}`, "PS", `s${i}`, NOW_S - 60]);
   for (let i = 0; i < 50; i++) ls.push([`Domain ${i}`, "DOM", `d${i}`, NOW_S - 60]);
   for (let i = 0; i < 12; i++) ls.push([`Inu King ${i}`, "INU", `i${i}`, NOW_S - 60]);
-  for (let i = 0; i < 6; i++) ls.push([`Badword ${i}`, "BAD", `f${i}`, NOW_S - 60]);
+  for (let i = 0; i < 6; i++) ls.push([`Shitter ${i}`, "SHITTER", `f${i}`, NOW_S - 60]);
   const wb = feed([...ls, ...noise(100)]);
-  const book = new BurstBook({ words: wb, baseline: () => base(), flag: (t) => t === "badword", now: () => NOW_S * 1000 });
+  const book = new BurstBook({ words: wb, baseline: () => base(), flag: () => true, now: () => NOW_S * 1000 });
   assert.equal(book.tick(NOW_S), true);
-  assert.deepEqual(book.openList(NOW_S).map((b) => b.stem), ["stock"]);
+  assert.deepEqual(book.openList(NOW_S).map((b) => b.stem).sort(), ["shitter", "stock"], "a `flag` option is ignored: nothing is refused for its words");
   assert.equal(book.open("domain", NOW_S), false, "50 creators, but 0.5% of all launches: common");
   const s = book.snapshot(NOW_S);
-  assert.equal(s.open, 1);
-  assert.equal(s.top[0].stem, "stock");
-  assert.ok(s.rejected.common >= 1 && s.rejected.stop >= 1 && s.rejected.flagged === 1, JSON.stringify(s.rejected));
+  assert.equal(s.open, 2);
+  assert.ok(s.rejected.common >= 1 && s.rejected.stop >= 1 && s.rejected.flagged === 0, JSON.stringify(s.rejected));
   assert.equal(book.tick(NOW_S + 5), false, "at most every tickS");
   // the lift: 4 creators of a word whose share predicts about 4 in this window is no burst
   const busy = feed([...Array.from({ length: 4 }, (_, i) => [`Jensen ${i}`, "J", `j${i}`, NOW_S - 30]), ...noise(4000)]);
@@ -195,13 +194,13 @@ test("burstLabels: two name carriers of two deployers make a label, text carrier
   assert.equal(burstLabels(args(live, { bursts: [] })).labels.length, 0);
 });
 
-test("a burst card's header before any read: counts only, the word as written as subject (else the stem), never a flagged word", () => {
+test("a burst card's header before any read: counts only, the word as written as subject (else the stem); a crude word is shown like any other", () => {
   assert.equal(burstHeader({ stem: "trend", word: "trending", named: 4, deployers: 4, spanS: 60 }).subject, "trending");
-  assert.equal(burstHeader({ stem: "trend", word: "bad", named: 4, deployers: 4 }, { flag: (t) => t === "bad" }), null, "the shown word is the one checked");
+  assert.equal(burstHeader({ stem: "shit", word: "shitty", named: 4, deployers: 4 }, { flag: () => true }).subject, "shitty", "no word check, a `flag` option is ignored");
   assert.deepEqual(burstHeader({ stem: "stock", named: 8, deployers: 8, spanS: 540 }), { subject: "stock", happened: "8 new coins named for this word within 9 min, from 8 deployers", kind: "thin", by: "server", quote: false, chips: ["burst"] });
   assert.equal(burstHeader({ stem: "stock", named: 3, deployers: 1, spanS: null }).happened, "3 new coins named for this word");
   assert.equal(burstHeader({ stem: "stock", named: 1, deployers: 1 }), null);
-  assert.equal(burstHeader({ stem: "bad", named: 5, deployers: 5 }, { flag: () => true }), null);
+  assert.equal(burstHeader({ stem: "retard", named: 5, deployers: 5 }).subject, "retard");
 });
 
 // ---------------------------------------------------------------- live fixes of Nov 29 (before BURST_LINKS=on)

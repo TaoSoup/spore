@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS poster_stats (
 - `handle`: `x_posts.handle` lower-cased (`shown` keeps X's casing). `creator`: `model.creatorKey(c) ?? c.creator`.
 - `own` = 1 when the coin's metadata `twitter` is an X account (`xAccountOf`) with the same handle as its post's author.
 - Retention: `poster_coins` 90 days by `at` (hourly trim, 5,000 rows a pass); a `poster_stats` row goes when its last
-  coin does. Flagged posts (`x_posts.flagged`) are never recorded.
+  coin does. No post is withheld for its words; an old row the removed word check blanked (`x_posts.flagged` = 1) reads as not stored and is re-read through the normal line and budgets before it is recorded.
 
 ### Roles (pure function `roleOf(stats)`; thresholds exported)
 
@@ -51,7 +51,7 @@ launching wallet is not known (`creator` NULL, skipped by `COUNT(DISTINCT creato
 `{ "version": 1, "posters": [{ "handle": "elonmusk", "label": "Elon Musk", "type": "person" }, …] }`; `type` is one of
 `person | news | company | project | official` (shown nowhere yet; kept for the later relations view). Public handles
 and display names only. Loaded at start, re-read when the file's mtime changes (checked every 5 minutes); validated
-(`HANDLE_RE`, label 1-40 chars through `cleanText` and `flagText`); a bad file logs one warning and counts as empty. A
+(`HANDLE_RE`, label 1-40 chars through `cleanText`; no word check since Dec 16); a bad file logs one warning and counts as empty. A
 label is shown beside the measured role, never instead of the count. Seed: ~20 entries (elonmusk, major news outlets,
 exchange and launchpad accounts).
 
@@ -101,7 +101,7 @@ same schema and pays the same.
 ### Validation (`checkAbout(raw, d, { picture, refs })` in `lib/entities.mjs`)
 
 - `nk` not in `NARR_KINDS` → `"other"`.
-- `about`: `cleanName` (≤ 40 chars, no $ticker, @handle or link), `flagText` → dropped. Kept when `spanIn(about, d)`
+- `about`: `cleanName` (≤ 40 chars, no $ticker, @handle or link) → dropped (no word check since Dec 16). Kept when `spanIn(about, d)`
   (whole words in the coin's name, description or post, as `checkRef` spans), or when it equals (by `entityKey`) the name
   of a ref of this coin that passed `checkRef` (STORY_LINKS named things: then the entity's stored name is used). A
   name read from the picture alone is never kept on the strength of `nk` (the model can name a person under any kind);
@@ -215,10 +215,10 @@ Switch: `PROFILES=on|off` (default on; local data only).
 
 ## Tests
 
-- `test/posters.test.mjs`: role rules at each threshold; own-account detection; flagged posts skipped; known-posters
+- `test/posters.test.mjs`: role rules at each threshold; own-account detection; no word check (a crude label is kept; an old blanked row reads as not stored); known-posters
   file validation and reload; incremental tick equals a full recount; retention.
 - `test/narrtags-kind.test.mjs`: off = requests byte-identical to today (snapshot of `buildRequest`); schema carries
-  `nk`/`about` in all four variants; `checkAbout` (span, ref name, picture rule, flag, length); set-once storage;
+  `nk`/`about` in all four variants; `checkAbout` (span, ref name, picture rule, length); set-once storage;
   quorum: pending carries kind, agreement stores it, differing `nk` alone is still agreement; fake clients only.
 - `test/profiles.test.mjs`: observe → tick writes; burst counted once per `since`; outcome marks from fixture trades
   (peak, buyers, live, partial, missed mark stays null); medians; poster history; retention; tick bounds.

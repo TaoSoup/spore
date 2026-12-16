@@ -34,7 +34,6 @@
 // (lib/narrtags.mjs NarrTags reline): its tag is kept, only its line is written.
 import { checkLine, cleanField, isNoise, keepKeys, quoteText, quoteRefused, tellingQuote, loreQuote, THIN_WORDS, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
 import { sideFact, salesCopy, pairHeader, NO_STORY_TOLD, NO_STORY_TOLD_YET, SITE_MIN_WORDS, PAIR_TEXT_MAX } from "./lore.mjs";
-import { flagText } from "./narrative.mjs";
 import { cleanText } from "./narrtags.mjs";
 
 // 2 (Nov 28): headline lines without a source opener ("Description says ..." read mechanical); v1 lines are read again.
@@ -182,7 +181,7 @@ export function lineSource(line, d, { picture = false } = {}) {
  * reason ("long", "hype", "price", "ungrounded", ...). The evidence is the coin's own
  * texts (its description and links count here: they are the coin's own words) and its name and ticker; with its picture
  * sent (`picture`), a name or number the texts do not have may come from the picture, so "ungrounded" and "number" are
- * let through then and only then. Pure but for the block list.
+ * let through then and only then. Pure.
  */
 export function checkCoinLine(raw, d, { picture = false } = {}) {
   const l = raw && typeof raw === "object" && "happened" in raw && "subject" in raw && typeof raw.happened === "string" ? raw : null;
@@ -195,7 +194,7 @@ export function checkCoinLine(raw, d, { picture = false } = {}) {
   const src = { handle: ev.handle, coins: [{ name: d?.name ?? "", symbol: d?.symbol ?? "" }] }, line = { subject: l.subject, happened: l.happened, kind: "event" };
   let why = checkLine(line, `${ev.post} ${ev.desc}`, src);
   // With its picture, a name or number may be the picture's: the checks run once more with the line's own words as
-  // evidence, so only those two pass and every later check (hype, price, link, day, block list) still runs.
+  // evidence, so only those two pass and every later check (hype, price, link, day) still runs.
   if (picture && (why === "ungrounded" || why === "number")) why = checkLine(line, `${ev.post} ${ev.desc} ${l.subject} ${l.happened}`, src);
   if (why) return { line: null, why };
   const keys = keepKeys(l.keys, l.happened);
@@ -216,12 +215,12 @@ export function storedLine(v, { own = "", visual = true } = {}) {
 }
 
 const listOf = (parts) => (parts.length <= 1 ? parts.join("") : `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}`);
-/** A subject the server may write from a coin's name: its name, else its ticker, cleaned and not flagged; "This coin" when neither may be shown. */
-export function nameSubject(name, symbol, flag = flagText) {
+/** A subject the server may write from a coin's name: its name, else its ticker, cleaned (no word is ever refused for being crude or offensive); "This coin" when neither has words. */
+export function nameSubject(name, symbol) {
   for (const s of [name, symbol]) {
     const t = cleanField(cleanText(s, SUBJECT_MAX * 2));
     if (!hasWords(t)) continue;
-    try { if (!flag(t)) return [...t].length > SUBJECT_MAX ? `${[...t].slice(0, SUBJECT_MAX - 1).join("").trimEnd()}…` : t; } catch { /* next */ }
+    return [...t].length > SUBJECT_MAX ? `${[...t].slice(0, SUBJECT_MAX - 1).join("").trimEnd()}…` : t;
   }
   return "This coin";
 }
@@ -232,7 +231,7 @@ export function nameSubject(name, symbol, flag = flagText) {
  */
 export function parodyLine(ticker) {
   const t = typeof ticker === "string" ? ticker.trim().replace(/^\$+/, "").toUpperCase() : "";
-  return /^[\p{Lu}\p{N}]{2,6}$/u.test(t) && !flagText(t) ? `Ticker ${t} re-expanded as a joke name` : null;
+  return /^[\p{Lu}\p{N}]{2,6}$/u.test(t) ? `Ticker ${t} re-expanded as a joke name` : null;
 }
 
 /** How a coin's line names the narrative the tagger filed it under (COIN_LINE_FALLBACK=on): "Filed under: <title>". */
@@ -240,14 +239,13 @@ export const FILED_UNDER = "Filed under";
 /**
  * The line of a coin filed under the narrative `title` (the tagger's own lower-case phrase): "Filed under: warren
  * buffett tribute". Only the title is used, never the narrative's `about` or `kind` (they can name someone else). null
- * when the title is empty, flagged, or says nothing beyond the coin's own name: every word of it that carries substance
+ * when the title is empty or says nothing beyond the coin's own name: every word of it that carries substance
  * (STOP words aside) is a word of the coin's name or ticker ("fiona the hippo" for a coin named "Fiona the Hippo").
  */
-export function filedLine(title, { name = "", symbol = "" } = {}, flag = flagText) {
+export function filedLine(title, { name = "", symbol = "" } = {}) {
   // at most what keeps "Filed under: " and the title within the line caps (read here: post-lines.mjs imports this file)
   const t = cleanField(cleanText(typeof title === "string" ? title : "", HAPPENED_MAX - FILED_UNDER.length - 2));
   if (!hasWords(t)) return null;
-  try { if (flag(t)) return null; } catch { return null; }
   const own = new Set(wordsOf(`${name ?? ""} ${symbol ?? ""}`)), words = wordsOf(t).filter((w) => !STOP.has(w));
   if (!words.length || words.every((w) => own.has(w))) return null;
   return `${FILED_UNDER}: ${t}`;
@@ -269,15 +267,15 @@ export function filedLine(title, { name = "", symbol = "" } = {}, flag = flagTex
  * Its linked post's stored model line still comes before its post quoted (lib/coinrows.mjs #rowStoryLine keeps it).
  * Off (the default): exactly the lines above.
  */
-export function coinServerLine(f, { flag = flagText, fallback = false } = {}) {
-  const subject = nameSubject(f?.name, f?.symbol, flag);
+export function coinServerLine(f, { fallback = false } = {}) {
+  const subject = nameSubject(f?.name, f?.symbol);
   const desc = coinText(f?.description ?? ""), post = cleanPost(f?.post ?? ""), image = !!f?.image;
   const mk = (happened, source, quote = false) => ({ subject, happened, keys: [], by: "server", source, ...(quote ? { quote: true } : null) });
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }];
   if (!f?.read || f?.dropped || fallback) {
-    const d = desc ? quoteText(desc, coins, { flag }) : null;
+    const d = desc ? quoteText(desc, coins) : null;
     if (d && !lineVisual(d)) return mk(d, "description", true);
-    const p = post ? quoteText(f.post, coins, { flag }) : null;
+    const p = post ? quoteText(f.post, coins) : null;
     if (p && !lineVisual(p)) return mk(p, "post", true);
   }
   // A coin whose name spells out a known ticker as a joke (lib/entities.mjs checkParody, read by the tagger): that
@@ -286,7 +284,7 @@ export function coinServerLine(f, { flag = flagText, fallback = false } = {}) {
   if (joke) return mk(joke, "name");
   // COIN_LINE_FALLBACK=on: a read coin with nothing quoted is named by the narrative it is filed under. Source "name",
   // so it never heads a card of several coins (the card shows its narrative already); it heads a coin alone.
-  if (fallback && f?.read) { const fl = filedLine(f?.filedTitle, coins[0], flag); if (fl) return { ...mk(fl, "name"), filed: true }; }
+  if (fallback && f?.read) { const fl = filedLine(f?.filedTitle, coins[0]); if (fl) return { ...mk(fl, "name"), filed: true }; }
   if (f?.read || (!desc && !post && !image)) return mk(NO_STORY, "name");
   return mk(`${NOT_READ}: its ${listOf([desc && "description", image && "picture", post && "post"].filter(Boolean))}`, "name");
 }
@@ -296,14 +294,14 @@ export function coinServerLine(f, { flag = flagText, fallback = false } = {}) {
  * read, hadImg, dropped }` or null) when there is one, `by: "model"`; else coinServerLine over the facts `f` (`fallback`:
  * COIN_LINE_FALLBACK=on, passed through).
  */
-export function coinStoryLine(m, f, { flag = flagText, fallback = false } = {}) {
+export function coinStoryLine(m, f, { fallback = false } = {}) {
   const own = `${f?.name ?? ""} ${f?.symbol ?? ""}`;
   const l = m?.read ? storedLine(m.line, { own }) : null;
   if (l) return { subject: l.subject, happened: l.happened, keys: l.keys, by: "model", source: l.source };
   // a stored line refused on the way out (a picture's description) counts as dropped: the coin's own words may be quoted
   let refused = false;
   if (m?.read && m.line != null && !m.dropped) { try { const o = typeof m.line === "string" ? JSON.parse(m.line) : m.line; refused = !!o && !o.dropped && hasWords(o.happened); } catch { refused = false; } }
-  return coinServerLine({ ...f, read: !!m?.read, hadImg: !!m?.hadImg, dropped: !!m?.dropped || refused }, { flag, fallback });
+  return coinServerLine({ ...f, read: !!m?.read, hadImg: !!m?.hadImg, dropped: !!m?.dropped || refused }, { fallback });
 }
 
 /** Whether a story line is "name only" (it says nothing beyond the coin's name). */
@@ -319,13 +317,13 @@ const noiseLine = (l) => wordsOf(l.happened).length <= THIN_WORDS && isNoise(l.h
  * says most (lib/post-lines.mjs tellingQuote); else its description the same way, when it says something its name does
  * not; else the thin line, unless it is noise ("Deployed using j7tracker"). `f` as coinServerLine's.
  */
-export function newStoryLine(own, f, { flag = flagText } = {}) {
+export function newStoryLine(own, f) {
   const model = own?.by === "model" ? own : null;
   if (model && !thinLine(model)) return model;
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }], names = new Set(wordsOf(`${f?.name ?? ""} ${f?.symbol ?? ""}`));
   const quote = (text, source) => {
-    const q = text ? tellingQuote(text, coins, { flag }) : null;
-    return q && !lineVisual(q) && !linePromises({ happened: q }) && wordsOf(q).some((w) => !STOP.has(w) && !names.has(w)) ? { subject: nameSubject(f?.name, f?.symbol, flag), happened: q, keys: [], by: "server", source, quote: true } : null;
+    const q = text ? tellingQuote(text, coins) : null;
+    return q && !lineVisual(q) && !linePromises({ happened: q }) && wordsOf(q).some((w) => !STOP.has(w) && !names.has(w)) ? { subject: nameSubject(f?.name, f?.symbol), happened: q, keys: [], by: "server", source, quote: true } : null;
   };
   return quote(f?.post, "post") ?? quote(f?.description, "description") ?? (nameOnly(model) || noiseLine(model) ? null : model);
 }
@@ -340,7 +338,7 @@ const HOSTS = [
 ];
 const X_HOST = /(?:^|\.)(?:x|twitter)\.com$/;
 /** What a link is, read from its address alone ("a TikTok video", "the site example.com"): "a website" when it cannot be named, null when it is no web link at all. The address is a stranger's: lower case, letters, digits, dots and hyphens only, 40 characters at most. */
-function linkWords(url, flag) {
+function linkWords(url) {
   if (typeof url !== "string" || !url.trim() || url.length > 2048) return null;
   let u;
   try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(url.trim()) ? url.trim() : `https://${url.trim()}`); } catch { return null; }
@@ -351,23 +349,23 @@ function linkWords(url, flag) {
   const known = HOSTS.find(([re]) => re.test(host));
   if (known) return known[1].find(([re]) => re.test(u.pathname))?.[1] ?? known[2];
   if (X_HOST.test(host)) return /^\/i\/communities\//.test(u.pathname) ? "an X community" : "a page on X";
-  try { return flag(host) ? "a website" : `the site ${host}`; } catch { return "a website"; }
+  return `the site ${host}`;
 }
 /**
  * What a coin of the New list has, in the server's words, while it has no line to show: `{ k, text }` (`k`: the smaller
  * the more it says, so a card of several coins shows the best). Facts of its links only, never a guess at what they say. `f`:
- * `{ meta (its metadata row, or null), waiting (its metadata is still being read), failed (it was tried and could not be), post: { state, handle, text, flagged,
+ * `{ meta (its metadata row, or null), waiting (its metadata is still being read), failed (it was tried and could not be), post: { state, handle, text,
  * picture } | null (the X post it links; `state` lib/xposts.mjs: "ok", "none", "wait", "idle"), account (an X handle) }`.
  */
-export function linkFact(f, { flag = flagText } = {}) {
+export function linkFact(f) {
   const p = f?.post ?? null, m = f?.meta ?? null;
   if (p) {
     const by = /^[A-Za-z0-9_]{1,15}$/.test(p.handle ?? "") ? ` by @${p.handle}` : "";
-    if (p.state === "ok") return { k: 0, text: p.flagged || hasWords(cleanPost(p.text ?? "")) ? `links an X post${by}` : p.picture ? `links an X post${by} with only a picture` : `links an X post${by} with no words` };
+    if (p.state === "ok") return { k: 0, text: hasWords(cleanPost(p.text ?? "")) ? `links an X post${by}` : p.picture ? `links an X post${by} with only a picture` : `links an X post${by} with no words` };
     return { k: p.state === "wait" ? 1 : 2, text: p.state === "wait" ? "links an X post · reading it" : p.state === "none" ? "links an X post that cannot be read" : "links an X post · not read yet" };
   }
   if (/^[A-Za-z0-9_]{1,15}$/.test(f?.account ?? "")) return { k: 3, text: `links the X account @${f.account}` };
-  for (const url of [m?.website, m?.twitter, m?.telegram]) { const w = linkWords(url, flag); if (w) return { k: 4, text: `links ${w}` }; }
+  for (const url of [m?.website, m?.twitter, m?.telegram]) { const w = linkWords(url); if (w) return { k: 4, text: `links ${w}` }; }
   if (f?.waiting) return { k: 5, text: "reading its details" };
   if (f?.failed) return { k: 7, text: "its details could not be read" };
   return hasWords(coinText(m?.description ?? "")) ? { k: 6, text: "no post or link, only a description" } : { k: 7, text: "no description, post or link" };
@@ -390,7 +388,7 @@ export function linkFact(f, { flag = flagText } = {}) {
  * (lib/coinrows.mjs passes the runner's story: a minor member's line never does); with none of them saying more than
  * its name the card gets the shared-name header. Returns `{ line, mint }` (`mint` null for a name-only header).
  */
-export function headerLine(rows, { keep = null, title = null, familySymbol = null, grouped = false, from = null, flag = flagText } = {}) {
+export function headerLine(rows, { keep = null, title = null, familySymbol = null, grouped = false, from = null } = {}) {
   const list = (rows ?? []).filter((r) => r?.storyLine);
   const g = grouped ? ["ai_group"] : [];
   const bought = (r) => [Number(r.tf?.buyers) || 0, Number(r.buyers5m) || 0];
@@ -414,10 +412,10 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
     // a pair line (LORE_PAIR on) keeps what the page needs for its small print
     return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: l.filed === true && !g.length ? ["ai_group"] : g, ...(l.from === "pair" ? loreExtra(l) : null) } };
   }
-  const w = sharedWord(list.map((r) => ({ name: r.name, symbol: r.symbol })), flag);
-  const t = title ? nameSubject(title, null, flag) : "";
-  const fam = familySymbol ? nameSubject(null, familySymbol, flag) : "";
-  const subject = w?.word ?? (title && t !== "This coin" ? t.replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : fam && fam !== "This coin" ? `$${fam.replace(/^\$+/, "")}` : nameSubject(list[0].name, list[0].symbol, flag));
+  const w = sharedWord(list.map((r) => ({ name: r.name, symbol: r.symbol })));
+  const t = title ? nameSubject(title, null) : "";
+  const fam = familySymbol ? nameSubject(null, familySymbol) : "";
+  const subject = w?.word ?? (title && t !== "This coin" ? t.replace(/^\p{Ll}/u, (c) => c.toUpperCase()) : fam && fam !== "This coin" ? `$${fam.replace(/^\$+/, "")}` : nameSubject(list[0].name, list[0].symbol));
   // a filed line counts as NO_STORY here: the card of several coins shows its narrative already (header as without it)
   const h = list.map((r) => (r.storyLine.filed === true ? NO_STORY : r.storyLine.happened));
   // every coin not read yet (or with nothing at all), at least one not read: "Not read yet"; else "No story stated"
@@ -458,15 +456,15 @@ const loreExtra = (l) => (l && typeof l.from === "string" ? {
  * word beyond the coin's names and empty words. Returns `{ line, rung, trimmed }` (`rung`: "post" | "quoted" |
  * "description" | "site" | "pair" | "narrative") or null when no rung qualifies. The line: `{ subject, happened, keys: [],
  * by: "server", source, quote: true, from, handle?, linkKind?, host? }` (a pair line as said above). `ownOnly`: the coin's
- * own words only (its post, description and site: what a pair line may quote of a parent). Pure but for the block list.
+ * own words only (its post, description and site: what a pair line may quote of a parent). Pure.
  */
-export function loreLine(f, { flag = flagText, ownOnly = false } = {}) {
+export function loreLine(f, { ownOnly = false } = {}) {
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }], names = new Set(wordsOf(`${f?.name ?? ""} ${f?.symbol ?? ""}`));
-  const subject = nameSubject(f?.name, f?.symbol, flag);
+  const subject = nameSubject(f?.name, f?.symbol);
   const kind = typeof f?.linkKind === "string" && f.linkKind ? { linkKind: f.linkKind } : null;
   const okHandle = (h) => (typeof h === "string" && /^[A-Za-z0-9_]{1,15}$/.test(h) ? { handle: h } : null);
   const rung = (text, source, from, handle, min) => {
-    const r = typeof text === "string" && text ? loreQuote(text, coins, { flag, ...(min ? { min } : null) }) : null;
+    const r = typeof text === "string" && text ? loreQuote(text, coins, { ...(min ? { min } : null) }) : null;
     const q = r?.quote;
     if (!q || lineVisual(q) || linePromises({ happened: q }) || sideFact(q.replace(/^… /u, ""))) return null;
     if (!wordsOf(q).some((w) => !LORE_EMPTY.has(w) && !names.has(w) && /\p{L}/u.test(w))) return null;
@@ -479,9 +477,9 @@ export function loreLine(f, { flag = flagText, ownOnly = false } = {}) {
   };
   const out = rung(f?.post, "post", "post", f?.handle) ?? (ownOnly ? null : rung(f?.quoted, "quoted", "quoted", f?.quotedHandle)) ?? rung(f?.description, "description", "description", null, 2) ?? site();
   if (out || ownOnly) return out ?? null;
-  const pl = pairLine(f?.pair, subject, kind, flag);
+  const pl = pairLine(f?.pair, subject, kind);
   if (pl) return pl;
-  const fl = filedLine(f?.filedTitle, coins[0], flag);
+  const fl = filedLine(f?.filedTitle, coins[0]);
   return fl ? { line: { subject, happened: fl, keys: [], by: "server", source: "name", filed: true, from: "narrative", ...kind }, rung: "narrative", trimmed: false } : null;
 }
 
@@ -490,11 +488,11 @@ export function loreLine(f, { flag = flagText, ownOnly = false } = {}) {
  * with the parent's names (the same checks), cut to PAIR_TEXT_MAX characters at a word, under the parent's plain ticker.
  * null when anything is missing or the words do not pass.
  */
-function pairLine(p, subject, kind, flag) {
+function pairLine(p, subject, kind) {
   if (!p || typeof p !== "object" || typeof p.text !== "string" || typeof p.mint !== "string") return null;
   const sym = String(p.symbol ?? "").replace(/^\$+/, "");
   if (!/^[\p{L}\p{N}_.-]{1,20}$/u.test(sym)) return null;
-  const r = loreQuote(p.text.replace(/^… /u, ""), [{ name: p.name ?? "", symbol: sym }], { flag, min: 2 });
+  const r = loreQuote(p.text.replace(/^… /u, ""), [{ name: p.name ?? "", symbol: sym }], { min: 2 });
   let q = r?.quote;
   if (!q || lineVisual(q) || linePromises({ happened: q }) || sideFact(q.replace(/^… /u, ""))) return null;
   const cs = [...q];
@@ -518,13 +516,13 @@ export function lorePlaceholder(l) {
 }
 
 /** The kind of the link a coin has, for the chip beside its header: `{ kind, text }` (text "X post @h", "Instagram", "site example.com") or null. Read from addresses only, as linkFact. */
-export function linkKindOf(f, { flag = flagText } = {}) {
+export function linkKindOf(f) {
   const p = f?.post ?? null, m = f?.meta ?? null;
   const h = (x) => (/^[A-Za-z0-9_]{1,15}$/.test(x ?? "") ? x : null);
   if (p) { const by = h(p.handle); return { kind: "x_post", text: by ? `X post @${by}` : "X post" }; }
   if (h(f?.account)) return { kind: "x_account", text: `X @${f.account}` };
   for (const url of [m?.website, m?.twitter, m?.telegram]) {
-    const w = linkWords(url, flag);
+    const w = linkWords(url);
     if (!w) continue;
     const k = /TikTok/.test(w) ? ["tiktok", "TikTok"] : /YouTube/.test(w) ? ["youtube", "YouTube"] : /Reddit/.test(w) ? ["reddit", "Reddit"] : /Instagram/.test(w) ? ["instagram", "Instagram"]
       : /Telegram/.test(w) ? ["telegram", "Telegram"] : /GitHub/.test(w) ? ["github", "GitHub"] : /Wikipedia/.test(w) ? ["wikipedia", "Wikipedia"] : /X community/.test(w) ? ["x_community", "X community"]
@@ -553,16 +551,15 @@ export function honestFact(fact, kind = null) {
  * The header of a card led by a burst of one word (lib/stories.mjs `card.burst`, BURST_LINKS) while nothing has read its
  * coins: counts only, `{ subject: the word (`burst.word`, else the stem), happened: "6 new coins named for this word within 9 min, from 5 deployers", kind:
  * "thin", by: "server", quote: false, chips: ["burst"] }` ("within N min": from the first to the last of their launch times,
- * left out when fewer than two are known). null when the stem may not be shown or fewer than two coins carry it by name.
+ * left out when fewer than two are known). null when there is no stem or fewer than two coins carry it by name.
  * A model's line (a post's, a group line, a story header) takes its place once stored.
  */
-export function burstHeader(burst, { flag = flagText } = {}) {
+export function burstHeader(burst) {
   // the word as the coins wrote it (lib/burst-links.mjs shownWord); the stem is only a key and often no word (christma, trend)
   const shown = typeof burst?.word === "string" && burst.word ? burst.word : burst?.stem;
   const stem = typeof shown === "string" ? cleanField(cleanText(shown, SUBJECT_MAX)) : "";
   const named = Number(burst?.named) || 0, deps = Number(burst?.deployers) || 0;
   if (!stem || named < 2) return null;
-  try { if (flag(stem)) return null; } catch { return null; }
   const span = Number.isFinite(burst?.spanS) && burst.spanS >= 0 ? ` within ${Math.max(1, Math.ceil(burst.spanS / 60))} min` : "";
   const from = deps >= 2 ? `, from ${deps} deployers` : "";
   return { subject: stem, happened: `${named} new coins named for this word${span}${from}`, kind: "thin", by: "server", quote: false, chips: ["burst"] };

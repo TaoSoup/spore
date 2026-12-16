@@ -439,12 +439,12 @@ export class Attention {
     return n;
   }
 
-  /** Whether post `id` may be shown (stored, ok, with a handle, not flagged): the post store's own peek, no fetch queued; checked at most every POST_TTL_S. */
+  /** Whether post `id` may be shown (stored, ok, with a handle): the post store's own peek, no fetch queued; checked at most every POST_TTL_S. */
   #postOk(id, nowS) {
     const hit = this.posts.get(id);
     if (hit && nowS - hit.at < POST_TTL_S) return hit.ok;
     let ok = false;
-    try { const r = this.model.wakeups?.narrative?.posts?.peek?.(id); ok = !!(r && r.state === "ok" && r.handle && !r.flagged); } catch { ok = false; }
+    try { const r = this.model.wakeups?.narrative?.posts?.peek?.(id); ok = !!(r && r.state === "ok" && r.handle); } catch { ok = false; }
     this.posts.delete(id); this.posts.set(id, { ok, at: nowS });
     if (this.posts.size > POSTS_MAX) this.posts.delete(this.posts.keys().next().value);
     return ok;

@@ -1,6 +1,6 @@
 // The post-text fetcher (lib/xposts.mjs): the one URL it asks, the line and its pace, the daily cap kept in kv, the low
 // class, what each answer stores (or does not), pauses and the breaker, rechecks, restarts, the asked_at touch, the
-// prune, flagged texts and the caps on what is kept in memory; and link reading (tests 21-28): the one t.co request with
+// prune, no word check (rows the old check blanked are read again) and the caps on what is kept in memory; and link reading (tests 21-28): the one t.co request with
 // redirects not followed and only the Location read, what a Location may lead to, the quoted post through the same embed
 // call and day, the chain from stored rows only, retries, the link reads' own pause, restarts and the prune.
 // A fake fetch answers real Responses (so the capped body read streams); a fake clock; sqlite in memory. No network.
@@ -59,7 +59,7 @@ test("1. one endpoint: the oEmbed URL carries only the id's digits, accept + a g
   assert.deepEqual(init.headers, { accept: "application/json", "user-agent": "spore-posts/1" });
   assert.equal(init.redirect, "error");
   assert.ok(init.signal instanceof AbortSignal);
-  assert.deepEqual(x.peek(id), { id, state: "ok", handle: "tradfi", text: "Hello world", flagged: false, fetchedAt: NOW_S, askedAt: NOW_S, recheckAt: NOW_S + RECHECK_NEW_S });
+  assert.deepEqual(x.peek(id), { id, state: "ok", handle: "tradfi", text: "Hello world", fetchedAt: NOW_S, askedAt: NOW_S, recheckAt: NOW_S + RECHECK_NEW_S });
   for (const bad of ["abc", "0123", "12345678901234567890", "1&url=https://evil.example", "", null, 123, undefined, {}]) {
     assert.equal(x.want(bad), "stopped", String(bad));
     assert.equal(x.canQueue(bad), "stopped");
@@ -436,7 +436,7 @@ test("10. rechecks: a young post after 3 days, an old one after 14; a due record
   assert.equal(x.want(edited), "ok");
   await x.idle();
   const t1 = nowS(clock);
-  assert.deepEqual(x.peek(young), { id: young, state: "none", handle: null, text: null, flagged: false, fetchedAt: t1, askedAt: t1, recheckAt: t1 + RECHECK_GONE_S });
+  assert.deepEqual(x.peek(young), { id: young, state: "none", handle: null, text: null, fetchedAt: t1, askedAt: t1, recheckAt: t1 + RECHECK_GONE_S });
   assert.deepEqual([x.peek(edited).handle, x.peek(edited).text, x.peek(edited).recheckAt - t1], ["renamed", "second text", RECHECK_NEW_S]);
   clock.t += (RECHECK_OLD_S - RECHECK_NEW_S) * 1000;
   assert.equal(x.want(old), "ok");
@@ -547,26 +547,54 @@ test("13. prune: rows not asked for 30 days go, and past the row cap the least r
   db.close();
 });
 
-test("14. a flagged text is stored empty with its flag (the handle is kept), for good: a restart does not bring the text back", async () => {
+// The owner's two posts (Dec 16): crude words, stored and shown in full. Nothing is ever withheld for its words.
+const OWNER_POSTS = [
+  "GOOGLE MEMECOIN GOING VIRAL\n\nIf you ask Google to make an image of a coin it makes this retarded looking LibertyCoin\n\nPeople are posting on X and saying how bad it looks and making memes of it!\n\nLiterally a memecoin made by Google",
+  "bro everyone is dying in doomsday\n\nthor, spiderman, antman\n\nshit is gonna be so viral i swear like when half the people died in infinity war",
+];
+test("14. no word check: a crude text is stored and given in full (a `flag` option is ignored); a row the old check blanked is read again through the line and its budgets", async () => {
   const db = new Db(":memory:");
-  const [bad, good] = [idAt(3600, 1), idAt(3600, 2)];
-  const seen = [];
-  const flag = (text) => { seen.push(text); return /blocked/.test(text); };
-  const a = make({ answer: (id) => json(embed(id, { text: id === bad ? "a blocked word" : "a fine text" })), opts: { db, flag } });
-  a.x.want(bad); a.x.want(good); await a.x.idle();
-  assert.deepEqual(seen, ["a blocked word", "a fine text"], "asked once per stored post");
-  assert.deepEqual([a.x.peek(bad).state, a.x.peek(bad).handle, a.x.peek(bad).text, a.x.peek(bad).flagged], ["ok", "tradfi", "", true]);
-  assert.deepEqual([a.x.peek(good).text, a.x.peek(good).flagged, a.x.snapshot().flagged], ["a fine text", false, 1]);
+  const [p1, p2] = [idAt(3600, 1), idAt(3600, 2)];
+  const html = (t) => t.replace(/\n/g, "<br>");
+  const texts = { [p1]: OWNER_POSTS[0], [p2]: OWNER_POSTS[1] };
+  const a = make({ answer: (id) => json(embed(id, { handle: id === p1 ? "PetalSoI" : "lilbruhfish", text: html(texts[id]) })), opts: { db, flag: () => true } });
+  a.x.want(p1); a.x.want(p2); await a.x.idle();
+  for (const id of [p1, p2]) {
+    const r = a.x.peek(id);
+    assert.equal(r.state, "ok");
+    assert.equal(r.text, parseOembed(embed(id, { handle: r.handle, text: html(texts[id]) }), id).text, "the text as X gave it, every word kept");
+    assert.ok(!("flagged" in r), "a record has no flag");
+    assert.equal(db.db.prepare("SELECT flagged FROM x_posts WHERE id = ?").get(id).flagged, 0);
+  }
+  assert.match(a.x.peek(p1).text, /retarded looking LibertyCoin/);
+  assert.match(a.x.peek(p2).text, /shit is gonna be so viral/);
+  assert.equal(a.x.snapshot().flagged, undefined, "no flagged counter");
   a.x.stop();
-  const row = db.db.prepare("SELECT text, flagged FROM x_posts WHERE id = ?").get(bad);
-  assert.deepEqual([row.text, row.flagged], ["", 1]);
-  const b = make({ clock: a.clock, opts: { db } });
-  assert.deepEqual([b.x.peek(bad).text, b.x.peek(bad).flagged, b.x.peek(bad).handle], ["", true, "tradfi"]);
-  // a flag that throws hides the text
-  const c = make({ opts: { flag: () => { throw new Error("no list"); } } });
-  c.x.want(good); await c.x.idle();
-  assert.deepEqual([c.x.peek(good).text, c.x.peek(good).flagged], ["", true]);
-  b.x.stop(); c.x.stop(); db.close();
+  // A row the old word check stored (flagged 1, text ""): read as not stored, so the next ask queues it like a post never
+  // read (a New ask too, which never re-reads a stored post), one request through the line; the answer overwrites it.
+  const old = idAt(3600, 3);
+  db.xpostSet({ id: old, state: "ok", handle: "lilbruhfish", text: "", flagged: true, fetchedAt: NOW_S - 600, askedAt: NOW_S - 600, recheckAt: NOW_S + RECHECK_NEW_S });
+  const b = make({ clock: a.clock, answer: (id) => json(embed(id, { handle: "lilbruhfish", text: html(OWNER_POSTS[1]) })), opts: { db, daily: 1000, newDaily: 50 } });
+  assert.equal(b.x.peek(old), null, "never given as an empty text");
+  assert.equal(b.x.look(old), null);
+  assert.equal(b.x.state(old), "idle", "not stored: it is due a read");
+  assert.equal(b.x.want(old, { low: "new" }), "ok", "queued for a re-read, as a New ask");
+  await b.x.idle();
+  assert.equal(b.fetch.calls.length, 1, "one request, through the normal line");
+  assert.equal(b.x.snapshot().newUsed, 1, "counted against the New list's daily cap");
+  assert.match(b.x.peek(old).text, /^bro everyone is dying in doomsday/);
+  assert.deepEqual({ ...db.db.prepare("SELECT text IS NOT NULL AND text != '' AS has, flagged FROM x_posts WHERE id = ?").get(old) }, { has: 1, flagged: 0 });
+  assert.equal(b.x.want(old, { low: "new" }), "cached", "stored now: not asked again");
+  b.x.stop();
+  // the re-read goes through the day's budget: with the day spent, nothing is fetched
+  const old2 = idAt(3600, 4);
+  db.xpostSet({ id: old2, state: "ok", handle: "PetalSoI", text: "", flagged: true, fetchedAt: NOW_S - 600, askedAt: NOW_S - 600, recheckAt: NOW_S + RECHECK_NEW_S });
+  db.kvSet("xpostCalls", { day: Math.floor(a.clock.now() / 86_400_000), used: 5, newUsed: 0 });
+  const c = make({ clock: a.clock, opts: { db, daily: 5 } });
+  assert.equal(c.x.want(old2), "budget");
+  await c.x.idle();
+  assert.equal(c.fetch.calls.length, 0, "no burst past the budget");
+  c.x.stop(); db.close();
 });
 
 test("15. without a database the answers live in memory only; stop() ends a wait and a request in flight", async () => {
@@ -738,13 +766,13 @@ test("24. the chain: the post a quoted post itself quotes is given only when its
   x.stop();
 });
 
-test("25. a link that cannot be read is tried again after 10 min, 1 h and 6 h, then left; a quoted post that is gone or flagged gives no text", async () => {
+test("25. a link that cannot be read is tried again after 10 min, 1 h and 6 h, then left; a quoted post that is gone gives no text, a crude one is given like any other", async () => {
   assert.deepEqual(LINK_RETRY_S, [600, 3_600, 21_600]);
   const P = idAt(3600, 1), G = idAt(3600, 2), GONE = idAt(7200, 3), F = idAt(3600, 4), BAD = idAt(7200, 5);
   const w = linkWorld({
     posts: { [P]: { handle: "p", text: `SENDING 5%${tco("9IXTi6yoBB")}` }, [G]: { handle: "g", text: `look${tco("Gone1")}` }, [F]: { handle: "f", text: `look${tco("Flag1")}` }, [BAD]: { handle: "b", text: "a blockedword here" } },
     links: { Gone1: `https://x.com/a/status/${GONE}`, Flag1: `https://x.com/b/status/${BAD}` },
-    opts: { flag: (t) => t.includes("blockedword") },
+    opts: { flag: () => true },
   });
   const { x, clock } = w;
   x.want(P); await x.idle();
@@ -773,11 +801,11 @@ test("25. a link that cannot be read is tried again after 10 min, 1 h and 6 h, t
     assert.deepEqual([ww.x.quoteOf(id).state, ww.calls.length], ["unread", 2], String(n));
     ww.x.stop();
   }
-  // the quoted post is gone (a 404 from the embed call), or its text is flagged: the link is read, there is no text
+  // the quoted post is gone (a 404 from the embed call): the link is read, there is no text; a crude quoted post is given in full
   x.want(G); x.want(F); await x.idle();
   x.quoteOf(G); x.quoteOf(F); await x.idle();
-  assert.deepEqual([x.linkOf(G).kind, x.quoteOf(G).state, x.quoteOf(G).quoted, x.quoteOf(G).retry, x.quoteOf(F).retry], ["post", "unread", null, false, false], "a quoted post that is gone or flagged is not waited for");
-  assert.deepEqual([x.linkOf(F).kind, x.peek(BAD).flagged, x.quoteOf(F).state, x.quoteOf(F).quoted], ["post", true, "unread", null], "a flagged text is never given");
+  assert.deepEqual([x.linkOf(G).kind, x.quoteOf(G).state, x.quoteOf(G).quoted, x.quoteOf(G).retry, x.quoteOf(F).retry], ["post", "unread", null, false, false], "a quoted post that is gone is not waited for");
+  assert.deepEqual([x.linkOf(F).kind, x.quoteOf(F).state, x.quoteOf(F).quoted?.text], ["post", "ok", "a blockedword here"], "no word check: the quoted text is given");
   x.stop();
 });
 

@@ -14,7 +14,7 @@
 //   at most PER_HOUR requests an hour. A header stays shown until its rewrite is stored.
 // - checkHeader: `name` 1-4 words (SUBJECT_MAX characters), `claim` at most HAPPENED_MAX characters and WORDS_MAX words,
 //   through lib/post-lines.mjs checkLine against the joined member evidence (every name and number grounded in it; no
-//   hype, price, link, day word, blocked word), lib/coin-lines.mjs linePromises and lineVisual; and `name` is never a
+//   hype, price, link, day word), lib/coin-lines.mjs linePromises and lineVisual; and `name` is never a
 //   handle of a post the story links. A refused answer is stored as refused (no header) until a material change.
 // - No model header: fallbackTitle (no model): the subject's title, else the narrative most of its coins carry, else
 //   the leading named thing, else the coins' shared word; never a handle.
@@ -34,7 +34,6 @@ import { accessSync, constants as FS } from "node:fs";
 import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, cleanText, postSays, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
 import { checkLine, cleanField, keepKeys, sharedWord, wordCount, SUBJECT_MAX, HAPPENED_MAX, WORDS_MAX, WORDS_TARGET, THIN_WORDS, KEYS_MAX, KEY_WORDS_MAX } from "./post-lines.mjs";
 import { linePromises, lineVisual, NOT_READ } from "./coin-lines.mjs";
-import { flagText } from "./narrative.mjs";
 
 export const MEMBERS_MAX = 8, POSTS_MAX = 3, POST_CHARS = 280, NAME_WORDS = 4;
 /** A rewrite needs this long since the last write (s); at most PER_HOUR requests an hour. */
@@ -337,7 +336,6 @@ export const HEADER_FIX_HINTS = Object.freeze({
   price: "a price or money figure: leave it out",
   link: "a link, handle, hashtag or ticker: leave it out",
   day: "yesterday / today / tomorrow: leave the day out",
-  blocked: "a word that may not be shown: leave it out",
   source: "\"Quoted post\" was written but the story has no quoted post: leave it out",
   attribution: "an opinion must say whose word it is with its verb (\"Posts claim ...\")",
   repeat: "the claim opens with the name again: the page prints \"name: claim\", so start with what happened",
@@ -383,7 +381,7 @@ export function readReply(text) {
 /**
  * Why a header may not be shown, or null: "name" (empty, over NAME_WORDS words or SUBJECT_MAX characters), "handle"
  * (the name is a handle of a linked post), "empty" / "long" (the claim), a lib/post-lines.mjs checkLine reason
- * ("ungrounded", "number", "hype", "price", "link", "day", "blocked", "meta", "subject"), "promise" or "visual".
+ * ("ungrounded", "number", "hype", "price", "link", "day", "meta", "subject"), "promise" or "visual".
  */
 export function checkHeader(ans, input, { checks = false } = {}) {
   const name = typeof ans?.name === "string" ? ans.name.trim() : "", claim = typeof ans?.claim === "string" ? ans.claim.trim() : "";
@@ -509,7 +507,7 @@ export function thinHeader(card, input) {
  */
 export function fallbackTitle(card, { handles = [], things = [] } = {}) {
   const hs = new Set([card?.post?.handle, ...handles].filter(Boolean).map(handleKey));
-  const ok = (t) => typeof t === "string" && /[\p{L}\p{N}]/u.test(t) && !hs.has(handleKey(t)) && !flagText(t);
+  const ok = (t) => typeof t === "string" && /[\p{L}\p{N}]/u.test(t) && !hs.has(handleKey(t));
   if (ok(card?.subject?.title)) return card.subject.title;
   const n = new Map();
   for (const r of card?.coins ?? []) {

@@ -52,7 +52,7 @@ import { PostLines, planOf, postBlock, BATCH, LOCAL_LINE_EXAMPLES, shownKind } f
 import { StoryHeaders, headerInput, headerHash, readReply as readHeaderReply, LOCAL_HEADER_EXAMPLES } from "../lib/story-headers.mjs";
 import { coinStoryLine, storedLine, COIN_LINE_SHOWN } from "../lib/coin-lines.mjs";
 import { GAVE_UP, estimateInputTokens } from "../lib/narrtags.mjs";
-import { postOf, postTime, flagText } from "../lib/narrative.mjs";
+import { postOf, postTime } from "../lib/narrative.mjs";
 import { XPosts } from "../lib/xposts.mjs";
 import { LATEST_SLACK_S } from "../lib/story-updates.mjs";
 // the Ollama client is the tagger's own (NARRATIVE_LOCAL); the replay's readers and loop are shared, not copied
@@ -377,7 +377,7 @@ export async function runProbe(opts, { fetchFn = globalThis.fetch, clientFactory
       const wanted = new Set(lineRows.map((r) => String(r.post_id)));
       const { coinsOf, hintQ, store } = postSources(db, wanted);
       // X in memory, from the file only: a fetch here would be a bug, so it throws and is counted
-      const xp = new XPosts({ perMin: 1, daily: 2, db: store, fetch: async (u) => { xFetches.push(String(u).slice(0, 40)); throw new Error("the probe sends nothing to X"); }, now, sleep: () => Promise.resolve(), log: { info() {}, warn() {} }, flag: (t) => flagText(t) });
+      const xp = new XPosts({ perMin: 1, daily: 2, db: store, fetch: async (u) => { xFetches.push(String(u).slice(0, 40)); throw new Error("the probe sends nothing to X"); }, now, sleep: () => Promise.resolve(), log: { info() {}, warn() {} } });
       const linkRowQ = has("post_links") ? db.prepare("SELECT to_kind, to_post_id, host FROM post_links WHERE post_id = ?") : null;
       const results = new Map(), byKey = new Map(), timing = new Map(), sentAges = new Map();
       const factory = timedFactory(base, { numCtx: o.numCtx, clock, onCall: ({ req, err, ms, overCtx: over }) => {

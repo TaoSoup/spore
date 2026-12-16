@@ -135,7 +135,7 @@
 // TagEngine is the one tagging path (request, checks, store); the server's NarrTags queues coins for it and
 // scripts/narrative-replay.mjs runs stored coins through it with a store in memory.
 import { readFileSync, accessSync, constants as FS } from "node:fs";
-import { flagText, postOf, parsePost } from "./narrative.mjs";
+import { postOf, parsePost } from "./narrative.mjs";
 import { SOL_MINT } from "./jupiter.mjs";
 import { isPng, readThumb, makeLogo } from "./thumbs.mjs";
 import { COIN_LINE_VERSION, COIN_LINE_SHOWN, readCoinLine, checkCoinLine, checkGroupLine, storedLine } from "./coin-lines.mjs";
@@ -397,7 +397,7 @@ export function xWords(link) {
 /**
  * A narrative title as it may be stored and shown: lower case, letters, digits, spaces and & ' - only (so no URL,
  * handle, control character or emoji survives), at most TITLE_WORDS words and TITLE_MAX characters. "" when nothing
- * usable is left (fewer than two letters or digits) or a word of it is on the block list.
+ * usable is left (fewer than two letters or digits). No word is ever refused for being crude or offensive.
  */
 export function cleanTitle(s) {
   if (typeof s !== "string" || s.length > 400) return "";
@@ -408,7 +408,7 @@ export function cleanTitle(s) {
   while (words.length > 1 && words.join(" ").length > TITLE_MAX) words.pop();
   t = [...words.join(" ")].slice(0, TITLE_MAX).join("").trim();
   if ((t.match(/[\p{L}\p{N}]/gu) ?? []).length < 2) return "";
-  return flagText(t) ? "" : t;
+  return t;
 }
 const singular = (w) => (w.length > 4 && w.endsWith("ies") ? `${w.slice(0, -3)}y` : w.length > 3 && w.endsWith("s") && !/(ss|us|is)$/.test(w) ? w.slice(0, -1) : w);
 /** What two titles must share to be one narrative: their words without case, punctuation, plural endings and articles. */
@@ -651,7 +651,7 @@ line is the coin's headline: WHO OR WHAT it is about and WHY NOW (an event, a pe
 - A claim about the world is never stated as plain fact: its verb says whose word it is ("Project claiming to break Bitcoin keys in public"; "Calls itself the first AI influencer on Mars").
 - keys: 1 to 3 phrases of 1 to 4 words copied word for word from happened: the names and the concrete thing, never the whole sentence.
 - Every name and number must be written in the coin's name, symbol, description, site, x or post, or be a known name you recognise in its picture.
-- Never: a price, market cap or money figure; praise or a prediction (moon, gem, bullish, runner, 10x, next big, safe); a call to trade; a link, @handle, #hashtag or $ticker; "yesterday", "today" or "tomorrow"; an insult or accusation against a named person. Never describe the request ("unclear").
+- Never: a price, market cap or money figure; praise or a prediction (moon, gem, bullish, runner, 10x, next big, safe); a call to trade; a link, @handle, #hashtag or $ticker; "yesterday", "today" or "tomorrow". Never state an insult or accusation against a named person as fact: say whose words it is with the verb ("X calls Y ..."). Never describe the request ("unclear").
 - When nothing states a story (a bare word or ticker, a slogan, launcher text, a picture of nothing known), happened is "" and keys is []: do not guess. The server then says so itself.
 - The line is independent of kind: a coin answered "none" still gets its line when a story is stated.
 
@@ -3204,7 +3204,7 @@ export class NarrTags {
     const { name, symbol } = model.nameOf(mint), meta = model.metaFor(c);
     let post = null;
     const pid = postOf(meta);
-    if (pid && this.posts) { try { const p = this.posts.peek(pid); if (p?.state === "ok" && !p.flagged && p.text) post = { handle: p.handle, text: p.text }; } catch { /* no post text */ } }
+    if (pid && this.posts) { try { const p = this.posts.peek(pid); if (p?.state === "ok" && p.text) post = { handle: p.handle, text: p.text }; } catch { /* no post text */ } }
     const q = c.quoteMint;
     let parent = null;
     // Only a coin of the index is a parent: USDC or another plain quote asset has no story and says nothing about the coin.

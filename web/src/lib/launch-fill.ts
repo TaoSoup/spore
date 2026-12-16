@@ -45,7 +45,7 @@ export const SUGGEST_TICKER_MAX = 10;
 
 /// A short clean name from a post: its first line or sentence, without links, @mentions, the # of hashtags, emoji and
 /// symbols, cut on a word boundary to at most NAME_MAX characters (UTF-16 units, as the form counts them; never half a
-/// letter: styled letters such as math bold are first folded to plain ones, NFKC). Empty text (a post of media only, a blocked word):
+/// letter: styled letters such as math bold are first folded to plain ones, NFKC). Empty text (a post of media only):
 /// the author's handle. "" when there is nothing usable.
 export function nameFromPost(text: string | null | undefined, handle?: string | null): string {
   let t = String(text ?? "").normalize("NFKC")

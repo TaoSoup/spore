@@ -484,7 +484,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
   // PAR wakes: 50 wallets on its three old children
   const E = [0, 1, 2].map((i) => w.coin(mintN(190 + i), `E${i}`));
   for (let i = 0; i < 50; i++) w.trade(E[i % 3], `w${i}`, T0 + i);
-  // two SOL roots and a coin under another parent link post X; one links a flagged post, one a post nothing is stored of
+  // two SOL roots and a coin under another parent link post X; one links a post that is gone (404), one a post nothing is stored of
   const Q = w.coin(mintN(2, 1), "QPAR", { parent: null, createdAt: OLD - DAY });
   const R = [w.coin(mintN(200), "R0", { parent: null }), w.coin(mintN(201), "R1", { parent: null }), w.coin(mintN(202), "R2", { parent: Q })];
   for (const m of R) links(m, X);
@@ -500,7 +500,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
   w.trade(UN, "un0", T0 + 64, { usd: 20 }); // a coin Spore does not track: its wallet is no tracked buyer
   for (const m of [F, U, L]) w.trade(m, `o${m.slice(0, 4)}`, T0 + 62, { usd: 30 });
   for (let i = 0; i < 3; i++) w.trade(TINY, `t${i}`, T0 + 63, { usd: 2 });
-  const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "big news", flagged: false }], [BAD, { id: BAD, state: "ok", handle: "rude", text: "", flagged: true }]]);
+  const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "big news", flagged: false }], [BAD, { id: BAD, state: "none", handle: null, text: null }]]);
   const asked = [];
   const posts = { peek: (id) => records.get(id) ?? null, canQueue: (id) => (records.has(id) ? "cached" : "ok"), want: (id, o) => { asked.push([id, o?.low, o?.reserve]); return "ok"; }, state: () => "wait", snapshot: () => ({}), start() {}, stop() {} };
   w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
@@ -525,7 +525,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     const [fam, post] = b.cards;
     assert.deepEqual([fam.post, fam.family.mint, fam.family.symbol, typeof fam.family.image, fam.family.startedAt >= T0 && fam.family.startedAt <= T0 + 100], [null, PAR, "PAR", "string", true]);
     assert.deepEqual([post.post, post.family], [{ id: X, handle: "poster", text: "big news", at: T0 - 600, url: postUrl(X) }, null]);
-    assert.deepEqual(b.loose.map((r) => r.symbol).sort(), ["FLAG", "LOOSE", "UNSEEN"], "a flagged post and one nothing is stored of make no card");
+    assert.deepEqual(b.loose.map((r) => r.symbol).sort(), ["FLAG", "LOOSE", "UNSEEN"], "a gone post and one nothing is stored of make no card");
     assert.deepEqual(b.dust.map((r) => [r.symbol, r.reason, r.safety.state]), [["TINY", "tiny", "unknown"]]);
     assert.ok(asked.some(([id, low, reserve]) => id === UNSEEN && low === false && reserve === POST_RESERVE), "the unstored post of a top row is asked for at full priority, keeping the coin-page reserve");
     // every row is a trending row: the same fields, the safety facts filled
@@ -561,7 +561,7 @@ test("GET /api/stories: the trending rows as cards (a waking family, a post coin
     const on = await again({ fresh: false, unread: "on" });
     const uc = on.cards.find((c) => c.key === UNSEEN);
     assert.deepEqual([uc?.kind, uc?.coins.map((r) => r.symbol).sort(), uc?.post], ["post", ["LOOSE", "UNSEEN"], { id: UNSEEN, handle: null, text: "", at: T0 - 400, url: postUrl(UNSEEN), unread: true }]);
-    assert.ok(on.loose.some((r) => r.symbol === "FLAG"), "a flagged post still makes no card");
+    assert.ok(on.loose.some((r) => r.symbol === "FLAG"), "a gone post still makes no card");
     // BURST_DATED and STANDING_AFFAIRS alone attach the heads; health carries their counters
     await again({ fresh: false, unread: "off", dated: "shadow", affairs: "on" });
     const hs = (await app.get("/api/health")).body.coinRows.storyHeads;
@@ -597,8 +597,8 @@ test("stories: a waking family whose chosen post may be shown joins that post's 
   let b = await w.rows.stories("1h");
   assert.deepEqual(b.cards.map((c) => [c.kind, c.key, c.post.handle, c.family.mint, c.buyers5m, c.coinsN]), [["post", X, "poster", PAR, 51, 3]], "E2 links nothing: it comes with its family");
   assert.equal(await w.rows.stories("1h"), b, "served while the snapshot is current");
-  // the post gets flagged: the family keeps a card, without the post
-  records.get(X).flagged = true; records.get(X).text = "";
+  // the post is deleted (404): the family keeps a card, without the post
+  records.set(X, { id: X, state: "none", handle: null, text: null });
   w.wk.forget();
   b = await w.rows.stories("1h");
   assert.deepEqual(b.cards.map((c) => [c.kind, c.key, c.post, c.coinsN]), [["family", PAR, null, 3]]);
@@ -686,11 +686,11 @@ test("stories with post lines: a post of a few words is not sent to a model (the
   assert.equal(c.quoted.id, Q);
   assert.equal(w.model.db.lineGet(X).quotedId, Q);
   assert.equal(calls.length, 1);
-  // the post gets flagged: the family keeps a card without a post, headed by its coins' story lines (no counted sentence)
-  records.get(X).flagged = true; records.get(X).text = "";
+  // the post is deleted (404): the family keeps a card without a post, headed by its coins' story lines (no counted sentence)
+  records.set(X, { id: X, state: "none", handle: null, text: null });
   c = await build();
   assert.deepEqual([c.kind, c.post, c.line.subject, c.line.by, c.line.happened.match(/^(?:No story yet|Not read yet)/) != null, "n" in c.line, "quoted" in c], ["family", null, "$PAR", "server", true, false, false]);
-  assert.deepEqual(c.coins.slice(0, 2).map((r) => r.storyLine.happened), ["No story yet", "No story yet"], "a flagged post is no post of the coin's own");
+  assert.deepEqual(c.coins.slice(0, 2).map((r) => r.storyLine.happened), ["No story yet", "No story yet"], "a deleted post is no post of the coin's own");
   assert.equal(calls.length, 1, "no model call for any of the server's lines");
   lines.stop();
   w.close();

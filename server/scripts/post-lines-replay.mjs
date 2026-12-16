@@ -41,7 +41,7 @@ import { pathToFileURL } from "node:url";
 import { PostLines, serverLine, planOf, wordCount, LINE_RULES_VERSION, BATCH, PER_MIN, CAPS } from "../lib/post-lines.mjs";
 import { XPosts } from "../lib/xposts.mjs";
 import { DEFAULT_MODEL, priceOf } from "../lib/narrtags.mjs";
-import { flagText, postOf, postTime } from "../lib/narrative.mjs";
+import { postOf, postTime } from "../lib/narrative.mjs";
 import { SOL_MINT } from "../lib/jupiter.mjs";
 
 const DEFAULTS = { maxUsd: 1, perMin: PER_MIN, maxLinks: 300, linkGapMs: 4_000, dryRun: false };
@@ -197,7 +197,7 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
     const { coinsOf, hintQ, store } = postSources(db, wanted);
     const perMin = Math.max(1, Math.round(60_000 / Math.max(500, o.linkGapMs)));
     // Link and quoted-post reads are the low class: they stop at half the day, so the day is twice --max-links.
-    const xp = new XPosts({ perMin, daily: Math.max(2, Math.floor(o.maxLinks) * 2), db: store, fetch: o.dryRun ? async () => { throw new Error("a dry run sends nothing"); } : fetch, now, sleep: (ms) => sleep(ms), log: { info() {}, warn() {} }, flag: (t) => flagText(t) });
+    const xp = new XPosts({ perMin, daily: Math.max(2, Math.floor(o.maxLinks) * 2), db: store, fetch: o.dryRun ? async () => { throw new Error("a dry run sends nothing"); } : fetch, now, sleep: (ms) => sleep(ms), log: { info() {}, warn() {} } });
     const quiet = { info() {}, warn: (m) => print(String(m)) };
     const posts = old.map((r) => {
       const id = String(r.post_id), p = xp.peek(id);

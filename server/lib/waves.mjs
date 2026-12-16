@@ -10,7 +10,7 @@
 // C = 1, so an unseen word's prior is 1.5 / N_base, recorded on every row as c_missing), it forms when n >= 5,
 // n >= 3 max(e, 1), the Poisson tail P(X >= n | e) <= 1e-4, its carriers have 3+ distinct contexts (fix F: the rest of the
 // name once the feature, filler and digits are gone, all bare names counting as one; "~other" for a split), and the
-// feature passes flagText (fix N). Rules v2, the clone path: a burst of one exact name from many unrelated wallets is the
+// feature is never refused for its words (fix N removed Dec 16: owner rule, nothing is blocked for crude text). Rules v2, the clone path: a burst of one exact name from many unrelated wallets is the
 // clearest single story ("Zerocoin" by 48 creators in an hour, e = 1.34), so when every test passes but the contexts, it
 // still forms with n >= 10 creators, n >= 10 max(e, 1) and a tail <= 1e-8, as kind "clone" (key w:clone-...); a near
 // miss keeps fail "ctx" when the clone path fails too. Only carriers that hold the feature in the name count: a
@@ -156,10 +156,10 @@ function topK(map, k) {
 export class NameWaves {
   /**
    * `db` (lib/db.mjs), `model` (read only: tracked flag, metadata, held trades), `counts` (lib/name-counts.mjs NameCounts:
-   * the baseline and the hourly counts), `flag(text)` (flagText), `now()` ms.
+   * the baseline and the hourly counts), `now()` ms. (A `flag` option is ignored: no word is ever refused.)
    */
-  constructor({ db, model = null, counts = null, flag = () => false, now = Date.now, log = console, cfg = {} } = {}) {
-    Object.assign(this, { db, model, counts, flag, now, log });
+  constructor({ db, model = null, counts = null, now = Date.now, log = console, cfg = {} } = {}) {
+    Object.assign(this, { db, model, counts, now, log });
     this.cfg = { ...WAVE_DEFAULTS, ...cfg };
     this.posts = null; this.narr = null; this.gate = null;
     this.a = []; this.c6 = 0; this.c24 = 0; this.seq = 0;   // the ring of launches (24 h), arrival order, and the two window cursors
@@ -174,7 +174,7 @@ export class NameWaves {
     this.walletsHeld = 0;
     this.bufL = []; this.bufO = []; this.dirty = new Set();
     this.hold = []; this.held = new Set(); this.holding = true; this.releasing = false;
-    this.flagCache = new Map(); this.testsH = null; this.testsSet = new Set(); this.flaggedSet = new Set();
+    this.testsH = null; this.testsSet = new Set();
     this.timers = []; this.trimTimers = new Set(); this.evBusy = false; this.started = false; this.stopped = false;
     this.jobs = []; this.jobRun = null;                      // sliced jobs: formation back-fills, companion passes, the hourly refresh
     this.hourMark = null;
@@ -389,11 +389,6 @@ export class NameWaves {
   #windowSeq(w) { const L = this.a[w === 0 ? this.c6 : this.c24]; return L ? L.i : Infinity; }
 
   // ---------------------------------------------------------------- formation
-  #flagged(f) {
-    let v = this.flagCache.get(f);
-    if (v === undefined) { try { v = !!this.flag(f); } catch { v = false; } if (this.flagCache.size < 50_000) this.flagCache.set(f, v); }
-    return v;
-  }
   /** The current baseline share of `f` and its prior: `{ share, C, missing }`, or null without a baseline. */
   #shareNow(f) {
     const b = this.counts?.base;
@@ -423,13 +418,7 @@ export class NameWaves {
       if (t.pass) { best = { w, n, e, NW, ctx, tail: t.tail, via: t.via }; break; }
       if (!near && n >= this.cfg.nearRatio * Math.max(e, 1)) near = { w, n, e, NW, ctx, tail: t.tail ?? poissonTail(n, e), fail: t.fail };
     }
-    if (best && this.#flagged(F.f)) {
-      // fix N: a flagged anchor is counted and writes nothing
-      const k = `${Math.floor(nowS / 3600)}:${F.f}`;
-      if (!this.flaggedSet.has(k)) { this.flaggedSet.add(k); this.stats.waves.flagged++; }
-      return null;
-    }
-    if (!best) { if (near && !this.#flagged(F.f)) this.#nearMiss(F, near, sn, nowS); return null; }
+    if (!best) { if (near) this.#nearMiss(F, near, sn, nowS); return null; }
     if (!prev && this.open.size >= this.cfg.openMax) { this.stats.caps.openWaves++; return null; }
     return prev ? this.#reopen(prev, F, best, share, nowS, L) : this.#form(F, best, sn, share, base, nowS, L);
   }
@@ -851,7 +840,7 @@ export class NameWaves {
     this.#advance(nowS);
     const h = Math.floor(nowS / 3600);
     if (this.hourMark == null) this.hourMark = h;
-    if (h > this.hourMark) { this.#job(this.#hourlyGen(this.hourMark)); this.flagCache.clear(); this.flaggedSet.clear(); this.hourMark = h; }
+    if (h > this.hourMark) { this.#job(this.#hourlyGen(this.hourMark)); this.hourMark = h; }
     this.#ends(nowS);
     this.flush();
   }

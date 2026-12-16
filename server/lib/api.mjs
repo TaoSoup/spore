@@ -719,7 +719,7 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
     const rec = posts.peek(p.id);
     if (rec && (rec.state === "ok" || rec.state === "none")) {
       const ok = rec.state === "ok";
-      return res.json({ id: p.id, state: rec.state, handle: ok ? rec.handle ?? null : null, text: ok ? (rec.flagged ? "" : rec.text ?? "") : null });
+      return res.json({ id: p.id, state: rec.state, handle: ok ? rec.handle ?? null : null, text: ok ? rec.text ?? "" : null });
     }
     // A fill asks at low priority (never the first half of the fetcher's line or of its day, which the posts coins link
     // keep), on its own per-IP allowance (RATE_POSTFILL, not /api/narrative's) and a server-wide POST_FILL_DAILY a UTC
@@ -857,8 +857,8 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
       if (p?.kind === "narrative") { const n = db.narrGet(p.id); return { kind: "narrative", title: n?.title ?? "A tagged story", theme: n?.theme ?? null }; }
       if (p?.kind === "post") {
         let r = null; try { r = posts?.peek?.(p.id) ?? null; } catch { r = null; }
-        // only a stored, readable, unflagged post is quoted (the stories cards' rule)
-        if (r && r.state === "ok" && r.handle && !r.flagged) return { kind: "post", title: String(r.text ?? "").slice(0, 280), handle: r.handle, url: postUrl(p.id) };
+        // only a stored, readable post is quoted (the stories cards' rule)
+        if (r && r.state === "ok" && r.handle) return { kind: "post", title: String(r.text ?? "").slice(0, 280), handle: r.handle, url: postUrl(p.id) };
         return { kind: "post", title: "An X post", handle: null, url: null };
       }
       if (p?.kind === "family") { const { name, symbol } = model.nameOf(key); return { kind: "family", title: symbol ? `$${symbol} family` : name ? `${name} family` : "A family", mint: key }; }

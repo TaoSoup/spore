@@ -17,7 +17,7 @@
 //   readable quoted post (a bare link, "Sending 10%", a reaction; a script written without spaces counts two characters
 //   as a word). For those cards, and for a post the model answered "thin" for, the server writes the line itself
 //   (serverLine, no model, no "AI" chip): the poster's own words in quote marks when they are not noise, hold no
-//   prediction, promise of gain or call to buy (QUOTE_REFUSE) and pass the block list and the hype and price checks
+//   prediction, promise of gain or call to buy (QUOTE_REFUSE) and pass the hype and price checks
 //   (quoteText). Otherwise the card is headed by its coins' own story lines (lib/coin-lines.mjs headerLine, set by
 //   lib/coinrows.mjs); the counted sentence ("3 of 4 coins are named Ansem") is gone: it told a reader nothing. A post
 //   whose link is not read yet (never tried, or failed with a retry scheduled) waits for it, at most LINK_WAIT_MS.
@@ -44,12 +44,12 @@
 //   They go in as JSON strings inside a marked block, the instructions say to treat them as data, and whatever comes
 //   back is only ever two short checked strings and a kind from our list: nothing from the model is run, fetched or put
 //   in a URL. Six strangers' cards share a request, so a card with any field that reads like an instruction
-//   (INSTRUCTION_RE) never joins a batch: it is asked alone. A field the block list flags is not sent. And a line must
+//   (INSTRUCTION_RE) never joins a batch: it is asked alone. No field is held back for crude or offensive words. And a line must
 //   be grounded in its own card (above), so a card cannot hand another card a subject it does not name.
 // - With each line the model names its KEY PHRASES (keys: 1 to 3 short phrases copied from the sentence, the names and
 //   the thing that is new, which the page marks so they are caught first). They are checked like everything else it
-//   writes (keepKeys): a phrase not written in the sentence, too long, the whole sentence, overlapping another or
-//   flagged is dropped, never the line. Stored with the line (post_lines.keys); rows from before have none.
+//   writes (keepKeys): a phrase not written in the sentence, too long, the whole sentence or overlapping another is
+//   dropped, never the line. Stored with the line (post_lines.keys); rows from before have none.
 // - The server, not the model, says where a line came from, as chip codes stored with it (lineFacts): "ai" on every
 //   model line, "via_quoted" when the sentence says "Quoted post", "names_quoted" / "names_chain" when a name in the
 //   line is written only in the quoted or the chain post, "mismatch" for a post that does not name the coin.
@@ -59,7 +59,6 @@
 //   ("rate_limited", "auth", ...), never by a provider's or the SDK's own words.
 import { accessSync, constants as FS } from "node:fs";
 import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
-import { flagText } from "./narrative.mjs";
 import { knownReader } from "./posters.mjs";
 import { sideFact } from "./lore.mjs";
 export { sayText };
@@ -432,7 +431,6 @@ export const FIX_HINTS = Object.freeze({
   link: "a link, @handle, #hashtag or $TICKER: leave it out",
   day: "yesterday / today / tomorrow: leave the day out",
   ungrounded: "the subject, or a name in happened, is not written in post, quoted, chain or a coin name: use only names those texts have, written as they write them (no short form spelled out, no platform, place or person you inferred)",
-  blocked: "a word that may not be shown: leave it out",
 });
 
 /**
@@ -454,13 +452,13 @@ export const KEYS_MAX = 3, KEY_WORDS_MAX = 4, KEY_CHARS_MAX = 40;
  * names and the concrete thing that is new, "Cupsey", "Top Floor Boss"), as the server keeps them: never trusted, every
  * one checked against the sentence it marks. A phrase is kept only when it is a string that, cleaned like the other
  * fields (cleanField), has a letter or digit, is 1 to KEY_WORDS_MAX words and at most KEY_CHARS_MAX characters, is not
- * the whole sentence (punctuation aside: some word of the sentence must stand outside it), passes the block list, and is written in `happened` (any case) on word boundaries with its first
+ * the whole sentence (punctuation aside: some word of the sentence must stand outside it), and is written in `happened` (any case) on word boundaries with its first
  * such place not overlapping a phrase kept before it. At most KEYS_MAX, in the order they stand in the sentence, each
  * as the sentence writes it (its case), so the page finds it again with a plain search. A bad phrase is dropped
  * silently: it never refuses the line (a line without keys is shown plain). [] for anything else (no array, an empty
- * sentence: a thin answer). Pure but for `flag` (lib/narrative.mjs flagText).
+ * sentence: a thin answer). Pure. No word is ever dropped for being crude or offensive (owner rule).
  */
-export function keepKeys(raw, happened, { flag = flagText } = {}) {
+export function keepKeys(raw, happened) {
   if (!Array.isArray(raw) || typeof happened !== "string" || !hasWords(happened)) return [];
   const whole = happened.trim().toLowerCase(), spans = [];
   for (const k of raw) {
@@ -468,9 +466,6 @@ export function keepKeys(raw, happened, { flag = flagText } = {}) {
     if (typeof k !== "string") continue;
     const t = cleanField(k, { stop: true }), words = t.split(/\s+/).filter(Boolean);
     if (!hasWords(t) || words.length > KEY_WORDS_MAX || len(t) > KEY_CHARS_MAX || t.toLowerCase() === whole) continue;
-    let bad = true;
-    try { bad = !!flag(t); } catch { bad = true; }
-    if (bad) continue;
     const m = new RegExp(`(?<![\\p{L}\\p{N}])${words.map(esc).join("\\s+")}(?![\\p{L}\\p{N}])`, "iu").exec(happened);
     if (!m) continue;
     const s = m.index, e = s + m[0].length;
@@ -502,7 +497,7 @@ const ownNamesOf = (src) => [src?.coinName, src?.coinSymbol, ...(Array.isArray(s
  * card's own coin name is taken out first: any of its names or tickers from the subject, a name of two or more words
  * from the sentence, so a coin called "safe inu" can be named and "it is safe" still fails), "price" (a currency sign
  * before a digit, or a figure beside a money or market word), "link" (a URL, an @handle, a #hashtag or a $TICKER),
- * "day" (yesterday, today, tomorrow), "blocked" (a word of the block list, lib/narrative.mjs flagText) and
+ * "day" (yesterday, today, tomorrow) and
  * "ungrounded" (a content word of the subject, or a name in the sentence, that no text, handle or coin name has) and, last, "repeat"
  * (rules 4: happened opens with the subject again, repeatsSubject). Pure.
  */
@@ -534,7 +529,6 @@ export function checkLine(line, postText, src = {}) {
   if (PRICE_RE.test(both)) return "price";
   if (LINK_RE.test(both)) return "link";
   if (DAY_RE.test(both)) return "day";
-  if (flagText(both)) return "blocked";
   if (!isGrounded(subject, happened, `${postText ?? ""} ${quoted?.text ?? ""} ${chain?.text ?? ""} ${names} ${src?.handle ?? ""} ${quoted?.handle ?? ""} ${chain?.handle ?? ""}`.toLowerCase())) return "ungrounded";
   if (repeatsSubject(subject, happened)) return "repeat";
   return null;
@@ -617,12 +611,12 @@ export function keepNumbers(text) {
 /**
  * The names of a source text a line is expected to keep one of: its @handles and $tickers (bare), and its capitalised
  * words (Title or mixed case; ALL CAPS ones only in a post that is not mostly shouted), never the first word of a
- * sentence unless the next one is capitalised too ("Elon Musk says") or it is in mixed case ("SpaceX"), never a small word (NAME_STOP) or a flagged one.
+ * sentence unless the next one is capitalised too ("Elon Musk says") or it is in mixed case ("SpaceX"), never a small word (NAME_STOP).
  * Once each, any case.
  */
-export function keepNames(text, { flag = flagText } = {}) {
+export function keepNames(text) {
   const raw = String(text ?? "").replace(/(?:[a-z][a-z0-9+.-]*:\/\/|(?<![\p{L}\p{N}])www\.)\S+|(?<![\p{L}\p{N}])[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+\/\S*/giu, " "), out = [], seen = new Set();
-  const add = (w) => { const k = w.toLowerCase(); if (len(w) < 2 || NAME_STOP.has(k) || seen.has(k)) return; let bad = true; try { bad = !!flag(w); } catch { bad = true; } if (bad) return; seen.add(k); out.push(w); };
+  const add = (w) => { const k = w.toLowerCase(); if (len(w) < 2 || NAME_STOP.has(k) || seen.has(k)) return; seen.add(k); out.push(w); };
   for (const m of raw.matchAll(/[@$]([\p{L}\p{N}_]{2,20})/gu)) add(m[1]);
   const s = raw.replace(/[@$#][\p{L}\p{N}_]+/gu, " ");
   const all = wordsOf(s).filter((w) => /\p{L}/u.test(w)), caps = (w) => /\p{Lu}/u.test(w) && !/\p{Ll}/u.test(w) && len(w) >= 2;
@@ -639,12 +633,12 @@ export function keepNames(text, { flag = flagText } = {}) {
  * What a checked line left out of its source text (POST_LINES_KEEP=on): `{ numbers, names }` (what the source has, in
  * order), or null when it keeps one of the numbers (if any) and one of the names (when there are two or more). `line`:
  * `{ subject, happened }`; a number is kept as numbersOf reads it ("2 mill" and "2 million" are both "2"), a name when the
- * line (any case) has it. Pure but for `flag`.
+ * line (any case) has it. Pure.
  */
-export function keepMissing(line, source, { flag = flagText } = {}) {
+export function keepMissing(line, source) {
   const both = `${line?.subject ?? ""} : ${line?.happened ?? ""}`, lower = both.toLowerCase();
   const nums = keepNumbers(source), have = new Set(numbersOf(both));
-  const names = keepNames(source, { flag });
+  const names = keepNames(source);
   const lostNums = nums.length > 0 && !nums.some((n) => have.has(n));
   const lostNames = names.length >= 2 && !names.some((w) => grounded(w, lower));
   return lostNums || lostNames ? { numbers: lostNums ? nums : [], names: lostNames ? names : [] } : null;
@@ -704,11 +698,11 @@ const capFirst = (s) => s.replace(/^\p{Ll}/u, (ch) => ch.toUpperCase());
 
 /**
  * The word most coins of a card share in their names or tickers: `{ word, n }` (`n`: how many coins carry it, two or
- * more), or null. Words of 3+ characters that are not small or generic words and that the block list lets through
- * (`flag`); most coins first, then the longer word, then the one met first. Written as a coin wrote it: a form that is
+ * more), or null. Words of 3+ characters that are not small or generic words (no word is ever refused for being
+ * crude or offensive); most coins first, then the longer word, then the one met first. Written as a coin wrote it: a form that is
  * not all capitals when one exists (first letter raised), else the ticker's (a long one as "Ansem", a short one as it is).
  */
-export function sharedWord(coins, flag = flagText) {
+export function sharedWord(coins) {
   const by = new Map();
   let i = 0;
   for (const c of coins ?? []) {
@@ -724,9 +718,6 @@ export function sharedWord(coins, flag = flagText) {
   }
   const best = [...by.values()].filter((e) => e.n >= 2).sort((a, b) => b.n - a.n || len(b.k) - len(a.k) || a.first - b.first);
   for (const e of best) {
-    let flagged = true;
-    try { flagged = !!flag(e.k); } catch { flagged = true; }
-    if (flagged) continue;
     const forms = [...e.forms].sort((a, b) => b[1] - a[1]);
     const mixed = forms.find(([f]) => f !== f.toUpperCase() && f !== f.toLowerCase()) ?? forms.find(([f]) => f !== f.toUpperCase());
     const word = mixed ? (mixed[0] === mixed[0].toLowerCase() ? capFirst(mixed[0]) : mixed[0]) : len(e.k) > 4 ? capFirst(e.k) : forms[0][0];
@@ -734,17 +725,16 @@ export function sharedWord(coins, flag = flagText) {
   }
   return null;
 }
-/** A subject the server may show from a stranger's or a model's words: clean, with a letter or digit, not flagged; else "". */
-function okName(s, flag, max = 40) {
+/** A subject the server may show from a stranger's or a model's words: clean, with a letter or digit; else "". */
+function okName(s, max = 40) {
   const t = cleanField(cleanText(s, max));
-  if (!hasWords(t)) return "";
-  try { return flag(t) ? "" : t; } catch { return ""; }
+  return hasWords(t) ? t : "";
 }
 /** The coin as the subject of a line the server writes: its ticker ("$JOB"), so a random coin name ("Patrick",
  * "Customer") never reads as what a story is about; else its name; the first coin that may be shown; "" when nothing may. */
-function leadSubject(coins, flag) {
-  for (const c of coins ?? []) { const sym = okName(c?.symbol, flag, CAPS.coinSymbol); if (sym) return `$${sym.replace(/^\$+/, "")}`; }
-  for (const c of coins ?? []) { const name = okName(c?.name, flag); if (name) return name; }
+function leadSubject(coins) {
+  for (const c of coins ?? []) { const sym = okName(c?.symbol, CAPS.coinSymbol); if (sym) return `$${sym.replace(/^\$+/, "")}`; }
+  for (const c of coins ?? []) { const name = okName(c?.name); if (name) return name; }
   return "";
 }
 
@@ -760,18 +750,18 @@ export function plainQuote(text) {
 /**
  * The poster's (or a coin's) own words as the server may show them in quote marks, cut to QUOTE_MAX, or null: QUOTE_MIN_WORDS
  * or more words (links aside); when THIN_WORDS or fewer, not noise (isNoise); the WHOLE text has no prediction, promise of
- * gain or call to buy (QUOTE_REFUSE); the shown part passes the block list (`flag`), the hype check (the coins' own names
+ * gain or call to buy (QUOTE_REFUSE); the shown part passes the hype check (the coins' own names
  * of two or more words taken out first) and the price check. `coins`: `[{ name, symbol }]`. The text is read in its
  * plain form first (plainQuote: full-width and styled letters as ordinary ones, "Ｂｉｌｌｉｏｎｓ" and "𝐁𝐢𝐥𝐥𝐢𝐨𝐧𝐬" as
  * "Billions", one space between words), so it is checked and shown as a reader would type it. Never throws.
  */
-export function quoteText(text, coins = [], { flag = flagText, min = QUOTE_MIN_WORDS } = {}) {
+export function quoteText(text, coins = [], { min = QUOTE_MIN_WORDS } = {}) {
   text = plainQuote(text);
   const say = postText(text), wc = countWords(say);
   if (wc < min || (wc <= THIN_WORDS && isNoise(say))) return null;
   const shown = cutTo(say, QUOTE_MAX);
   try {
-    if (quoteRefused(sayText(text)) || flag(shown) || HYPE_RE.test(stripNames(shown, ownNamesOf({ coins }).filter((nm) => wordsOf(nm).length >= 2))) || PRICE_RE.test(shown)) return null;
+    if (quoteRefused(sayText(text)) || HYPE_RE.test(stripNames(shown, ownNamesOf({ coins }).filter((nm) => wordsOf(nm).length >= 2))) || PRICE_RE.test(shown)) return null;
   } catch { return null; }
   return shown;
 }
@@ -796,7 +786,7 @@ const CALL_RE = /(?<![\p{L}\p{N}])(?:sell\s+(?:your|ur|the|everything)|put\s+(?:
  * those words in view, and one led in by a colon from its start ("He never said this: ..."). "… " leads when words before it were left out.
  * The refusals are quoteText's own, over the WHOLE text as ever (QUOTE_REFUSE), then over the words shown. Never throws.
  */
-export function tellingQuote(text, coins = [], { flag = flagText, min = QUOTE_MIN_WORDS } = {}) {
+export function tellingQuote(text, coins = [], { min = QUOTE_MIN_WORDS } = {}) {
   if (typeof text !== "string") return null;
   try {
     const raw = text.replace(GLUED_RE, " ").replace(TOOL_WORDS_RE, "\n");
@@ -812,7 +802,7 @@ export function tellingQuote(text, coins = [], { flag = flagText, min = QUOTE_MI
     if (i < 0) return null;
     let say = all[i];
     for (let j = i + 1; j < all.length && countWords(say) < 5 && len(say) + 1 + len(all[j]) <= QUOTE_MAX; j++) say += ` ${all[j]}`;
-    const shown = quoteText(say.replace(/[\s:;,–—-]+$/u, ""), coins, { flag, min });
+    const shown = quoteText(say.replace(/[\s:;,–—-]+$/u, ""), coins, { min });
     if (shown && DENY_RE.test(whole) && !DENY_RE.test(shown)) return null;
     return shown && i > 0 ? `… ${shown}` : shown;
   } catch { return null; }
@@ -835,13 +825,13 @@ export const bareCall = (q) => typeof q === "string" && countWords(q.replace(/^�
  * may not be quoted LEFT OUT instead of the whole text refused. `{ quote, trimmed }` or null.
  * - First tellingQuote as ever; its answer stands unless it is only a side fact (`skip`, lib/lore.mjs sideFact).
  * - Else the text's sentences (tellingQuote's own split) that hold a prediction, a call to buy, a promise (QUOTE_REFUSE,
- *   CALL_RE), hype or price words, block-list words (`flag`), or are a side fact, are dropped; the rest falls into runs
+ *   CALL_RE), hype or price words, or are a side fact, are dropped; the rest falls into runs
  *   of sentences that stood next to each other, and tellingQuote is asked of each run in turn, first to last. The first
  *   answer wins (`trimmed: true`), marked "… " when words before it were left out. Sentences are never joined across a
  *   dropped one, nor out of order.
  * - Every rule of tellingQuote still holds over the WHOLE text: a text that denies something (DENY_RE) is quoted only with
  *   those words in view, and nothing after a colon lead-in ("He never said this: ...") is quoted; the words shown pass
- *   quoteText's checks themselves (block list, hype, price, length) and are no side fact.
+ *   quoteText's checks themselves (hype, price, length) and are no side fact.
  * `min`: the fewest words a quote has (QUOTE_MIN_WORDS; a description may say "Solana wojak": 2). Never throws.
  */
 /** A sentence its link was cut from mid-way ("The first-ever LLM model for https://t.co/x." reads "The first-ever LLM model for"): it ends in a small word that needs another after it. */
@@ -850,11 +840,11 @@ const DANGLING_RE = /(?<![\p{L}\p{N}])(?:for|of|with|by|into|from|via|the|a|an|a
 // sentence ("what people ask for", "what it stands for", "made of").
 const DANGLING_OK_RE = /(?:…|\.\.\.)\s*$|(?<![\p{L}\p{N}])(?:ask(?:s|ed|ing)?|look(?:s|ed|ing)?|wait(?:s|ed|ing)?|vot(?:e|es|ed|ing)|car(?:e|es|ed|ing)|stand(?:s|ing)?|stood|known|paid|pay(?:s|ing)?|go(?:es|ing)?|went|full|out|part|one|all|most|some|none|built|call(?:s|ed|ing)?|fight(?:s|ing)?|fought|live[sd]?|living|died?|dying|hope[sd]?|hoping|wish(?:es|ed|ing)?|search(?:es|ed|ing)?|work(?:s|ed|ing)?|come[s]?|came|apply|applied|account(?:s|ed)?)\s+(?:for|of|with|by|from|into)\s*[.!?]*\s*$/iu;
 export const dangling = (q) => typeof q === "string" && !DANGLING_OK_RE.test(q) && DANGLING_RE.test(q.replace(/^… /u, ""));
-export function loreQuote(text, coins = [], { flag = flagText, skip = sideFact, min = QUOTE_MIN_WORDS } = {}) {
+export function loreQuote(text, coins = [], { skip = sideFact, min = QUOTE_MIN_WORDS } = {}) {
   if (typeof text !== "string") return null;
   try {
     text = text.replace(GLUED_RE, " ").replace(LAUNCH_LEAD_RE, "\n");
-    const first = tellingQuote(text, coins, { flag, min });
+    const first = tellingQuote(text, coins, { min });
     if (first && !skip(first.replace(/^… /u, "")) && !bareCall(first) && !dangling(first)) return { quote: first, trimmed: false };
     const raw = text.replace(GLUED_RE, " ").replace(TOOL_WORDS_RE, "\n");
     const whole = sayText(plainQuote(raw));
@@ -862,7 +852,7 @@ export function loreQuote(text, coins = [], { flag = flagText, skip = sideFact, 
     const pieces = raw.split(PIECE_RE).map((p) => ({ cut: postText(plainQuote(p)), full: sayText(plainQuote(p)) })).filter((x) => hasWords(x.cut));
     const all = pieces.map((x) => x.cut), full = pieces.map((x) => x.full);
     const multi = ownNamesOf({ coins }).filter((nm) => wordsOf(nm).length >= 2);
-    const bad = all.map((p, k) => { const w = full[k] ?? p; try { return quoteRefused(w) || CALL_RE.test(w) || HYPE_RE.test(stripNames(w, multi)) || PRICE_RE.test(w) || !!flag(w) || !!skip(p) || bareCall(p) || dangling(p); } catch { return true; } });
+    const bad = all.map((p, k) => { const w = full[k] ?? p; try { return quoteRefused(w) || CALL_RE.test(w) || HYPE_RE.test(stripNames(w, multi)) || PRICE_RE.test(w) || !!skip(p) || bareCall(p) || dangling(p); } catch { return true; } });
     if (!bad.some(Boolean)) return null; // nothing to leave out: tellingQuote's answer was the whole story
     const led = (k) => all.slice(0, k).some((p) => /[:：]$/u.test(p) && !OPENER_RE.test(p));
     const denies = DENY_RE.test(whole);
@@ -875,7 +865,7 @@ export function loreQuote(text, coins = [], { flag = flagText, skip = sideFact, 
       let t = e;
       while (t > s && /[:：]$/u.test(all[t - 1]) && !OPENER_RE.test(all[t - 1])) t--;
       if (t === s) return null;
-      const q = tellingQuote(all.slice(s, t).join("\n"), coins, { flag, min });
+      const q = tellingQuote(all.slice(s, t).join("\n"), coins, { min });
       const body = q ? q.replace(/^… /u, "") : null;
       if (body && !(denies && !DENY_RE.test(body)) && !skip(body) && !bareCall(body) && !dangling(body)) return { quote: s > 0 || body !== q ? `… ${body}` : body, trimmed: true };
       s = e;
@@ -895,15 +885,15 @@ export function loreQuote(text, coins = [], { flag = flagText, skip = sideFact, 
  * There is no counted sentence any more ("3 of 4 coins are named Semi" told a reader nothing): a card with nothing to
  * quote is headed by its coins' own story lines instead (lib/coin-lines.mjs headerLine, lib/coinrows.mjs). Pure.
  */
-export function serverLine(c, { flag = flagText } = {}) {
+export function serverLine(c) {
   const coins = Array.isArray(c?.coins) ? c.coins : [], n = coins.length;
   const rows = Number.isInteger(c?.rows) && c.rows >= 0 ? Math.min(c.rows, n) : n, many = rows >= 2;
   if (!c?.post) return null;
-  const shown = quoteText(c.post.text, coins, { flag });
+  const shown = quoteText(c.post.text, coins);
   if (!shown) return null;
-  const title = okName(c?.title, flag);
-  const w = many ? sharedWord(coins, flag) : null;
-  const s = (w?.word ?? (many && title ? capFirst(title) : "")) || leadSubject(coins, flag);
+  const title = okName(c?.title);
+  const w = many ? sharedWord(coins) : null;
+  const s = (w?.word ?? (many && title ? capFirst(title) : "")) || leadSubject(coins);
   if (!s) return null;
   const aiTitle = !w && many && !!title && !!c?.titleAi;
   return { subject: s, happened: shown, kind: "thin", by: "server", quote: true, chips: c?.grouped || aiTitle ? ["ai_group"] : [] };
@@ -1086,7 +1076,6 @@ export function coinText(s) {
 }
 /** The coins of an offer: `coins`, or the one coin its older fields name (`coinName`, `coinSymbol`). */
 const coinsOf = (p) => (Array.isArray(p?.coins) ? p.coins : p?.coinName || p?.coinSymbol ? [{ name: p.coinName, symbol: p.coinSymbol }] : []);
-const unflagged = (v) => { try { return v && !flagText(v) ? v : ""; } catch { return ""; } };
 
 /**
  * One card as the model reads it (plain data, every field cleaned and capped): `{ n, post: { by, text, age_days? },
@@ -1095,7 +1084,7 @@ const unflagged = (v) => { try { return v && !flagText(v) ? v : ""; } catch { re
  * chain: { handle, text, at } | null, linkKind, coins: [{ name, symbol, parent, text }], hint, fix }` (an offer's
  * fields; `coinName` / `coinSymbol` / `narrativeTitle` are read as one coin and the hint). Texts go without their
  * links (postText). `age_days` is whole days at `nowS`, left out when the time is unknown; `year` the post's UTC year.
- * A quoted or chain post without words, and any field the block list flags, is left out (the chain only beside a
+ * A quoted or chain post without words is left out (the chain only beside a
  * quoted post; `link_kind` only without one). At most CAPS.coins coins. `fix` is the plain-words hint of a checkLine
  * reason (FIX_HINTS), on a card asked again after its line was refused. What is in the block is exactly what the
  * checks take as evidence (evidenceOf).
@@ -1106,7 +1095,7 @@ export function postBlock(p, n, nowS) {
   const a = age(p?.at);
   if (a != null) o.post.age_days = a;
   const side = (x, cap, withAge) => {
-    const text = unflagged(postText(x?.text, cap));
+    const text = postText(x?.text, cap);
     if (!hasWords(text)) return null;
     const s = { by: cleanText(x?.handle, CAPS.handle), text }, d = age(x?.at);
     if (withAge && d != null) s.age_days = d;
@@ -1121,12 +1110,12 @@ export function postBlock(p, n, nowS) {
   const coins = [];
   for (const k of coinsOf(p)) {
     if (coins.length >= CAPS.coins) break;
-    const e = {}, put = (key, v) => { if (unflagged(v)) e[key] = v; };
+    const e = {}, put = (key, v) => { if (v) e[key] = v; };
     put("name", cleanText(k?.name, CAPS.coinName)); put("symbol", cleanText(k?.symbol, CAPS.coinSymbol)); put("parent", cleanText(k?.parent, CAPS.coinSymbol)); put("text", coinText(k?.text));
     if (e.name || e.symbol) coins.push(e);
   }
   if (coins.length) o.coins = coins;
-  const hint = unflagged(cleanText(p?.hint ?? p?.narrativeTitle, CAPS.hint));
+  const hint = cleanText(p?.hint ?? p?.narrativeTitle, CAPS.hint);
   if (hint) o.hint = hint;
   // a keep re-ask (POST_LINES_KEEP=on): what the line left out, in our words (keepHint)
   if (p?.fix === "keep" && typeof p.keepHint === "string") o.fix = p.keepHint;
@@ -1507,7 +1496,7 @@ export class PostLines {
   #lacksQuote(rec, info) {
     if (!REASK_STATES.has(rec?.state) || rec.quotedId != null) return false;
     const q = info?.quoted;
-    return typeof info?.text === "string" && typeof q?.id === "string" && !!q.id && hasWords(unflagged(postText(q.text)));
+    return typeof info?.text === "string" && typeof q?.id === "string" && !!q.id && hasWords(postText(q.text));
   }
   /**
    * Whether a settled row may be asked once more under the current rules (LINE_RULES_VERSION) now: a line ("ok") made

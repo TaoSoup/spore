@@ -29,10 +29,9 @@
 //   cover the known umbrellas from the first hour, the days rule the rest once 4 days exist. Fixed rules over counted
 //   rows; memoised 10 minutes.
 //
-// Text from coins is data: names are cleaned (cleanText, no $ticker, @handle or link, not flagText) before anything
+// Text from coins is data: names are cleaned (cleanText, no $ticker, @handle or link; never refused for crude or offensive words) before anything
 // is stored, and nothing here is fetched, run or put in a URL.
 import { evidenceOf } from "./coin-lines.mjs";
-import { flagText } from "./narrative.mjs";
 import { cleanText, REF_KINDS, REFS_MAX, REFS_VERSION, NARR_KINDS, ABOUT_MAX } from "./narrtags.mjs";
 import { NEVER } from "../scripts/subject-replay.mjs";
 import { aliasDistinctive, wordsAgree } from "./alias-rule.mjs";
@@ -76,7 +75,7 @@ export function entityKey(name) {
   return (t.match(/[\p{L}\p{N}]/gu) ?? []).length >= 2 ? t : "";
 }
 
-/** A name as it may be stored: one clean line, at most NAME_MAX characters, no $ticker, @handle or link, not flagged; "" otherwise. */
+/** A name as it may be stored: one clean line, at most NAME_MAX characters, no $ticker, @handle or link; "" otherwise. */
 export function cleanName(s) {
   const t = cleanText(s, NAME_MAX + 1);
   if (!t || [...t].length > NAME_MAX || LINKISH.test(t) || !entityKey(t)) return "";
@@ -109,21 +108,19 @@ export function spanIn(span, d) {
 /**
  * A ref the model gave for coin `d` (a tagger description), checked: `{ ref: { id, name, kind, span }, why: null }` or
  * `{ ref: null, why }` with why "missing" (not an object), "name" (no usable name: empty, too long, a $ticker, @handle
- * or link), "flag" (block list), "kind" (not one of REF_KINDS) or "span" (2-60 characters, found in the coin's text;
+ * or link), "kind" (not one of REF_KINDS) or "span" (2-60 characters, found in the coin's text;
  * with its picture sent a non-person ref may go without one, its span then null).
  */
 export function checkRef(raw, d, { picture = false } = {}) {
   if (!raw || typeof raw !== "object") return { ref: null, why: "missing" };
   if (typeof raw.name !== "string") return { ref: null, why: "name" };
-  const rawName = cleanText(raw.name, 400);
-  if (rawName && flagText(rawName)) return { ref: null, why: "flag" };
   const name = cleanName(raw.name);
   if (!name) return { ref: null, why: "name" };
   if (!REF_KINDS.includes(raw.kind)) return { ref: null, why: "kind" };
   const span = cleanText(typeof raw.span === "string" ? raw.span : "", SPAN_MAX + 1);
   const n = [...span].length;
   let kept = null;
-  if (n >= SPAN_MIN && n <= SPAN_MAX && !flagText(span) && spanIn(span, d)) kept = span;
+  if (n >= SPAN_MIN && n <= SPAN_MAX && spanIn(span, d)) kept = span;
   else if (!(picture && raw.kind !== "person")) return { ref: null, why: "span" };
   const id = Number.isInteger(raw.id) && raw.id > 0 ? raw.id : 0;
   return { ref: { id, name, kind: raw.kind, span: kept }, why: null };
@@ -132,18 +129,17 @@ export function checkRef(raw, d, { picture = false } = {}) {
 /**
  * A reply's narrative kind for coin `d` (NARRATIVE_KIND; docs/NARRATIVE-PROFILES-SPEC.md 2), checked: `{ nk, about, why }`.
  * `nk` not one of NARR_KINDS is "other". `about` (cleanName, at most ABOUT_MAX characters, no $ticker, @handle or
- * link, not flagged) is kept when it appears as whole words in the coin's own name, description or post (spanIn, as a
+ * link) is kept when it appears as whole words in the coin's own name, description or post (spanIn, as a
  * ref's span), or when it is (by entityKey) the name of one of `refs` (`[{ name }]`: this coin's named things that passed
  * checkRef; the stored name is used then). A name seen only in the picture is never kept because of `nk`: the model can
  * write a person's name under any kind, and a person is never named from a picture; it stands only as a ref that passed
  * checkRef (which takes no person from a picture). `picture` is accepted and not used. Otherwise `about` is null and
- * `why` says why ("flag", "name", "span"); "" given is null with why null. `nk` stands either way.
+ * `why` says why ("name", "span"); "" given is null with why null. `nk` stands either way.
  */
 export function checkAbout(raw, d, { picture: _picture = false, refs = [] } = {}) {
   const nk = NARR_KINDS.includes(raw?.nk) ? raw.nk : "other";
   const given = typeof raw?.about === "string" ? cleanText(raw.about, 400) : "";
   if (!given) return { nk, about: null, why: null };
-  if (flagText(given)) return { nk, about: null, why: "flag" };
   const name = cleanName(given);
   if (!name || [...name].length > ABOUT_MAX) return { nk, about: null, why: "name" };
   if (spanIn(name, d)) return { nk, about: name, why: null };
@@ -167,7 +163,7 @@ const tickerOf = (s) => (typeof s === "string" ? s.trim().replace(/^\$+/, "").to
  * A reply's parody_of for coin `d`, checked: `{ parody: { ticker, names }, why: null }`, or `{ parody: null, why }`: "none"
  * (no ticker given: not a parody), "symbol" (the coin's own ticker is not 2-6 letters or digits), "acronym" (its name
  * does not spell its ticker as initials), "ticker" (the model's ticker is not the coin's), "names" (no usable name, at
- * most 2 kept), "flag".
+ * most 2 kept).
  */
 export function checkParody(raw, d) {
   const given = tickerOf(raw?.ticker);
@@ -177,7 +173,6 @@ export function checkParody(raw, d) {
   if (acronymOf(d?.name) !== sym) return { parody: null, why: "acronym" };
   if (given !== sym) return { parody: null, why: "ticker" };
   const list = Array.isArray(raw.names) ? raw.names.filter((x) => typeof x === "string").slice(0, 2) : [];
-  if (list.some((x) => flagText(cleanText(x, 400)))) return { parody: null, why: "flag" };
   const names = [...new Map(list.map(cleanName).filter(Boolean).map((x) => [entityKey(x), x])).values()];
   if (!names.length) return { parody: null, why: "names" };
   return { parody: { ticker: sym, names }, why: null };

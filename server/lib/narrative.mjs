@@ -9,7 +9,6 @@
 // fetcher (lib/xposts.mjs).
 // The pure functions come first (links, post times, grouping, the events, the embed answer), then the
 // `Narrative` class: one sliced walk per family, cached FAMILY_TTL_MS, and the body.
-import { hasSlur, wordsOf as blockWords } from "./agents/blocklist.mjs";
 import { SOL_MINT } from "./jupiter.mjs";
 import { runSliced, drain } from "./sliced.mjs";
 
@@ -191,21 +190,6 @@ export function parseOembed(json, id) {
   if (!seg || seg.length !== 1 || !HANDLE_RE.test(seg[0])) return null;
   const text = embedText(json.html);
   return text == null ? null : { handle: seg[0], text };
-}
-
-/** Characters that draw nothing (soft hyphen, joiners, variation selectors, format marks): a word reads the same with one inside it. */
-const UNSEEN = /[\p{Default_Ignorable_Code_Point}\p{Cf}]/gu;
-/**
- * Whether any word of `text` is on the block list: each word on its own, never the text squashed into one string (that
- * finds words across word borders). The words are taken from the text as it is and from a lowercased copy without the
- * characters that draw nothing, so a word written in mixed case or with an unseen character inside it is still one
- * word. The text itself is not changed.
- */
-export function flagText(text, { isSlur = hasSlur, wordsOf = blockWords } = {}) {
-  if (typeof text !== "string" || !text) return false;
-  const flat = text.replace(UNSEEN, "").toLowerCase();
-  for (const w of new Set([...wordsOf(text), ...wordsOf(flat)])) if (isSlur(w)) return true;
-  return false;
 }
 
 /** The post a coin links: the first of its metadata's `twitter` and `website` that is an X post link; its id or null. */

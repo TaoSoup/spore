@@ -105,9 +105,30 @@ test("loreLine: the design's table, from stored facts only", () => {
   const dogi = L({ name: "Dogimus", symbol: "Dogimus", post: "he has wallet https://t.co/Qmt7NPsXN0", handle: "FolkPepe200", quoted: "Meet Dogimus our official AI robot dog, built 100% with Grok. Feed him, pet him", quotedHandle: "dogimus_ai" });
   assert.deepEqual([dogi.rung, dogi.line.from, dogi.line.handle, dogi.line.source], ["quoted", "quoted", "dogimus_ai", "quoted"], "source quoted: an old page never credits these words to the linked post");
   assert.match(dogi.line.happened, /^Meet Dogimus our official AI robot dog, built 100% with Grok/);
-  // NIO: a picture-only post, the description tells it (nothing is blocked for crude words; the block list still applies)
+  // NIO: a picture-only post, the description tells it (nothing is blocked for crude words: there is no word list)
   const nio = L({ name: "nigga its over", symbol: "NIO", post: "pic.twitter.com/abc", description: "It has been all over normie Twitter. I brought this image to life" });
   assert.equal(nio.rung, "description");
+});
+
+// The owner's two posts (Dec 16 report: shown as "No story told" because the old word check stored their texts empty).
+// Crude words are never a reason to hide, blank or refuse text: both are quoted as the coin's lore header. The coin names
+// here are stand-ins; the sentence picked depends on the coin's own name (tellingQuote prefers one that holds it).
+test("the owner's crude posts are quoted as lore headers: \"retarded\" and \"shit\" are never refused", () => {
+  const P1 = "GOOGLE MEMECOIN GOING VIRAL\n\nIf you ask Google to make an image of a coin it makes this retarded looking LibertyCoin\n\nPeople are posting on X and saying how bad it looks and making memes of it!\n\nLiterally a memecoin made by Google";
+  const P2 = "bro everyone is dying in doomsday\n\nthor, spiderman, antman\n\nshit is gonna be so viral i swear like when half the people died in infinity war";
+  const a = loreLine({ name: "LibertyCoin", symbol: "LIBERTY", post: P1, handle: "PetalSoI", linkKind: "x_post" });
+  assert.deepEqual([a.rung, a.line.subject, a.line.happened, a.line.handle, a.line.quote], ["post", "LibertyCoin", "… If you ask Google to make an image of a coin it makes this retarded looking…", "PetalSoI", true]);
+  const b = loreLine({ name: "Doomsday", symbol: "DOOM", post: P2, handle: "lilbruhfish", linkKind: "x_post" });
+  assert.deepEqual([b.rung, b.line.subject, b.line.happened, b.line.handle], ["post", "Doomsday", "bro everyone is dying in doomsday", "lilbruhfish"]);
+  // the sentence with the crude word itself, when it is the one about the coin: quoted whole ("viral" is no hype word)
+  const c = loreLine({ name: "Infinity War", symbol: "INFINITY", post: P2, handle: "lilbruhfish" });
+  assert.equal(c.line.happened, "… shit is gonna be so viral i swear like when half the people died in infinity war");
+  assert.equal(quoteText("shit is gonna be so viral i swear like when half the people died in infinity war"), "shit is gonna be so viral i swear like when half the people died in infinity war");
+  assert.equal(quoteText("If you ask Google to make an image of a coin it makes this retarded looking LibertyCoin"), "If you ask Google to make an image of a coin it makes this retarded looking…", "cut only for length");
+  // as the card's header: the quote heads it, never "No story told"
+  const h = headerLine([{ mint: "m1", name: "LibertyCoin", symbol: "LIBERTY", tf: { buyers: 5 }, buyers5m: 1, storyLine: a.line }]);
+  assert.equal(h.line.happened, a.line.happened);
+  assert.notEqual(h.line.happened, NO_STORY_TOLD);
 });
 
 test("loreLine: the ladder's order, side facts skipped, then the narrative, then nothing", () => {

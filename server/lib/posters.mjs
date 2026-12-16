@@ -20,7 +20,7 @@
 // catch-up neither fetches a post nor marks it as asked for.
 import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { postOf, xAccountOf, flagText } from "./narrative.mjs";
+import { postOf, xAccountOf } from "./narrative.mjs";
 
 /** Role rules (roleOf). */
 export const SOURCE_MIN_DEPLOYERS = 5, SOURCE_MAX_TOP_SHARE = 0.5, SELF_MIN_COINS = 2, SELF_MAX_DEPLOYERS = 2;
@@ -61,10 +61,10 @@ export function roleOf({ coins = 0, deployers = 0, top = 0, own = 0, known = coi
 /**
  * The curated list from `text` (the JSON of data/known-posters.json): `{ map: Map<lower handle, { handle, label, type }>,
  * error }`. A file that is not the expected shape, or any entry that fails (handle, label of 1-LABEL_MAX plain
- * characters without a blocked word, a known type), makes the whole list empty with `error` set: one bad line must be
+ * characters, a known type), makes the whole list empty with `error` set: one bad line must be
  * fixed, not half-loaded.
  */
-export function parseKnown(text, { flag = flagText } = {}) {
+export function parseKnown(text) {
   const map = new Map();
   let j;
   try { j = JSON.parse(text); } catch { return { map, error: "not JSON" }; }
@@ -75,9 +75,6 @@ export function parseKnown(text, { flag = flagText } = {}) {
     if (typeof raw !== "string") return { map: new Map(), error: `entry ${i}: no label` };
     const label = raw.replace(UNSAFE, " ").replace(/\s+/g, " ").trim();
     if (!label || [...label].length > LABEL_MAX) return { map: new Map(), error: `entry ${i}: label must be 1-${LABEL_MAX} characters` };
-    let bad = false;
-    try { bad = !!flag(label); } catch { bad = true; }
-    if (bad) return { map: new Map(), error: `entry ${i}: label refused` };
     if (!KNOWN_TYPES.includes(p.type)) return { map: new Map(), error: `entry ${i}: type must be one of ${KNOWN_TYPES.join(", ")}` };
     if (map.has(h.toLowerCase())) return { map: new Map(), error: `entry ${i}: handle listed twice` };
     map.set(h.toLowerCase(), { handle: h, label, type: p.type });
@@ -90,7 +87,7 @@ export function parseKnown(text, { flag = flagText } = {}) {
  * `{ of(handle) → { handle, label, type } | null, isNews(handle) → boolean }`. The file is looked at again at most every
  * `checkMs` and re-read only when its mtime changed, as Posters does; a missing or refused file is an empty list.
  */
-export function knownReader({ file = KNOWN_FILE, now = Date.now, checkMs = KNOWN_CHECK_MS, flag = flagText } = {}) {
+export function knownReader({ file = KNOWN_FILE, now = Date.now, checkMs = KNOWN_CHECK_MS } = {}) {
   let map = new Map(), mtime, at = -Infinity;
   const load = () => {
     at = now();
@@ -101,7 +98,7 @@ export function knownReader({ file = KNOWN_FILE, now = Date.now, checkMs = KNOWN
     mtime = m;
     let text = "";
     try { text = m == null ? "" : readFileSync(file, "utf8"); } catch { text = ""; }
-    map = text ? parseKnown(text, { flag }).map : new Map();
+    map = text ? parseKnown(text).map : new Map();
   };
   const of = (handle) => {
     if (typeof handle !== "string" || !handle) return null;
@@ -116,8 +113,8 @@ export class Posters {
    * `db`: lib/db.mjs; `model`: the index (coins, metaFor, creatorKey); `knownFile`: the curated list (null: none);
    * `on`: false makes every call a no-op and of() null.
    */
-  constructor({ db, model, on = true, knownFile = KNOWN_FILE, now = Date.now, log = console, flag = flagText } = {}) {
-    this.db = db; this.model = model; this.on = !!on; this.knownFile = knownFile; this.now = now; this.log = log; this.flag = flag;
+  constructor({ db, model, on = true, knownFile = KNOWN_FILE, now = Date.now, log = console } = {}) {
+    this.db = db; this.model = model; this.on = !!on; this.knownFile = knownFile; this.now = now; this.log = log;
     this.queue = new Set();
     this.tried = new Map(); // mint → unix s before which it is not looked at again (no readable post yet)
     this.seen = new Set();  // mints recorded (oldest first), so note() skips them
@@ -127,7 +124,7 @@ export class Posters {
     this.recheck = null;    // { after, done }: handles recounted under the current RULES_VERSION
     this.trimAt = 0;
     this.timer = null;
-    this.stats = { noted: 0, dropped: 0, recorded: 0, noPost: 0, notReadable: 0, flagged: 0, recounts: 0, trimmed: 0, ticks: 0, lastTickMs: null, maxTickMs: 0, errors: 0, lastError: null };
+    this.stats = { noted: 0, dropped: 0, recorded: 0, noPost: 0, notReadable: 0, recounts: 0, trimmed: 0, ticks: 0, lastTickMs: null, maxTickMs: 0, errors: 0, lastError: null };
     if (this.on) this.#loadKnown(true);
   }
 
@@ -163,7 +160,7 @@ export class Posters {
 
   /**
    * The record of `mint` from stored data, `{ mint, handle (lower), shown, postId, creator, at, own }`, or null (no
-   * coin, no post link, the post not stored as readable yet, or flagged; `retry`: whether to look again later).
+   * coin, no post link, or the post not stored as readable yet; `retry`: whether to look again later).
    */
   #resolve(mint, nowS) {
     const model = this.model, c = model.coins?.get(mint);
@@ -174,7 +171,6 @@ export class Posters {
     if (!id) { this.stats.noPost++; return { row: null, retry: !meta }; }
     const p = this.db.xpostGet(id);
     if (!p || p.state !== "ok" || typeof p.handle !== "string" || !HANDLE_RE.test(p.handle)) { this.stats.notReadable++; return { row: null, retry: true }; }
-    if (p.flagged) { this.stats.flagged++; return { row: null, retry: false }; }
     const handle = p.handle.toLowerCase();
     let creator = null;
     try { creator = model.creatorKey?.(c) ?? c.creator ?? null; } catch { creator = c.creator ?? null; }
@@ -294,7 +290,7 @@ export class Posters {
     if (mtime == null) { this.known = new Map(); this.knownError = "missing"; this.cache.clear(); return; }
     let text = "";
     try { text = readFileSync(this.knownFile, "utf8"); } catch (e) { text = ""; }
-    const { map, error } = parseKnown(text, { flag: this.flag });
+    const { map, error } = parseKnown(text);
     this.known = map; this.knownError = error; this.cache.clear();
     if (error) this.log.warn?.(`posters: known-posters.json not used (${error})`);
   }

@@ -1,5 +1,5 @@
 // Linked posts (lib/narrative.mjs): the pure functions (post links in every form the metadata cleaner stores, post
-// times, grouping, the events, X's embed answer, the word flag), Narrative.serve on a small family (subjects, the
+// times, grouping, the events, X's embed answer, no word check), Narrative.serve on a small family (subjects, the
 // parent's timeline, an event's time staying put when its first coin stops being a member, a coin's own post with its
 // siblings, `under`, unavailable posts dropping out, which events ask for their text first, the asker's allowance, the
 // cache, 30 000-child walks in slices) and GET /api/narrative/:mint. A fake fetch behind the post-text fetcher, a fake
@@ -10,7 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Narrative, parsePost, xAccountOf, postTime, postUrl, groupPosts, eventsOf, parseOembed, flagText, postOf, NEW_S, FAMILY_TTL_MS, FAMILY_CACHE, EVENTS_MAX, EVENTS_KEEP, EVENTS_FIRST, TEXT_MAX } from "../lib/narrative.mjs";
+import { Narrative, parsePost, xAccountOf, postTime, postUrl, groupPosts, eventsOf, parseOembed, postOf, NEW_S, FAMILY_TTL_MS, FAMILY_CACHE, EVENTS_MAX, EVENTS_KEEP, EVENTS_FIRST, TEXT_MAX } from "../lib/narrative.mjs";
 import { XPosts, RECHECK_DENIED_S, WAIT_AHEAD } from "../lib/xposts.mjs";
 import { createApp } from "../lib/api.mjs";
 import { loadConfig, DEFAULT_RATES } from "../lib/config.mjs";
@@ -176,26 +176,13 @@ test("parseOembed: <br> is a newline, tags go, entities are decoded once, hidden
   assert.ok(performance.now() - t0 < 500, `${(performance.now() - t0).toFixed(0)} ms`);
 });
 
-test("flagText: any single word on the list flags the text, also in mixed case or with characters that draw nothing inside it; words are never joined", () => {
-  const isSlur = (w) => w === "badword";
-  assert.equal(flagText("this has a BADWORD in it", { isSlur }), true);
-  assert.equal(flagText("bad word, bad-word, badwords? no", { isSlur: (w) => w === "badword" }), false, "two words are not one");
-  const asked = [];
-  flagText("one two one Two", { isSlur: (w) => { asked.push(w); return false; } });
-  assert.deepEqual(asked, ["one", "two"], "each distinct word once");
-  // The real word splitter cuts at a lower-to-upper border and at every non-ASCII character: the flattened copy keeps the word whole.
-  for (const [why, text] of [["mocking case", "a BaDwOrD here"], ["an upper tail", "a badWORD here"], ["zero-width non-joiner", `a bad${cp(0x200c)}word`], ["zero-width joiner", `a ba${cp(0x200d)}dword`],
-    ["soft hyphen", `bad${cp(0xad)}word.`], ["variation selector", `b${cp(0xfe0f)}adword`], ["Mongolian vowel separator", `badwor${cp(0x180e)}d`], ["both", `Ba${cp(0x200c)}dWo${cp(0xad)}Rd`]]) {
-    assert.equal(flagText(text, { isSlur }), true, why);
-  }
-  assert.equal(flagText(`bad${cp(0x200c)} word, Bad${cp(0xad)}-Word, bad\nword`, { isSlur }), false, "still two words");
-  assert.equal(flagText("BadWord", { isSlur: (w) => w === "bad" }), true, "the words of the text as written are still asked");
+test("no word check: flagText is gone, and a post's text keeps every word and its joiners", async () => {
+  const mod = await import("../lib/narrative.mjs");
+  assert.equal(mod.flagText, undefined, "nothing is ever blocked for crude, rude or offensive words (owner rule)");
   const zwj = `family ${cp(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467)} PumpFun`;
-  assert.equal(flagText(zwj), false, "the default list, an emoji sequence");
   assert.equal(parseOembed({ url: `https://x.com/a/status/${idAt()}`, author_url: "https://x.com/a", html: `<p>${zwj}</p>` }, idAt()).text, zwj, "the stored text keeps its joiners");
-  assert.equal(flagText("an ordinary post about a senate hearing"), false, "the default list");
-  for (const none of ["", null, undefined, 5]) assert.equal(flagText(none, { isSlur: () => true }), false);
-  assert.equal(flagText("x y", { isSlur: () => true, wordsOf: () => [] }), false);
+  const rude = "shit is gonna be so viral, this retarded looking coin";
+  assert.equal(parseOembed({ url: `https://x.com/a/status/${idAt()}`, author_url: "https://x.com/a", html: `<p>${rude}</p>` }, idAt()).text, rude);
 });
 
 // ---------------------------------------------------------------- Narrative.serve
@@ -564,8 +551,8 @@ test("serve: a coin's own post is asked for as low when no sibling links it or i
   const q = await run(K.Q);
   assert.deepEqual([q.body.events.map((p) => p.id), q.body.own.id, q.body.own.state, q.body.events[0].state, q.body.pending], [[X], X, "wait", "wait", true]);
   assert.deepEqual(q.log, [`peek ${X}`, `can ${X} top ok`, `want ${X} top`], "one look, one ask");
-  // stored records: text only with "ok"; a flagged post has its handle and an empty text; a fetcher that throws reads "idle"
-  const records = new Map([[A, { id: A, state: "ok", handle: "real", text: "", flagged: true }], [B, { id: B, state: "none", handle: null, text: null }]]);
+  // stored records: text only with "ok"; a post of media only has its handle and an empty text; a fetcher that throws reads "idle"
+  const records = new Map([[A, { id: A, state: "ok", handle: "real", text: "" }], [B, { id: B, state: "none", handle: null, text: null }]]);
   const stub = stubPosts({ records, canQueue: () => "cached" });
   const body = await new Narrative({ model: w.model, posts: stub, now: w.clock.now, log: quiet }).serve(K.PAR);
   assert.deepEqual([body.events.map((p) => [p.id, p.state, p.handle, p.text]), body.earlier], [[[A, "ok", "real", ""]], 0], "a dropped post is not counted: nothing lies behind the events looked at");

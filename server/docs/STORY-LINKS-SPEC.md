@@ -76,7 +76,7 @@ comments updated in both files.
 
 Tests (new cases): a by-name coin shows `byName` on every build and never appears in `placed`; tagger answers none ->
 loose next build; a tag re-read to none releases a held coin; tag unchanged with the narrative below 2 coins keeps it;
-a flagged post releases; no card coin without `why`; all existing sticky tests pass (merge keeps the oldest key, guard).
+a post that may no longer be shown (gone) releases; no card coin without `why`; all existing sticky tests pass (merge keeps the oldest key, guard).
 
 ## P2. Tagger refs + parody + alias table (owns `lib/narrtags.mjs`, new `lib/entities.mjs`, `lib/coin-lines.mjs`, `lib/db.mjs` P2 tables, `lib/config.mjs` flag, their tests)
 
@@ -84,10 +84,10 @@ a flagged post releases; no card coin without `why`; all existing sticky tests p
 - `REFS_VERSION = 1`, `REF_KINDS = ["person","org","product","event","asset"]`, `REFS_MAX = 3`, `ENT_ACTIVE = 150`.
 - `entityKey(name)`: NFKD fold, lower case, strip punctuation and a leading "the", collapse spaces, drop a trailing
   possessive; "" for under 2 letters.
-- `checkRef(raw, d, { picture })` -> `{ ref, why }`: `name` cleaned (<= 60 chars, no `$ticker`, `@handle`, link, not
-  `flagText`); `kind` in `REF_KINDS`; `span` 2-60 chars and found verbatim (case-insensitive, whitespace collapsed) in
+- `checkRef(raw, d, { picture })` -> `{ ref, why }`: `name` cleaned (<= 60 chars, no `$ticker`, `@handle`, link; no word check since
+  Dec 16); `kind` in `REF_KINDS`; `span` 2-60 chars and found verbatim (case-insensitive, whitespace collapsed) in
   `evidenceOf(d)` (name, desc, post; reused from `coin-lines.mjs`); with a picture sent the span may be absent only
-  for a kind other than `person` (the latitude `checkCoinLine` gives). Reasons: `"missing" | "span" | "name" | "kind" | "flag"`.
+  for a kind other than `person` (the latitude `checkCoinLine` gives). Reasons: `"missing" | "span" | "name" | "kind"` (no word check).
 - `acronymOf(name)`: initials of the name's word tokens, digit runs kept whole ("Useless Shitty Dollar 1" -> "USD1",
   "Xtra Massive Ass Season" -> "XMAS"). `checkParody(raw, d)`: valid only when `acronymOf(d.name)` equals the coin's own
   symbol (case-insensitive, `$` stripped, 2-6 chars) and `raw.ticker` equals it; `raw.names` is 1-2 cleaned names (what
@@ -189,7 +189,7 @@ the shared `spendGet` / `spendAdd` day reserve, so `NARRATIVE_DAILY_USD` covers 
 - Output schema `{ name, claim }`: `name` 1-4 words naming the story; `claim` <= 90 chars / 18 words, what is claimed,
   with attribution when it is an accusation ("..., per the linked posts").
 - `checkHeader`: `post-lines.mjs checkLine` over the joined member evidence (grounding of every name and number, hype,
-  price, block list), `linePromises`, `lineVisual`; plus `name` must not equal a member post's handle.
+  price; no word is withheld for being crude or offensive), `linePromises`, `lineVisual`; plus `name` must not equal a member post's handle.
 - Cache: `hash = sha1(sorted specific entity ids | sorted narrative ids | top-8 mints)` in `stories.header_hash`.
   Rewritten only on material change (entity set changed, or members changed by >= 3 and >= 50%), never within 30 min of
   `header_at`, at most 20 requests an hour.
