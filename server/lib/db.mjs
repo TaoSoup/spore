@@ -145,6 +145,15 @@ CREATE TABLE IF NOT EXISTS post_links (
   post_id TEXT PRIMARY KEY, to_kind TEXT, to_post_id TEXT, host TEXT,
   tries INTEGER NOT NULL DEFAULT 0, next_try_at INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
+-- What a coin's linked website says of itself (lib/site-meta.mjs, LORE_SITE): per url, state 'ok' | 'empty' |
+-- 'placeholder' | 'unreachable' | 'refused', the cleaned meta text (300 characters at most; 'ok' and 'placeholder' only),
+-- its title and og:site_name (for the name test), when it was read (unix s), how many reads in a row did not give 'ok'
+-- (tries) and when it may be read again (next_at, 0 = never). A new table only; pruned by fetched_at.
+CREATE TABLE IF NOT EXISTS site_meta (
+  url TEXT PRIMARY KEY, host TEXT NOT NULL, state TEXT NOT NULL, text TEXT, title TEXT, site_name TEXT,
+  fetched_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS site_meta_fetched ON site_meta(fetched_at);
 -- Story events, shadow only (lib/story-events.mjs, STORY_EVENTS=shadow; read by nothing on a page): per subject (its
 -- folded name word) and row start (started_at, unix s; a subject quiet for 72 h starts a new row) what code saw: the
 -- first coin naming it (first_seen), when many independent launchers named it (first_burst_at, burst_creators: launch
@@ -763,6 +772,14 @@ export class Db {
         VALUES (:postId, :kind, :toId, :host, :tries, :nextTryAt, :at)`),
       linkPrune: p("DELETE FROM post_links WHERE post_id NOT IN (SELECT id FROM x_posts)"),
       linkCount: p("SELECT COUNT(*) AS n FROM post_links"),
+      // What coins' linked websites say (lib/site-meta.mjs).
+      siteGet: p("SELECT url, host, state, text, title, site_name, fetched_at, tries, next_at FROM site_meta WHERE url = ?"),
+      siteSet: p(`INSERT OR REPLACE INTO site_meta (url, host, state, text, title, site_name, fetched_at, tries, next_at)
+        VALUES (:url, :host, :state, :text, :title, :siteName, :fetchedAt, :tries, :nextAt)`),
+      sitePruneOld: p("DELETE FROM site_meta WHERE fetched_at < ?"),
+      sitePruneOver: p("DELETE FROM site_meta WHERE url IN (SELECT url FROM site_meta ORDER BY fetched_at ASC, url ASC LIMIT ?)"),
+      siteCount: p("SELECT COUNT(*) AS n FROM site_meta"),
+      siteCounts: p("SELECT state, COUNT(*) AS n FROM site_meta GROUP BY state"),
       // The narrative tags (lib/narrtags.mjs).
       // a merged narrative (merged_into, narrMerge) is never offered nor indexed: its key leads to the survivor (narrByKey)
       narrRecent: p("SELECT id, title, theme, kind, about FROM narratives WHERE merged_into IS NULL ORDER BY last_seen_at DESC, id DESC LIMIT ?"),
@@ -1381,6 +1398,14 @@ export class Db {
   /** Drops the link rows whose starting post is no longer stored; returns how many went. */
   linkPrune() { return Number(this.q.linkPrune.run().changes); }
   linkCount() { return this.q.linkCount.get().n; }
+  // ---- what coins' linked websites say (lib/site-meta.mjs): one row per url, times in unix s
+  /** `{ url, host, state, text, title, siteName, fetchedAt, tries, nextAt }` or null. */
+  siteGet(url) { const r = this.q.siteGet.get(url); return r ? { url: r.url, host: r.host, state: r.state, text: r.text ?? null, title: r.title ?? null, siteName: r.site_name ?? null, fetchedAt: r.fetched_at, tries: r.tries, nextAt: r.next_at } : null; }
+  siteSet(r) { this.q.siteSet.run({ url: r.url, host: r.host, state: r.state, text: r.text ?? null, title: r.title ?? null, siteName: r.siteName ?? null, fetchedAt: r.fetchedAt, tries: r.tries ?? 0, nextAt: r.nextAt ?? 0 }); }
+  /** Drops the rows read before `beforeS`, then the oldest past `maxRows`; returns how many went. */
+  sitePrune(beforeS, maxRows) { return this.transaction(() => { let n = Number(this.q.sitePruneOld.run(beforeS).changes); const over = this.q.siteCount.get().n - maxRows; if (over > 0) n += Number(this.q.sitePruneOver.run(over).changes); return n; }); }
+  /** Stored pages by state, `{ ok, empty, ... }`. */
+  siteCounts() { const o = {}; for (const r of this.q.siteCounts.all()) o[r.state] = r.n; return o; }
 
   // ---- the narrative tags (lib/narrtags.mjs): the store its tagger reads and writes; times in unix s
   // A narrative row as the tagger reads it: `{ id, title, theme }`, plus `kind` and `about` (null when none) once its

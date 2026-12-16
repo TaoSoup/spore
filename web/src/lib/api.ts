@@ -358,9 +358,15 @@ export type NarrativeRef = { id: number; title: string; theme: string; kind?: Na
 export type CoinLineSource = "description" | "picture" | "post" | "name";
 /// A newer server with LORE_FALLBACK on adds `from` (whose words a quote is: the coin's post, the post that one quotes, its
 /// description, the narrative it is filed under), `handle` (that post's poster) and `linkKind`; `side`: a quote that is only a side fact.
-export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean; filed?: boolean; from?: "post" | "quoted" | "description" | "narrative"; handle?: string; linkKind?: string; side?: boolean };
+/// LORE_SITE on adds `from: "site"` with `host` (a quote of the meta description of the site the coin links; its `source`
+/// is "site"); LORE_PAIR on, `from: "pair"` with `pair` `{ mint, symbol }` and `count` (coins priced in that pair): the
+/// pair's own words under "Priced in $X: “…”", the label inside the text, never in quote marks.
+export type CoinStoryLine = { subject: string; happened: string; keys?: string[]; by: "model" | "server"; source: CoinLineSource; quote?: boolean; filed?: boolean; from?: "post" | "quoted" | "description" | "site" | "pair" | "narrative"; handle?: string; linkKind?: string; side?: boolean; host?: string; pair?: LorePair; count?: number };
+/// The pair a coin's lore line borrows from (LORE_PAIR on).
+export type LorePair = { mint: string; symbol: string };
 /// What a New coin with no line has (a row's `has`). A newer server with LORE_FALLBACK on adds the link as a chip: `link` (its words, "X post @h") and `linkKind`.
-export type CoinHas = { k: number; text: string; link?: string; linkKind?: string };
+/// LORE_PAIR on: `from: "pair"` (k -2), `pair` and `count`: `text` is "Priced in $X: “…”" (the label inside it).
+export type CoinHas = { k: number; text: string; link?: string; linkKind?: string; from?: "pair"; pair?: LorePair; count?: number };
 /// Where a story comes from (a newer server: StoryCard.origin, a loose row's `head.origin`), facts only.
 /// `source`: the card's post (`kind` "post": its handle, `at` unix s, `url`), else the post the lead coin links, else
 /// the lead coin's metadata X account (`kind` "account", a profile, never a post or a community), else null. The web

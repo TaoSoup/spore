@@ -487,3 +487,31 @@ test("LORE_FALLBACK (a newer server): \"No story told\" with the link as a chip;
   assert.deepEqual(q({ from: "quoted", handle: "dogimus_ai" }), ["from @dogimus_ai's post it quotes"]);
   assert.deepEqual(q({ from: "quoted" }), ["from the post it quotes"]);
 });
+
+test("LORE_PAIR / LORE_SITE (a newer server): the pair's words under their label with its small print; a site's words with the site named; an older server's payload as before", () => {
+  const pairText = "Priced in $AgenC: “Privacy-preserving AI agent coordination protocol with ZK proofs on Solana.”";
+  const has = { k: -2, text: pairText, from: "pair" as const, pair: { mint: "AG", symbol: "AgenC" }, count: 221 };
+  const e = N.newEntry(merge([card("a", [row("a", { name: "Tetsuo szn", symbol: "TSZN", has })])]).cards[0], NOW).nw;
+  assert.deepEqual([e.line.happened, e.line.quote, e.line.chips], [pairText, false, []], "the label is inside the text: no quote marks around it");
+  assert.deepEqual(e.origin?.[0], { key: "own", text: "$AgenC's story, not this coin's · Tetsuo szn tells none of its own · one of 221 coins priced in $AgenC", title: PAIR_TITLE() });
+  const facts = html(createElement(FactsLine, { parts: e.origin, L: e.line }));
+  assert.match(facts, /\$AgenC's story, not this coin's · Tetsuo szn tells none of its own · one of 221 coins priced in \$AgenC/);
+  assert.doesNotMatch(html(createElement(SubjectLineBlock, { L: e.line })), /“Priced in/, "never quoted twice");
+  // a pair line without a count, or a card of several coins where the pair's words say most
+  const bare = N.newEntry(merge([card("a", [row("a", { name: "Tetsuo szn", has: { ...has, count: undefined } })])]).cards[0], NOW).nw;
+  assert.equal(bare.origin?.[0].text, "$AgenC's story, not this coin's · Tetsuo szn tells none of its own");
+  const two = N.newEntry(merge([card("a", [row("a", { has: { k: 4, text: "No story told" } }), row("b", { name: "Tetsuo szn", has })])]).cards[0], NOW).nw;
+  assert.equal(two.line.happened, pairText);
+  // an older page reads the same `has`: the text alone, which carries its label
+  const old = N.newEntry(merge([card("a", [row("a", { has: { k: 4, text: "No story told" } })])]).cards[0], NOW).nw;
+  assert.equal(old.origin?.[0]?.key === "own", false);
+  // a site's words: in quote marks, the site named on the source line, no chip claiming they are the coin's own
+  const words = "A pump.fun launchpad where every coin hires its own AI founder.";
+  const sl = { subject: "nobody", happened: words, keys: [], by: "server", quote: true, source: "site", from: "site", host: "nobodyinc.app" } as never;
+  const l = { subject: "nobody", happened: words, kind: "thin", by: "server", quote: true, chips: ["coin_line"], of: { mint: "a", symbol: "nobody" }, from: "site", host: "nobodyinc.app" } as never;
+  const s = N.newEntry(merge([card("a", [row("a", { name: "nobody", storyLine: sl })], { line: l })]).cards[0], NOW).nw;
+  assert.deepEqual([s.line.happened, s.line.quote, s.line.chips.map((c) => c.text)], [words, true, []]);
+  assert.equal(s.origin?.[0].text, "From the site it links, nobodyinc.app");
+  assert.match(html(createElement(SubjectLineBlock, { L: s.line })), /“A pump\.fun launchpad where every coin hires its own AI founder\.”/);
+});
+const PAIR_TITLE = () => "The words of the coin this one is priced in, not this coin's own. Anyone can launch a coin priced in another.";

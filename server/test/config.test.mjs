@@ -447,9 +447,20 @@ test("LORE_FALLBACK: off by default, shadow, on, anything else refused", () => {
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).lore, { mode: "off" });
-    for (const mode of ["shadow", "on", "off"]) assert.deepEqual(loadConfig({ ...base, LORE_FALLBACK: mode }, { here: dir }).lore, { mode });
+    const rest = { pair: "off", site: "off", siteDaily: 1500 };
+    assert.deepEqual(loadConfig(base, { here: dir }).lore, { mode: "off", ...rest });
+    for (const mode of ["shadow", "on", "off"]) assert.deepEqual(loadConfig({ ...base, LORE_FALLBACK: mode }, { here: dir }).lore, { mode, ...rest });
     assert.throws(() => loadConfig({ ...base, LORE_FALLBACK: "yes" }, { here: dir }), /LORE_FALLBACK="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("LORE_PAIR, LORE_SITE: off by default, shadow, on, anything else refused; SITE_DAILY 1500 by default", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig({ ...base, LORE_FALLBACK: "shadow", LORE_PAIR: "shadow", LORE_SITE: "on", SITE_DAILY: "200" }, { here: dir }).lore, { mode: "shadow", pair: "shadow", site: "on", siteDaily: 200 });
+    for (const k of ["LORE_PAIR", "LORE_SITE"]) assert.throws(() => loadConfig({ ...base, [k]: "yes" }, { here: dir }), new RegExp(`${k}="yes" must be one of off, shadow, on`));
+    assert.throws(() => loadConfig({ ...base, SITE_DAILY: "-1" }, { here: dir }), /SITE_DAILY/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

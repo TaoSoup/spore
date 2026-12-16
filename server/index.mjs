@@ -30,6 +30,7 @@ import { Gecko } from "./lib/gecko.mjs";
 import { ChartHistory } from "./lib/chart-history.mjs";
 import { Narrative, flagText } from "./lib/narrative.mjs";
 import { XPosts } from "./lib/xposts.mjs";
+import { SiteMeta } from "./lib/site-meta.mjs";
 import { Posters, knownReader } from "./lib/posters.mjs";
 import { Profiles } from "./lib/profiles.mjs";
 import { Holders } from "./lib/holders.mjs";
@@ -150,6 +151,14 @@ if (cfg.lineFallback.mode === "on") { model.coinRows?.attach({ lineFallback: "on
 // LORE_FALLBACK=shadow|on (lib/lore.mjs): headers with no model line say what the coin is from stored text (post, quoted
 // post, description, narrative), else "No story told"; shadow counts it in health `lore`, the page unchanged
 if (cfg.lore.mode !== "off") { model.coinRows?.setLore(cfg.lore.mode); log.info(`lore fallback: ${cfg.lore.mode}${cfg.lore.mode === "shadow" ? " (counted in health lore; no card changes)" : " (headers from stored post, quoted post, description, narrative)"}`); }
+// LORE_SITE / LORE_PAIR=shadow|on (the lore-headers design 2): rungs of that ladder, so only with LORE_FALLBACK shadow or
+// on. The site reader (lib/site-meta.mjs) reads the linked sites of listed coins on its own queue, SITE_DAILY a day; shadow
+// reads and stores them and counts what they would head (health lore.site / lore.pair), the page unchanged.
+const siteMeta = cfg.lore.mode !== "off" && cfg.lore.site !== "off" ? new SiteMeta({ daily: cfg.lore.siteDaily, db, log }).start() : null;
+if (cfg.lore.mode !== "off" && (cfg.lore.pair !== "off" || siteMeta)) {
+  model.coinRows?.setLoreRungs({ pair: cfg.lore.pair, site: cfg.lore.site, reader: siteMeta });
+  log.info(`lore rungs: pair ${cfg.lore.pair}, site ${siteMeta ? `${cfg.lore.site} (at most ${cfg.lore.siteDaily} pages a day)` : "off"}${cfg.lore.pair === "shadow" || cfg.lore.site === "shadow" ? " (shadow: counted in health lore; no card changes)" : ""}`);
+} else if (cfg.lore.mode === "off" && (cfg.lore.pair !== "off" || cfg.lore.site !== "off")) log.info("lore rungs: LORE_PAIR / LORE_SITE need LORE_FALLBACK shadow or on; left off");
 // KIND_NEWS=on (docs/KIND-TAG-SPEC.md Part A): a headline that is a fresh post line of kind "event" carries `news`, and
 // the page draws "News" from it alone (health coinRows.kindNews counts it in both modes)
 if (cfg.kindNews.mode === "on") { model.coinRows?.attach({ kindNews: "on" }); log.info("kind news: on (News from the post line, not the narrative kind)"); }
@@ -300,7 +309,6 @@ if (cfg.newView.groupRows) {
   if (miss.length) log.warn(`group rows: off, GROUP_ROWS needs ${miss.join(", ")} on`);
   else { newCoins.groups = new GroupRows({ model, older: newCoins.older, spreads: new SpreadBook({ reader: new SpreadWorker({ file: join(cfg.dataDir, "spore.sqlite") }), log }), log }); log.info("group rows: on (GET /api/new `group`, /api/new/group/:key)"); }
 }
-
 // SAME_TICKER=on (docs/NEW-VIEW-SPEC.md 9.1, lib/same-ticker.mjs; off by default: nothing is constructed): coins of another name with the
 // lead's ticker that rule D links fill a card's second row when no coin of its name trades, and follow the name's coins in "Show all".
 // Counted from memory in steps; no request of any kind.
@@ -308,6 +316,7 @@ if (cfg.newView.sameTicker) {
   if (!newCoins?.groups) log.warn("same ticker: off, SAME_TICKER needs GROUP_ROWS on");
   else { newCoins.groups.ticks = new SameTicker({ model, log }); log.info("same ticker: on (rule D, fills the second row only when no coin of the name trades)"); }
 }
+
 const server = app.listen(cfg.port, () => log.info(`spore api on :${cfg.port} → ${redact(cfg.rpcUrl)} (ws ${cfg.wsHelius ? `helius curve stream (budget ${Math.round(cfg.wsHelius.budgetBytes / 1e6)} MB), else ` : ""}${redact(cfg.wsUrl)}) data ${cfg.dataDir}${cfg.backfill ? (Number.isFinite(cfg.backfillLimit) ? ` backfill limit ${cfg.backfillLimit}` : "") : " backfill off"} mode ${cfg.show} agents ${cfg.agents.mode} fee ${cfg.launchFeeSol} SOL meta ${cfg.pagesDomain} trust-proxy ${JSON.stringify(cfg.trustProxy)}`));
 server.on("error", (e) => { log.error(`listen :${cfg.port} failed: ${e.message}`); process.exit(1); });
 // Longer than a typical proxy's upstream keep-alive (nginx 60 s) so the proxy never reuses a socket we just closed.
@@ -379,7 +388,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); newCoins?.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); newCoins?.stop(); siteMeta?.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

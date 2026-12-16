@@ -23,7 +23,7 @@
 // pieces of the footer; only their figures follow the read.
 import type { CardGroup, CoinHolders, CoinReward, CoinRow, GroupRow, GroupSecond, NewCard, NewCoins, NewCopy, OlderCoin, StoryCard, StoryRow } from "./api";
 import {
-  COIN_LINE_TITLE, NO_SOURCE_TEXT, carryLive, liveRows, originParts, relTime, rowAge, rowLine, subjectLine, storySplit, tfTotals,
+  COIN_LINE_TITLE, NO_SOURCE_TEXT, carryLive, liveRows, loreNote, originParts, relTime, rowAge, rowLine, subjectLine, storySplit, tfTotals,
   type LiveTrade, type OneEntry, type OriginPart, type SafetyChip, type StoryCardShown, type StoryShown, type SubjectLine,
 } from "./discover";
 import { count, plural, short, usd } from "./format";
@@ -507,11 +507,27 @@ export function newLine(card0: NewCardShown, nowS: number): SubjectLine {
   // a newer server (LORE_FALLBACK on) says "No story told" and names the link as a chip
   // an X post or account is named under the header already ("X account @a", "From @a's post"): no chip twice
   const link = has && !String(has.linkKind ?? "").startsWith("x_") ? plain(has.link, 40) : "";
-  if (has) return { ...base, happened: plain(has.text, 90), ...(link ? { chips: [{ text: link, title: LINK_CHIP_TITLE }] } : {}) };
+  // a pair's words (LORE_PAIR on: "Priced in $X: “…”", the label inside the text) are longer than a link fact
+  if (has) return { ...base, happened: plain(has.text, has.from === "pair" ? PAIR_TEXT_MAX : 90), ...(link ? { chips: [{ text: link, title: LINK_CHIP_TITLE }] } : {}) };
   const who = walletOf(r), by = who && c.coins.every((x) => walletOf(x) === who) ? ` by ${short(who)}` : "";
   const at = oldest(c), ago = at === null ? "" : `${rowAge({ createdAt: at }, nowS).text} ago`;
   const happened = one ? (ago ? `launched ${ago}` : "just launched") : `${plural(c.coins.length, "coin")}, ${ago ? `first launched ${ago}` : "just launched"}`;
   return { ...base, happened: happened + by };
+}
+/// How long a pair's line may be ("Priced in $X: " and the pair's words, which the server cuts to about 100 characters).
+export const PAIR_TEXT_MAX = 160;
+/// The small print under a New card's header when its words were borrowed (a newer server, LORE_SITE / LORE_PAIR on): the
+/// site it links ("From the site it links, nobodyinc.app") or its pair ("$AgenC's story, not this coin's · ..."), read from
+/// the coin row that carries the same words; null for any other header (an older server sends neither).
+export function newLoreNote(c: Pick<NewCardShown, "coins">, L: SubjectLine): OriginPart | null {
+  for (const r of c.coins) {
+    const name = plain(r.name, 60) || (plain(r.symbol, 20) ? `$${plain(r.symbol, 20)}` : "");
+    const l = r.storyLine;
+    if (L.quote && l?.quote === true && l.from === "site" && plain(l.happened, 400) === L.happened) return loreNote(l, name);
+    const h = r.has;
+    if (!L.quote && h && h.from === "pair" && plain(h.text, PAIR_TEXT_MAX) === L.happened) return loreNote(h, name);
+  }
+  return null;
 }
 /// Whose words a quote is: the coin's description or the linked post, from the coin row that carries the same words; nothing
 /// when no row says (a source is never guessed).
@@ -548,7 +564,9 @@ export function newEntry(card0: NewCardShown, nowS: number, nowMs = nowS * 1000,
   // "No post or link" is left out: the header says what the coins have, and they may link a website or a video
   parts = parts?.filter((p) => p.key !== "when" && p.text !== NO_SOURCE_TEXT) ?? null;
   const line = newLine(c, nowS), saysDeployer = !line.auto && !line.quote && /launched.* by /.test(line.happened) && !c.coins.some((x) => x.has);
-  const origin = parts && (!one || saysDeployer || r.reward?.kind === "holders") ? parts.filter((p) => p.key !== "deployer" && p.key !== "launches") : parts;
+  const origin0 = parts && (!one || saysDeployer || r.reward?.kind === "holders") ? parts.filter((p) => p.key !== "deployer" && p.key !== "launches") : parts;
+  // borrowed words (the site it links, its pair) carry their small print first on the source line
+  const note = newLoreNote(c, line), origin = note ? [note, ...(origin0 ?? [])] : origin0;
   const L = c.launch, w = whole(L?.wallets), n = whole(L?.coins);
   const t = tfTotals(c.coins, nowS);
   const left = c.coins.every((x) => x.left === true);

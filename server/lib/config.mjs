@@ -454,7 +454,18 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // narrative it is filed under; sentences that may not be quoted left out, side facts skipped), else "No story told"
   // with the link as a chip, instead of a link description or "Not read yet". shadow: computed and counted (health `lore`),
   // the page unchanged. No request, no model.
-  const lore = { mode: oneOf("LORE_FALLBACK", "off", ["off", "shadow", "on"]) };
+  // LORE_PAIR=off|shadow|on (default off): a coin with nothing of its own (above "Filed under") is headed by its pair's own
+  // words, "Priced in $X: “…”" (a launched parent only, never a quote asset; one hop). LORE_SITE=off|shadow|on (default
+  // off): the meta description of the site a coin links (lib/site-meta.mjs: https on port 443, public addresses only, a
+  // name test, placeholders and sales copy left out), read on its own queue, at most SITE_DAILY pages a UTC day (default
+  // 1500). Both are rungs of the LORE_FALLBACK ladder (they need it shadow or on). shadow: computed and counted in health
+  // `lore` (LORE_SITE shadow DOES read and store the pages), the page unchanged; on: part of what LORE_FALLBACK=on sends.
+  const lore = {
+    mode: oneOf("LORE_FALLBACK", "off", ["off", "shadow", "on"]),
+    pair: oneOf("LORE_PAIR", "off", ["off", "shadow", "on"]),
+    site: oneOf("LORE_SITE", "off", ["off", "shadow", "on"]),
+    siteDaily: num("SITE_DAILY", 1_500, { min: 0, integer: true }),
+  };
   // KIND_NEWS=off|on (lib/coinrows.mjs newsLine, docs/KIND-TAG-SPEC.md Part A; default off): a Discover headline that is
   // a post line stored as kind "event" under line rules 4 or later, of a post under 24 h old, carries `news: true`, and
   // the page draws "News" from it alone (a narrative's "news_event" kind no longer does). off: the body as before; health

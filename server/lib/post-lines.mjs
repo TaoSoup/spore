@@ -674,7 +674,8 @@ const NOISE = [
   // deploy and launcher lines: "deployed", "relaunch", "live now", "CA"; "launch" only on / with a site, "soon", as a
   // countdown, or with "coin / token / CA" beside it
   new RegExp(String.raw`${B0}(?:deploy(?:ed|ing|s)?|relaunch(?:ed|ing|es)?|(?:fair|stealth)\s+launch(?:ed|ing|es)?|live now|ca|contract address)${B1}`, "iu"),
-  new RegExp(String.raw`${B0}launch(?:ed|ing|es)?\s+(?:(?:on|with|via|using|through)\s+(?:https?:\/\/)?${SITE}|(?:[\p{L}]+\s+)?soon${B1}|in\s+\d|(?:(?:the|a|this|that|my|our|your)\s+)?(?:coin|token|ca)${B1})`, "iu"),
+  new RegExp(String.raw`${B0}launch(?:ed|ing|es)?\s+(?:(?:on|with|via|using|through)\s+(?:https?:\/\/)?${SITE}|(?:[\p{L}]+\s+)?soon${B1}|in\s+\d|(?:(?:the|a|this|that|my|our|your)\s+)?(?:coin|token|ca)${B1}(?!\s+(?:that|which|where|whose)${B1}))`, "iu"),
+  // ("Launch a coin that sweeps a Bitcoin floor" says what a launchpad does: a product, not a launch line)
   new RegExp(String.raw`${B0}(?:coin|token|ca)\s+launch(?:ed|ing|es)?${B1}`, "iu"),
   // calls to buy
   new RegExp(String.raw`${B0}(?:ap(?:e|ed|ing)\s+(?:in(?:to)?|it|this)|buy(?:ing)?\s+(?:it|this|now|the\s+dip|more)|bid(?:ding)?\s+(?:it|this)|load(?:ing)? up|send it|(?:don'?t|do not|never)\s+fade|fad(?:e|ing)\s+(?:it|this))${B1}`, "iu"),
@@ -845,7 +846,10 @@ export const bareCall = (q) => typeof q === "string" && countWords(q.replace(/^�
  */
 /** A sentence its link was cut from mid-way ("The first-ever LLM model for https://t.co/x." reads "The first-ever LLM model for"): it ends in a small word that needs another after it. */
 const DANGLING_RE = /(?<![\p{L}\p{N}])(?:for|of|with|by|into|from|via|the|a|an|and|or|our|my|your|their)\s*[.!?…]*\s*$/iu;
-export const dangling = (q) => typeof q === "string" && DANGLING_RE.test(q.replace(/^… /u, ""));
+// Not cut off: a quote shortened to fit ends in "…" (the reader sees the cut), and a verb's own word ends a whole
+// sentence ("what people ask for", "what it stands for", "made of").
+const DANGLING_OK_RE = /(?:…|\.\.\.)\s*$|(?<![\p{L}\p{N}])(?:ask(?:s|ed|ing)?|look(?:s|ed|ing)?|wait(?:s|ed|ing)?|vot(?:e|es|ed|ing)|car(?:e|es|ed|ing)|stand(?:s|ing)?|stood|known|paid|pay(?:s|ing)?|go(?:es|ing)?|went|full|out|part|one|all|most|some|none|built|call(?:s|ed|ing)?|fight(?:s|ing)?|fought|live[sd]?|living|died?|dying|hope[sd]?|hoping|wish(?:es|ed|ing)?|search(?:es|ed|ing)?|work(?:s|ed|ing)?|come[s]?|came|apply|applied|account(?:s|ed)?)\s+(?:for|of|with|by|from|into)\s*[.!?]*\s*$/iu;
+export const dangling = (q) => typeof q === "string" && !DANGLING_OK_RE.test(q) && DANGLING_RE.test(q.replace(/^… /u, ""));
 export function loreQuote(text, coins = [], { flag = flagText, skip = sideFact, min = QUOTE_MIN_WORDS } = {}) {
   if (typeof text !== "string") return null;
   try {

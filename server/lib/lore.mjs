@@ -127,6 +127,8 @@ export function sideFact(text) {
   let t = text;
   try { t = t.normalize("NFKC"); } catch { /* as written */ }
   if (disclaimer(t)) return true;
+  // a spelling correction of the name ("its Pokémon not Pokemon", "it's spelled X"): about the coin, not its story
+  if (/^(?:it['’]?s|it\s+is|its)\s+(?:spelled\s+)?\$?[\p{L}\p{N}.'’-]+\s+not\s+\$?[\p{L}\p{N}.'’-]+\s*[.!]*$/iu.test(t.trim())) return true;
   const n = wordCount(t.replace(/(?:https?:\/\/|pic\.(?:twitter|x)\.com\/)\S*/giu, " "));
   if (n === 0 || n > SIDE_WORDS_MAX) return false;
   const lead = REASON_LEAD_RE.exec(t);
@@ -148,6 +150,43 @@ export const NO_STORY_TOLD_YET = "No story told yet";
 /** Recent changed headers kept for health `lore.last`. */
 export const LORE_RING = 16;
 /** What heads a card after the ladder, in the ladder's order (health `lore.*.rungs`): "model" (a model's line, the post's
- * stored line included), "post", "quoted", "description", "narrative" (its rung), "quote" (a quote made before the
+ * stored line included), "post", "quoted", "description", "site" (LORE_SITE: the meta description of the site it links),
+ * "pair" (LORE_PAIR: its pair's own words, "Priced in $X: “…”"), "narrative" (its rung), "quote" (a quote made before the
  * ladder, kept: a card's post quoted by lib/post-lines.mjs serverLine), "none" (nothing qualified: the honest words). */
-export const LORE_RUNGS = Object.freeze(["model", "post", "quoted", "description", "narrative", "quote", "none"]);
+export const LORE_RUNGS = Object.freeze(["model", "post", "quoted", "description", "site", "pair", "narrative", "quote", "none"]);
+
+// ---------------------------------------------------------------- LORE_SITE and LORE_PAIR (the lore-headers design 2)
+/** A site rung quote has at least this many words (the design: 4 words, 25 characters, checked when it is stored too). */
+export const SITE_MIN_WORDS = 4;
+// Sales copy (superlatives, calls to act): a site's meta text is written to sell, and "The best memecoin on Solana." passes
+// the description rung's checks. A site quote that says one of these is no header (the coin keeps its chip). Tuned from
+// the shadow audit; a quote of the coin's own description or post is never checked with it.
+const SALES_RE = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:the\s+(?:best|greatest|ultimate|hottest|#\s?1|number\s+one|most\s+(?:powerful|advanced|innovative|trusted|popular|profitable))|(?:best|top|#\s?1|hottest)\s+(?:meme\s*coins?|memecoins?|tokens?|coins?|crypto|projects?|gems?)|next\s+(?:big|100x|1000x|bitcoin|solana|pepe|doge)|\d{2,5}\s?x(?:\s+gains?|\s+potential)?(?![\p{L}\p{N}])|to\s+the\s+moon|moon(?:ing|shot)|buy\s+(?:now|today|it\s+now|\$)|join\s+(?:us|now|today|the\s+(?:community|movement|revolution|army|family))|don['’]?t\s+miss|get\s+in\s+(?:early|now)|ape\s+in|financial\s+freedom|life-?changing|guaranteed|massive\s+(?:gains|returns|profits?)|game-?chang(?:er|ing)|world['’]?s\s+(?:first|best|most|greatest))(?![\p{L}\p{N}])`, "iu");
+/** Whether `text` reads as sales copy (SALES_RE). False for anything that is not a string. */
+export function salesCopy(text) {
+  if (typeof text !== "string") return false;
+  let t = text;
+  try { t = t.normalize("NFKC"); } catch { /* as written */ }
+  return SALES_RE.test(t);
+}
+/** A pair rung quote is cut to about this many characters (the parent's words, inside "Priced in $X: “…”"). */
+/** At most this many cards of one list carry one parent's story (LORE_PAIR); the rest say "No story told". */
+export const PAIR_CARDS_MAX = 5;
+export const PAIR_TEXT_MAX = 100;
+/** What a child row on a Trending card headed by its own pair's lore says (LORE_PAIR on). */
+export const NO_STORY_OF_ITS_OWN = "No story of its own";
+// Quote assets: a coin priced in one of these shares a trading pair, never a story (SOL, stablecoins, wrapped majors,
+// $PUMP, HYPE). The pair rung also needs the parent to be a launched coin of the index (lib/coinrows.mjs), which tokenized
+// stocks, pre-IPO tokens and bridged coins are not; their names are refused here too.
+const PAIR_DENY = new Set(["SOL", "WSOL", "MSOL", "JITOSOL", "USDC", "USDT", "USD1", "USDS", "USDG", "USDE", "PYUSD", "FDUSD", "DAI", "EURC", "WBTC", "BTC", "CBBTC", "ZBTC", "TBTC", "XBTC", "WETH", "ETH", "STETH", "CBETH", "PUMP", "HYPE", "WHYPE"]);
+const PAIR_DENY_NAME_RE = /(?<![\p{L}\p{N}])(?:x\s?stocks?|tokeni[sz]ed|pre-?ipo|wrapped|bridged|stablecoin|usd\s?coin|tether)(?![\p{L}\p{N}])/iu;
+/** Whether a coin priced in `symbol` / `name` must never get its pair's lore (a quote asset, a stock or pre-IPO token). */
+export function pairDenied(symbol, name = "") {
+  const s = String(symbol ?? "").trim().replace(/^\$+/, "");
+  if (!s) return true;
+  if (PAIR_DENY.has(s.toUpperCase())) return true;
+  if (/^[A-Z]{1,6}x$/.test(s)) return true; // xStocks: NVDAx, TSLAx, SPYx
+  return PAIR_DENY_NAME_RE.test(String(name ?? ""));
+}
+/** The header of a pair line: `Priced in $X: “words”` (the label inside the string, so it reads right without the small print). */
+export const pairHeader = (symbol, words) => `Priced in $${String(symbol).replace(/^\$+/, "")}: “${words}”`;

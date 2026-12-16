@@ -54,7 +54,8 @@ import { storyGateGen } from "./story-gate.mjs";
 import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
 import { coinStoryLine, headerLine, lineVisual, linkFact, newStoryLine, burstHeader, twinHeader, NO_STORY, nameOnly, thinLine, loreLine, lorePlaceholder, linkKindOf, honestFact } from "./coin-lines.mjs";
-import { sideFact, LORE_MODES, LORE_RING, LORE_RUNGS } from "./lore.mjs";
+import { sideFact, pairDenied, LORE_MODES, LORE_RING, LORE_RUNGS, NO_STORY_TOLD, NO_STORY_TOLD_YET, NO_STORY_OF_ITS_OWN, PAIR_CARDS_MAX } from "./lore.mjs";
+import { siteUrlOf, siteLoreText } from "./site-meta.mjs";
 import { hasPicture } from "./xposts.mjs";
 import { burstStems, nameWords, textStems } from "./burst-links.mjs";
 import { diffGroupings } from "./story-links.mjs";
@@ -452,6 +453,9 @@ export class CoinRows {
     // LORE_FALLBACK (setLore, lib/lore.mjs): "off", "shadow" or "on". Health `lore` (loreSnapshot): the last New build's and
     // the last served 5m stories build's headers before and after the lore ladder, and the last changed ones
     this.lore = "off"; this.loreStats = { mode: "off", new: null, stories: null, last: [] };
+    // LORE_PAIR and LORE_SITE (setLoreRungs, the lore-headers design 2): "off", "shadow" or "on" each; the site reader
+    // (lib/site-meta.mjs) the site rung reads and asks; the pair rung's parents, memoised briefly (pairMemo)
+    this.lorePair = "off"; this.loreSite = "off"; this.siteReader = null; this.pairMemo = new Map();
     // KIND_NEWS (attach({ kindNews }), docs/KIND-TAG-SPEC.md Part A): "on" or "off". Health coinRows.kindNews: the last
     // served 5m build's listed cards and single coins whose headline is News (`news`), and those whose narrative kind
     // "news_event" says "News" today but whose headline is not (`newsEventHidden`); filled with the switch off too
@@ -1964,10 +1968,41 @@ export class CoinRows {
 
   // ---------------------------------------------------------------- LORE_FALLBACK (lib/lore.mjs, lib/coin-lines.mjs loreLine)
   /** LORE_FALLBACK=off|shadow|on (index.mjs; anything else is off). Off: nothing is computed and every body is as before. */
-  setLore(mode) { this.lore = LORE_MODES.includes(mode) ? mode : "off"; this.loreStats = { mode: this.lore, new: null, stories: null, last: [] }; }
-  /** Health `lore`: `{ mode, new, stories, last }` (each list's last counted build, the last changed headers). */
-  loreSnapshot() { return structuredClone(this.loreStats); }
-  #loreCounts(at) { return { at, cards: 0, changed: 0, placeholdersBefore: 0, placeholdersAfter: 0, rows: 0, rowsChanged: 0, trimmed: 0, sideFacts: 0, rungs: Object.fromEntries(LORE_RUNGS.map((k) => [k, 0])) }; }
+  setLore(mode) { this.lore = LORE_MODES.includes(mode) ? mode : "off"; this.#loreFresh(); }
+  /**
+   * LORE_PAIR / LORE_SITE: "off" | "shadow" | "on" each (anything else is off), and the site reader (lib/site-meta.mjs
+   * SiteMeta; LORE_SITE stays off without one). They are rungs of the lore ladder, so they work only while LORE_FALLBACK is
+   * shadow or on. shadow: the rung is computed (the site reader DOES read and store pages: that is what is measured) and
+   * counted in health `lore` (rungs.site / rungs.pair of the ladder's headers, `would`, and the examples in `lore.site` /
+   * `lore.pair`), every body as without it; on: its lines are part of what LORE_FALLBACK=on sends.
+   */
+  setLoreRungs({ pair = "off", site = "off", reader = null } = {}) {
+    this.lorePair = LORE_MODES.includes(pair) ? pair : "off";
+    this.siteReader = reader ?? null;
+    this.loreSite = this.siteReader && LORE_MODES.includes(site) ? site : "off";
+    this.pairMemo.clear(); this.#loreFresh();
+  }
+  #loreFresh() {
+    this.loreStats = { mode: this.lore, new: null, stories: null, last: [] };
+    if (this.lorePair !== "off") this.loreStats.pair = { mode: this.lorePair, examples: [] };
+    if (this.loreSite !== "off") this.loreStats.site = { mode: this.loreSite, asked: 0, examples: [] };
+  }
+  /** Health `lore`: `{ mode, new, stories, last }` (each list's last counted build, the last changed headers); with LORE_PAIR / LORE_SITE, `pair` and `site` (its reader's counts in `site.reader`). */
+  loreSnapshot() {
+    const out = structuredClone(this.loreStats);
+    if (out.site) { try { out.site.reader = this.siteReader?.snapshot?.() ?? null; } catch { out.site.reader = null; } }
+    return out;
+  }
+  #loreCounts(at) { return { at, cards: 0, changed: 0, placeholdersBefore: 0, placeholdersAfter: 0, rows: 0, rowsChanged: 0, trimmed: 0, sideFacts: 0, rungs: Object.fromEntries(LORE_RUNGS.map((k) => [k, 0])), ...(this.lorePair !== "off" || this.loreSite !== "off" ? { would: { site: 0, pair: 0 } } : null) }; }
+  /** A row's would-be site or pair header, kept once per coin (the newest first out) in `lore.site.examples` / `lore.pair.examples`. */
+  #loreExample(w) {
+    const S = this.loreStats[w.rung];
+    if (!S) return;
+    const L = S.examples, i = L.findIndex((x) => x.mint === w.mint);
+    if (i >= 0) L.splice(i, 1);
+    L.push({ ...w.ex, at: Math.floor(Date.now() / 1000) });
+    while (L.length > LORE_RING) L.shift();
+  }
   #loreRing(x) { const L = this.loreStats.last; L.push(x); while (L.length > LORE_RING) L.shift(); }
   /**
    * What the ladder reads of a row (lib/coin-lines.mjs loreLine `f`), stored only, never fetched: its metadata (memory),
@@ -1992,7 +2027,81 @@ export class CoinRows {
     }
     let kind = null;
     try { kind = linkKindOf({ meta, post: id ? { handle: p?.handle ?? null } : null, account: xAccountOf(meta?.twitter)?.handle ?? null }); } catch { kind = null; }
-    return { name: r.name ?? null, symbol: r.symbol ?? null, post, handle, quoted, quotedHandle, description: meta?.description ?? null, filedTitle: typeof filedTitle === "string" && filedTitle ? filedTitle : null, linkKind: kind?.kind ?? null, kind };
+    return { name: r.name ?? null, symbol: r.symbol ?? null, post, handle, quoted, quotedHandle, description: meta?.description ?? null, filedTitle: typeof filedTitle === "string" && filedTitle ? filedTitle : null, linkKind: kind?.kind ?? null, kind, meta };
+  }
+  /**
+   * LORE_SITE / LORE_PAIR facts of a row (stored only; nothing is fetched here): `site` (lib/site-meta.mjs siteLoreText of
+   * its website's stored page: `{ text, host }` or null), `siteUrl` (a plain site to read, or null), `sitePending` (that
+   * page waits or is being read, or asking for it now would put it in the reader's line: SiteMeta willRead; a page the
+   * reader will not read today, its day's or its domain's reads spent or its line full, is not pending), `pair` (#pairOf),
+   * each null while its switch is off.
+   */
+  #loreMore(c, f, posts) {
+    const out = { site: null, siteUrl: null, siteHost: null, sitePending: false, pair: null };
+    if (this.loreSite !== "off" && this.siteReader) {
+      try {
+        const u = siteUrlOf(f.meta?.website);
+        if (u?.kind === "site") {
+          out.siteUrl = u.url; out.siteHost = u.host;
+          const rec = this.siteReader.look(u.url);
+          out.site = siteLoreText(rec, { name: f.name, symbol: f.symbol });
+          out.sitePending = typeof this.siteReader.willRead === "function" ? this.siteReader.willRead(u.url, u.host) : this.siteReader.pending(u.url);
+        }
+      } catch { out.site = null; }
+    }
+    if (this.lorePair !== "off") { try { out.pair = this.#pairOf(c, posts); } catch { out.pair = null; } }
+    return out;
+  }
+  /**
+   * LORE_PAIR: what a coin priced in another may borrow of it, `{ mint, symbol, name, text, count }`, or null. The parent
+   * must be a launched coin of the index (never SOL, a stablecoin, a wrapped major, $PUMP, HYPE, a stock or pre-IPO token:
+   * lib/lore.mjs pairDenied) and say something in its own words (its post, description or, LORE_SITE on, its site:
+   * loreLine `ownOnly`; never a quoted post, a filed line, a placeholder or its own pair's lore: one hop). `count`: the coins
+   * priced in it. Memoised a minute per parent.
+   */
+  #pairOf(c, posts) {
+    const q = c?.quoteMint;
+    if (!q || q === SOL_MINT) return null;
+    const now = Date.now(), hit = this.pairMemo.get(q);
+    if (hit && now - hit.at < 60_000) return hit.v;
+    let v = null;
+    const p = this.model.coins.get(q);
+    if (p) {
+      const { name, symbol } = this.model.nameOf(q);
+      if (!pairDenied(symbol, name)) {
+        let id = null;
+        try { id = postOf(this.model.metaFor(p)); } catch { id = null; }
+        const pf = this.#loreFacts({ name, symbol }, p, id, posts, null, { quoted: false });
+        let site = null;
+        if (this.loreSite === "on" && this.siteReader) { try { const u = siteUrlOf(pf.meta?.website); site = u?.kind === "site" ? siteLoreText(this.siteReader.look(u.url), { name, symbol }) : null; } catch { site = null; } }
+        const got = loreLine({ ...pf, quoted: null, filedTitle: null, site }, { ownOnly: true });
+        if (got?.line?.quote === true) v = { mint: q, symbol, name, text: got.line.happened, count: this.model.children?.get?.(q)?.size ?? 0 };
+      }
+    }
+    if (this.pairMemo.size >= 2_000) this.pairMemo.clear();
+    this.pairMemo.set(q, { at: now, v });
+    return v;
+  }
+  /**
+   * Asks the site reader for a coin's page (never waits for it): only when the coin's own words gave no header above the
+   * site rung. A "model" rung here is always a thin model line (a full one never reaches the ladder), which is below the
+   * site rung: asked too.
+   */
+  #siteAsk(more, rung) {
+    if (!more.siteUrl || rung === "post" || rung === "quoted" || rung === "description") return;
+    try { this.siteReader.want(more.siteUrl, more.siteHost); if (this.loreStats.site) this.loreStats.site.asked++; } catch { /* asked again next build */ }
+  }
+  /** The site and pair facts the ladder may use: all of them for the counts, those whose switch is on for what is sent. */
+  #loreSplit(f, more) {
+    const all = { ...f, site: more.site, pair: more.pair };
+    const live = { ...f, site: this.loreSite === "on" ? more.site : null, pair: this.lorePair === "on" ? more.pair : null };
+    return { all, live, same: all.site === live.site && all.pair === live.pair };
+  }
+  /** A row's would-be site or pair header, for health (LORE_ROWS `would`). */
+  static #loreWould(r, got, more) {
+    if (got?.rung === "site") return { rung: "site", mint: r.mint, ex: { mint: r.mint, symbol: r.symbol ?? null, url: more.siteUrl, host: got.line.host ?? more.siteHost, text: got.line.happened } };
+    if (got?.rung === "pair") return { rung: "pair", mint: r.mint, ex: { mint: r.mint, symbol: r.symbol ?? null, parent: got.line.pair?.symbol ?? null, parentMint: got.line.pair?.mint ?? null, count: got.line.count ?? null, text: got.line.happened } };
+    return null;
   }
   /**
    * A New row through the lore ladder: its model's line (or its post's stored one) when not thin stays; else the first of its
@@ -2003,25 +2112,43 @@ export class CoinRows {
    */
   #loreNew(r, c, id, posts) {
     const old = { storyLine: r.storyLine ?? null, has: r.has ?? null }, sl = old.storyLine;
-    let next = old, rung = sl?.by === "model" ? "model" : sl?.quote === true ? "quote" : "none", trimmed = false;
+    let next = old, live = old, rung = sl?.by === "model" ? "model" : sl?.quote === true ? "quote" : "none", trimmed = false, would = null;
     const side = sl?.quote === true && sideFact(String(sl.happened ?? "").replace(/^… /u, ""));
     if (!(sl?.by === "model" && !thinLine(sl))) {
       const f = this.#loreFacts(r, c, id, posts, r.narrative?.title ?? null);
-      const got = loreLine(f);
-      if (got?.line.quote === true) { next = { storyLine: got.line, has: null }; rung = got.rung; trimmed = got.trimmed; }
-      else if (sl?.by === "model") { next = old; rung = "model"; }
-      else {
-        let fact = old.has;
-        if (!fact) { try { fact = this.#linkFactOf(c, id, posts); } catch { fact = null; } }
-        const chip = f.kind ? { linkKind: f.kind.kind, link: f.kind.text } : null;
-        if (got) { next = { storyLine: null, has: { k: -1, text: got.line.happened, ...chip } }; rung = "narrative"; }
-        else { next = { storyLine: null, has: honestFact(fact, f.kind) }; rung = "none"; }
-      }
+      const more = this.#loreMore(c, f, posts), split = this.#loreSplit(f, more);
+      let fact;
+      const factOf = () => { if (fact === undefined) { fact = old.has; if (!fact) { try { fact = this.#linkFactOf(c, id, posts); } catch { fact = null; } } } return fact; };
+      const chip = f.kind ? { linkKind: f.kind.kind, link: f.kind.text } : null;
+      // `pending`: the site rung is on and the coin's site is not read yet: "No story told yet", as for an unread post
+      const pick = (got, pending) => {
+        if (got?.line.quote === true) return { next: { storyLine: got.line, has: null }, rung: got.rung, trimmed: got.trimmed };
+        if (sl?.by === "model") return { next: old, rung: "model", trimmed: false }; // a thin model line is above the pair rung
+        if (pending) {
+          // the site (above the pair and the filed line) is still to come: "No story told yet", not a lower rung that the
+          // site would then replace on its own
+          const h = honestFact(factOf(), f.kind);
+          if (h?.text === NO_STORY_TOLD || h?.text === NO_STORY_TOLD_YET) return { next: { storyLine: null, has: { ...h, text: NO_STORY_TOLD_YET } }, rung: "none", trimmed: false };
+        }
+        if (got?.rung === "pair") {
+          const l = got.line;
+          return { next: { storyLine: null, has: { k: -2, text: l.happened, from: "pair", pair: { ...l.pair }, ...(Number.isInteger(l.count) ? { count: l.count } : null), ...chip } }, rung: "pair", trimmed: got.trimmed };
+        }
+        if (got) return { next: { storyLine: null, has: { k: -1, text: got.line.happened, ...chip } }, rung: "narrative", trimmed: false };
+        const h = honestFact(factOf(), f.kind);
+        return { next: { storyLine: null, has: pending && h?.text === NO_STORY_TOLD ? { ...h, text: NO_STORY_TOLD_YET } : h }, rung: "none", trimmed: false };
+      };
+      const gotAll = loreLine(split.all);
+      const A = pick(gotAll, this.loreSite === "on" && more.sitePending);
+      ({ next, rung, trimmed } = A);
+      live = split.same ? A.next : pick(loreLine(split.live), this.loreSite === "on" && more.sitePending).next;
+      would = CoinRows.#loreWould(r, rung === "site" || rung === "pair" ? gotAll : null, more);
+      this.#siteAsk(more, rung);
     }
-    LORE_ROWS.set(r, { old, next, rung, trimmed, side });
-    if (this.lore === "on" && next !== old) {
-      r.storyLine = next.storyLine;
-      if (next.has) r.has = next.has; else delete r.has;
+    LORE_ROWS.set(r, { old, next, rung, trimmed, side, would });
+    if (this.lore === "on" && live !== old) {
+      r.storyLine = live.storyLine;
+      if (live.has) r.has = live.has; else delete r.has;
     }
   }
   /**
@@ -2033,17 +2160,23 @@ export class CoinRows {
   #loreRow(r, ids, posts, filedTitle) {
     const sl = r.storyLine;
     if (!lorePlaceholder(sl)) return;
-    const side = sl.quote === true, id = ids?.get?.(r.mint) ?? null;
+    const side = sl.quote === true, id = ids?.get?.(r.mint) ?? null, c = this.model.coins.get(r.mint);
     // no quoted-post rung here: the card names its own post (X post @A) under its header, so @B's quoted words would read as @A's
-    const got = loreLine({ ...this.#loreFacts(r, this.model.coins.get(r.mint), id, posts, filedTitle, { quoted: false }), quoted: null });
-    const same = got?.rung === "narrative" && sl.filed === true && sl.happened === got.line.happened;
-    const next = got && !same ? got.line : side ? { ...sl, side: true } : sl;
-    LORE_ROWS.set(r, { old: sl, next, rung: next === got?.line ? got.rung : "none", trimmed: next === got?.line && !!got.trimmed, side });
-    if (this.lore === "on") r.storyLine = next;
+    const f = { ...this.#loreFacts(r, c, id, posts, filedTitle, { quoted: false }), quoted: null };
+    const more = this.#loreMore(c, f, posts), split = this.#loreSplit(f, more);
+    const pick = (got) => {
+      const same = got?.rung === "narrative" && sl.filed === true && sl.happened === got.line.happened;
+      return got && !same ? got.line : side ? { ...sl, side: true } : sl;
+    };
+    const got = loreLine(split.all), next = pick(got), rung = next === got?.line ? got.rung : "none";
+    const live = split.same ? next : pick(loreLine(split.live));
+    LORE_ROWS.set(r, { old: sl, next, rung, trimmed: next === got?.line && !!got.trimmed, side, would: CoinRows.#loreWould(r, rung === "site" || rung === "pair" ? got : null, more) });
+    this.#siteAsk(more, rung);
+    if (this.lore === "on") r.storyLine = live;
   }
   /** The rung a header line stands for (LORE_RUNGS). */
   static loreRungOf(l) { return !l ? "none" : l.by === "model" ? "model" : typeof l.from === "string" && LORE_RUNGS.includes(l.from) ? l.from : l.quote === true ? "quote" : String(l.happened ?? "").startsWith("Filed under") ? "narrative" : "none"; }
-  static #lorePh(l) { return !l || (l.by !== "model" && l.quote !== true && !String(l.happened ?? "").startsWith("Filed under")); }
+  static #lorePh(l) { return !l || (l.by !== "model" && l.quote !== true && l.from !== "pair" && !String(l.happened ?? "").startsWith("Filed under")); }
   #loreRowCount(r, LS) {
     const e = LORE_ROWS.get(r);
     LS.rows++;
@@ -2052,13 +2185,14 @@ export class CoinRows {
     if (t(e.next) !== t(e.old)) LS.rowsChanged++;
     if (e.trimmed) LS.trimmed++;
     if (e.side) LS.sideFacts++;
+    if (e.would && LS.would) { LS.would[e.would.rung]++; this.#loreExample(e.would); }
   }
   #loreCount(LS, list, key, before, after) {
     const txt = (l) => (l ? `${l.subject ?? ""}: ${l.happened ?? ""}${l.link ? ` · ${l.link}` : ""}` : "");
     LS.cards++;
     if (CoinRows.#lorePh(before)) LS.placeholdersBefore++;
     if (CoinRows.#lorePh(after)) LS.placeholdersAfter++;
-    const rung = after?.has ? (after.k === -1 ? "narrative" : "none") : CoinRows.loreRungOf(after);
+    const rung = after?.has ? (after.k === -1 ? "narrative" : after.k === -2 ? "pair" : "none") : CoinRows.loreRungOf(after);
     LS.rungs[rung] = (LS.rungs[rung] ?? 0) + 1;
     const a = txt(before), b = txt(after);
     if (a !== b) { LS.changed++; this.#loreRing({ list, key, old: a, new: b, rung, at: LS.at }); }
@@ -2087,6 +2221,30 @@ export class CoinRows {
     this.#loreCount(LS, "stories", r.mint, line(e ? e.old : cur), line(e ? e.next : cur));
   }
   /**
+   * LORE_PAIR: one parent's story heads at most PAIR_CARDS_MAX cards of a list (`seen`: parent mint -> cards so far, one
+   * Map per build, cards in page order). A card past that says "No story told" instead of the same quote again; its link
+   * chip stays. Both the live row and the recorded result (LORE_ROWS, for shadow's counts) are cut. Pure but for the rows.
+   */
+  #pairCap(rows, seen) {
+    const parentOf = (x) => (x?.storyLine?.from === "pair" ? x.storyLine.pair?.mint : x?.has?.from === "pair" ? x.has.pair?.mint : x?.from === "pair" ? x.pair?.mint : null) ?? null;
+    const found = new Set();
+    for (const r of rows ?? []) { const e = LORE_ROWS.get(r); for (const p of [parentOf(r), parentOf(e?.next)]) if (p) found.add(p); }
+    for (const p of found) {
+      const n = seen.get(p) ?? 0;
+      if (n < PAIR_CARDS_MAX) { seen.set(p, n + 1); continue; }
+      const cutHas = (h) => ({ k: 9, text: NO_STORY_TOLD, ...(h.linkKind ? { linkKind: h.linkKind, link: h.link } : null) });
+      const cutLine = (l) => ({ subject: l.subject, happened: NO_STORY_TOLD, keys: [], by: "server", source: "name" });
+      for (const r of rows) {
+        if (r.has?.from === "pair" && r.has.pair?.mint === p) r.has = cutHas(r.has);
+        if (r.storyLine?.from === "pair" && r.storyLine.pair?.mint === p) r.storyLine = cutLine(r.storyLine);
+        const e = LORE_ROWS.get(r);
+        if (!e) continue;
+        if (e.next?.has?.from === "pair" && e.next.has.pair?.mint === p) { e.next = { storyLine: null, has: cutHas(e.next.has) }; e.rung = "none"; e.would = null; e.pairCapped = true; }
+        else if (e.next?.from === "pair" && e.next.pair?.mint === p) { e.next = cutLine(e.next); e.rung = "none"; e.would = null; e.pairCapped = true; }
+      }
+    }
+  }
+  /**
    * LORE_FALLBACK, a New build's cards (lib/new-coins.mjs): each card's header before and after the ladder, as the page
    * reads it (lib/web discover-new.ts newLine): the card's line from its coins (headerLine), else a row's own line, else
    * the `has` that says most. Counted on health `lore.new`, the changed ones kept in `lore.last`.
@@ -2101,8 +2259,9 @@ export class CoinRows {
       const s = ls.find((x) => x.storyLine && (x.storyLine.by === "model" || x.storyLine.quote === true));
       if (s) return s.storyLine;
       const x = ls.filter((y) => y.has && Number.isFinite(y.has.k)).sort((a, b) => a.has.k - b.has.k)[0];
-      return x ? { subject: x.name ?? x.symbol ?? "", happened: x.has.text, has: true, k: x.has.k, ...(x.has.link ? { link: x.has.link } : null) } : null;
+      return x ? { subject: x.name ?? x.symbol ?? "", happened: x.has.text, has: true, k: x.has.k, ...(x.has.link ? { link: x.has.link } : null), ...(x.has.from ? { from: x.has.from } : null) } : null;
     };
+    if (this.lorePair !== "off") { const seen = new Map(); for (const card of cards ?? []) { try { this.#pairCap(card.coins ?? [], seen); } catch { /* the card keeps its rows */ } } }
     try {
       for (const card of cards ?? []) {
         for (const r of card.coins ?? []) this.#loreRowCount(r, LS);
@@ -2510,6 +2669,7 @@ export class CoinRows {
       const KN = tf === TF_DEFAULT ? { news: 0, newsEventHidden: 0 } : null;
       // LORE_FALLBACK: this build's header counts (the 5m build only), set on health once the single coins are counted too
       const LS = this.lore !== "off" && tf === TF_DEFAULT ? this.#loreCounts(snap.nowS) : null;
+      const pairSeen = new Map(); // LORE_PAIR: cards per parent so far in this build (#pairCap)
       if (EV) {
         try {
           const list = EV.source.headers();
@@ -2563,6 +2723,11 @@ export class CoinRows {
               }
             }
           } catch (e) { ES.errors++; this.log.warn?.(`coinrows: event header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
+        }
+        if (this.lore !== "off" && this.lorePair !== "off") { try { this.#pairCap(card.coins ?? [], pairSeen); } catch { /* the card keeps its rows */ } }
+        // LORE_PAIR on: a row whose pair heads this very card with its own words says only that it has none of its own
+        if (this.lore === "on" && this.lorePair === "on" && card.line?.of?.mint) {
+          for (const r of card.coins ?? []) { const l = r.storyLine; if (l?.from === "pair" && l.pair?.mint === card.line.of.mint) r.storyLine = { subject: l.subject, happened: NO_STORY_OF_ITS_OWN, keys: [], by: "server", source: "name" }; }
         }
         if (LS) { try { this.#loreNoteCard(card, LS); } catch (e) { this.log.warn?.(`coinrows: lore ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         const evPost = card.event?.postId ? { id: card.event.postId, handle: card.event.handle, at: card.event.postedAt ?? null, url: postUrl(card.event.postId) } : null;

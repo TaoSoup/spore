@@ -1649,12 +1649,37 @@ export function ownTextSource(r: Pick<StoryRow, "storyLine"> | null | undefined,
   if (!(l.by === "model" || l.quote === true) || plainText(l.happened) !== L.happened) return null;
   return (["description", "picture", "post", "name"] as const).includes(l.source) ? l.source : null;
 }
+export const SITE_NOTE_TITLE = "Copied from the description of the website this coin links. Not checked: the site may not be the coin's own.";
+export const PAIR_NOTE_TITLE = "The words of the coin this one is priced in, not this coin's own. Anyone can launch a coin priced in another.";
+/// The small print under a line a newer server borrowed (LORE_SITE / LORE_PAIR on), as an origin part, or null for any
+/// other line: a site's words "From the site it links, nobodyinc.app"; a pair's "$AgenC's story, not this coin's · Tetsuo
+/// szn tells none of its own · one of 221 coins priced in $AgenC" (`name`: the coin's own name, left out when empty; the
+/// count only when the server sent one). The header itself already says "Priced in $AgenC: “…”".
+export function loreNote(l: { from?: unknown; host?: unknown; pair?: unknown; count?: unknown } | null | undefined, name: string): OriginPart | null {
+  if (!l || typeof l !== "object") return null;
+  if (l.from === "site") {
+    const h = typeof l.host === "string" && /^[a-z0-9.-]{1,80}$/.test(l.host) ? l.host : "";
+    return { key: "own", text: h ? `From the site it links, ${h}` : "From the site it links", title: SITE_NOTE_TITLE };
+  }
+  if (l.from !== "pair") return null;
+  const p = l.pair && typeof l.pair === "object" ? (l.pair as { symbol?: unknown }) : null;
+  const sym = typeof p?.symbol === "string" ? plainText(p.symbol).replace(/^\$+/, "").slice(0, 20) : "";
+  if (!sym) return null;
+  const n = typeof l.count === "number" && Number.isInteger(l.count) && l.count >= 1 ? l.count : null;
+  const who = plainText(name).slice(0, 60);
+  const text = [`$${sym}'s story, not this coin's`, who ? `${who} tells none of its own` : "", n === null ? "" : n === 1 ? `the only coin priced in $${sym}` : `one of ${count(n)} coins priced in $${sym}`].filter(Boolean).join(" · ");
+  return { key: "own", text, title: PAIR_NOTE_TITLE };
+}
 /// The source line of a coin alone (the origin line of its card, or of its loose row's `head`): originParts of that coin
 /// (`row`: another coin's facts are left out), and when its line was read from its own text and no post is where it
 /// comes from, that said first ("From its description") in place of "No post or link" (an X account named in its
 /// metadata stays after it). null for an older server with nothing to say.
 export function soloOrigin(card: StoryCard | null | undefined, r: StoryRow | null | undefined, L: SubjectLine | null | undefined, nowS: number): OriginPart[] | null {
   const parts = originParts(card?.origin ?? r?.head?.origin, nowS, { group: false, post: card?.post ?? null, row: r?.mint ?? null });
+  // a line borrowed from the site the coin links or from its pair (a newer server, LORE_SITE / LORE_PAIR on): its small print first
+  const l = r?.storyLine;
+  const note = L && l && typeof l === "object" && typeof l.happened === "string" && plainText(l.happened) === L.happened ? loreNote(l, plainText(String(r?.name ?? "")) || (r?.symbol ? `$${plainText(String(r.symbol))}` : "")) : null;
+  if (note) return [note, ...(parts ?? []).filter((p) => !(p.key === "source" && p.text === NO_SOURCE_TEXT))];
   const own = ownTextSource(r, L);
   if (!own || parts?.some((p) => p.key === "source" && p.text !== NO_SOURCE_TEXT && !p.text.startsWith("X account"))) return parts;
   return [{ key: "own", text: OWN_TEXT_SOURCE[own], title: OWN_TEXT_TITLE }, ...(parts ?? []).filter((p) => !(p.key === "source" && p.text === NO_SOURCE_TEXT))];

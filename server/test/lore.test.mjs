@@ -211,3 +211,27 @@ test("disclaimers say what a coin is not: never its header (UFC COIN), whatever 
   const only = loreLine({ name: "UFC COIN", symbol: "ufc", post: null, description: "It isn't affiliated with, endorsed by, or connected to the UFC or any fighter." });
   assert.equal(only, null, "a disclaimer alone is no story");
 });
+
+test("a launchpad's own description is lore: \"Launch a coin that …\" says what it does ($Ordynals); launch lines stay noise", async () => {
+  const { isNoise } = await import("../lib/post-lines.mjs");
+  const { loreLine } = await import("../lib/coin-lines.mjs");
+  assert.equal(isNoise("Launch a coin that sweeps a Bitcoin floor."), false);
+  for (const t of ["Launching the coin soon", "launch a coin with me", "Launch a coin on pump.fun"]) assert.equal(isNoise(t), true, t);
+  assert.equal(loreLine({ name: "ordynals", symbol: "ORDYNALS", description: "Launch a coin that sweeps a Bitcoin floor.", linkKind: "x_account" })?.line.happened, "Launch a coin that sweeps a Bitcoin floor.");
+});
+
+test("a quote is not cut off when it ends in a verb's own word or in a shortening \"…\" (CommGame); a removed link still is (Pillax)", async () => {
+  const { dangling } = await import("../lib/post-lines.mjs");
+  const { loreLine } = await import("../lib/coin-lines.mjs");
+  for (const q of ["The first-ever LLM model for", "A token made for", "Powered by"]) assert.equal(dangling(q), true, q);
+  for (const q of ["A multiplayer game that grows every round from what people ask for", "an AI swarm builds live from…", "This is what it stands for."]) assert.equal(dangling(q), false, q);
+  const post = "CommGame is a 3D multiplayer browser game that an AI swarm builds live from your ideas\n\nType two words, vote, watch the agents study, code, test and ship it. Then play it with everyone. No sign-uphttps://t.co/5lRzJONNj6 pic.twitter.com/rTMsBcR9r7";
+  const d = "A multiplayer game that grows every round from what people ask for";
+  assert.match(loreLine({ name: "CommGame", symbol: "CG", post, handle: "CommGamefun", description: d, linkKind: "x_post" })?.line.happened ?? "", /^CommGame is a 3D multiplayer browser game/);
+  assert.equal(loreLine({ name: "CommGame", symbol: "CG", description: d })?.line.happened, d);
+});
+
+test("a spelling correction of the name is a side fact, never a pair story ($Pokémon: \"its Pokémon not Pokemon\")", () => {
+  for (const t of ["its Pokémon not Pokemon", "it's $WIF not $WIFF", "It is spelled Achi not Achii."]) assert.equal(sideFact(t), true, t);
+  for (const t of ["It's a dog not a cat that saved the town", "Its owner is not selling"]) assert.equal(sideFact(t), false, t);
+});
