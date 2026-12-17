@@ -472,6 +472,9 @@ export class CoinRows {
     // HEADER_ONE (setHeaderOne, lib/coin-lines.mjs headerQuote): "off", "shadow" or "on". Health coinRows.headerOne
     // (#h1Snapshot, shadow and on only): the rows of both lists compared, old picker against the one picker
     this.headerOne = "off"; this.h1 = null;
+    // HEADER_NOW (setHeaderNow, lib/header-now.mjs): null (off), else the launches' headers worked out as their reads land.
+    // shadow: the rows compare their own line with it; on: a row with no full model line takes its quote
+    this.hn = null;
     // KIND_NEWS (attach({ kindNews }), docs/KIND-TAG-SPEC.md Part A): "on" or "off". Health coinRows.kindNews: the last
     // served 5m build's listed cards and single coins whose headline is News (`news`), and those whose narrative kind
     // "news_event" says "News" today but whose headline is not (`newsEventHidden`); filled with the switch off too
@@ -2119,14 +2122,19 @@ export class CoinRows {
     if (this.lorePair !== "off") { try { out.pair = this.#pairOf(c, posts); } catch { out.pair = null; } }
     return out;
   }
+  /** HEADER_NOW (lib/header-now.mjs): #pairOf for a tracked coin, while LORE_PAIR is on (what a row's live ladder reads), else null. */
+  pairFor(c, { memo = true } = {}) { return this.lorePair === "on" ? this.#pairOf(c, this.model.wakeups?.narrative?.posts ?? null, { memo }) : null; }
+  /** HEADER_NOW: the HeaderNow (shadow or on), or null (off: every row as before). */
+  setHeaderNow(hn) { this.hn = hn ?? null; }
   /**
    * LORE_PAIR: what a coin priced in another may borrow of it, `{ mint, symbol, name, text, count }`, or null. The parent
    * must be a launched coin of the index (never SOL, a stablecoin, a wrapped major, $PUMP, HYPE, a stock or pre-IPO token:
    * lib/lore.mjs pairDenied) and say something in its own words (its post, description or, LORE_SITE on, its site:
    * loreLine `ownOnly`; never a quoted post, a filed line, a placeholder or its own pair's lore: one hop). `count`: the coins
-   * priced in it. Memoised a minute per parent.
+   * priced in it. Memoised a minute per parent. `memo` false (HEADER_NOW): the memo is read but not written, and posts are
+   * read with look (no touch), so a caller outside the lists changes nothing they show.
    */
-  #pairOf(c, posts) {
+  #pairOf(c, posts, { memo = true } = {}) {
     const q = c?.quoteMint;
     if (!q || q === SOL_MINT) return null;
     const now = Date.now(), hit = this.pairMemo.get(q);
@@ -2138,13 +2146,14 @@ export class CoinRows {
       if (!pairDenied(symbol, name)) {
         let id = null;
         try { id = postOf(this.model.metaFor(p)); } catch { id = null; }
-        const pf = this.#loreFacts({ name, symbol }, p, id, posts, null, { quoted: false });
+        const pf = this.#loreFacts({ name, symbol }, p, id, posts, null, memo ? { quoted: false } : { quoted: false, peek: false });
         let site = null;
         if (this.loreSite === "on" && this.siteReader) { try { const u = siteUrlOf(pf.meta?.website); site = u?.kind === "site" ? siteLoreText(this.siteReader.look(u.url), { name, symbol }) : null; } catch { site = null; } }
         const got = loreLine({ ...pf, quoted: null, filedTitle: null, site }, { ownOnly: true, one: this.headerOne === "on" });
         if (got?.line?.quote === true) v = { mint: q, symbol, name, text: got.line.happened, count: this.model.children?.get?.(q)?.size ?? 0 };
       }
     }
+    if (!memo) return v;
     if (this.pairMemo.size >= 2_000) this.pairMemo.clear();
     this.pairMemo.set(q, { at: now, v });
     return v;
@@ -2221,10 +2230,14 @@ export class CoinRows {
         const h = honestFact(factOf(), f.kind);
         return { next: { storyLine: null, has: pending && h?.text === NO_STORY_TOLD ? { ...h, text: NO_STORY_TOLD_YET } : h }, rung: "none", trimmed: false };
       };
-      const gotAll = loreLine(split.all, { one });
+      // HEADER_NOW on: the launch's header worked out when its read landed (a quote), in the live ladder's place
+      const hnLine = one && this.hn?.mode === "on" ? this.hn.lineFor(r.mint) : null;
+      if (hnLine) this.hn.shown(r.mint); // read landing → row built (health headerNow.readToRowMs)
+      const gotAll = hnLine && split.same ? hnLine : loreLine(split.all, { one });
       const A = pick(gotAll, this.loreSite === "on" && more.sitePending);
       ({ next, rung, trimmed } = A);
-      gotLive = split.same ? gotAll : loreLine(split.live, { one });
+      gotLive = hnLine ?? (split.same ? gotAll : loreLine(split.live, { one }));
+      if (one && ask && this.hn?.mode === "shadow") this.hn.compare("new", r.mint, gotLive);
       live = split.same ? A.next : pick(gotLive, this.loreSite === "on" && more.sitePending).next;
       would = CoinRows.#loreWould(r, rung === "site" || rung === "pair" ? gotAll : null, more);
       if (ask) this.#siteAsk(more, rung);
@@ -2336,7 +2349,11 @@ export class CoinRows {
       if (own?.by === "model" && !thinLine(own)) next = own;
       else {
         more = this.#loreMore(c, f, posts);
-        got = loreLine(this.#loreSplit(f, more).live, { one: true });
+        // HEADER_NOW on: the launch's header worked out when its read landed (a quote, never the quoted post's), in the ladder's place
+        const hnLine = this.hn?.mode === "on" ? this.hn.lineFor(r.mint, { trending: true }) : null;
+        if (hnLine) this.hn.shown(r.mint);
+        got = hnLine ?? loreLine(this.#loreSplit(f, more).live, { one: true });
+        if (this.hn?.mode === "shadow" && this.headerOne === "on") this.hn.compare("trending", r.mint, got, { trending: true });
         if (got?.line?.quote === true) next = got.line;
         else if (own?.by === "model") next = own;
         else if (got) next = got.line;

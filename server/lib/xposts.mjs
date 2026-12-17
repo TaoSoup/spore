@@ -39,6 +39,17 @@
 // Health (always, memory only): `refusals` (asks refused, once per post id and cause: paused, lineFull, newCap, retry,
 // budget), `answerMs` (p50/p95/max over the last ANSWER_RING requests) and `trips` (breaker trips by the run's cause).
 // Listeners (addStored): every stored answer is told to each of them in turn (the New list, POST_PUSH's `post` event).
+//
+// X_LINE=off|shadow|on (lib/x-line.mjs, constructor option `line`; slice 2b): one priority line for every ask that is not a
+// page's own. off (`line` null): everything above, unchanged. shadow: every `low`, `reserve`, link ask and every launch's
+// words (noteWords, from READ_ALL) are also noted in the line, whose virtual clock takes one per `gapMs`; the reads are as
+// above. on: those asks wait in the line instead of the queue (no call site changes): the queue keeps the full-priority asks
+// (coin pages, wake-ups) and goes first; the line gives the next read when no full ask waits, at the same pace, through the
+// same breaker, pause and 429 handling (a pause empties the queue as before; the line keeps its unexpired asks and goes on
+// at one per `gapMs` once it ends). Caps under on: XPOST_DAILY stays hard for every read; P1-P2 read up to XPOST_DAILY -
+// NEW_RESERVE; P3-P4 (and their links) stop at XPOST_NEW_DAILY (counted in `newUsed`); LINK_SHARE, the half-day and
+// half-line `low` rules and NEW_WAITING do not apply. A post the line read whose text carries a t.co link has its link
+// read next, in the same class, and the quoted post after it (lineStored). Health `line` (null when off).
 import { performance } from "node:perf_hooks";
 import { readText } from "./rpc.mjs";
 import { abortableSleep } from "./tx-events.mjs";
@@ -110,6 +121,10 @@ export function pcts(values, { scale = 1, keys = ["p50", "p95", "max"] } = {}) {
   for (const k of keys) out[k] = r(k === "max" ? v[v.length - 1] : at(Number(k.slice(1)) / 100));
   return out;
 }
+/** X_LINE on: asks the line may let go (stored meanwhile) in one take before the pump yields a turn. */
+export const LINE_SKIPS = 64;
+/** The line's source of a lane ask (lib/x-line.mjs FROM). */
+const fromOf = (low) => (low === "new" ? "new" : low === "link" ? "link" : low ? "low" : "reserve");
 const ID_RE = /^[1-9]\d{0,18}$/;
 const isId = (id) => typeof id === "string" && ID_RE.test(id);
 
@@ -192,7 +207,7 @@ export class XPosts {
    * text is ever withheld for its words.) `fetch`, `now` (ms), `sleep(ms, signal)` and `timeoutMs` are
    * injectable for tests.
    */
-  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS, retry = "off" } = {}) {
+  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS, retry = "off", line = null } = {}) {
     /** POST_RETRY: "off" | "shadow" | "on" (see the head of this file). */
     this.retryMode = RETRY_MODES.includes(retry) ? retry : "off";
     this.perMin = perMin; this.daily = daily; this.newDaily = newDaily; this.db = db; this.fetch = fetch; this.now = now; this.sleep = sleep; this.log = log; this.timeoutMs = timeoutMs;
@@ -204,6 +219,7 @@ export class XPosts {
     /** `(id)`: a post's answer (its words, or that it cannot be read) was just stored; told before the addStored listeners (kept for older callers and tests). */
     this.onStored = null;
     this.storedListeners = []; // addStored: index.mjs (the New list, POST_PUSH)
+    this.linkedListeners = []; // addLinked: index.mjs (HEADER_NOW)
     this.lru = new Map();    // id → record, least recently used first
     this.failed = new Map(); // id → when its fetch last failed without a storable answer (ms)
     // The breaker: `bad` failed answers in a row, and what each "none" row written for one of them (a 200 that was not
@@ -229,6 +245,10 @@ export class XPosts {
     // one being resolved, `links` post id → its link row (least recently used first), and the link reads' own pause.
     this.linkQueue = []; this.linkInFlight = null; this.links = new Map(); this.linkPausedUntil = 0; this.linkBackoffMs = 0; this.linkBad = 0;
     this.linkStats = { calls: 0, posts: 0, articles: 0, websites: 0, pictures: 0, unread: 0, rateLimited: 0, tripped: 0, lastError: null };
+    /** X_LINE (lib/x-line.mjs): null when off; told this fetcher's pace and caps. */
+    this.line = line && (line.mode === "shadow" || line.mode === "on") ? line.bind({ gapMs: this.gapMs, daily, newDaily, reserve: NEW_RESERVE, now, day: this.budget.day, used: this.budget.used, newUsed: this.budget.newUsed }) : null;
+    this.lineLater = false; // on: a wake-up of the pump is set for the end of the link pause
+    this.sentAt = -Infinity; // X_LINE: when the last request went out (health line.closeSends)
   }
   #day() { return Math.floor(this.now() / DAY_MS); }
   #nowS() { return Math.floor(this.now() / 1000); }
@@ -260,13 +280,20 @@ export class XPosts {
     try { cached = this.db?.xpostCount() ?? cached; } catch { /* the in-memory count */ }
     return { callsToday: this.budget.used, newUsed: this.budget.newUsed, newDaily: this.newDaily, daily: this.daily, perMin: this.perMin, waiting: this.queue.length, touchesWaiting: this.touches.size, pausedMs: Math.max(0, this.pausedUntil - this.now()), cached, ...this.stats, links: { waiting: this.linkQueue.length, pausedMs: Math.max(0, this.linkPausedUntil - this.now()), ...this.linkStats },
       refusals: { ...this.refusals }, answerMs: pcts(this.answerMs), trips: { ...this.trips },
-      retry: { mode: this.retryMode, steps: RETRY_STEPS_MS.map((ms) => ms / 1000), tracked: this.steps.size, ...this.retryStats, savedS: pcts(this.saved, { scale: 1000, keys: ["p50", "p90", "max"] }), savedMinTotal: Math.round(this.saved.reduce((a, b) => a + b, 0) / 600) / 100 } };
+      retry: { mode: this.retryMode, steps: RETRY_STEPS_MS.map((ms) => ms / 1000), tracked: this.steps.size, ...this.retryStats, savedS: pcts(this.saved, { scale: 1000, keys: ["p50", "p90", "max"] }), savedMinTotal: Math.round(this.saved.reduce((a, b) => a + b, 0) / 600) / 100 },
+      line: this.line ? (this.#lineAdvance(), this.line.snapshot(this.now())) : null };
   }
   /** Adds `fn(id)`, told after every stored answer (after `onStored`), in the order added; returns its remover. A listener that throws is logged and the others are still told. */
   addStored(fn) {
     if (typeof fn !== "function") return () => {};
     this.storedListeners.push(fn);
     return () => { const i = this.storedListeners.indexOf(fn); if (i >= 0) this.storedListeners.splice(i, 1); };
+  }
+  /** Adds `fn(postId, kind, toId)`, told after a post's link was read and stored (kind "post" | "article" | "website" | "picture"; `toId` the quoted post or null); returns its remover. A listener that throws is logged. */
+  addLinked(fn) {
+    if (typeof fn !== "function") return () => {};
+    this.linkedListeners.push(fn);
+    return () => { const i = this.linkedListeners.indexOf(fn); if (i >= 0) this.linkedListeners.splice(i, 1); };
   }
   #told(id) {
     for (const fn of [this.onStored, ...this.storedListeners]) {
@@ -425,6 +452,7 @@ export class XPosts {
     const r = this.#rec(id);
     if (r) return r.state;
     if (this.inFlight === id) return "wait";
+    if (this.line?.mode === "on" && this.line.has(id)) return this.#paused() ? "idle" : "wait";
     const i = this.queue.indexOf(id);
     return i >= 0 && i < WAIT_AHEAD && !this.#paused() ? "wait" : "idle";
   }
@@ -440,7 +468,10 @@ export class XPosts {
    * fewer than `reserve` requests of the day are left, so coin pages and wake-ups keep those. `low: "new"` has limits
    * of its own (NEW_WAITING), and never asks for a post that is stored, due a recheck or not.
    */
-  canQueue(id, { low = false, reserve = 0 } = {}) { return this.#verdict(id, { low, reserve })[0]; }
+  canQueue(id, { low = false, reserve = 0 } = {}) {
+    if (this.line?.mode === "on" && (low || reserve > 0)) return this.#lineVerdict(id, fromOf(low))[0];
+    return this.#verdict(id, { low, reserve })[0];
+  }
   /** canQueue's answer and, for a refusal, its cause for health (REFUSAL_CAUSES; null otherwise). */
   #verdict(id, { low = false, reserve = 0 } = {}) {
     if (this.stopped || !isId(id)) return ["stopped", null];
@@ -473,7 +504,13 @@ export class XPosts {
    * canQueue, and on "ok" the id joins the line: a `low` ask at its end, a full-priority one before the first `low` id
    * waiting (so a page's own post is not held behind the low asks already in line); a `low: "new"` one between the two.
    */
-  want(id, { low = false, reserve = 0 } = {}) {
+  want(id, { low = false, reserve = 0, parent = null } = {}) {
+    const lane = !!low || reserve > 0;
+    if (this.line?.mode === "on") {
+      // X_LINE on: a lane ask waits in the line; a full ask takes an id the line holds into the queue
+      if (lane) return this.#lineAsk(id, fromOf(low), { parent });
+      if (this.line.has(id) && this.#verdict(id)[0] === "ok") this.line.remove(id);
+    }
     let [r, why] = this.#verdict(id, { low, reserve });
     // in line as a low ask: a new launch's ask moves it ahead
     if (low === "new" && r === "queued" && this.lowIds.has(id)) { const i = this.queue.indexOf(id); this.queue.splice(i, 1); r = this.canQueue(id, { low }); if (r === "ok") this.lowIds.delete(id); else { this.queue.splice(i, 0, id); r = "queued"; } }
@@ -485,10 +522,13 @@ export class XPosts {
     }
     if (r === "ok" && this.retryMode === "on" && this.steps.has(id)) this.retryStats.retried++; // an ask of an id still on the steps
     if (r === "ok") {
+      // shadow: a full ask takes an id the line holds, as on does (read now, not again by the virtual line)
+      if (!lane && this.line?.mode === "shadow" && this.line.has(id)) this.line.remove(id);
       if (low && low !== "new") { this.queue.push(id); this.lowIds.add(id); }
       else { const i = this.queue.findIndex((x) => this.lowIds.has(x) || (!low && this.newIds.has(x))); if (low) this.newIds.add(id); if (i < 0) this.queue.push(id); else this.queue.splice(i, 0, id); }
       this.#pump();
     }
+    if (lane && this.line?.mode === "shadow") this.#lineNote(id, fromOf(low), { parent });
     return r;
   }
   async #pump() {
@@ -496,13 +536,15 @@ export class XPosts {
     this.running = true;
     try {
       // One line, one request at a time, `gapMs` apart: the posts first, a link only when no post waits.
-      while ((this.queue.length || this.linkQueue.length) && !this.stopped) {
+      while ((this.queue.length || this.linkQueue.length || this.#lineOn()) && !this.stopped) {
         if (this.spent()) { this.queue.length = 0; this.lowIds.clear(); this.newIds.clear(); this.linkQueue.length = 0; break; }
-        if (!this.queue.length && this.linkPausedUntil > this.now()) { this.linkQueue.length = 0; break; }
+        if (!this.queue.length && !this.#lineOn() && this.linkPausedUntil > this.now()) { this.linkQueue.length = 0; break; }
         const at = Math.max(this.lastAt + this.gapMs, this.pausedUntil);
         if (at > this.now()) { await this.sleep(at - this.now(), this.ac.signal); continue; }
         if (this.queue.length) {
           const id = this.queue.shift();
+          // X_LINE shadow: a full-priority read takes this slot from the virtual line too
+          if (this.line?.mode === "shadow" && !this.lowIds.has(id) && !this.newIds.has(id)) { this.#lineAdvance(); this.line.fullSent(this.now()); }
           this.lowIds.delete(id);
           if (this.newIds.delete(id)) { this.#rollDay(); this.budget.newUsed++; }
           this.inFlight = id; this.lastAt = this.now();
@@ -510,17 +552,158 @@ export class XPosts {
           catch (e) { this.log.warn?.(`posts: ${id}: ${String(e?.message ?? e).slice(0, 160)}`); }
           finally { this.inFlight = null; }
           if (!this.stopped && this.lru.has(id)) this.#told(id);
-        } else {
+          if (this.line && !this.stopped) this.#lineStored(id);
+        } else if (this.linkQueue.length) {
           const id = this.linkQueue.shift();
           this.linkInFlight = id; this.lastAt = this.now();
           try { await this.#fetchLink(id); }
           catch (e) { this.log.warn?.(`posts: link of ${id}: ${String(e?.code ?? e?.name ?? "error").slice(0, 40)}`); }
           finally { this.linkInFlight = null; }
+        } else {
+          // X_LINE on: no full ask waits; the line gives the next read (or nothing it may read now)
+          const a = this.#lineTake();
+          if (!a) { this.#lineLater(); break; }
+          if (a.skip) { await new Promise((r) => setImmediate(r)); continue; }
+          if (a.cls >= 3 && a.mints?.size) { this.#rollDay(); this.budget.newUsed++; } // a launch's; a page's own low read counts toward the day only
+          if (a.type === "link") {
+            this.linkInFlight = a.id; this.lastAt = this.now();
+            try { await this.#fetchLink(a.id); }
+            catch (e) { this.log.warn?.(`posts: link of ${a.id}: ${String(e?.code ?? e?.name ?? "error").slice(0, 40)}`); }
+            finally { this.linkInFlight = null; }
+          } else {
+            this.inFlight = a.id; this.lastAt = this.now();
+            try { await this.#fetchOne(a.id); }
+            catch (e) { this.log.warn?.(`posts: ${a.id}: ${String(e?.message ?? e).slice(0, 160)}`); }
+            finally { this.inFlight = null; }
+            if (!this.stopped && this.lru.has(a.id)) this.#told(a.id);
+            if (!this.stopped) this.#lineStored(a.id);
+          }
         }
       }
     } finally { this.running = false; this.#wake(); }
   }
-  /** Every fetch waits `wait` ms, or the next step of the doubling pause; the line is emptied. */
+
+  // ---------------------------------------------------------------- X_LINE (lib/x-line.mjs)
+  /** on, and asks wait in the line. */
+  #lineOn() { return this.line?.mode === "on" && this.line.size > 0; }
+  /** shadow: the virtual clock caught up to now (through the real pauses). */
+  #lineAdvance() { if (this.line?.mode === "shadow") this.line.advance(this.now(), { pausedUntil: this.pausedUntil, linkPausedUntil: this.linkPausedUntil }); }
+  /** on: the caps by class from today's real counts (null: the tier may read). */
+  #lineAllow() {
+    this.#rollDay();
+    const hiCap = this.daily > 0 && this.budget.used >= this.daily - NEW_RESERVE;
+    return { hi: hiCap ? "daily" : null, lo: hiCap ? "daily" : this.newDaily > 0 && this.budget.newUsed >= this.newDaily ? "newDaily" : null, link: !(this.linkPausedUntil > this.now()) };
+  }
+  /** Whether `id` may be asked through the line: the queue's refusals that still hold (stored, in flight, spent, retry), the line's own room aside. */
+  #lineVerdict(id, from) {
+    if (this.stopped || !isId(id)) return ["stopped", null];
+    const r = this.#rec(id);
+    if (r && (from === "new" || from === "words" || r.recheckAt > this.#nowS())) return ["cached", null];
+    if (this.inFlight === id || this.queue.includes(id)) return ["queued", null];
+    if (this.line.has(id)) return [this.line.wouldImprove(id, from) ? "ok" : "queued", null];
+    if (this.spent()) return ["budget", "budget"];
+    // a page's own low read (no launch: /api/postfill, a family's other posts) keeps today's rule: never the first half of the day
+    if (from === "low" && this.daily > 0 && this.#others() >= this.daily / 2) return ["budget", "budget"];
+    const at = this.retryAt(id);
+    if (at !== null && this.now() < at) return ["retry", "retry"];
+    return ["ok", null];
+  }
+  /** on: the ask joins the line (or merges into the ask waiting for it, which may move it up a class). */
+  #lineAsk(id, from, { mint = null, pair = false, parent = null, at = this.now() } = {}) {
+    const [r, why] = this.#lineVerdict(id, from);
+    if (why) this.#refused(id, why);
+    if (r === "cached") { this.line.cached(); return r; }
+    if (r !== "ok" && !(r === "queued" && this.line.has(id))) return r;
+    const out = this.line.add(id, { type: "post", mint, pair, from, parent, at });
+    if (out === "ok" || out === "queued") this.#pump();
+    return out === "ok" && r === "ok" ? "ok" : out === "busy" ? "busy" : "queued";
+  }
+  /** shadow: the ask is noted in the line as "on" would take it (an id stored already is not: cachedAtAsk). */
+  #lineNote(id, from, { mint = null, pair = false, parent = null, at = this.now() } = {}) {
+    if (this.stopped || !isId(id)) return;
+    this.#lineAdvance();
+    const r = this.#rec(id);
+    if (r && (from === "new" || from === "words" || r.recheckAt > this.#nowS())) { this.line.cached(); return; }
+    this.line.add(id, { type: "post", mint, pair, from, parent, at });
+  }
+  /** Whether post `id`'s link may be asked through the line (canQueueLink without the link line's room, LINK_SHARE and the link pause: the line holds it through a pause). */
+  #linkVerdict(id) {
+    if (this.stopped || !isId(id)) return "stopped";
+    const rec = this.#rec(id);
+    if (!rec || rec.state !== "ok" || !linkCodeOf(rec.text)) return "nolink";
+    const l = this.#linkRec(id);
+    if (l && (l.kind || !l.nextTryAt)) return "cached";
+    if (this.linkInFlight === id || this.line.has(id, "link")) return "queued";
+    if (l && l.nextTryAt > this.#nowS()) return "retry";
+    if (this.spent()) return "budget";
+    return "ok";
+  }
+  /** The link of post `id` joins the line, at the front of its post's class (on), or is noted there (shadow). */
+  #lineLink(id) {
+    if (this.line.mode === "shadow") this.#lineAdvance();
+    const r = this.#linkVerdict(id);
+    if (r !== "ok") return r;
+    const out = this.line.add(id, { type: "link", from: "link", at: this.now() });
+    if (out === "ok" && this.line.mode === "on") this.#pump();
+    return out;
+  }
+  /** A post read through the line (on), or one the line knows (shadow), was stored: a t.co link in its text is read next, in its class. */
+  #lineStored(id) {
+    if (!this.line || this.stopped || !this.line.knows(id)) return;
+    try { this.#lineLink(id); } catch (e) { this.log.warn?.(`posts: line link of ${id}: ${String(e?.message ?? e).slice(0, 160)}`); }
+  }
+  /**
+   * on: the next ask the line gives that is still worth a request (one stored, queued or put on a retry since it was asked
+   * is let go). After LINE_SKIPS let go in one call, `{ skip: true }`: the pump yields a turn and asks again.
+   */
+  #lineTake() {
+    for (let i = 0; i < LINE_SKIPS; i++) {
+      const now = this.now(), a = this.line.take(now, this.#lineAllow());
+      if (!a) return null;
+      if (a.type === "link") { if (this.#linkVerdict(a.id) === "ok") return a; continue; }
+      const r = this.#rec(a.id);
+      if (r && r.recheckAt > this.#nowS()) continue;
+      if (this.inFlight === a.id || this.queue.includes(a.id)) continue;
+      const at = this.retryAt(a.id);
+      if (at !== null && now < at) continue;
+      return a;
+    }
+    return { skip: true };
+  }
+  /** on: only links wait and the link reads are paused: the pump is woken once when that pause ends (nothing is sent before). */
+  #lineLater() {
+    const ms = this.linkPausedUntil - this.now();
+    if (this.lineLater || this.stopped || !(ms > 0) || !this.line?.nLink) return;
+    this.lineLater = true;
+    this.sleep(ms, this.ac.signal).then(() => { this.lineLater = false; if (!this.stopped) this.#pump(); }, () => { this.lineLater = false; });
+  }
+  /**
+   * READ_ALL's words of one launch (lib/read-all.mjs onWords, through index.mjs): its post, when it links one, is asked
+   * through the line (on) or noted there (shadow): P1 when another launch shares it, P2 when the mint is hot, P3 for a
+   * pair, else P4. Returns the ask's verdict (on), or null. `at` (ms): when the words came (the boot replay: the row's
+   * seen time, so the ask still expires on time); now by default.
+   */
+  noteWords(row, { at = null } = {}) {
+    if (!this.line || !row || !isId(row.post_id)) return null;
+    const opts = { mint: typeof row.mint === "string" ? row.mint : null, pair: row.kind === "pair", at: Number.isFinite(at) ? Math.min(at, this.now()) : this.now() };
+    if (this.line.mode === "on") return this.#lineAsk(row.post_id, "words", opts);
+    this.#lineNote(row.post_id, "words", opts);
+    return null;
+  }
+  /**
+   * `mint` is being bought now (lib/indexer.mjs: the trend gate passed it or let it in early): its waiting post moves to
+   * P2; with none waiting, its stored words (the line's fileOf) are asked again as P2 (nothing is sent for a stored post).
+   */
+  lineHot(mint) {
+    if (!this.line || this.stopped || typeof mint !== "string") return false;
+    if (this.line.mode === "shadow") this.#lineAdvance();
+    if (this.line.hot(mint)) { if (this.line.mode === "on") this.#pump(); return true; }
+    let row = null;
+    try { row = this.line.fileOf?.(mint) ?? null; } catch { row = null; }
+    if (row?.state === "ok" && isId(row.post_id)) this.noteWords(row);
+    return false;
+  }
+  /** Every fetch waits `wait` ms, or the next step of the doubling pause; the line is emptied (X_LINE keeps its own asks: they go on after the pause, one per `gapMs`). */
   #pause(wait = null) {
     if (wait == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, XPOST_PAUSE_MAX_MS) : XPOST_PAUSE_MS; wait = this.backoffMs; }
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + wait);
@@ -584,6 +767,7 @@ export class XPosts {
 
   async #fetchOne(id) {
     this.#rollDay();
+    if (this.line) { this.line.sent(this.now() - this.sentAt); this.sentAt = this.now(); }
     this.budget.used++; this.stats.calls++;
     if (this.budget.used % SAVE_EVERY === 0) this.#save();
     const url = `${XPOST_URL}?url=${encodeURIComponent(postUrl(id))}&omit_script=1&dnt=1`;
@@ -681,6 +865,7 @@ export class XPosts {
    * take the rest: it is the posts'); "stopped".
    */
   canQueueLink(id) {
+    if (this.line?.mode === "on") return this.#linkVerdict(id);
     if (this.stopped || !isId(id)) return "stopped";
     const rec = this.#rec(id);
     if (!rec || rec.state !== "ok" || !linkCodeOf(rec.text)) return "nolink";
@@ -694,8 +879,10 @@ export class XPosts {
   }
   /** canQueueLink, and on "ok" the post's link joins the line (behind the posts). */
   wantLink(id) {
+    if (this.line?.mode === "on") return this.#lineLink(id);
     const r = this.canQueueLink(id);
     if (r === "ok") { this.linkQueue.push(id); this.#pump(); }
+    if (this.line?.mode === "shadow") this.#lineLink(id);
     return r;
   }
   /** The link reads (only they) wait `wait` ms, or the next step of their own doubling pause; their line is emptied. */
@@ -725,6 +912,7 @@ export class XPosts {
     const rec = this.#rec(id), code = rec?.state === "ok" ? linkCodeOf(rec.text) : null;
     if (!code) return;
     this.#rollDay();
+    if (this.line) { this.line.sent(this.now() - this.sentAt); this.sentAt = this.now(); }
     this.budget.used++; this.stats.calls++; this.linkStats.calls++;
     if (this.budget.used % SAVE_EVERY === 0) this.#save();
     const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -753,8 +941,9 @@ export class XPosts {
     this.linkBad = 0; this.linkBackoffMs = 0;
     const prev = this.#linkRec(id);
     this.#linkPut({ postId: id, kind: to.kind, toId: to.kind === "post" ? to.id : null, host: to.kind === "post" ? null : to.host, tries: (prev?.tries ?? 0) + 1, nextTryAt: 0, at: this.#nowS() });
+    for (const fn of this.linkedListeners) { try { fn(id, to.kind, to.kind === "post" ? to.id : null); } catch (e) { this.log.warn?.(`posts: onLinked: ${String(e?.message ?? e).slice(0, 160)}`); } }
     this.linkStats[to.kind === "post" ? "posts" : to.kind === "article" ? "articles" : to.kind === "picture" ? "pictures" : "websites"]++;
-    if (to.kind === "post") this.want(to.id, { low: "link" }); // the quoted post's text; nothing is sent when it is stored already
+    if (to.kind === "post") this.want(to.id, { low: "link", parent: id }); // the quoted post's text; nothing is sent when it is stored already (X_LINE: it inherits this post's class)
   }
   /**
    * The post that starting post `id` quotes, for the post lines: `{ state, kind, host, quoted, chain }`.
@@ -777,11 +966,11 @@ export class XPosts {
     if (l.kind !== "post" || !isId(l.toId)) return out;
     const shown = (pid) => { const r = this.peek(pid); return r && r.state === "ok" && r.handle && typeof r.text === "string" ? { id: pid, handle: r.handle, text: r.text, at: postTime(pid, this.now()) } : null; };
     if (!this.peek(l.toId)) {
-      const w = queue ? this.want(l.toId, { low: "link" }) : this.canQueue(l.toId, { low: "link" });
+      const w = queue ? this.want(l.toId, { low: "link", parent: id }) : this.canQueue(l.toId, { low: "link" });
       out.state = w === "retry" || w === "stopped" ? "unread" : "wait"; out.retry = w === "retry";
       return out;
     }
-    if (queue) this.want(l.toId, { low: "link" }); // a recheck that is due
+    if (queue) this.want(l.toId, { low: "link", parent: id }); // a recheck that is due
     out.quoted = shown(l.toId);
     if (!out.quoted) { out.state = "unread"; return out; }
     const l2 = this.#linkRec(l.toId);

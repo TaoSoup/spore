@@ -291,6 +291,10 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
     trendGate: snap.trendGate ?? null,
     // MISSED_COINS (lib/missed-coins.mjs): queued, watched, added / known / skipped / failed / dropped, the caps, the gaps, examples; null when off.
     missedCoins: snap.missedCoins ?? null,
+    // READ_ALL (lib/read-all.mjs): every launch's metadata read at sight: counts, errors by kind, lag, per-host answers, pauses; null when off.
+    readAll: model.readAll?.snapshot?.() ?? null,
+    // HEADER_NOW (lib/header-now.mjs): launches' headers worked out as their reads land: size, rungs, timings, agree / differ with the lists; null when off.
+    headerNow: model.headerNow?.snapshot?.() ?? null,
     // AGE_PROBE (lib/age-probe.mjs): undated tracked coins queued for a deep creation look-up, outcomes, pages, the shared page budget; null when off.
     ageProbe: snap.ageProbe ?? null,
     // Coins the gate promoted (Discover-only, lib/model.mjs mapHidden): all time, off the map now, parents since (on the map).

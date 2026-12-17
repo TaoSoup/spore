@@ -534,7 +534,11 @@ export class Model {
     const prev = this.meta.get(uri);
     const m = { uri, ...meta };
     this.meta.set(uri, m);
-    if (m.ok !== false && (!prev || prev.ok === false)) this.newCoins?.metaCame(uri); // a new launch's details: its header changes at once
+    if (m.ok !== false && (!prev || prev.ok === false)) {
+      this.newCoins?.metaCame(uri); // a new launch's details: its header changes at once
+      // READ_ALL (lib/read-all.mjs): a tracked read came first: its words go to coin_file and a queued read is dropped
+      try { this.readAll?.metaCame(uri, m); } catch (e) { this.log?.warn?.(`read all: ${e.message}`); }
+    }
     if (m.image) this.imageUrls.add(m.image);
     this.db.metaSet(m);
     // A logo that just arrived (or changed) reaches every coin behind this uri: `since=` and `mapdelta`.

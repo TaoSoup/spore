@@ -957,3 +957,165 @@ test("29. the New list's asks: before every low ask and after every full one, ei
   await d.x.idle();
   assert.deepEqual([d.x.queue.length, d.x.newIds.size, d.x.want(id(1), { low: "new" })], [0, 0, "busy"]);
 });
+
+// ---------------------------------------------------------------- X_LINE (lib/x-line.mjs) through the fetcher
+import { XLine } from "../lib/x-line.mjs";
+const lineOf = (mode, over = {}) => new XLine({ mode, ...over });
+/** A coin_file row with words (READ_ALL onWords). */
+const wordsRow = (postId, mint, kind = "sol") => ({ mint, kind, post_id: postId, state: "ok", description: "d" });
+const gapsOk = (calls, gap) => { for (let i = 1; i < calls.length; i++) if (calls[i].at - calls[i - 1].at < gap) return false; return true; };
+
+test("30. X_LINE on: never two sends inside gapMs; the page's own asks first, then the line by class (P2, then P4 newest first)", async () => {
+  const id = (n) => idAt(3600, n);
+  const { x, fetch } = make({ opts: { perMin: 20, line: lineOf("on") } });
+  assert.equal(x.want(id(0)), "ok", "a full ask: sent at once");
+  assert.equal(x.noteWords(wordsRow(id(1), "m1")), "ok");
+  assert.equal(x.noteWords(wordsRow(id(2), "m2")), "ok");
+  assert.equal(x.want(id(3), { low: "new" }), "ok");
+  assert.equal(x.want(id(4)), "ok");
+  assert.deepEqual([x.queue, x.newIds.size, x.lowIds.size, x.line.size], [[id(4)], 0, 0, 3], "the lane asks wait in the line, not the queue");
+  assert.deepEqual([x.canQueue(id(3), { low: "new" }), x.state(id(3)), x.want(id(2), { low: true })], ["queued", "wait", "queued"]);
+  await x.idle();
+  assert.deepEqual(fetch.calls.map((c) => c.id), [id(0), id(4), id(3), id(2), id(1)]);
+  assert.ok(gapsOk(fetch.calls, 3_000), "3 000 ms apart");
+  const s = x.snapshot();
+  assert.deepEqual([s.callsToday, s.newUsed, s.line.taken, s.line.mode], [5, 2, { p1: 0, p2: 1, p3: 0, p4: 2, link: 0 }, "on"], "P4 reads count toward newUsed, P2 do not");
+  assert.equal(x.noteWords(wordsRow(id(1), "m9")), "cached", "a stored post is not asked again");
+  // a full ask takes an id the line holds into the queue
+  x.noteWords(wordsRow(id(20), "a")); x.noteWords(wordsRow(id(21), "b"));
+  assert.equal(x.line.has(id(21)), true);
+  x.want(id(21));
+  assert.equal(x.line.has(id(21)), false);
+  await x.idle();
+  assert.ok(gapsOk(fetch.calls, 3_000));
+  x.stop();
+});
+
+test("31. X_LINE on: a pause empties the old queue, keeps the line and sends nothing until it ends; then one per gapMs", async () => {
+  const id = (n) => idAt(3600, n);
+  const clock = fakeClock(NOW_S * 1000);
+  let first = true;
+  const fetch = fakeFetch(clock, (pid) => { if (first) { first = false; return json({}, 429, { "retry-after": "30" }); } return json(embed(pid)); });
+  const { x } = make({ clock, fetch, opts: { perMin: 20, line: lineOf("on") } });
+  x.want(id(0));
+  for (let n = 1; n <= 4; n++) x.noteWords(wordsRow(id(n), `m${n}`));
+  x.want(id(9)); // a full ask in the old queue: emptied by the pause
+  await x.idle();
+  const at0 = fetch.calls[0].at;
+  assert.ok(fetch.calls.slice(1).every((c) => c.at >= at0 + 30_000), "nothing while paused");
+  assert.deepEqual(fetch.calls.map((c) => c.id), [id(0), id(4), id(3), id(2), id(1)], "the line kept its asks; the queue's went");
+  assert.ok(gapsOk(fetch.calls, 3_000), "no burst after the pause");
+  assert.equal(x.snapshot().line.closeSends, 0);
+  assert.equal(x.snapshot().rateLimited, 1);
+  x.stop();
+});
+
+test("32. X_LINE on, the caps by class: P3-P4 stop at XPOST_NEW_DAILY, P1-P2 at XPOST_DAILY - 300, XPOST_DAILY stays hard", async () => {
+  const id = (n) => idAt(3600, n);
+  const a = make({ opts: { perMin: 600, daily: 0, newDaily: 1, line: lineOf("on") } });
+  a.x.want(id(0));
+  for (const n of [1, 2, 3]) a.x.noteWords(wordsRow(id(n), `m${n}`));
+  for (const n of [4, 5]) a.x.want(id(n), { low: "new" });
+  await a.x.idle();
+  assert.deepEqual(a.fetch.calls.map((c) => c.id), [id(0), id(4), id(5), id(3)], "one P4 read, then newDaily holds the rest");
+  assert.deepEqual([a.x.snapshot().newUsed, a.x.snapshot().line.waiting.p4], [1, 2]);
+  a.x.stop();
+  const b = make({ opts: { perMin: 600, daily: 303, newDaily: 0, line: lineOf("on") } });
+  b.x.want(id(0));
+  for (const n of [1, 2, 3]) b.x.want(id(n), { reserve: 1 });
+  b.x.noteWords(wordsRow(id(4), "m4"));
+  await b.x.idle();
+  assert.deepEqual(b.fetch.calls.map((c) => c.id), [id(0), id(1), id(2)], "P2 stops at 303 - 300");
+  assert.equal(b.x.want(id(7)), "ok", "a page's own ask still goes");
+  await b.x.idle();
+  assert.equal(b.fetch.calls.length, 4);
+  b.x.stop();
+});
+
+test("33. X_LINE on: a starting post's link is read right after it, in its class, then the quoted post (it inherits the class)", async () => {
+  const P = idAt(3600, 1), Q = idAt(86_400, 2), R = idAt(3600, 3);
+  const w = linkWorld({ posts: { [P]: { handle: "poster", text: `Sending 10%${tco("Ig0v1Mdtkc")}` }, [Q]: { handle: "quoted", text: "A perp whale" }, [R]: { handle: "r", text: "plain" } }, links: { Ig0v1Mdtkc: `https://twitter.com/quoted/status/${Q}` }, opts: { perMin: 20, line: lineOf("on") } });
+  w.x.want(idAt(3600, 9)); // a page's ask first (a 404): the line's asks then wait their turn
+  w.x.noteWords(wordsRow(R, "r1"));
+  w.x.want(P, { low: "new" });
+  await w.x.idle();
+  assert.deepEqual(w.kinds(), [`post:${idAt(3600, 9)}`, `post:${P}`, "link:Ig0v1Mdtkc", `post:${Q}`, `post:${R}`], "P2 post, its link, its quoted post, then the P4");
+  assert.ok(gapsOk(w.calls, 3_000));
+  assert.deepEqual(w.x.linkOf(P), { state: "ok", kind: "post", toId: Q, host: null });
+  const s = w.x.snapshot();
+  assert.deepEqual([s.line.taken, s.newUsed, s.links.calls], [{ p1: 0, p2: 2, p3: 0, p4: 1, link: 1 }, 1, 1]);
+  w.x.stop();
+});
+
+test("34. X_LINE off behaves as before: the same requests at the same times and the same health but `line: null`; shadow reads as off and fills `line`", async () => {
+  const id = (n) => idAt(3600, n);
+  const run = async (line) => {
+    const P = id(50), Q = idAt(86_400, 51);
+    const w = linkWorld({ posts: { [id(0)]: {}, [id(1)]: {}, [id(2)]: {}, [id(3)]: {}, [P]: { handle: "p", text: `x${tco("Zz9")}` }, [Q]: { handle: "q", text: "quoted" } }, links: { Zz9: `https://x.com/q/status/${Q}` }, opts: { perMin: 20, line } });
+    const x = w.x;
+    x.want(id(0)); x.want(id(1), { low: true }); x.want(id(2), { low: "new" }); x.want(id(3), { reserve: 5 }); x.want(P);
+    x.noteWords(wordsRow(id(4), "m4"));
+    await x.idle(); x.quoteOf(P); await x.idle();
+    const snap = x.snapshot(); x.stop();
+    return { calls: w.calls.map((c) => [c.url, c.at]), snap };
+  };
+  const base = await run(null), off = await run(lineOf("off")), shadow = await run(lineOf("shadow"));
+  assert.deepEqual(off, base);
+  assert.equal(base.snap.line, null);
+  assert.deepEqual(shadow.calls, base.calls, "shadow sends exactly what off sends");
+  const { line, ...rest } = shadow.snap;
+  assert.deepEqual(rest, (({ line: _, ...r }) => r)(base.snap));
+  assert.equal(line.mode, "shadow");
+  assert.deepEqual(line.from, { words: 1, new: 1, low: 1, link: 2, reserve: 1 });
+  assert.ok(line.wouldReadToday >= 5, String(line.wouldReadToday));
+  assert.ok(line.longestSliceMs < 50);
+});
+
+test("35. addLinked (HEADER_NOW): told (postId, kind, toId) once a link is read and stored, before the quoted post is asked for; a failed read tells nothing; a listener that throws is logged", async () => {
+  const P = idAt(3600, 1), Q = idAt(86_400, 2), R = idAt(7200, 3);
+  const w = linkWorld({ posts: { [P]: { handle: "poster", text: `Sending 10%${tco("Ig0v1Mdtkc")}` }, [Q]: { handle: "quoted", text: "A perp whale outdid Rasmr" }, [R]: { handle: "r", text: `look${tco("Bad0000000")}` } }, links: { Ig0v1Mdtkc: `https://twitter.com/quoted/status/${Q}` } });
+  const { x } = w, told = [];
+  x.addLinked(() => { throw new Error("boom"); });
+  const off = x.addLinked((...a) => told.push([...a, x.peek(Q)?.state ?? null]));
+  x.want(P); x.want(R); await x.idle();
+  x.wantLink(P); x.wantLink(R); await x.idle();
+  assert.deepEqual(told, [[P, "post", Q, null]], "told before the quoted post is stored; the failed link of R tells nothing");
+  assert.equal(x.peek(Q).state, "ok");
+  off();
+  assert.equal(x.linkedListeners.length, 1);
+  x.stop();
+});
+
+test("36. X_LINE fixes: shadow seeds its day from the stored count; a full ask takes the line's id in shadow too; a page's low read counts toward the day only and waits behind launches; noteWords keeps its own time", async () => {
+  const id = (n) => idAt(3600, n);
+  // shadow: a restart mid-day starts the virtual day from kv xpostCalls
+  const clock = fakeClock(NOW_S * 1000), day = Math.floor(clock.now() / 86_400_000);
+  const db = { kvGet: () => ({ day, used: 40, newUsed: 12 }), kvSet: () => {} };
+  const s = make({ clock, opts: { db, daily: 1000, newDaily: 500, line: lineOf("shadow") } });
+  assert.deepEqual([s.x.snapshot().line.wouldReadToday, s.x.snapshot().line.seededFrom], [40, { day, all: 40, lo: 12 }]);
+  // shadow: a lane ask noted, then a page's own (full) ask of the same post: the line lets it go, as on does
+  s.x.noteWords(wordsRow(id(1), "m1"));
+  assert.equal(s.x.line.has(id(1)), true);
+  s.x.want(id(1));
+  await s.x.idle();
+  assert.deepEqual([s.x.line.has(id(1)), s.x.snapshot().line.tookOver], [false, 1]);
+  s.x.stop();
+  // on: a page's low read (no launch) is read but not counted in newUsed, and is refused past half the day like before
+  const o = make({ opts: { perMin: 600, daily: 0, newDaily: 5, line: lineOf("on") } });
+  assert.equal(o.x.want(id(2), { low: true }), "ok");
+  await o.x.idle();
+  assert.deepEqual([o.fetch.calls.length, o.x.snapshot().newUsed], [1, 0]);
+  o.x.stop();
+  const c2 = fakeClock(NOW_S * 1000), d2 = Math.floor(c2.now() / 86_400_000);
+  const h = make({ clock: c2, opts: { perMin: 600, daily: 400, db: { kvGet: () => ({ day: d2, used: 200, newUsed: 0 }), kvSet: () => {} }, line: lineOf("on") } });
+  assert.equal(h.x.canQueue(id(7), { low: true }), "budget", "200 of 400 used by pages: a low read keeps off the first half");
+  assert.equal(h.x.canQueue(id(7), { low: "new" }), "ok", "a launch's ask is not held by that rule");
+  h.x.stop();
+  // on: noteWords at an old time expires on that time (the boot replay)
+  const r = make({ opts: { perMin: 600, line: lineOf("on") } });
+  r.x.want(id(8)); // the page's ask first, the line waits behind
+  r.x.noteWords(wordsRow(id(9), "m9"), { at: r.clock.now() - 10 * 60_000 });
+  await r.x.idle();
+  assert.deepEqual([r.fetch.calls.map((c) => c.id), r.x.snapshot().line.expired], [[id(8)], 1], "seen 10 min ago: aged out, not read");
+  r.x.stop();
+});

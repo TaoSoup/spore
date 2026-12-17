@@ -255,6 +255,17 @@ export class NewCoins {
     for (const m of mints) this.#tellPost(m);
     this.#text();
   }
+  /**
+   * HEADER_NOW (lib/header-now.mjs): `mint`'s header was worked out the moment its read landed. While the list is read,
+   * a listed coin, or a tracked launch of the last hour (listed at the next build), builds and announces the list as a
+   * post does (#text: the nudge gap). Whether it did (`dry`: whether it would; nothing is built).
+   */
+  headerCame(mint, { dry = false } = {}) {
+    if (this.stopped || !this.hub || this.now() - this.askedAt > WATCH_MS) return false;
+    if (!this.listed.has(mint)) { const c = this.model.coins.get(mint); if (!c?.tracked || !(c.createdAt > this.now() / 1000 - WINDOW_S)) return false; }
+    if (!dry) this.#text();
+    return true;
+  }
   /** The tagger stored a line of `mint` (lib/narrtags.mjs onLine). */
   lineCame(mint) { if (this.listed.has(mint)) this.#text(); }
   /** The metadata at `uri` was read for the first time (model.setMeta). */

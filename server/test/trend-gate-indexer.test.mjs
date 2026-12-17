@@ -216,3 +216,51 @@ test("early lane, the review's cases: the pass gives the early build its trigger
   b.ix.gateRelease(); assert.equal(b.ix.gateHeld.size, 2);
   b.db.close();
 });
+
+// READ_ALL (lib/read-all.mjs) in the indexer: a dropped plain SOL launch gets its row at sight; at promotion shadow still
+// asks the tracked read (wouldSave counted), on takes the stored words with no second read; off leaves the path as before.
+test("read all in the indexer: shadow reads at sight and still asks at promotion; on adopts with no fetch; off asks as before", async () => {
+  const { ReadAll } = await import("../lib/read-all.mjs");
+  const { HostPacer } = await import("../lib/meta.mjs");
+  const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const URI = "https://m.example.com/m/root";
+  const withUri = (mint) => payload(pumpIdl, "CreateEvent", {
+    name: "Root Coin", symbol: "ROOT", uri: URI, mint: new PublicKey(mint), bonding_curve: new PublicKey(key(122)), user: new PublicKey(CREATOR), creator: new PublicKey(CREATOR),
+    timestamp: new BN(T), virtual_token_reserves: new BN("1073000000000000"), virtual_sol_reserves: new BN("30000000000"), real_token_reserves: new BN("793100000000000"),
+    token_total_supply: new BN("1000000000000000"), quote_mint: ZERO, virtual_quote_reserves: new BN(0), depth: 0,
+  });
+  const run = async (mode) => {
+    const db = new Db(":memory:");
+    const m = new Model(db, { platformWallet: PLATFORM, splitBps: [5000, 0, 0, 5000], mode: "all", log: quiet });
+    m.load(); m.setGlobal({ maxCurveDepth: 2, initialRealTokenReserves: "793100000000000", createV2Enabled: true, whitelistedQuoteMints: [] }); m.setSolUsd(100);
+    const asked = [], calls = [];
+    const meta = { request: (u, o) => asked.push([u, o]), snapshot: () => ({}) };
+    const pacer = new HostPacer({ fetchImpl: async (u) => { calls.push(u); return new Response(JSON.stringify({ description: "root words", image: "https://img.example.com/r.png" }), { status: 200 }); }, sleep: async () => {}, spacingMs: 0 });
+    const readAll = mode === "off" ? null : new ReadAll({ db, model: m, meta, pacer, cfg: { mode }, log: quiet });
+    m.readAll = readAll;
+    const ix = new Indexer({ rpc: { snapshot: () => ({}) }, model: m, meta, hub: { emit: () => {} }, log: quiet, opts: { backfill: false, trendGate: { mode: "on", cfg: CFG }, readAll } });
+    const mint = key(160 + ["off", "shadow", "on"].indexOf(mode));
+    feed(ix, withUri(mint), (s += 10));
+    await settle(); readAll?.flush();
+    if (readAll) {
+      const row = db.coinFileGet(mint);
+      assert.equal(row.kind, "sol"); assert.equal(row.state, "ok"); assert.equal(row.description, "root words");
+      assert.equal(m.meta.has(URI), false, "the untracked launch leaves model.meta alone"); assert.equal(m.mints.has(mint), false);
+    } else assert.equal(db.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'coin_file'").get(), undefined, "off: no table, no row");
+    const before = calls.length;
+    for (const u of [key(170), key(171), key(172)]) feed(ix, buyEv(u, 0.5, T + 30, mint));
+    assert.ok(m.get(mint)?.tracked, "promoted");
+    const out = { asked, fetchesAtPromotion: calls.length - before, meta: m.meta.get(URI), snap: readAll?.snapshot() };
+    db.close();
+    return out;
+  };
+  const off = await run("off");
+  assert.deepEqual(off.asked, [[URI, { front: true }]], "off: the bare request as before");
+  const shadow = await run("shadow");
+  assert.deepEqual(shadow.asked, [[URI, { front: true }]], "shadow: still asked at promotion");
+  assert.equal(shadow.snap.wouldSave.n, 1); assert.equal(shadow.meta, undefined);
+  const on = await run("on");
+  assert.deepEqual(on.asked, [], "on: no tracked read asked");
+  assert.equal(on.fetchesAtPromotion, 0);
+  assert.equal(on.meta.ok, true); assert.equal(on.meta.description, "root words"); assert.equal(on.meta.image, "https://img.example.com/r.png");
+});

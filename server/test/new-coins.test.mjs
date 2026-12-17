@@ -516,3 +516,20 @@ test("NEW_POST_MCAP: the post of a launch under $4k is read from that cap on, on
   const off = new NewCoins({ model: w.model, hub: null, posts: { ...posts, want: (id, o) => { asks.push([id, o]); return "ok"; } }, now: w.clock.now, log: quiet });
   left = 2000; off.record({ mint: A, priceUsd: 3e-6 }); assert.equal(asks.length, 2, "default: from $4k only");
 });
+
+test("HEADER_NOW headerCame: builds and announces only while the list is read, for a listed coin or a tracked launch of the hour; dry builds nothing", async () => {
+  const w = world(), sent = [], timers = [];
+  const nc = new NewCoins({ model: w.model, hub: { emit: (e) => sent.push(e) }, now: w.clock.now, log: quiet, later: (ms, fn) => { timers.push(fn); return timers.length; } });
+  const A = w.coin(mintN(1), "Alpha", { age: 20 }), Old = w.coin(mintN(2), "Old", { age: 3700 }), U = w.coin(mintN(3), "Untracked", { age: 20, extra: { tracked: false } });
+  assert.equal(nc.headerCame(A), false, "nobody reads: nothing built");
+  await nc.serve({ stale: true });
+  assert.equal(nc.headerCame(A, { dry: true }), true);
+  assert.equal(timers.length, 0, "dry: nothing built");
+  assert.deepEqual([nc.headerCame(Old), nc.headerCame(U), nc.headerCame("nope")], [false, false, false], "older than the hour, untracked, unknown");
+  assert.equal(nc.headerCame(A), true);
+  assert.equal(nc.headerCame(A), true);
+  assert.equal(timers.length, 1, "one build for both (the nudge gap)");
+  w.clock.t += WATCH_MS + 1;
+  assert.equal(nc.headerCame(A), false, "the page left: nothing built");
+  nc.stop(); w.close();
+});

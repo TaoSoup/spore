@@ -430,6 +430,20 @@ const narrRow = (r) => (r.kind ? { id: Number(r.id), title: r.title, theme: r.th
 /** A story_updates row as lib/story-updates.mjs reads it. */
 const updRow = (r) => ({ id: Number(r.id), story_key: r.story_key, at: Number(r.at), subject: r.subject ?? null, happened: r.happened ?? null, post_id: r.post_id ?? null, lead_mint: r.lead_mint ?? null, coins: Number(r.coins), by: r.by, basis: r.basis ?? null });
 
+// Read-all's table (see ensureCoinFile).
+const COIN_FILE_SCHEMA = `
+-- Read-all (lib/read-all.mjs, READ_ALL=shadow|on): every launch's metadata JSON as read when it was seen, tracked or not.
+-- kind: 'sol' | 'pair' | 'pool'; seen_at and details_at in ms, created_at in s; image is the URL text only (never fetched
+-- here); post_id: the X status id the twitter or website link names (lib/narrative.mjs postOf, as the rows read it); state: queued | ok |
+-- error | dropped | nouri; error: the error kind (timeout | http | parse | blocked); tries: reads made. Never read by
+-- model.load(). Created by db.ensureCoinFile() when lib/read-all.mjs is constructed (READ_ALL=off creates nothing).
+-- Trimmed by age (READ_ALL_KEEP_DAYS) and row cap (READ_ALL_MAX_ROWS), oldest first, in chunks.
+CREATE TABLE IF NOT EXISTS coin_file (mint TEXT PRIMARY KEY, kind TEXT, seen_at INTEGER, created_at INTEGER, uri TEXT, name TEXT, symbol TEXT, description TEXT, twitter TEXT, website TEXT, telegram TEXT, image TEXT, post_id TEXT, details_at INTEGER, state TEXT, error TEXT, tries INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS coin_file_seen ON coin_file(seen_at);
+CREATE INDEX IF NOT EXISTS coin_file_uri ON coin_file(uri);
+CREATE INDEX IF NOT EXISTS coin_file_post ON coin_file(post_id);
+`;
+
 export class Db {
   /**
    * `busyMs`: how long a write waits for another connection's write lock before failing. The API-key
@@ -1270,6 +1284,71 @@ export class Db {
   trendGateOutcome(mint) { return this.q.trendGateOutcome.get(mint)?.outcome ?? null; }
   /** Passes recorded per outcome, all time: `{ shadow, promoted, capped, tree }` (health; read once at boot). */
   trendGateCounts() { const out = {}; for (const x of this.q.trendGateCounts.all()) out[x.outcome] = Number(x.n); return out; }
+  /**
+   * Read-all (lib/read-all.mjs): creates table coin_file and its statements. Called by the ReadAll constructor only, so
+   * READ_ALL=off creates nothing. Idempotent.
+   */
+  ensureCoinFile() {
+    if (this.qf) return this.qf;
+    this.db.exec(COIN_FILE_SCHEMA);
+    const p = (sql) => this.db.prepare(sql);
+    const cols = "mint, kind, seen_at, created_at, uri, name, symbol, description, twitter, website, telegram, image, post_id, details_at, state, error, tries";
+    const vals = cols.split(", ").map((c) => `:${c}`).join(", ");
+    const upd = cols.split(", ").filter((c) => !["mint", "kind", "seen_at"].includes(c)).map((c) => (c === "created_at" ? "created_at = COALESCE(coin_file.created_at, excluded.created_at)" : `${c} = excluded.${c}`)).join(", ");
+    this.qf = {
+      // One row per mint. A second write keeps the first kind and seen_at, and never puts a non-ok state over an ok row.
+      put: p(`INSERT INTO coin_file (${cols}) VALUES (${vals}) ON CONFLICT(mint) DO UPDATE SET ${upd} WHERE coin_file.state IS NOT 'ok' OR excluded.state = 'ok'`),
+      has: p("SELECT 1 FROM coin_file WHERE mint = ?"),
+      get: p("SELECT * FROM coin_file WHERE mint = ?"),
+      byUri: p("SELECT * FROM coin_file WHERE uri = ? LIMIT 50"),
+      byPost: p("SELECT * FROM coin_file WHERE post_id = ? LIMIT 50"), // HEADER_NOW (lib/header-now.mjs): the launches that link a post (index coin_file_post)
+      recentPosts: p("SELECT * FROM coin_file WHERE seen_at >= ? AND post_id IS NOT NULL AND state = 'ok' ORDER BY seen_at LIMIT ?"), // X_LINE's boot replay (index coin_file_seen)
+      count: p("SELECT count(*) n FROM coin_file"),
+      trimOld: p("DELETE FROM coin_file WHERE mint IN (SELECT mint FROM coin_file WHERE seen_at < ? ORDER BY seen_at LIMIT ?)"),
+      trimOver: p("DELETE FROM coin_file WHERE mint IN (SELECT mint FROM coin_file ORDER BY seen_at LIMIT ?)"),
+      // rows a stopped server left 'queued' (their reads died with it), in the last hour before its newest row (seen_at index)
+      restart: p("UPDATE coin_file SET state = 'error', error = 'restart' WHERE seen_at >= (SELECT max(seen_at) FROM coin_file) - 3600000 AND state = 'queued'"),
+    };
+    return this.qf;
+  }
+  /**
+   * Writes rows (`{ mint, kind, seen_at, ... }`, the coin_file columns) in one transaction; returns rows written. With
+   * `out`, `out.inserted` is the count of mints that had no row before (the caller keeps its row count without count(*)).
+   */
+  coinFilePutMany(rows, out = null) {
+    const q = this.ensureCoinFile();
+    let n = 0, ins = 0;
+    if (rows?.length) this.transaction(() => { for (const r of rows) { const had = out ? !!q.has.get(r.mint) : true; const c = Number(q.put.run(Db.coinFileRow(r)).changes); n += c; if (!had && c) ins++; } });
+    if (out) out.inserted = ins;
+    return n;
+  }
+  static coinFileRow(r) {
+    const v = (k) => r[k] ?? null;
+    return { mint: r.mint, kind: v("kind"), seen_at: v("seen_at"), created_at: v("created_at"), uri: v("uri"), name: v("name"), symbol: v("symbol"), description: v("description"), twitter: v("twitter"), website: v("website"), telegram: v("telegram"), image: v("image"), post_id: v("post_id"), details_at: v("details_at"), state: v("state"), error: v("error"), tries: v("tries") };
+  }
+  /** One mint's row (the coin_file columns as named there), or null: one primary-key read. */
+  coinFileGet(mint) { return this.ensureCoinFile().get.get(mint) ?? null; }
+  /** The rows of one metadata uri (at most 50). */
+  coinFileByUri(uri) { return this.ensureCoinFile().byUri.all(uri); }
+  /** The rows that link X post `id` (at most 50; HEADER_NOW). */
+  coinFileByPost(id) { return this.ensureCoinFile().byPost.all(id); }
+  /** X_LINE (index.mjs boot replay): ok rows seen at or after `sinceMs` that link a post, oldest first, at most `limit`. */
+  coinFileRecentPosts(sinceMs, limit = 5_000) { return this.ensureCoinFile().recentPosts.all(sinceMs, limit); }
+  /** count(*): scans an index; read-all calls it once at start, never per tick. */
+  coinFileCount() { return Number(this.ensureCoinFile().count.get().n); }
+  /** Rows a stopped server left 'queued' become error 'restart'; returns how many. */
+  coinFileRestart() { return Number(this.ensureCoinFile().restart.run().changes); }
+  /**
+   * One chunk of trimming: up to `limit` rows seen before `cutMs` (ms); when none were that old and `maxRows` is given,
+   * up to `limit` of the oldest rows over that cap. `rows`: the caller's row count (counted here when not given).
+   * Returns rows deleted. A caller with more to trim calls again on its next tick.
+   */
+  coinFileTrim(cutMs, limit = 2_000, maxRows = Infinity, rows = null) {
+    const q = this.ensureCoinFile();
+    let n = Number(q.trimOld.run(cutMs, limit).changes);
+    if (!n && Number.isFinite(maxRows)) { const over = (rows ?? this.coinFileCount()) - maxRows; if (over > 0) n += Number(q.trimOver.run(Math.min(over, limit)).changes); }
+    return n;
+  }
   trendGateRecent(since, limit = 200) { return this.q.trendGateRecent.all(since, limit).map((x) => ({ mint: x.mint, at: x.at, createdAt: x.created_at, outcome: x.outcome, symbol: x.symbol, name: x.name, mcapUsd: x.mcap_usd, why: JSON.parse(x.why) })); }
   /** Writes it unless the coin has one; returns whether it was written. */
   launchFlowPut(mint, bought, sold, createdAt, sniped = null) { return Number(this.q.launchFlowPut.run(mint, bought, sold, createdAt, sniped).changes) > 0; }

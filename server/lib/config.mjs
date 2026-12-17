@@ -137,6 +137,37 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // promise rule refuses a sentence any more: they only rank it below one without them. shadow: both computed, the old
   // shown, the comparison counted (health coinRows.headerOne). on: the new shown. off: as before, nothing computed.
   const headerOne = { mode: oneOf("HEADER_ONE", "off", ["off", "shadow", "on"]) };
+  // READ_ALL=off|shadow|on (lib/read-all.mjs; default off): every launch's metadata JSON (words and links, never its picture)
+  // is read once, as soon as the launch is seen, through the meta fetcher's own HostPacer, and kept in table coin_file
+  // (READ_ALL_KEEP_DAYS, at most READ_ALL_MAX_ROWS rows). Tracked reads keep priority; the lane pauses itself when gateways
+  // refuse it. shadow: read and kept, nothing shown from it (health readAll, wouldSave). on: a coin joining the tree takes
+  // its stored words at once instead of a second read. off: nothing constructed.
+  const readAll = {
+    mode: oneOf("READ_ALL", "off", ["off", "shadow", "on"]),
+    keepDays: num("READ_ALL_KEEP_DAYS", 3, { min: 1, max: 30 }),
+    maxRows: num("READ_ALL_MAX_ROWS", 200_000, { min: 1_000, max: 10_000_000, integer: true }),
+    queue: num("READ_ALL_QUEUE", 2_000, { min: 10, max: 100_000, integer: true }),
+    workers: num("READ_ALL_WORKERS", 3, { min: 1, max: 6, integer: true }),
+  };
+  // X_LINE=off|shadow|on (lib/x-line.mjs; default off; needs READ_ALL shadow or on): one priority line for every post read
+  // that is not a page's own (shared posts, coins bought now, pairs, the rest newest first; a link right after its post).
+  // shadow: every ask is also noted in the line and a virtual clock takes one per XPOST_PER_MIN gap (health
+  // narrative.posts.line); the reads are as before. on: those asks wait in the line (at most X_LINE_MAX; P4 past it are
+  // dropped, asks age out after 10 / 30 min) and are read when no page's own ask waits. While more than X_LINE_BACKLOG asks
+  // wait, a launch nobody is buying yet is read only from NEW_POST_MCAP on. Same pace, breaker and day caps (lib/xposts.mjs).
+  const xLine = {
+    mode: oneOf("X_LINE", "off", ["off", "shadow", "on"]),
+    max: num("X_LINE_MAX", 5_000, { min: 100, max: 100_000, integer: true }),
+    backlog: num("X_LINE_BACKLOG", 20, { min: 0, max: 100_000, integer: true }),
+  };
+  // HEADER_NOW=off|shadow|on (lib/header-now.mjs; default off; needs READ_ALL shadow or on): every launch's header worked
+  // out from stored words the moment its last needed read lands (its words, its post, the quoted post, its site), by
+  // HEADER_ONE's own ladder, kept in memory (at most HEADER_NOW_MAX launches). shadow: measured, and the lists compare
+  // their own line with it (health headerNow); on: the rows take it, the New list is told at once.
+  const headerNow = {
+    mode: oneOf("HEADER_NOW", "off", ["off", "shadow", "on"]),
+    max: num("HEADER_NOW_MAX", 20_000, { min: 100, max: 200_000, integer: true }),
+  };
   // Holder facts of the Discover rows (dev and top-10 shares, lib/holders.mjs): off by default. On the free RPC its
   // getTokenLargestAccounts calls were rate limited for minutes (Nov 20) and compete with the indexer for the same
   // endpoint, so rows show the sniper share (from our own trades) only. HOLDERS=1 turns the reads on.
@@ -671,5 +702,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, headerOne, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, headerOne, readAll, xLine, headerNow, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

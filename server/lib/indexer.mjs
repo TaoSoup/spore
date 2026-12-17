@@ -144,6 +144,7 @@ export class Indexer {
     this.wordBursts = opts.wordBursts ?? null; // lib/word-bursts.mjs: every launch's words, for the story gate
     this.waves = opts.waves ?? null; // lib/waves.mjs (WAVES=shadow): every launch's name features, recorded only
     this.storyEvents = opts.storyEvents ?? null; // lib/story-events.mjs (STORY_EVENTS=shadow): every launch's subject words, recorded only
+    this.readAll = opts.readAll ?? null; // lib/read-all.mjs (READ_ALL=shadow|on): every launch's metadata JSON read at once, kept in coin_file
     this.gate = this.gateMode === "off" ? null : new TrendGate({ cfg: tg?.cfg ?? {}, onPass: (c, why) => this.#gatePass(c, why) }); this.stopped = false;
     // MISSED_COINS (lib/missed-coins.mjs): trades of coins the model never learned (launched in a stream gap) are queued and,
     // with "on", added through fetchCoin on this indexer's own RPC (the free lane), one at a time on a timer of their own.
@@ -1074,7 +1075,7 @@ export class Indexer {
             const e = decodeEvent(name, data);
             ll?.trade(e, signature, slot, idx);
             if (known) this.#onTrade(e, signature, slot, idx);
-            if (watched && accept === LIVE_EVENT_PROGRAMS) { this.gate.trade(e, signature, slot, idx); if (this.earlyMode !== "off") this.#early(mint, e); }
+            if (watched && accept === LIVE_EVENT_PROGRAMS) { this.gate.trade(e, signature, slot, idx); if (this.model.xLine?.cap) this.#lineCap(mint, e); if (this.earlyMode !== "off") this.#early(mint, e); }
             if (held && accept === LIVE_EVENT_PROGRAMS) { held.c.last = e; if (held.c.trades.length < this.gate.cfg.maxTrades) held.c.trades.push({ e, sig: signature, slot: slot ?? null, idx }); }
             if (missed) missed.curve(mint, () => e, "curve");
           } else if (missed) missed.curve(mint, () => decodeEvent(name, data), "curve");
@@ -1107,6 +1108,7 @@ export class Indexer {
    * (model.assetFamilies), so it joins the tree like a spawn. A depth ≥ 1 coin is a spawn and joins the tree.
    */
   onCreate(e, slot) {
+    if (this.readAll) try { this.readAll.note(e, e.depth < 1 && !(e.quoteMint && e.quoteMint !== SOL_MINT) ? "sol" : "pair", slot); } catch (x) { this.log.warn(`read all: ${x.message}`); }
     this.missed?.launched(e.mint); // the launch path (or the gate) has it: never a missed coin
     this.wordBursts?.add(e);
     this.waves?.add(e, slot); // every launch, the dropped SOL ones included; never throws
@@ -1135,6 +1137,7 @@ export class Indexer {
    * gate's watch or the hold) is recorded "tree": it uses no slot, is not flagged, and the trades kept for it are stored.
    */
   #gatePass(c, why) {
+    try { this.model.xLine?.hot(c.mint); } catch { /* X_LINE: its post is read sooner; nothing else depends on it */ }
     const last = c.last ?? null, sol = this.model.solUsd;
     const mcapUsd = last && sol && Number(last.virtualTokenReserves) > 0 ? (Number(last.virtualQuoteReserves) / 1e9) / (Number(last.virtualTokenReserves) / 1e6) * 1e9 * sol : null;
     const pass = { c, why, mcapUsd: mcapUsd != null ? Math.round(mcapUsd) : null };
@@ -1154,11 +1157,21 @@ export class Indexer {
    * posts do not, until it passes the gate (#confirm). One that never passes stays provisional, and is off the map as any
    * promoted coin. Over its own limits it is looked at again at its next trade. "shadow" only counts.
    */
+  /** X_LINE: a watched launch's first trade at or past the line's floor (NEW_POST_MCAP) moves its post to the floor lane; once per launch. */
+  #lineCap(mint, e) {
+    const x = this.model.xLine, c = this.gate.watched.get(mint), sol = this.model.solUsd, vt = Number(e.virtualTokenReserves);
+    if (!c || c.lineCap || !(sol > 0) || !(vt > 0) || !(x.floor > 0)) return;
+    const mcapUsd = (Number(e.virtualQuoteReserves) / vt) * 1e6 * sol; // lamports per base unit x 1 bn tokens
+    if (!(mcapUsd >= x.floor)) return;
+    c.lineCap = true;
+    try { x.cap(mint, mcapUsd); } catch { /* X_LINE only */ }
+  }
   #early(mint, e) {
     const c = this.gate.watched.get(mint), cfg = this.earlyCfg, sol = this.model.solUsd, vt = Number(e.virtualTokenReserves);
     if (!c || c.early || c.late < cfg.buyers || !(sol > 0) || !(vt > 0)) return;
     const mcapUsd = (Number(e.virtualQuoteReserves) / vt) * 1e6 * sol; // lamports per base unit x 1 bn tokens
     if (!(mcapUsd >= cfg.mcap)) return;
+    if (!c.lineHot) { c.lineHot = true; try { this.model.xLine?.hot(mint); } catch { /* X_LINE only */ } } // being bought now (X_LINE P2)
     if (this.earlyMode !== "on") { if (!c.earlySeen) { c.earlySeen = true; this.earlyCounts.let++; } return; }
     const now = nowS();
     while (this.earlyAt.length && now - this.earlyAt[0] >= 3600) this.earlyAt.shift();
@@ -1294,7 +1307,10 @@ export class Indexer {
       createdAt: e.timestamp, createdSlot: slot ?? null, createdProbe: true, ...extra,
     });
     this.model.setMint({ mint: e.mint, decimals: 6, tokenProgram: e.tokenProgram, name: e.name || null, symbol: e.symbol || null, uri: e.uri || null, onchainAt: nowS() });
-    if (e.uri) this.meta?.request(e.uri, { front: true });
+    // READ_ALL=on: words read at launch are taken at once (no second read); otherwise (and in shadow) the read is as before
+    let served = false;
+    if (e.uri && this.readAll) try { served = this.readAll.adopt(e.uri, e.mint); } catch (x) { this.log.warn(`read all: ${x.message}`); }
+    if (e.uri && !served) this.meta?.request(e.uri, { front: true });
     this.hot.add(e.mint);
   }
   /** Unknown parent (a depth-0 coin that just became one): pull its chain; then mint data and the sharing config of the coin itself. */
@@ -1367,7 +1383,7 @@ export class Indexer {
       if (!created?.createdAt) return { outcome: "skipped", why: "age-unknown", mint };
       if (!this.missed?.inGap(created.createdAt)) return { outcome: "skipped", why: "launched-while-up", mint, createdAt: created.createdAt, exact: true };
     }
-    const c = await this.fetchCoin(mint, { rpc });
+    const c = await this.fetchCoin(mint, { rpc, noteKind: "pool" });
     if (!c) return { outcome: "skipped", why: "not-pump", mint };
     if (tracked()) return { outcome: "known", mint };
     const spawn = c.depth >= 1 || (!!c.quoteMint && c.quoteMint !== SOL_MINT);
@@ -1595,25 +1611,27 @@ export class Indexer {
    * not a pump coin. `rpc` lets request-driven callers use the "api" lane. The verdict is remembered
    * for a minute: a positive one serves the model's copy, a negative one answers without the chain.
    */
-  async fetchCoin(mint, { rpc = this.rpc } = {}) {
+  async fetchCoin(mint, { rpc = this.rpc, noteKind = null } = {}) {
     const hit = this.fetchCache.get(mint);
     if (hit && Date.now() - hit.at < FETCH_CACHE_MS) {
       if (!hit.found) return null;
       const cached = this.model.get(mint);
       if (cached) return cached;
     }
-    const result = await this.#fetchCoin(mint, rpc);
+    const result = await this.#fetchCoin(mint, rpc, noteKind);
     this.fetchCache.set(mint, { at: Date.now(), found: !!result });
     if (this.fetchCache.size > FETCH_CACHE_MAX) this.fetchCache.delete(this.fetchCache.keys().next().value);
     return result;
   }
-  async #fetchCoin(mint, rpc) {
+  async #fetchCoin(mint, rpc, noteKind = null) {
     const curveKey = bondingCurvePda(mint).toBase58();
     const [info, mintInfo] = await rpc.getMultipleAccounts([curveKey, mint]);
     if (!info || info.owner !== PUMP_PROGRAM_ID.toBase58()) return null;
     const cur = this.#oneWay(mint, decodeCurve(info.data, curveKey));
     const m = mintInfo ? decodeMint(mintInfo.data, mintInfo.owner) : null;
     if (m) this.model.setMint({ mint, decimals: m.decimals, tokenProgram: m.tokenProgram, supply: m.supply, ...(m.metadata ?? {}), onchainAt: m.metadata ? nowS() : 0 });
+    // READ_ALL: only the missed-coin look-up notes a launch here (noteKind "pool"); page views and searches do not
+    if (this.readAll && noteKind && m?.metadata?.uri) try { this.readAll.note({ mint, uri: m.metadata.uri, name: m.metadata.name, symbol: m.metadata.symbol }, noteKind); } catch (x) { this.log.warn(`read all: ${x.message}`); }
     const known = this.model.get(mint);
     // A coin we did not track yet (a depth-0 coin without children) is kept untracked: it shows on its
     // own page and in eligibility but stays out of the feed and the leaderboard until it has a child.

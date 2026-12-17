@@ -19,6 +19,7 @@ import { Rpc, redact } from "./lib/rpc.mjs";
 import { EventHub } from "./lib/events.mjs";
 import { ImageCache, ImgWork, MetaFetcher, configureLocalMetaHost } from "./lib/meta.mjs";
 import { Indexer } from "./lib/indexer.mjs";
+import { ReadAll } from "./lib/read-all.mjs";
 import { createApp } from "./lib/api.mjs";
 import { MetaHost, DailyQuota } from "./lib/metahost.mjs";
 import { Treasury } from "./lib/treasury.mjs";
@@ -30,6 +31,7 @@ import { Gecko } from "./lib/gecko.mjs";
 import { ChartHistory } from "./lib/chart-history.mjs";
 import { Narrative } from "./lib/narrative.mjs";
 import { XPosts } from "./lib/xposts.mjs";
+import { XLine } from "./lib/x-line.mjs";
 import { PostPush } from "./lib/post-push.mjs";
 import { SiteMeta } from "./lib/site-meta.mjs";
 import { Posters, knownReader } from "./lib/posters.mjs";
@@ -59,6 +61,7 @@ import { RewardNames } from "./lib/reward-names.mjs";
 import { NewCoins, warmLines } from "./lib/new-coins.mjs";
 import { OlderNames } from "./lib/older-names.mjs";
 import { SameTicker } from "./lib/same-ticker.mjs";
+import { HeaderNow, warmHeaderNow } from "./lib/header-now.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const log = {
@@ -97,6 +100,10 @@ const images = new ImageCache(cfg.imgDir, { log, maxBytes: cfg.imgCacheBytes, th
 model.onImage = (url) => images.enqueueThumb(url);
 const meta = new MetaFetcher(model, { log, concurrency: 6 });
 model.metaTired = (uri) => meta.tired(uri); // a New card says "could not be read", not "reading" (lib/coinrows.mjs)
+// READ_ALL (lib/read-all.mjs): every launch's metadata JSON read once at sight, through the meta fetcher's own pacer, kept in coin_file.
+const readAll = cfg.readAll.mode !== "off" ? new ReadAll({ db, model, meta, pacer: meta.pacer, cfg: cfg.readAll, log }) : null;
+model.readAll = readAll;
+if (readAll) log.info(`read all: ${cfg.readAll.mode} (every launch's words read at sight, ${cfg.readAll.workers} at a time through the meta pacer, queue ${cfg.readAll.queue}, kept ${cfg.readAll.keepDays} days / ${cfg.readAll.maxRows} rows${cfg.readAll.mode === "on" ? "; a coin joining the tree takes its stored words" : "; nothing shown"})`);
 // The story gate (lib/story-gate.mjs) and the word counts it reads (every launch, lib/word-bursts.mjs): off unless
 // STORY_GATE or BURST_LINKS is set. With BURST_LINKS it also counts every launch's name stems (with the waves' vocabulary,
 // once their baseline is read) and the launches per minute, for the burst links (lib/burst-links.mjs).
@@ -186,7 +193,7 @@ if (cfg.waveThemes.mode !== "off") {
   log.info(`wave themes: ${cfg.waveThemes.mode}${cfg.waveThemes.mode === "on" ? " (behaves as shadow for now: themes are not counted by the wave pass)" : ""}, links asked of the local model only, page unchanged (WAVE_BASES +${cfg.waveThemes.bases.length}; log ${join(cfg.dataDir, "theme-links.log")})${why.length ? ` (${why.join("; ")})` : ""}`);
 }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
-const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, ageProbe: cfg.ageProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, missedCoins: cfg.missedCoins, missedProbePages: cfg.missedCoins.probePages, missedPagesDaily: cfg.missedCoins.pagesDaily, wordBursts, waves, storyEvents } });
+const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, ageProbe: cfg.ageProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, missedCoins: cfg.missedCoins, missedProbePages: cfg.missedCoins.probePages, missedPagesDaily: cfg.missedCoins.pagesDaily, wordBursts, waves, storyEvents, readAll } });
 // MISSED_COINS (lib/missed-coins.mjs): live trades of coins the index never learned (launched in a stream gap) are queued; "on"
 // adds them on the indexer's own free RPC lane under its caps. Its timer is the indexer's (indexer.stop() clears it).
 if (cfg.missedCoins.mode !== "off") { const m = cfg.missedCoins.cfg; log.info(`missed coins: ${cfg.missedCoins.mode}${cfg.missedCoins.mode === "on" ? ` (at most ${m.perMin} look-ups a minute, ${m.daily} a day, queue ${m.queueMax}, free RPC lane)` : " (counted in health missedCoins; no RPC)"}; plain SOL coins ${cfg.trendGate.mode === "on" ? `once ${m.buyers} counted buyers put in ${m.sol} SOL within ${m.windowS} s, created in a stream gap` : "left out (TREND_GATE is not on)"}`); }
@@ -240,9 +247,27 @@ const chartHistory = cfg.history.enabled
   : null;
 // Linked posts: the X posts a family's coins link in their metadata (GET /api/narrative/:mint); their texts come from
 // X's public embed API, a few a minute, each stored once (no text is ever withheld for its words).
-const narrative = cfg.narrative.enabled
-  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, retry: cfg.postRetry.mode, db, log }) : null, log })
+// X_LINE (lib/x-line.mjs; off by default; needs READ_ALL): one priority line for every post read that is not a page's
+// own. Its floor reads a launch's market cap from the trend gate's last trade of it, or the tracked coin's row.
+if (cfg.xLine.mode !== "off" && !readAll) log.warn("x line: off, X_LINE needs READ_ALL shadow or on");
+const lineCap = (mint) => {
+  const e = indexer.gate?.watched?.get(mint)?.last, vt = Number(e?.virtualTokenReserves), sol = model.solUsd;
+  if (vt > 0 && sol > 0) { const v = (Number(e.virtualQuoteReserves) / vt) * 1e6 * sol; if (Number.isFinite(v)) return v; } // lamports per base unit x 1 bn tokens
+  // a tracked coin: the model's price from reserves only (memory; no stored-trade read on the line's path)
+  const c = model.coins.get(mint);
+  if (!c?.tracked || !model.coinRows?.capAt) return null;
+  try { const usd = Number(model.priceOf(mint)?.priceUsd); return usd > 0 ? model.coinRows.capAt(c, usd) : null; } catch { return null; }
+};
+const xLine = cfg.xLine.mode !== "off" && readAll && cfg.narrative.enabled && cfg.narrative.posts
+  ? new XLine({ mode: cfg.xLine.mode, max: cfg.xLine.max, backlog: cfg.xLine.backlog, floor: cfg.newView.postMcap, capOf: lineCap, fileOf: (mint) => readAll.fileOf(mint) })
   : null;
+const narrative = cfg.narrative.enabled
+  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, retry: cfg.postRetry.mode, line: xLine, db, log }) : null, log })
+  : null;
+// the trend gate's passes and early promotions mark a mint hot (lib/indexer.mjs): its post moves to P2
+// and a watched launch crossing the floor (NEW_POST_MCAP) moves its P4 post to the floor lane (cap)
+model.xLine = xLine && narrative?.posts ? { hot: (mint) => narrative.posts.lineHot(mint), cap: (mint, usd) => xLine.cap(mint, usd), floor: cfg.newView.postMcap } : null;
+if (xLine) log.info(`x line: ${cfg.xLine.mode} (shared posts, coins bought now, pairs, then the rest newest first; at most ${cfg.xLine.max} waiting; floor $${cfg.newView.postMcap} past ${cfg.xLine.backlog} waiting${cfg.xLine.mode === "on" ? "; lane asks wait in the line" : "; counted in health narrative.posts.line, reads as before"})`);
 // Poster roles (lib/posters.mjs, POSTER_STATS, default on): the handles of the stored posts coins link, counted from
 // stored rows only (no network, no model): a measured role per handle and the curated labels of data/known-posters.json
 // on Discover's origin line. Coins are queued by the stories build (model.posters.note) and counted every 30 s.
@@ -303,6 +328,41 @@ if (newCoins) warmLines();
 const postPush = narrative?.posts && cfg.postPush.mode !== "off" ? new PostPush({ mode: cfg.postPush.mode, hub, mintsOf: (id) => newCoins?.mintsOfPost(id) ?? null, freshen: (id) => model.coinRows?.postStored?.(id) ?? null, log }) : null;
 if (postPush) { narrative.push = postPush; narrative.posts.addStored((id) => postPush.stored(id)); }
 if (newCoins && narrative?.posts) narrative.posts.addStored((id) => newCoins.postCame(id));
+// READ_ALL's words hook is one slot (lib/read-all.mjs onWords): one function tells every consumer, each in its own try
+// (X_LINE here; slice 2c's header pushes its own)
+const onWordsHooks = [];
+if (xLine && narrative?.posts) onWordsHooks.push((row) => narrative.posts.noteWords(row));
+// HEADER_NOW (lib/header-now.mjs; slice 2c): each launch's header worked out from stored words as its reads land (its
+// words, its post, the post that one quotes, its site); shadow: measured and compared with the lists (health headerNow);
+// on: the rows take it and the New list is told at once
+if (cfg.headerNow.mode !== "off" && !readAll) log.warn("header now: off, HEADER_NOW needs READ_ALL shadow or on");
+const headerNow = cfg.headerNow.mode !== "off" && readAll
+  ? new HeaderNow({ mode: cfg.headerNow.mode, max: cfg.headerNow.max, fileOf: (mint) => readAll.fileOf(mint), posts: narrative?.posts ?? null, sites: siteMeta, siteLive: cfg.lore.mode !== "off" && cfg.lore.site === "on", rows: model.coinRows ?? null, model, filedOf: (mint) => narrTags?.tagOf?.(mint)?.title ?? null, newCoins: () => newCoins, db, log })
+  : null;
+model.headerNow = headerNow; // health headerNow
+if (headerNow) {
+  warmHeaderNow(); // at boot: the first calls of the ladder are slow (compiling), never inside a launch's slice
+  onWordsHooks.push((row) => headerNow.onWords(row));
+  narrative?.posts?.addStored((id) => headerNow.postStored(id));
+  narrative?.posts?.addLinked((postId, kind, toId) => headerNow.linked(postId, kind, toId));
+  siteMeta?.addStored((url, state) => headerNow.siteStored(url, state));
+  model.coinRows?.setHeaderNow(headerNow);
+  log.info(`header now: ${cfg.headerNow.mode} (each launch's header worked out as its reads land, at most ${cfg.headerNow.max} kept${cfg.headerNow.mode === "on" ? "; the rows take it, the New list is told at once" : "; measured and compared in health headerNow, nothing changes"})`);
+}
+if (readAll && onWordsHooks.length) readAll.onWords = (row) => { for (const fn of onWordsHooks) { try { fn(row); } catch (e) { log.warn(`read all: words hook: ${String(e?.message ?? e).slice(0, 160)}`); } } };
+// X_LINE: the line is memory only and READ_ALL tells a launch's words once: at boot the last 30 min of launches with a
+// post are asked again (a stored post is not: cachedAtAsk), each at its own seen time so it still expires on time; at
+// most X_LINE_MAX rows, 100 a turn
+if (xLine && narrative?.posts && typeof db.coinFileRecentPosts === "function") {
+  let rows = [];
+  try { rows = db.coinFileRecentPosts(Date.now() - 30 * 60_000, cfg.xLine.max); } catch (e) { log.warn(`x line: replay: ${String(e?.message ?? e).slice(0, 160)}`); }
+  let i = 0;
+  const step = () => {
+    for (const end = Math.min(rows.length, i + 100); i < end; i++) { try { narrative.posts.noteWords(rows[i], { at: Number(rows[i].seen_at) }); } catch { /* the next row */ } }
+    if (i < rows.length) setImmediate(step); else log.info(`x line: ${rows.length} launches of the last 30 min asked again at boot`);
+  };
+  if (rows.length) setImmediate(step);
+}
 // a listed coin's site text came (LORE_SITE): POST_PUSH builds the list again while it is read
 if (newCoins && siteMeta) { newCoins.sites = siteMeta; siteMeta.addStored((url, state) => newCoins.siteCame(url, state)); }
 if (postPush || cfg.postRetry.mode !== "off") log.info(`post push: ${cfg.postPush.mode}${cfg.postPush.mode === "on" ? " (SSE `post` on every stored post; New built when details, sites or posts come)" : cfg.postPush.mode === "shadow" ? " (counted in health narrative.push / newView.push; nothing sent)" : ""}; post retry: ${cfg.postRetry.mode}${cfg.postRetry.mode === "on" ? " (30 s, 2 min, 10 min after a timeout, network error or 5xx)" : cfg.postRetry.mode === "shadow" ? " (flat 10 min; savings counted in health narrative.posts.retry)" : ""}`);
@@ -362,6 +422,7 @@ try { await indexer.start(); } catch (e) { log.error(`indexer failed to start: $
 // locked value then recency; HTTP to gateways only, so it never competes with the RPC lanes. The first sweep too runs
 // in slices: the server is answering requests by now.
 meta.start({ slicedBoot: true });
+readAll?.start();
 (await import("./lib/asset-icons.mjs")).startAssetIcons({ model, log }); // listed-asset logos (token list icons) at boot and every 6 h, unref'd
 agentRunner.start();
 pnl.start();
@@ -403,7 +464,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); newCoins?.stop(); siteMeta?.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); newCoins?.stop(); siteMeta?.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); readAll?.stop(); headerNow?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

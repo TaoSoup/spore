@@ -457,14 +457,16 @@ export class HostPacer {
   constructor({ fetchImpl = pinnedFetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), guard, spacingMs = HOST_SPACING_MS } = {}) {
     this.fetch = fetchImpl; this.sleep = sleep; this.spacingMs = spacingMs; this.lastAt = new Map(); this.pausedUntil = new Map(); this.backoff = new Map();
     this.guard = guard !== undefined ? guard : fetchImpl === pinnedFetch ? new HostGuard() : null;
-    this.stats = { rotated: 0 };
+    // byHost: passive answer counts per rotation gateway (`{ ok, s429, s403, other, timeout, net }`, plus `run`: 403/429 answers
+    // in a row with no ok between), every other host under "other"; read by lib/read-all.mjs to back off; they change nothing here.
+    this.stats = { rotated: 0, byHost: {} };
   }
   /**
    * `allow(url)` is re-checked on every redirect hop, so a gateway cannot bounce us to a private
    * host. Each gateway attempt gets its own `timeoutMs`, the whole rotation shares `budgetMs`, so a
    * slow first gateway does not eat the time of the next one and a worker is never held for long.
    */
-  async fetchAny(url, init = {}, { allow = () => true, timeoutMs = FETCH_TIMEOUT_MS, budgetMs = FETCH_BUDGET_MS, out = null } = {}) {
+  async fetchAny(url, init = {}, { allow = () => true, timeoutMs = FETCH_TIMEOUT_MS, budgetMs = FETCH_BUDGET_MS, out = null, on429 = null } = {}) {
     const pending = gatewayCandidates(url).map((candidate) => ({ candidate, host: new URL(candidate).hostname }));
     const deadline = Date.now() + budgetMs;
     const notes = []; // "<status|429|timeout|net|ENOTFOUND|paused|budget> <host>" per candidate, in the order they were asked
@@ -498,6 +500,7 @@ export class HostPacer {
       try { hit = await guardedFetch(candidate, { ...init, signal }, { allow, guard: this.guard, fetchImpl: this.fetch }); }
       catch (e) {
         lastError = e; const tag = errorTag(e); notes.push(`${tag} ${host}`); if (tag !== "ENOTFOUND") soft = true;
+        this.#count(host, tag === "timeout" ? "timeout" : "net");
         if (pending.length) this.stats.rotated++;
         continue;
       }
@@ -505,9 +508,12 @@ export class HostPacer {
         const ms = Math.min(120_000, (this.backoff.get(host) ?? HOST_PAUSE_MS / 2) * 2);
         const asked = Math.min(HOST_RETRY_AFTER_MAX_MS, retryAfterMs(hit.res.headers?.get?.("retry-after")));
         this.backoff.set(host, ms); this.pausedUntil.set(host, Date.now() + Math.max(ms, asked));
-        notes.push(`429 ${host}`); limited = true; continue;
+        notes.push(`429 ${host}`); limited = true; this.#count(host, "s429");
+        if (on429) { try { on429(host); } catch { /* the caller's note only */ } } // lib/read-all.mjs: its own read was refused
+        continue;
       }
       this.backoff.delete(host);
+      this.#count(host, hit.res.ok ? "ok" : hit.res.status === 403 ? "s403" : "other");
       if (hit.res.ok) return hit;
       notes.push(`${hit.res.status} ${host}`); if (softStatus(hit.res.status)) soft = true;
       last = hit;
@@ -525,6 +531,13 @@ export class HostPacer {
     if (limited) return null;
     if (lastError) { try { Object.assign(lastError, { transient: soft, summary }); } catch { /* a frozen reason: thrown as it is */ } throw lastError; }
     return undefined;
+  }
+  /** One answer of `host` in stats.byHost (passive). The rotation's gateways each have a key; every other host shares "other" (bounded). */
+  #count(host, what) {
+    const key = ROTATION_HOSTS.has(host) ? host : "other";
+    const h = (this.stats.byHost[key] ??= { ok: 0, s429: 0, s403: 0, other: 0, timeout: 0, net: 0, run: 0 });
+    h[what]++;
+    if (what === "ok") h.run = 0; else if (what === "s429" || what === "s403") h.run++;
   }
 }
 /** A Retry-After header in ms (delta seconds or an HTTP date); 0 when absent, unreadable or past. */
