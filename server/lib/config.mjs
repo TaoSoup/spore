@@ -132,6 +132,11 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // day caps and breaker.
   const postPush = { mode: oneOf("POST_PUSH", "shadow", ["off", "shadow", "on"]) };
   const postRetry = { mode: oneOf("POST_RETRY", "shadow", ["off", "shadow", "on"]) };
+  // HEADER_ONE=off|shadow|on (lib/coin-lines.mjs headerQuote, lib/post-lines.mjs pickQuote; default off): one quote picker
+  // and one ladder for a coin's header on the New list and on Trending. No word, capitals, colon, link-cut, picture or
+  // promise rule refuses a sentence any more: they only rank it below one without them. shadow: both computed, the old
+  // shown, the comparison counted (health coinRows.headerOne). on: the new shown. off: as before, nothing computed.
+  const headerOne = { mode: oneOf("HEADER_ONE", "off", ["off", "shadow", "on"]) };
   // Holder facts of the Discover rows (dev and top-10 shares, lib/holders.mjs): off by default. On the free RPC its
   // getTokenLargestAccounts calls were rate limited for minutes (Nov 20) and compete with the indexer for the same
   // endpoint, so rows show the sniper share (from our own trades) only. HOLDERS=1 turns the reads on.
@@ -666,5 +671,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, headerOne, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

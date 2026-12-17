@@ -152,6 +152,9 @@ if (cfg.lineFallback.mode === "on") { model.coinRows?.attach({ lineFallback: "on
 // LORE_FALLBACK=shadow|on (lib/lore.mjs): headers with no model line say what the coin is from stored text (post, quoted
 // post, description, narrative), else "No story told"; shadow counts it in health `lore`, the page unchanged
 if (cfg.lore.mode !== "off") { model.coinRows?.setLore(cfg.lore.mode); log.info(`lore fallback: ${cfg.lore.mode}${cfg.lore.mode === "shadow" ? " (counted in health lore; no card changes)" : " (headers from stored post, quoted post, description, narrative)"}`); }
+// HEADER_ONE=shadow|on (lib/coin-lines.mjs headerQuote): one quote picker and one ladder for New and Trending headers;
+// shadow counts the differences in health coinRows.headerOne, the page unchanged
+if (cfg.headerOne.mode !== "off") { model.coinRows?.setHeaderOne(cfg.headerOne.mode); log.info(`header one: ${cfg.headerOne.mode}${cfg.headerOne.mode === "shadow" ? " (counted in health coinRows.headerOne; no card changes)" : " (one picker for New and Trending headers)"}`); }
 // LORE_SITE / LORE_PAIR=shadow|on (the lore-headers design 2): rungs of that ladder, so only with LORE_FALLBACK shadow or
 // on. The site reader (lib/site-meta.mjs) reads the linked sites of listed coins on its own queue, SITE_DAILY a day; shadow
 // reads and stores them and counts what they would head (health lore.site / lore.pair), the page unchanged.

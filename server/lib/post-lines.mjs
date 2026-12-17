@@ -659,18 +659,22 @@ const B0 = String.raw`(?<![\p{L}\p{N}])`, B1 = String.raw`(?![\p{L}\p{N}])`;
 const SEND_FILL = String.raw`(?:(?:\d+(?:[.,]\d+)?\s?%?|all|half|some|most|the|my|our|their|his|her|its|of|a|creator|dev|trading|coin|token)\s+){0,4}`;
 // A launch site: a domain-like word ("pump.fun"), or one of the launchers by name.
 const SITE = String.raw`(?:[\p{L}\p{N}-]+\.[\p{L}]{2,}|pump(?:\s?fun)?|bonk|letsbonk|bags|believe|moonshot|raydium|meteora|jupiter|heaven|spore(?:pad)?)${B1}`;
+// deploy and launcher lines: "deployed", "relaunch", "live now", "CA"; "launch" only on / with a site, "soon", as a
+// countdown, or with "coin / token / CA" beside it. Launch tooling, not the coin's words (HEADER_ONE keeps leaving a
+// short one out: pickQuote).
+const TOOLING = [
+  new RegExp(String.raw`${B0}(?:deploy(?:ed|ing|s)?|relaunch(?:ed|ing|es)?|(?:fair|stealth)\s+launch(?:ed|ing|es)?|live now|ca|contract address)${B1}`, "iu"),
+  new RegExp(String.raw`${B0}launch(?:ed|ing|es)?\s+(?:(?:on|with|via|using|through)\s+(?:https?:\/\/)?${SITE}|(?:[\p{L}]+\s+)?soon${B1}|in\s+\d|(?:(?:the|a|this|that|my|our|your)\s+)?(?:coin|token|ca)${B1}(?!\s+(?:that|which|where|whose)${B1}))`, "iu"),
+  // ("Launch a coin that sweeps a Bitcoin floor" says what a launchpad does: a product, not a launch line)
+  new RegExp(String.raw`${B0}(?:coin|token|ca)\s+launch(?:ed|ing|es)?${B1}`, "iu"),
+];
 const NOISE = [
   // a send of fees or supply: the verb, then a percent or "fees / supply / rewards" with nothing but amounts between
   new RegExp(String.raw`${B0}(?:send(?:ing|s)?|sent|giving|give|gives|airdrop(?:ping|ped|s)?)\s+${SEND_FILL}(?:\d+(?:[.,]\d+)?\s?%|(?:fees?|supply|rewards?)${B1})`, "iu"),
   /\d+(?:[.,]\d+)?\s?%\s*(?:of\s+)?(?:the\s+)?(?:fees?|supply|rewards?)(?![\p{L}\p{N}])/iu,
   // pairing advice: "paired with X", "pair it to X" (not "a pair of pandas")
   new RegExp(String.raw`${B0}pair(?:ed|ing|s)?\s+(?:(?:it|this|that|them)\s+)?(?:with|to)${B1}`, "iu"),
-  // deploy and launcher lines: "deployed", "relaunch", "live now", "CA"; "launch" only on / with a site, "soon", as a
-  // countdown, or with "coin / token / CA" beside it
-  new RegExp(String.raw`${B0}(?:deploy(?:ed|ing|s)?|relaunch(?:ed|ing|es)?|(?:fair|stealth)\s+launch(?:ed|ing|es)?|live now|ca|contract address)${B1}`, "iu"),
-  new RegExp(String.raw`${B0}launch(?:ed|ing|es)?\s+(?:(?:on|with|via|using|through)\s+(?:https?:\/\/)?${SITE}|(?:[\p{L}]+\s+)?soon${B1}|in\s+\d|(?:(?:the|a|this|that|my|our|your)\s+)?(?:coin|token|ca)${B1}(?!\s+(?:that|which|where|whose)${B1}))`, "iu"),
-  // ("Launch a coin that sweeps a Bitcoin floor" says what a launchpad does: a product, not a launch line)
-  new RegExp(String.raw`${B0}(?:coin|token|ca)\s+launch(?:ed|ing|es)?${B1}`, "iu"),
+  ...TOOLING,
   // calls to buy
   new RegExp(String.raw`${B0}(?:ap(?:e|ed|ing)\s+(?:in(?:to)?|it|this)|buy(?:ing)?\s+(?:it|this|now|the\s+dip|more)|bid(?:ding)?\s+(?:it|this)|load(?:ing)? up|send it|(?:don'?t|do not|never)\s+fade|fad(?:e|ing)\s+(?:it|this))${B1}`, "iu"),
   // remarks about the coin's picture or ticker: "img", "pfp", "ticker" as they are; "image", "pic", "picture", "logo",
@@ -874,6 +878,193 @@ export function loreQuote(text, coins = [], { skip = sideFact, min = QUOTE_MIN_W
   } catch { return null; }
 }
 
+// ---------------------------------------------------------------- HEADER_ONE: the one quote picker
+// (lib/coin-lines.mjs headerQuote, the header plan of Dec 17 2026 slice 1). One picker for the New list and Trending.
+// Nothing about a sentence's words refuses it any more: the capitals rule is gone (an ALL-CAPS sentence is a sentence),
+// and the word lists (QUOTE_REFUSE, CALL_RE, HYPE, price figures, bare calls, short calls to buy), a colon lead-in, a
+// sentence cut by its link (the link is dropped, the sentence kept) and the coin-line checks the caller adds (a picture
+// description, a promise, site sales copy) only RANK: such a sentence loses to any sentence without them, and when it is
+// all the text has it is quoted as written. A quote is whole sentences, never altered: no word is taken out of one.
+// What still leaves a sentence out: launch-tool boilerplate ("Created on rapidlaunch.io", "Deployed using j7tracker" in
+// a short line), a side fact (lib/lore.mjs sideFact: pairing, new CA, fees), fewer than `min` words, and no word beyond
+// the coin's own names (`beyond`). The model-line checks (checkLine, linePromises) are not touched by any of this.
+/** The fewest words a HEADER_ONE quote has; a quote under QUOTE_MIN_WORDS words ranks below a longer one ("short"). */
+export const ONE_MIN_WORDS = 2;
+/** What ranks a sentence down, worst first (tier 3, then tier 2, then tier 1). A pairing note (pairNote, tier 3) is a last
+ * resort: it heads only a text with no other candidate at all, and then loses to any other rung's quote (lib/coin-lines.mjs oneLadder). */
+export const ONE_FLAGS = Object.freeze({ pairNote: 3, wordList: 2, picture: 2, promise: 2, sales: 2, colon: 1, cutByLink: 1, short: 1 });
+const ownWordsOf = (coins) => new Set((coins ?? []).flatMap((c) => wordsOf(`${c?.name ?? ""} ${c?.symbol ?? ""}`)).map((w) => w.toLowerCase()).filter((w) => len(w) >= 3 && !SMALL.has(w) && !GENERIC.has(w)));
+/** A pairing phrase: "pair(ed) to / with / on / against" (or "paired w/", "pairing:") and the $TICKER or one to three words after it. */
+const PAIR_NOTE_RE = new RegExp(String.raw`${B0}(?<!${B0}(?:a|an|the|one|this|that|each|every|another)\s+)(?:pair(?:ed|ing)?\s+(?:(?:it|this|that|them)\s+)?(?:(?:to|with|on|against)${B1}|w\/)|pairing\s*[:：])\s*(?:\$[\p{L}\p{N}_]+|[\p{L}\p{N}$._'’\/-]+(?:\s+[\p{L}\p{N}$._'’\/-]+){0,2})`, "iu");
+/** Fewer meaningful words than this left once the pairing phrase is out: the sentence is a pairing note (pairNote). */
+export const PAIR_NOTE_WORDS = 4;
+/**
+ * HEADER_ONE only: whether a sentence is a pairing note, a last resort that heads a card only when nothing else may ("pair to BinaryPad"):
+ * with its pairing phrase (PAIR_NOTE_RE) taken out, fewer than PAIR_NOTE_WORDS words with a letter that are no small
+ * word remain. "Keeping the heartbeat flywheel going, paired to heartbeat." keeps four and is no note (and is quoted
+ * whole: nothing is ever taken out of a quote). lib/lore.mjs sideFact is not changed (LORE_FALLBACK reads it). Pure.
+ */
+export function pairNote(p) {
+  if (typeof p !== "string") return false;
+  const m = PAIR_NOTE_RE.exec(p);
+  if (!m) return false;
+  const rest = `${p.slice(0, m.index)} ${p.slice(m.index + m[0].length)}`;
+  return wordsOf(rest).filter((w) => /\p{L}/u.test(w) && !SMALL.has(w.toLowerCase())).length < PAIR_NOTE_WORDS;
+}
+/** A launchpad's own line ("Launch a token on Solana."): short launch words, but what the product does; HEADER_ONE lets it lead a quote as the text's first sentence, never head alone. */
+const LAUNCH_PRODUCT_RE = /^[^\p{L}\p{N}]*launch\s+(?:a|an|your|my|our)\s+(?:own\s+)?(?:meme\s*)?(?:coin|token|memecoin)s?(?![\p{L}\p{N}])/iu;
+/** A launch line's site, link or time ("Launch a coin on pump.fun now"): boilerplate, never a launchpad's own line. */
+const LAUNCH_AT_RE = new RegExp(String.raw`(?:https?:\/\/|${B0}(?:${SITE}|now${B1}|soon${B1}|today${B1}|in\s+\d))`, "iu");
+
+/**
+ * What in one sentence would have made the old pickers refuse it on its words (`full`: the sentence without its links):
+ * ["wordList"] or []. The lists are the old ones, read the old way (the coins' names of two or more words taken out
+ * before the hype check). Never throws.
+ */
+export function quoteFlags(full, coins = []) {
+  try {
+    const multi = ownNamesOf({ coins }).filter((nm) => wordsOf(nm).length >= 2);
+    const short = countWords(full) <= THIN_WORDS;
+    const call = short && NOISE.some((re) => re.test(full)) && !TOOLING.some((re) => re.test(full));
+    return quoteRefused(full) || CALL_RE.test(full) || HYPE_RE.test(stripNames(full, multi)) || PRICE_RE.test(full) || bareCall(full) || call ? ["wordList"] : [];
+  } catch { return ["wordList"]; }
+}
+/**
+ * HEADER_ONE's quote of a stranger's text (a post, a quoted post, a description, a site's words): `{ quote, tier, flags,
+ * at }` or null when no sentence may head a card. The text's sentences (tellingQuote's split, launch-tool lead-ins and
+ * glued links handled as before); each is a candidate unless it is boilerplate, a side fact (`skip`), under `min` words
+ * or says nothing beyond the coin's names (`beyond(sentence)`, default: a word of 3+ letters that is no name, small or
+ * generic word). Each candidate's flags (ONE_FLAGS: quoteFlags, `flag(sentence)` from the caller, a colon lead-in, a
+ * dangling end once its link is gone, under QUOTE_MIN_WORDS words) give its tier (the worst flag's). The best: a sentence
+ * that keeps a denial in view first when the text denies something (DENY_RE), then the lowest tier, then one naming a
+ * coin, then the first. Then its neighbours come along in their order, so the quote is no narrower than quoteText's
+ * (Dec 17 fix): the sentences before it from the text's first when they all may come and take under half of QUOTE_MAX
+ * (else the ones just before it that fit whole with it), then the ones after it, each a candidate of tier 1 or better
+ * (a tier-2 one only as before: while the quote is under five words, fitting whole, no worse than the best); the text's
+ * first sentence may also come when it is only the coin's name ("Crinch Greenger.") or a launchpad's own line
+ * (LAUNCH_PRODUCT_RE). The text's first candidate starts the quote when it is of the best tier (the opening WHAT is kept,
+ * Dec 17 fix B); a later sentence leads only when the first is worse. A pairing note (pairNote) is no candidate while any
+ * other sentence is; when none is, the pairing notes are (tier 3, quoted whole). Cut to QUOTE_MAX at a word as quoteText cuts
+ * (`trimmed`); "… " leads when words before it were left out. The tier is the best sentence's. Pure, never throws.
+ */
+export function pickQuote(text, coins = [], { min = ONE_MIN_WORDS, skip = sideFact, flag = null, beyond = null } = {}) {
+  if (typeof text !== "string") return null;
+  try {
+    const raw = text.replace(GLUED_RE, " ").replace(LAUNCH_LEAD_RE, "\n").replace(TOOL_WORDS_RE, "\n");
+    const whole = sayText(plainQuote(raw)), denies = DENY_RE.test(whole);
+    const own = ownWordsOf(coins);
+    const says = beyond ?? ((p) => wordsOf(p).some((w) => /\p{L}/u.test(w) && len(w) >= 3 && !own.has(w.toLowerCase()) && !SMALL.has(w.toLowerCase()) && !GENERIC.has(w.toLowerCase())));
+    const all = raw.split(PIECE_RE).map((p) => ({ cut: postText(plainQuote(p)), full: sayText(plainQuote(p)) })).filter((x) => hasWords(x.cut));
+    const skipOne = (p) => skip(p) || pairNote(p);
+    let colonAt = -1, lead0 = null;
+    const notes = []; // pairing notes that would be candidates otherwise: the text's last resort (Dec 17 fix A)
+    const cand = all.map((x, k) => {
+      const p = x.cut, n = countWords(p);
+      const ledIn = colonAt >= 0;
+      const out = n < min || (n <= THIN_WORDS && TOOLING.some((re) => re.test(p))) || skipOne(p) || !says(p);
+      // the text's first sentence, out only for being the coin's name or a launchpad's own line: it may lead a quote
+      if (out && k === 0 && !skipOne(p) && (!says(p) || (LAUNCH_PRODUCT_RE.test(p) && !TOOLING[0].test(p) && !LAUNCH_AT_RE.test(p))) && !quoteFlags(x.full, coins).length && ![].concat(flag?.(p) ?? []).some(Boolean) && !/[:：]$/u.test(p)) lead0 = { k, p, flags: new Set(), tier: 0 };
+      // only a lead-in that may itself be quoted leads one in: a side fact or boilerplate ending in ":" never heads a card
+      if (/[:：]$/u.test(p) && !OPENER_RE.test(p) && colonAt < 0 && !out) colonAt = k;
+      if (out) {
+        if (n >= min && !(n <= THIN_WORDS && TOOLING.some((re) => re.test(p))) && !skip(p) && pairNote(p) && says(p)) notes.push({ k, p, flags: new Set(["pairNote"]), tier: ONE_FLAGS.pairNote, named: wordsOf(p).some((w) => own.has(w.toLowerCase())), deny: DENY_RE.test(p) });
+        return null;
+      }
+      const flags = new Set(quoteFlags(x.full, coins));
+      for (const f of [].concat(flag?.(p) ?? [])) if (f && f in ONE_FLAGS) flags.add(f);
+      if (ledIn || (/[:：]$/u.test(p) && !OPENER_RE.test(p))) flags.add("colon");
+      if (dangling(p)) flags.add("cutByLink");
+      if (n < QUOTE_MIN_WORDS) flags.add("short");
+      const tier = Math.max(0, ...[...flags].map((f) => ONE_FLAGS[f]));
+      return { k, p, flags, tier, named: wordsOf(p).some((w) => own.has(w.toLowerCase())), deny: DENY_RE.test(p) };
+    }).filter(Boolean);
+    // no other candidate at all: the pairing notes are the candidates, quoted whole as written (tier 3)
+    if (!cand.length) cand.push(...notes);
+    if (!cand.length) return null;
+    let best = [...cand].sort((a, b) => (denies ? Number(b.deny) - Number(a.deny) : 0) || a.tier - b.tier || Number(b.named) - Number(a.named) || a.k - b.k)[0];
+    // the opening WHAT (Dec 17 fix B): the text's first candidate as good as the best one starts the quote, so it is never
+    // narrower than quoteText's for a clean text; a later sentence leads only when the first is of a worse tier
+    if (cand[0] !== best && cand[0].tier <= best.tier && !(denies && best.deny && !cand[0].deny)) best = cand[0];
+    let say = best.p, last = best.k, first = best.k;
+    const flags = new Set(best.flags);
+    const next = new Map(cand.map((c) => [c.k, c]));
+    // a sentence led in by a colon is quoted with its lead-in in view ("Roblox confirmed: ..."), when they fit whole and
+    // every piece from the lead-in to it may be quoted itself (a side fact or boilerplate between them never comes along)
+    if (colonAt >= 0 && colonAt < best.k && all.slice(colonAt, best.k).every((_, i) => next.has(colonAt + i))) {
+      const lead = all.slice(colonAt, best.k).map((x) => x.cut).join(" ");
+      if (len(lead) + 1 + len(say) <= QUOTE_MAX) { say = `${lead} ${say}`; first = colonAt; }
+    }
+    // its neighbours (the Dec 17 fix): a sentence that may come along (a candidate of tier 1 or better, or the text's lead)
+    const near = (j) => { const c = next.get(j); return c && c.tier <= 1 ? c : j === 0 && lead0 ? lead0 : null; };
+    const take = (c) => { if (c.tier <= best.tier) for (const f of c.flags) flags.add(f); };
+    if (first > 0) {
+      const before = Array.from({ length: first }, (_, j) => near(j));
+      const from0 = before.every(Boolean) ? before.map((c) => c.p).join(" ") : null;
+      if (from0 !== null && len(from0) + 1 <= QUOTE_MAX / 2) { say = `${from0} ${say}`; first = 0; before.forEach(take); }
+      else for (let j = first - 1; j >= 0; j--) {
+        const c = near(j);
+        if (!c || len(c.p) + 1 + len(say) > QUOTE_MAX) break;
+        say = `${c.p} ${say}`; first = j; take(c);
+      }
+    }
+    for (let j = last + 1; j < all.length && len(say) < QUOTE_MAX; j++) {
+      const c = next.get(j), fits = !!c && len(say) + 1 + len(c.p) <= QUOTE_MAX;
+      // tier 1 or better: along, the last one cut at a word; a worse one only as before (short quote, whole, no worse than the best)
+      if (!c || !(c.tier <= 1 || (c.tier <= best.tier && countWords(say) < 5 && fits))) break;
+      say += ` ${c.p}`; last = j; take(c);
+      if (!fits) break;
+    }
+    // a text that denies something is quoted only with the denial in view: the sentences up to it come along (after the
+    // quote first, else before it), each one that may be quoted itself or the denial; none fits, no quote
+    if (denies && !DENY_RE.test(say)) {
+      let s = null;
+      for (let j = last + 1, t = say; j < all.length && len(t) + 1 + len(all[j].cut) <= QUOTE_MAX; j++) {
+        const d = DENY_RE.test(all[j].cut);
+        if (!d && !next.has(j)) break;
+        t += ` ${all[j].cut}`;
+        if (d) { s = t; last = j; break; }
+      }
+      for (let j = first - 1, t = say; s === null && j >= 0 && len(t) + 1 + len(all[j].cut) <= QUOTE_MAX; j--) {
+        const d = DENY_RE.test(all[j].cut);
+        if (!d && !next.has(j)) break;
+        t = `${all[j].cut} ${t}`;
+        if (d) { s = t; first = j; break; }
+      }
+      if (s === null) return null;
+      say = s;
+    }
+    let shown = cutTo(say.replace(/[\s:;,–—-]+$/u, ""), QUOTE_MAX);
+    // the joined quote is checked as a whole too: a side fact made of several pieces falls back to the best sentence alone
+    if (skipOne(shown) && !skipOne(best.p)) {
+      if (denies && !DENY_RE.test(best.p)) return null;
+      shown = cutTo(best.p.replace(/[\s:;,–—-]+$/u, ""), QUOTE_MAX); say = best.p; first = best.k;
+    }
+    if (!hasWords(shown)) return null;
+    return { quote: first > 0 ? `… ${shown}` : shown, tier: Math.max(0, ...[...flags].map((f) => ONE_FLAGS[f])), flags: [...flags], at: best.k, trimmed: shown !== say.replace(/[\s:;,–—-]+$/u, "") };
+  } catch { return null; }
+}
+/**
+ * Why the old pickers (quoteText, tellingQuote, loreQuote) may give no quote for `text`, as far as the text's own words
+ * tell (health and the replay; lib/coin-lines.mjs quoteRefusal adds the coin-line checks): the reasons that hold, of
+ * "caps" (no sentence has a lower-case letter), "wordList" (a list word anywhere: the whole text was refused for it),
+ * "colon" (a colon lead-in), "cutByLink" (a sentence left dangling by its link), "short" (no sentence of
+ * QUOTE_MIN_WORDS words). Pure, never throws.
+ */
+export function oldQuoteReasons(text, coins = []) {
+  const out = [];
+  if (typeof text !== "string") return out;
+  try {
+    const raw = text.replace(GLUED_RE, " ").replace(LAUNCH_LEAD_RE, "\n").replace(TOOL_WORDS_RE, "\n");
+    const all = raw.split(PIECE_RE).map((p) => ({ cut: postText(plainQuote(p)), full: sayText(plainQuote(p)) })).filter((x) => hasWords(x.cut));
+    if (all.length && !all.some((x) => /\p{Ll}|\p{Lo}/u.test(x.cut))) out.push("caps");
+    if (quoteRefused(sayText(plainQuote(raw))) || CALL_RE.test(sayText(plainQuote(raw))) || all.some((x) => quoteFlags(x.full, coins).length)) out.push("wordList");
+    if (all.some((x) => /[:：]$/u.test(x.cut) && !OPENER_RE.test(x.cut))) out.push("colon");
+    if (all.some((x) => dangling(x.cut))) out.push("cutByLink");
+    if (!all.some((x) => countWords(x.cut) >= QUOTE_MIN_WORDS)) out.push("short");
+  } catch { /* as far as read */ }
+  return out;
+}
+
 /**
  * The line the server writes itself for a card with a post (no model, no "AI" chip): the poster's own words in quote
  * marks (quoteText), or null. `c`: `{ post: { text } | null, coins: [{ name, symbol, parent }] (EVERY coin of the card,
@@ -885,11 +1076,12 @@ export function loreQuote(text, coins = [], { skip = sideFact, min = QUOTE_MIN_W
  * There is no counted sentence any more ("3 of 4 coins are named Semi" told a reader nothing): a card with nothing to
  * quote is headed by its coins' own story lines instead (lib/coin-lines.mjs headerLine, lib/coinrows.mjs). Pure.
  */
-export function serverLine(c) {
+export function serverLine(c, { quote = quoteText } = {}) {
   const coins = Array.isArray(c?.coins) ? c.coins : [], n = coins.length;
   const rows = Number.isInteger(c?.rows) && c.rows >= 0 ? Math.min(c.rows, n) : n, many = rows >= 2;
   if (!c?.post) return null;
-  const shown = quoteText(c.post.text, coins);
+  // `quote`: the picker (quoteText; HEADER_ONE=on passes lib/coin-lines.mjs headerQuote's words)
+  const shown = quote(c.post.text, coins);
   if (!shown) return null;
   const title = okName(c?.title);
   const w = many ? sharedWord(coins) : null;

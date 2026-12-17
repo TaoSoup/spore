@@ -32,9 +32,10 @@
 // COIN_LINE_VERSION names the rules and instructions a stored line was made under (coin_tags.line_v). A coin whose
 // stored answer is older (0: made before lines existed) is read once more for its line when it is listed on Discover
 // (lib/narrtags.mjs NarrTags reline): its tag is kept, only its line is written.
-import { checkLine, cleanField, isNoise, keepKeys, quoteText, quoteRefused, tellingQuote, loreQuote, THIN_WORDS, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
+import { checkLine, cleanField, isNoise, keepKeys, quoteText, quoteRefused, tellingQuote, loreQuote, pickQuote, oldQuoteReasons, ONE_FLAGS, THIN_WORDS, sharedWord, postText as cleanPost, coinText, SUBJECT_MAX, HAPPENED_MAX } from "./post-lines.mjs";
 import { sideFact, salesCopy, pairHeader, NO_STORY_TOLD, NO_STORY_TOLD_YET, SITE_MIN_WORDS, PAIR_TEXT_MAX } from "./lore.mjs";
 import { cleanText } from "./narrtags.mjs";
+import { createHash } from "node:crypto";
 
 // 2 (Nov 28): headline lines without a source opener ("Description says ..." read mechanical); v1 lines are read again.
 // 3 (Nov 28): the line is the NARRATIVE (what the coin refers to and why it exists), never a description of its
@@ -317,9 +318,11 @@ const noiseLine = (l) => wordsOf(l.happened).length <= THIN_WORDS && isNoise(l.h
  * says most (lib/post-lines.mjs tellingQuote); else its description the same way, when it says something its name does
  * not; else the thin line, unless it is noise ("Deployed using j7tracker"). `f` as coinServerLine's.
  */
-export function newStoryLine(own, f) {
+export function newStoryLine(own, f, { one = false } = {}) {
   const model = own?.by === "model" ? own : null;
   if (model && !thinLine(model)) return model;
+  // HEADER_ONE on: the one ladder over the same words (post, then description), else the thin line unless it is noise
+  if (one) return oneLadder({ name: f?.name ?? null, symbol: f?.symbol ?? null, post: f?.post ?? null, description: f?.description ?? null }, { ownOnly: true })?.line ?? (nameOnly(model) || noiseLine(model) ? null : model);
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }], names = new Set(wordsOf(`${f?.name ?? ""} ${f?.symbol ?? ""}`));
   const quote = (text, source) => {
     const q = text ? tellingQuote(text, coins) : null;
@@ -394,13 +397,15 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
   const bought = (r) => [Number(r.tf?.buyers) || 0, Number(r.buyers5m) || 0];
   const ownOf = (r) => `${r.name ?? ""} ${r.symbol ?? ""}`;
   // `side` (LORE_FALLBACK on, lib/coinrows.mjs): a quote that is only a side fact ("spelt wrong mb") stays on its row, never heads a card
-  const rank = [...list].filter((r) => (!from || from.has(r.mint)) && !nameOnly(r.storyLine) && r.storyLine.side !== true && !lineVisual(r.storyLine, { own: ownOf(r) })).sort((a, b) => {
+  // a line of the one picker (HEADER_ONE on, ONE_LINES) is never left out for reading like a picture: that only ranked it
+  const rank = [...list].filter((r) => (!from || from.has(r.mint)) && !nameOnly(r.storyLine) && r.storyLine.side !== true && (ONE_LINES.has(r.storyLine) || !lineVisual(r.storyLine, { own: ownOf(r) }))).sort((a, b) => {
     const ma = a.storyLine.by === "model" ? 1 : 0, mb = b.storyLine.by === "model" ? 1 : 0;
     const [ba, fa] = bought(a), [bb, fb] = bought(b);
-    return mb - ma || bb - ba || fb - fa;
+    // a pairing note of the one picker (ONE_NOTES) heads a card only when no other row has a line that may
+    return mb - ma || Number(ONE_NOTES.has(a.storyLine)) - Number(ONE_NOTES.has(b.storyLine)) || bb - ba || fb - fa;
   });
   if (rank.length) {
-    const kept = keep ? rank.find((r) => r.mint === keep && r.storyLine.by === rank[0].storyLine.by) : null;
+    const kept = keep ? rank.find((r) => r.mint === keep && r.storyLine.by === rank[0].storyLine.by && ONE_NOTES.has(r.storyLine) === ONE_NOTES.has(rank[0].storyLine)) : null;
     const r = kept ?? rank[0], l = r.storyLine, of = { mint: r.mint, symbol: r.symbol ?? null };
     if (l.by === "model") return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "event", by: "model", quote: false, chips: ["ai", "coin_line", ...g], ...(l.keys?.length ? { keys: [...l.keys] } : null), of } };
     return { mint: r.mint, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: true, chips: ["coin_line", ...g], of, ...loreExtra(l) } };
@@ -408,7 +413,7 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
   if (!list.length) return { mint: null, line: null };
   // one row: its own line; a filed line ("Filed under: ...", COIN_LINE_FALLBACK=on) is a model's grouping, so "ai_group"
   if (list.length === 1) {
-    const l0 = list[0].storyLine, l = l0.side === true ? { ...l0, happened: NO_STORY_TOLD, filed: false } : lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY, filed: false } : l0;
+    const l0 = list[0].storyLine, l = l0.side === true ? { ...l0, happened: NO_STORY_TOLD, filed: false } : !ONE_LINES.has(l0) && lineVisual(l0, { own: ownOf(list[0]) }) ? { ...l0, happened: NO_STORY, filed: false } : l0;
     // a pair line (LORE_PAIR on) keeps what the page needs for its small print
     return { mint: null, line: { subject: l.subject, happened: l.happened, kind: "thin", by: "server", quote: false, chips: l.filed === true && !g.length ? ["ai_group"] : g, ...(l.from === "pair" ? loreExtra(l) : null) } };
   }
@@ -458,7 +463,8 @@ const loreExtra = (l) => (l && typeof l.from === "string" ? {
  * by: "server", source, quote: true, from, handle?, linkKind?, host? }` (a pair line as said above). `ownOnly`: the coin's
  * own words only (its post, description and site: what a pair line may quote of a parent). Pure.
  */
-export function loreLine(f, { ownOnly = false } = {}) {
+export function loreLine(f, { ownOnly = false, one = false } = {}) {
+  if (one) return oneLadder(f, { ownOnly });
   const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }], names = new Set(wordsOf(`${f?.name ?? ""} ${f?.symbol ?? ""}`));
   const subject = nameSubject(f?.name, f?.symbol);
   const kind = typeof f?.linkKind === "string" && f.linkKind ? { linkKind: f.linkKind } : null;
@@ -483,25 +489,113 @@ export function loreLine(f, { ownOnly = false } = {}) {
   return fl ? { line: { subject, happened: fl, keys: [], by: "server", source: "name", filed: true, from: "narrative", ...kind }, rung: "narrative", trimmed: false } : null;
 }
 
+// ---------------------------------------------------------------- HEADER_ONE (lib/post-lines.mjs pickQuote)
+/** Lines made by the one picker (HEADER_ONE on): headerLine does not leave them out for reading like a picture (that only ranked them). */
+export const ONE_LINES = new WeakSet();
+/** The ONE_LINES that quote only a pairing note (tier ONE_FLAGS.pairNote): headerLine ranks them below every other row's line. */
+export const ONE_NOTES = new WeakSet();
+const ONE_MEMO_MAX = 5_000;
+const oneMemo = new Map();
+/**
+ * HEADER_ONE's quote of `text` for `coins` (`[{ name, symbol }]`): lib/post-lines.mjs pickQuote with the coin lines'
+ * own checks as RANKING only (a picture description: lineVisual; a promise or call to act: linePromises; `sales`: site
+ * sales copy, lib/lore.mjs salesCopy) and the lore ladder's word test (a word beyond the coins' names and LORE_EMPTY).
+ * `{ quote, tier, flags, at, trimmed }` or null. Memoised (the same words give the same answer; ONE_MEMO_MAX entries,
+ * the least recently read out first; keyed by a hash of the text, so a long post is not held twice), so a list built
+ * every few seconds reads each text once. Pure.
+ */
+export function headerQuote(text, coins = [], { min, sales = false } = {}) {
+  if (typeof text !== "string" || !text) return null;
+  const key = `${min ?? ""}|${sales ? 1 : 0}|${(coins ?? []).map((c) => `${c?.name ?? ""}\u0001${c?.symbol ?? ""}`).join("\u0002")}|${text.length}|${createHash("sha1").update(text).digest("base64")}`;
+  if (oneMemo.has(key)) {
+    const hit = oneMemo.get(key);
+    oneMemo.delete(key); oneMemo.set(key, hit);
+    return hit;
+  }
+  const names = new Set((coins ?? []).flatMap((c) => wordsOf(`${c?.name ?? ""} ${c?.symbol ?? ""}`)));
+  const flag = (p) => [lineVisual(p) && "picture", linePromises({ happened: p }) && "promise", sales && salesCopy(p) && "sales"].filter(Boolean);
+  const beyond = (p) => wordsOf(p).some((w) => !LORE_EMPTY.has(w) && !names.has(w) && /\p{L}/u.test(w));
+  const r = pickQuote(text, coins, { ...(min ? { min } : null), flag, beyond });
+  if (oneMemo.size >= ONE_MEMO_MAX) oneMemo.delete(oneMemo.keys().next().value);
+  oneMemo.set(key, r);
+  return r;
+}
+/**
+ * Why the old pickers gave `text` no quote, one reason for the counts (health coinRows.headerOne, the replay): "caps",
+ * "wordList", "colon", "cutByLink", "picture", "promise" (the coin lines' own checks over any sentence), else "other".
+ */
+export function quoteRefusal(text, coins = []) {
+  const r = oldQuoteReasons(text, coins);
+  for (const k of ["caps", "wordList", "colon", "cutByLink"]) if (r.includes(k)) return k;
+  try {
+    const t = cleanPost(text ?? "");
+    if (lineVisual(t)) return "picture";
+    if (PROMISE_RE.test(t)) return "promise";
+  } catch { /* other */ }
+  return "other";
+}
+/**
+ * loreLine under HEADER_ONE=on: the same rungs in the same order (post, quoted post, description, site; then the pair's
+ * words, then the filed narrative), every quote through headerQuote, and the best quote across the rungs wins: the
+ * lowest tier first, then the rung order. So a post that is only "buy now, 100x" loses to a clean description, and is
+ * quoted when it is all there is. A pairing note (tier ONE_FLAGS.pairNote) is the last resort of every rung: it heads
+ * only when no rung has anything else (the pair's words and the filed narrative included; in ONE_NOTES). Same result
+ * shape as loreLine; the line is in ONE_LINES.
+ */
+function oneLadder(f, { ownOnly = false } = {}) {
+  const coins = [{ name: f?.name ?? "", symbol: f?.symbol ?? "" }];
+  const subject = nameSubject(f?.name, f?.symbol);
+  const kind = typeof f?.linkKind === "string" && f.linkKind ? { linkKind: f.linkKind } : null;
+  const okHandle = (h) => (typeof h === "string" && /^[A-Za-z0-9_]{1,15}$/.test(h) ? { handle: h } : null);
+  const cands = [];
+  const add = (text, source, handle, extra = null, sales = false, min = undefined) => {
+    const r = typeof text === "string" && text ? headerQuote(text, coins, { sales, min }) : null;
+    if (r) cands.push({ r, source, handle, extra });
+  };
+  add(f?.post, "post", f?.handle);
+  if (!ownOnly) add(f?.quoted, "quoted", f?.quotedHandle);
+  add(f?.description, "description", null, null, false, 2);
+  const s = f?.site, host = typeof s?.host === "string" && /^[a-z0-9.-]{1,80}$/.test(s.host) ? s.host : null;
+  if (host && typeof s.text === "string") add(s.text, "site", null, { host }, true, SITE_MIN_WORDS);
+  const b = cands.length ? cands.reduce((a, c) => (c.r.tier < a.r.tier ? c : a)) : null;
+  const quoted = () => {
+    const line = { subject, happened: b.r.quote, keys: [], by: "server", source: b.source, quote: true, from: b.source, ...okHandle(b.handle), ...kind, ...b.extra };
+    ONE_LINES.add(line);
+    if (b.r.tier >= ONE_FLAGS.pairNote) ONE_NOTES.add(line);
+    return { line, rung: b.source, trimmed: !!b.r.trimmed, tier: b.r.tier, flags: b.r.flags };
+  };
+  // a pairing note (tier ONE_FLAGS.pairNote) is the last resort of the whole ladder: the pair's words and the filed
+  // narrative come first; a pair line that quotes only the parent's pairing note comes after the coin's own note
+  if (b && b.r.tier < ONE_FLAGS.pairNote) return quoted();
+  if (ownOnly) return b ? quoted() : null;
+  const pl = pairLine(f?.pair, subject, kind, { one: true });
+  if (pl && !pl.note) return pl;
+  const fl = filedLine(f?.filedTitle, coins[0]);
+  if (fl) return { line: { subject, happened: fl, keys: [], by: "server", source: "name", filed: true, from: "narrative", ...kind }, rung: "narrative", trimmed: false };
+  if (b) return quoted();
+  if (pl) { delete pl.note; ONE_NOTES.add(pl.line); return pl; }
+  return null;
+}
+
 /**
  * The pair rung (LORE_PAIR, loreLine 5): `p` `{ mint, symbol, name, text, count }`, the parent's own quote. Quoted again
  * with the parent's names (the same checks), cut to PAIR_TEXT_MAX characters at a word, under the parent's plain ticker.
- * null when anything is missing or the words do not pass.
+ * null when anything is missing or the words do not pass. `one` (HEADER_ONE on): quoted by headerQuote instead.
  */
-function pairLine(p, subject, kind) {
+function pairLine(p, subject, kind, { one = false } = {}) {
   if (!p || typeof p !== "object" || typeof p.text !== "string" || typeof p.mint !== "string") return null;
   const sym = String(p.symbol ?? "").replace(/^\$+/, "");
   if (!/^[\p{L}\p{N}_.-]{1,20}$/u.test(sym)) return null;
-  const r = loreQuote(p.text.replace(/^… /u, ""), [{ name: p.name ?? "", symbol: sym }], { min: 2 });
+  const r = one ? headerQuote(p.text.replace(/^… /u, ""), [{ name: p.name ?? "", symbol: sym }]) : loreQuote(p.text.replace(/^… /u, ""), [{ name: p.name ?? "", symbol: sym }], { min: 2 });
   let q = r?.quote;
-  if (!q || lineVisual(q) || linePromises({ happened: q }) || sideFact(q.replace(/^… /u, ""))) return null;
+  if (!q || sideFact(q.replace(/^… /u, "")) || (!one && (lineVisual(q) || linePromises({ happened: q })))) return null;
   const cs = [...q];
   if (cs.length > PAIR_TEXT_MAX) {
     const cut = cs.slice(0, PAIR_TEXT_MAX - 1).join(""), at = cut.lastIndexOf(" ");
     q = `${(at > PAIR_TEXT_MAX / 2 ? cut.slice(0, at) : cut).replace(/[\s,;:.!?…-]+$/u, "")}…`;
   }
   const count = Number.isInteger(p.count) && p.count > 0 ? p.count : null;
-  return { line: { subject, happened: pairHeader(sym, q), keys: [], by: "server", source: "name", quote: false, from: "pair", pair: { mint: p.mint, symbol: sym }, ...(count ? { count } : null), ...kind }, rung: "pair", trimmed: !!r.trimmed || cs.length > PAIR_TEXT_MAX };
+  return { line: { subject, happened: pairHeader(sym, q), keys: [], by: "server", source: "name", quote: false, from: "pair", pair: { mint: p.mint, symbol: sym }, ...(count ? { count } : null), ...kind }, rung: "pair", trimmed: !!r.trimmed || cs.length > PAIR_TEXT_MAX, ...(one && r.tier >= ONE_FLAGS.pairNote ? { note: true } : null) };
 }
 
 /**
