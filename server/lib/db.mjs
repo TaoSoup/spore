@@ -38,7 +38,7 @@ CREATE TABLE IF NOT EXISTS coins (
   created_at INTEGER, created_slot INTEGER, created_probe INTEGER NOT NULL DEFAULT 0,
   shares TEXT, shares_at INTEGER NOT NULL DEFAULT 0,
   refreshed_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0,
-  fee_paid TEXT, pool_vquote TEXT, launcher TEXT
+  fee_paid TEXT, pool_vquote TEXT, launcher TEXT, created_before INTEGER
 );
 CREATE INDEX IF NOT EXISTS coins_quote ON coins(quote_mint);
 CREATE INDEX IF NOT EXISTS coins_depth ON coins(depth);
@@ -460,6 +460,10 @@ export class Db {
     // config's PDA once one exists). Guarded by the column's absence alone, like pool_vquote; rows from before stay
     // NULL, and the model then goes by `creator` and the fee shares (lib/model.mjs #launchWallets).
     if (!this.db.prepare("PRAGMA table_info(coins)").all().some((c) => c.name === "launcher")) this.db.exec("ALTER TABLE coins ADD COLUMN launcher TEXT");
+    // `coins.created_before` (AGE_PROBE, lib/age-probe.mjs): an undated coin's oldest curve signature the deep look-up read
+    // (unix s), a lower bound of its age; `created_probe` 2 marks that look-up done (1: the start-up 4-page probe only).
+    // Guarded by the column's absence alone; rows from before stay NULL.
+    if (!this.db.prepare("PRAGMA table_info(coins)").all().some((c) => c.name === "created_before")) this.db.exec("ALTER TABLE coins ADD COLUMN created_before INTEGER");
     // v3: `coins.updated_at` moves from seconds to milliseconds (the map's delta-sync stamp,
     // DESIGN §11.5: `since=<ms>` returns the rows with `updated_at > since`) and `meta.attempts`
     // counts consecutive failed fetches so the retry backoff survives a restart.
@@ -636,16 +640,16 @@ export class Db {
         name = COALESCE(excluded.name, name), symbol = COALESCE(excluded.symbol, symbol), uri = COALESCE(excluded.uri, uri), onchain_at = MAX(excluded.onchain_at, onchain_at)`),
       mintsAll: p("SELECT * FROM mints"),
       coinUpsert: p(`INSERT INTO coins (mint, curve, depth, quote_mint, creator, tracked, vtr, vqr, rtr, rqr, supply, ivqr, complete, migrated, mayhem, holder_reward, creator_fee_bps,
-          pool, pool_base_vault, pool_quote_vault, pool_base, pool_quote, pool_vquote, created_at, created_slot, created_probe, shares, shares_at, refreshed_at, updated_at, fee_paid, launcher)
+          pool, pool_base_vault, pool_quote_vault, pool_base, pool_quote, pool_vquote, created_at, created_slot, created_probe, shares, shares_at, refreshed_at, updated_at, fee_paid, launcher, created_before)
         VALUES (@mint, @curve, @depth, @quoteMint, @creator, @tracked, @vtr, @vqr, @rtr, @rqr, @supply, @ivqr, @complete, @migrated, @mayhem, @holderReward, @creatorFeeBps,
-          @pool, @poolBaseVault, @poolQuoteVault, @poolBase, @poolQuote, @poolVirtualQuote, @createdAt, @createdSlot, @createdProbe, @shares, @sharesAt, @refreshedAt, @updatedAt, @feePaid, @launcher)
+          @pool, @poolBaseVault, @poolQuoteVault, @poolBase, @poolQuote, @poolVirtualQuote, @createdAt, @createdSlot, @createdProbe, @shares, @sharesAt, @refreshedAt, @updatedAt, @feePaid, @launcher, @createdBefore)
         ON CONFLICT(mint) DO UPDATE SET curve = excluded.curve, depth = excluded.depth, quote_mint = excluded.quote_mint, creator = excluded.creator, tracked = MAX(excluded.tracked, tracked),
           vtr = excluded.vtr, vqr = excluded.vqr, rtr = excluded.rtr, rqr = excluded.rqr, supply = excluded.supply, ivqr = excluded.ivqr,
           complete = excluded.complete, migrated = excluded.migrated, mayhem = excluded.mayhem, holder_reward = excluded.holder_reward, creator_fee_bps = excluded.creator_fee_bps,
           pool = excluded.pool, pool_base_vault = excluded.pool_base_vault, pool_quote_vault = excluded.pool_quote_vault, pool_base = excluded.pool_base, pool_quote = excluded.pool_quote, pool_vquote = excluded.pool_vquote,
           created_at = COALESCE(excluded.created_at, created_at), created_slot = COALESCE(excluded.created_slot, created_slot), created_probe = MAX(excluded.created_probe, created_probe),
           shares = COALESCE(excluded.shares, shares), shares_at = MAX(excluded.shares_at, shares_at), refreshed_at = excluded.refreshed_at, updated_at = excluded.updated_at,
-          fee_paid = COALESCE(excluded.fee_paid, fee_paid), launcher = COALESCE(excluded.launcher, launcher)`),
+          fee_paid = COALESCE(excluded.fee_paid, fee_paid), launcher = COALESCE(excluded.launcher, launcher), created_before = COALESCE(excluded.created_before, created_before)`),
       coinsAll: p("SELECT * FROM coins"),
       coinTouch: p("UPDATE coins SET updated_at = ? WHERE mint = ? AND updated_at < ?"),
       coinRefreshed: p("UPDATE coins SET refreshed_at = ? WHERE mint = ?"),
@@ -708,7 +712,8 @@ export class Db {
       trendGateIn: p("SELECT mint, at, created_at, outcome, symbol, mcap_usd FROM trend_gate WHERE at >= ? AND at < ? AND outcome <> 'early' ORDER BY at LIMIT ?"),
       trendGatePut: p("INSERT OR IGNORE INTO trend_gate (mint, at, created_at, outcome, symbol, name, mcap_usd, why) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
       trendGateRecent: p("SELECT mint, at, created_at, outcome, symbol, name, mcap_usd, why FROM trend_gate WHERE at >= ? ORDER BY at DESC LIMIT ?"),
-      trendGatePromoted: p("SELECT mint FROM trend_gate WHERE outcome = 'promoted'"),
+      trendGatePromoted: p("SELECT mint FROM trend_gate WHERE outcome IN ('promoted', 'missed')"),
+      trendGateOutcome: p("SELECT outcome FROM trend_gate WHERE mint = ?"),
       trendGateEarly: p("SELECT mint FROM trend_gate WHERE outcome = 'early'"),
       trendGateConfirm: p("UPDATE trend_gate SET outcome = 'promoted', at = ?, mcap_usd = ?, why = ? WHERE mint = ? AND outcome = 'early'"),
       trendGateCounts: p("SELECT outcome, count(*) n FROM trend_gate GROUP BY outcome"),
@@ -1096,8 +1101,8 @@ export class Db {
       vtr: c.virtualTokenReserves, vqr: c.virtualQuoteReserves, rtr: c.realTokenReserves, rqr: c.realQuoteReserves, supply: c.tokenTotalSupply, ivqr: c.initialVirtualQuoteReserves ?? "0",
       complete: c.complete ? 1 : 0, migrated: c.migrated ? 1 : 0, mayhem: c.mayhem ? 1 : 0, holderReward: c.holderReward ? 1 : 0, creatorFeeBps: c.creatorFeeBps ?? 0,
       pool: c.pool ?? null, poolBaseVault: c.poolBaseVault ?? null, poolQuoteVault: c.poolQuoteVault ?? null, poolBase: c.poolBase ?? null, poolQuote: c.poolQuote ?? null, poolVirtualQuote: c.poolVirtualQuote ?? null,
-      createdAt: c.createdAt ?? null, createdSlot: c.createdSlot ?? null, createdProbe: c.createdProbe ? 1 : 0, shares: c.shares ? JSON.stringify(c.shares) : null, sharesAt: c.sharesAt ?? 0,
-      refreshedAt: c.refreshedAt ?? 0, updatedAt: c.updatedAt ?? Date.now(), feePaid: c.feePaid ?? null, launcher: c.launcher ?? null,
+      createdAt: c.createdAt ?? null, createdSlot: c.createdSlot ?? null, createdProbe: c.createdProbe === 2 ? 2 : c.createdProbe ? 1 : 0, shares: c.shares ? JSON.stringify(c.shares) : null, sharesAt: c.sharesAt ?? 0,
+      refreshedAt: c.refreshedAt ?? 0, updatedAt: c.updatedAt ?? Date.now(), feePaid: c.feePaid ?? null, launcher: c.launcher ?? null, createdBefore: c.createdBefore ?? null,
     });
   }
   /** Moves a coin's `updated_at` (ms) forward without rewriting the row (a child's trade changes the parent's locked value). */
@@ -1110,8 +1115,8 @@ export class Db {
       virtualTokenReserves: r.vtr, virtualQuoteReserves: r.vqr, realTokenReserves: r.rtr, realQuoteReserves: r.rqr, tokenTotalSupply: r.supply, initialVirtualQuoteReserves: r.ivqr,
       complete: !!r.complete, migrated: !!r.migrated, mayhem: !!r.mayhem, holderReward: !!r.holder_reward, creatorFeeBps: r.creator_fee_bps,
       pool: r.pool, poolBaseVault: r.pool_base_vault, poolQuoteVault: r.pool_quote_vault, poolBase: r.pool_base, poolQuote: r.pool_quote, poolVirtualQuote: r.pool_vquote ?? null,
-      createdAt: r.created_at, createdSlot: r.created_slot, createdProbe: !!r.created_probe, shares: r.shares ? JSON.parse(r.shares) : null, sharesAt: r.shares_at,
-      refreshedAt: r.refreshed_at, updatedAt: r.updated_at, feePaid: r.fee_paid ?? null, launcher: r.launcher ?? null,
+      createdAt: r.created_at, createdSlot: r.created_slot, createdProbe: r.created_probe === 2 ? 2 : !!r.created_probe, shares: r.shares ? JSON.parse(r.shares) : null, sharesAt: r.shares_at,
+      refreshedAt: r.refreshed_at, updatedAt: r.updated_at, feePaid: r.fee_paid ?? null, launcher: r.launcher ?? null, createdBefore: r.created_before ?? null,
     }));
   }
 
@@ -1259,7 +1264,10 @@ export class Db {
   /** Every mint let in early that has not passed (model.provisional), and the pass of one: its row becomes a promotion's. */
   trendGateEarly() { return this.q.trendGateEarly.all().map((x) => x.mint); }
   trendGateConfirm({ mint, at, mcapUsd = null, why }) { return Number(this.q.trendGateConfirm.run(at, mcapUsd, JSON.stringify(why ?? {}), mint).changes) > 0; }
+  /** The Discover-only coins: the gate's promotions and the missed plain SOL coins added later (MISSED_COINS, outcome "missed"). */
   trendGatePromoted() { return this.q.trendGatePromoted.all().map((x) => x.mint); }
+  /** The gate's (or the missed-coin look-up's) outcome for one mint, null when it has no row: one primary-key read. */
+  trendGateOutcome(mint) { return this.q.trendGateOutcome.get(mint)?.outcome ?? null; }
   /** Passes recorded per outcome, all time: `{ shadow, promoted, capped, tree }` (health; read once at boot). */
   trendGateCounts() { const out = {}; for (const x of this.q.trendGateCounts.all()) out[x.outcome] = Number(x.n); return out; }
   trendGateRecent(since, limit = 200) { return this.q.trendGateRecent.all(since, limit).map((x) => ({ mint: x.mint, at: x.at, createdAt: x.created_at, outcome: x.outcome, symbol: x.symbol, name: x.name, mcapUsd: x.mcap_usd, why: JSON.parse(x.why) })); }

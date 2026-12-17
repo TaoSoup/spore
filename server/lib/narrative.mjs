@@ -214,7 +214,8 @@ export class Narrative {
     if (this.stopped) return;
     this.stopped = true; this.posts?.stop?.();
   }
-  snapshot() { return { cached: this.cache.size, ...this.stats, posts: this.posts?.snapshot?.() ?? null }; }
+  /** Health; `push`: POST_PUSH's counts (lib/post-push.mjs, set by index.mjs), when it runs. */
+  snapshot() { return { cached: this.cache.size, ...this.stats, posts: this.posts?.snapshot?.() ?? null, ...(this.push ? { push: this.push.snapshot() } : null) }; }
 
   /** A coin ref as the other API bodies give one (model.ref: the logo through the image proxy), with its 24 h volume. */
   #ref(mint, usd) {

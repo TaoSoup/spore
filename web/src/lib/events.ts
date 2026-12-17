@@ -3,6 +3,7 @@
 // background resets the backoff so the feed is live again immediately.
 import { useEffect, useRef, useState } from "react";
 import { api, type AgentEvent, type Coin, type MapDeltaEvent, type PairEvent, type Stats, type Trade, type WakeEvent } from "./api";
+import { parsePostEvent, type PostEvent } from "./post-push";
 
 /// `pair` and `mapdelta` are the map's live feed (DESIGN §11.5): every new custom pair on pump.fun and
 /// the numbers that moved, whatever the listing mode. `coin` keeps its ours-only meaning. `agent` is a
@@ -10,7 +11,9 @@ import { api, type AgentEvent, type Coin, type MapDeltaEvent, type PairEvent, ty
 /// Discover page's list; components/WakeAlerts.tsx turns it into a browser notification when the reader asked).
 export type Handlers = { coin?: (c: Coin) => void; trade?: (t: Trade) => void; stats?: (s: Stats) => void; pair?: (p: PairEvent) => void; mapdelta?: (d: MapDeltaEvent) => void; agent?: (a: AgentEvent) => void; wake?: (w: WakeEvent) => void;
   /// `newcoins`: a new launch crossed a minimum of Discover's New list and the list (GET /api/new) was built with it.
-  newcoins?: (n: { asOf: number }) => void };
+  newcoins?: (n: { asOf: number }) => void;
+  /// `post`: a linked X post's answer was stored (POST_PUSH=on; lib/post-push.ts): its id, and the New coins that link it.
+  post?: (p: PostEvent) => void };
 export type StreamStatus = "idle" | "connecting" | "live" | "reconnecting";
 
 const subs = new Set<Handlers>();
@@ -53,6 +56,7 @@ function open() {
   es.addEventListener("agent", (ev) => { const a = parse<AgentEvent>(ev as MessageEvent); if (a?.root && a.proposal) dispatch("agent", a); });
   es.addEventListener("wake", (ev) => { const w = parse<WakeEvent>(ev as MessageEvent); if (w?.parent?.mint) dispatch("wake", w); });
   es.addEventListener("newcoins", (ev) => { const n = parse<{ asOf: number }>(ev as MessageEvent); if (n) dispatch("newcoins", n); });
+  es.addEventListener("post", (ev) => { const p = parsePostEvent(parse<unknown>(ev as MessageEvent)); if (p) dispatch("post", p); });
   es.onerror = () => {
     es.close();
     if (source !== es) return;
@@ -90,7 +94,7 @@ export function useEvents(handlers: Handlers, enabled = true) {
   ref.current = handlers;
   useEffect(() => {
     if (!enabled) return;
-    return subscribe({ coin: (c) => ref.current.coin?.(c), trade: (t) => ref.current.trade?.(t), stats: (s) => ref.current.stats?.(s), pair: (p) => ref.current.pair?.(p), mapdelta: (d) => ref.current.mapdelta?.(d), agent: (a) => ref.current.agent?.(a), wake: (w) => ref.current.wake?.(w), newcoins: (n) => ref.current.newcoins?.(n) });
+    return subscribe({ coin: (c) => ref.current.coin?.(c), trade: (t) => ref.current.trade?.(t), stats: (s) => ref.current.stats?.(s), pair: (p) => ref.current.pair?.(p), mapdelta: (d) => ref.current.mapdelta?.(d), agent: (a) => ref.current.agent?.(a), wake: (w) => ref.current.wake?.(w), newcoins: (n) => ref.current.newcoins?.(n), post: (p) => ref.current.post?.(p) });
   }, [enabled]);
 }
 

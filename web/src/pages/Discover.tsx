@@ -76,6 +76,7 @@ import { AlsoAbout, CuePill, EarlierLine, FactsLine, KindTag, RewardChip, RowTag
 import { GroupFooter, GroupLineButton, PairBadge, SlimRow } from "../components/DiscoverGroup";
 import { NARRATIVE_FOOT } from "../lib/narrative";
 import { useEvents } from "../lib/events";
+import { throttled, trendingWants } from "../lib/post-push";
 import { useMediaQuery, useStats, useTick } from "../lib/hooks";
 import type { InstantSpec } from "../lib/instant-trade";
 import { blockText, hardBlock, loadTradeRoute, type TradeBlock } from "../lib/trade-route";
@@ -585,8 +586,9 @@ const CACHE_MS = 60_000;
 /// `key` names what is read (the timeframe): a state of another key is `stale` (dimmed) until the first read of this
 /// one. `merge` gets what is on screen, whether the order is held, and when the read's answer arrived (ms, this
 /// browser's clock), for the live prices. `cache`: where the last answer is kept, and drawn from at once when the list
-/// comes back within CACHE_MS. `gapMs`: at least this long between two reads (0: every DISCOVER_POLL_MS).
-function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S | null, hold: boolean, readAt: number) => S, frozen: boolean, { cache, gapMs }: { cache?: HeldCache<B>; gapMs?: () => number } = {}): Held<S> {
+/// comes back within CACHE_MS. `gapMs`: at least this long between two reads (0: every DISCOVER_POLL_MS). `read(fresh)`:
+/// fresh for a read asked for outside the timer (`readNow`), which goes past the browser's HTTP cache.
+function useHeld<B, S>(key: string, read: (fresh?: boolean) => Promise<B>, merge: (b: B, was: S | null, hold: boolean, readAt: number) => S, frozen: boolean, { cache, gapMs }: { cache?: HeldCache<B>; gapMs?: () => number } = {}): Held<S> {
   const [kept] = useState(() => { const c = cache?.current; return c && c.key === key && Date.now() - c.at < CACHE_MS ? c : null; });
   const [state, setState] = useState<S | null>(() => (kept ? merge(kept.d, null, false, kept.at) : null));
   const stateRef = useRef(state); stateRef.current = state;
@@ -627,10 +629,10 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
   useEffect(() => () => clearTimeout(touchTimer.current), []);
   useEffect(() => {
     let alive = true, busy = false, again = false, last = 0;
-    const load = () => {
+    const load = (fresh = false) => {
       if (busy || document.hidden || frozenRef.current) return;
       busy = true;
-      readRef.current().then((d) => {
+      readRef.current(fresh).then((d) => {
         if (!alive) return;
         const at = Date.now();
         last = at; lastBody.current = { d, key, at };
@@ -642,9 +644,9 @@ function useHeld<B, S>(key: string, read: () => Promise<B>, merge: (b: B, was: S
         setPaused(hold);
         setState((was) => mergeRef.current(d, was, hold, at));
         setLoadedKey(key);
-      }, (e) => { if (alive) setError(errorMessage(e)); }).finally(() => { busy = false; if (again && alive) { again = false; load(); } });
+      }, (e) => { if (alive) setError(errorMessage(e)); }).finally(() => { busy = false; if (again && alive) { again = false; load(true); } });
     };
-    loadRef.current = () => { if (busy) again = true; else load(); };
+    loadRef.current = () => { if (busy) again = true; else load(true); };
     load();
     const timer = setInterval(() => { if (Date.now() - last >= (gapRef.current?.() ?? 0)) load(); }, DISCOVER_POLL_MS);
     // back on the tab: read at once when the view on screen is older than one interval
@@ -737,8 +739,14 @@ function TrendingList({ t, frozen, now, both, opened, charts, tf, setTf, rowSort
   const [meta, setMeta] = useState<{ tf: Tf; floor?: number; candidates?: number } | null>(null);
   // a live price is carried over a read by when it arrived against when the read arrived (one clock, this browser's)
   const merge = useCallback((d: Stories, was: StoriesView | null, hold: boolean, readAt: number) => carryLiveStories(storiesView(d, was, hold), was, readAt), []);
-  const held = useHeld<Stories, StoriesView>(tf, () => api.stories(tf).then((d) => { setMeta({ tf, floor: d.floor, candidates: d.candidates }); return d; }), merge, frozen, { cache });
+  const held = useHeld<Stories, StoriesView>(tf, (fresh) => api.stories(tf, fresh).then((d) => { setMeta({ tf, floor: d.floor, candidates: d.candidates }); return d; }), merge, frozen, { cache });
   const view = held.state;
+  // a post it shows was stored (POST_PUSH=on, lib/post-push.ts): read once more, at most once per 500 ms (readNow never
+  // runs over a read under way); without the event the 10 s poll is all
+  const { readNow } = held;
+  const readSoon = useMemo(() => throttled(readNow), [readNow]);
+  useEffect(() => () => readSoon.cancel(), [readSoon]);
+  useEvents({ post: (p) => { if (trendingWants(view, p)) readSoon(); } }, view !== null);
   // narratives: drawn only when the server tags them and the read holds a narrative card
   const nar = narrativesOn(view);
   const shown = useMemo(() => (view ? shownStories(view) : null), [view]);

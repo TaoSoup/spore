@@ -440,7 +440,7 @@ export class Model {
       tracked: true, complete: false, migrated: false, mayhem: false, holderReward: false, creatorFeeBps: 0,
       virtualTokenReserves: "0", virtualQuoteReserves: "0", realTokenReserves: "0", realQuoteReserves: "0", tokenTotalSupply: "0", initialVirtualQuoteReserves: "0",
       pool: null, poolBaseVault: null, poolQuoteVault: null, poolBase: null, poolQuote: null, poolVirtualQuote: null,
-      createdAt: null, createdSlot: null, createdProbe: false, shares: null, sharesAt: 0, refreshedAt: 0, feePaid: null, launcher: null,
+      createdAt: null, createdSlot: null, createdProbe: false, createdBefore: null, shares: null, sharesAt: 0, refreshedAt: 0, feePaid: null, launcher: null,
       ...prev, ...patch, updatedAt: prev?.updatedAt ?? 0,
     };
     // Tracked only ever turns on: an explicit `tracked: true` (or a brand-new coin without the flag)

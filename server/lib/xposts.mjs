@@ -25,6 +25,20 @@
 // stored by the old word check (x_posts.flagged = 1, text stored empty) read as not stored (fromRow), so the next ask
 // for one queues it like any post never read: through the same line, per-minute gap, New cap and day's budget.
 // A low:"new" ask for such a row re-reads it instead of answering "cached", so it counts against XPOST_NEW_DAILY.
+//
+// POST_RETRY=off|shadow|on (default shadow; the speed review, Dec 17 2026, "Build first" 2): a post read that failed for a
+// timeout, a network error or a 5xx locked its id for RETRY_MS (10 min), and a header waited that long for one bad
+// moment (Dec 16: 18 timeouts, 3 breaker trips). on: such an id may be asked again after RETRY_STEPS_MS (30 s, then
+// 2 min, then 10 min; per id, the steps start over on a stored answer), and after a breaker pause that timeouts and
+// network errors alone tripped, the ids that failed in that run may each be asked once as soon as the pause ends. Any
+// other failure (an answer too large, not JSON, a 4xx that is no 401/403/404/429) keeps the flat RETRY_MS; 401/403/404,
+// the 429 pause and the breaker are as before, and every retry goes through the same line, pace, day caps and breaker
+// (nothing is queued here: a retry is only a later ask that is let in sooner). shadow: the flat 10 min as before, and
+// for each id the time the steps would have let a refused ask in is noted, so health `retry` shows how much sooner a
+// later stored answer would have come (`savedS`). off: as before, nothing noted.
+// Health (always, memory only): `refusals` (asks refused, once per post id and cause: paused, lineFull, newCap, retry,
+// budget), `answerMs` (p50/p95/max over the last ANSWER_RING requests) and `trips` (breaker trips by the run's cause).
+// Listeners (addStored): every stored answer is told to each of them in turn (the New list, POST_PUSH's `post` event).
 import { performance } from "node:perf_hooks";
 import { readText } from "./rpc.mjs";
 import { abortableSleep } from "./tx-events.mjs";
@@ -74,6 +88,28 @@ const DAY_MS = 86_400_000;
 const SAVE_EVERY = 10;
 /** Ids kept in the retry list at most (the oldest goes first). */
 export const FAILED_MAX = 2_000;
+/** POST_RETRY's modes, and its steps (ms after an id's 1st, 2nd, 3rd and later stepped failure; the last one repeats). */
+export const RETRY_MODES = Object.freeze(["off", "shadow", "on"]);
+export const RETRY_STEPS_MS = Object.freeze([30_000, 120_000, 600_000]);
+/** The failures that get the steps: no answer in time, no answer at all, a 5xx. */
+export const STEPPED_CAUSES = Object.freeze(["timeout", "network", "http5xx"]);
+/** A stepped id's count starts over after this long without a failure (ms); a few hundred ids at most are ever kept (FAILED_MAX). */
+export const STEP_FORGET_MS = 6 * 3_600_000;
+/** Request times kept for health `answerMs`, savings kept for `retry.savedS`, post ids kept for the once-per-id refusal counts. */
+export const ANSWER_RING = 500, SAVED_RING = 500, REFUSED_IDS = 5_000;
+/** The causes of a refused ask (health `refusals`), and of a breaker trip (health `trips`). */
+export const REFUSAL_CAUSES = Object.freeze(["paused", "lineFull", "newCap", "retry", "budget"]);
+export const TRIP_CAUSES = Object.freeze(["timeout", "network", "http5xx", "httpOther", "rateLimited", "tooLarge", "badJson", "unparsed"]);
+/** p50/p90/p95/max of a list of numbers (`scale` divides them: 1000 gives seconds of ms), rounded to 0.01; null for an empty list. */
+export function pcts(values, { scale = 1, keys = ["p50", "p95", "max"] } = {}) {
+  const v = values.filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+  if (!v.length) return null;
+  const at = (q) => v[Math.min(v.length - 1, Math.max(0, Math.ceil(q * v.length) - 1))];
+  const r = (x) => Math.round((x / scale) * 100) / 100;
+  const out = { n: v.length };
+  for (const k of keys) out[k] = r(k === "max" ? v[v.length - 1] : at(Number(k.slice(1)) / 100));
+  return out;
+}
 const ID_RE = /^[1-9]\d{0,18}$/;
 const isId = (id) => typeof id === "string" && ID_RE.test(id);
 
@@ -156,20 +192,31 @@ export class XPosts {
    * text is ever withheld for its words.) `fetch`, `now` (ms), `sleep(ms, signal)` and `timeoutMs` are
    * injectable for tests.
    */
-  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS } = {}) {
+  constructor({ perMin = 20, daily = 3000, newDaily = 1000, db = null, fetch = globalThis.fetch, now = Date.now, sleep = abortableSleep, log = console, timeoutMs = XPOST_TIMEOUT_MS, retry = "off" } = {}) {
+    /** POST_RETRY: "off" | "shadow" | "on" (see the head of this file). */
+    this.retryMode = RETRY_MODES.includes(retry) ? retry : "off";
     this.perMin = perMin; this.daily = daily; this.newDaily = newDaily; this.db = db; this.fetch = fetch; this.now = now; this.sleep = sleep; this.log = log; this.timeoutMs = timeoutMs;
     this.gapMs = Math.ceil(60_000 / perMin);
     // `queue`: the ids in line, in arrival order; `inFlight`: the one being fetched; `lastAt`: when the last request went out.
     this.queue = []; this.inFlight = null; this.running = false; this.lastAt = -Infinity; this.pausedUntil = 0; this.backoffMs = 0;
     this.lowIds = new Set(); // the ids in line asked as `low` (a full-priority ask goes in before the first of them)
     this.newIds = new Set(); // the ids in line asked as `low: "new"`: after the full asks, before the low ones
-    /** `(id)`: a post's answer (its words, or that it cannot be read) was just stored (index.mjs: the New list). */
+    /** `(id)`: a post's answer (its words, or that it cannot be read) was just stored; told before the addStored listeners (kept for older callers and tests). */
     this.onStored = null;
+    this.storedListeners = []; // addStored: index.mjs (the New list, POST_PUSH)
     this.lru = new Map();    // id → record, least recently used first
     this.failed = new Map(); // id → when its fetch last failed without a storable answer (ms)
     // The breaker: `bad` failed answers in a row, and what each "none" row written for one of them (a 200 that was not
     // the post) replaced (null = nothing), oldest first.
     this.bad = 0; this.badRows = [];
+    // the run's causes and the ids that failed in it without an answer (#transient), for the trip's cause and its release
+    this.runCauses = []; this.runIds = [];
+    // POST_RETRY: id → { n: stepped failures in a row, at, first (ms), releaseAt (ms, 0: none), wouldAt (shadow: the first refused ask the steps would have let in) }
+    this.steps = new Map();
+    this.answerMs = []; this.saved = []; this.refusedIds = new Map(); // health rings; post id → the refusal causes counted for it (bits)
+    this.retryStats = { failed: 0, stepped: 0, wouldAsk: 0, okAfter: 0, released: 0, wouldRelease: 0, retried: 0 };
+    this.refusals = Object.fromEntries(REFUSAL_CAUSES.map((k) => [k, 0]));
+    this.trips = Object.fromEntries(TRIP_CAUSES.map((k) => [k, 0]));
     let saved = null;
     try { saved = db?.kvGet("xpostCalls", null) ?? null; } catch { /* a fresh count */ }
     const day = this.#day();
@@ -211,8 +258,51 @@ export class XPosts {
     this.#rollDay();
     let cached = this.lru.size;
     try { cached = this.db?.xpostCount() ?? cached; } catch { /* the in-memory count */ }
-    return { callsToday: this.budget.used, newUsed: this.budget.newUsed, newDaily: this.newDaily, daily: this.daily, perMin: this.perMin, waiting: this.queue.length, touchesWaiting: this.touches.size, pausedMs: Math.max(0, this.pausedUntil - this.now()), cached, ...this.stats, links: { waiting: this.linkQueue.length, pausedMs: Math.max(0, this.linkPausedUntil - this.now()), ...this.linkStats } };
+    return { callsToday: this.budget.used, newUsed: this.budget.newUsed, newDaily: this.newDaily, daily: this.daily, perMin: this.perMin, waiting: this.queue.length, touchesWaiting: this.touches.size, pausedMs: Math.max(0, this.pausedUntil - this.now()), cached, ...this.stats, links: { waiting: this.linkQueue.length, pausedMs: Math.max(0, this.linkPausedUntil - this.now()), ...this.linkStats },
+      refusals: { ...this.refusals }, answerMs: pcts(this.answerMs), trips: { ...this.trips },
+      retry: { mode: this.retryMode, steps: RETRY_STEPS_MS.map((ms) => ms / 1000), tracked: this.steps.size, ...this.retryStats, savedS: pcts(this.saved, { scale: 1000, keys: ["p50", "p90", "max"] }), savedMinTotal: Math.round(this.saved.reduce((a, b) => a + b, 0) / 600) / 100 } };
   }
+  /** Adds `fn(id)`, told after every stored answer (after `onStored`), in the order added; returns its remover. A listener that throws is logged and the others are still told. */
+  addStored(fn) {
+    if (typeof fn !== "function") return () => {};
+    this.storedListeners.push(fn);
+    return () => { const i = this.storedListeners.indexOf(fn); if (i >= 0) this.storedListeners.splice(i, 1); };
+  }
+  #told(id) {
+    for (const fn of [this.onStored, ...this.storedListeners]) {
+      if (!fn || this.stopped) continue;
+      try { fn(id); } catch (e) { this.log.warn?.(`posts: onStored: ${String(e?.message ?? e).slice(0, 160)}`); }
+    }
+  }
+  /**
+   * When a fetch of `id` stops being refused with "retry" (ms), or null when it is not waiting for one. off and shadow: its
+   * last failure + RETRY_MS. on: + the id's step for a stepped failure (RETRY_STEPS_MS), and no later than the end of
+   * the pause that released it. Read only (the New list waits for it instead of asking every POST_ASK_MS).
+   */
+  retryAt(id) {
+    const failedAt = this.failed.get(id);
+    if (failedAt === undefined) return null;
+    const flat = failedAt + RETRY_MS;
+    return this.retryMode === "on" ? this.#steppedAt(id) ?? flat : flat;
+  }
+  /** When the steps would let `id` in (shadow's measure; on's rule), or null. */
+  #steppedAt(id) {
+    const s = this.steps.get(id);
+    if (!s) return null;
+    const at = s.at + RETRY_STEPS_MS[Math.min(s.n, RETRY_STEPS_MS.length) - 1];
+    return s.releaseAt > 0 ? Math.min(at, s.releaseAt) : at;
+  }
+  /** An ask for `id` refused for `cause` (REFUSAL_CAUSES): counted once per id and cause; the oldest ids go past REFUSED_IDS. */
+  #refused(id, cause) {
+    const bit = 1 << REFUSAL_CAUSES.indexOf(cause);
+    if (bit < 1) return;
+    const had = this.refusedIds.get(id) ?? 0;
+    if (had & bit) return;
+    this.refusedIds.delete(id); this.refusedIds.set(id, had | bit);
+    while (this.refusedIds.size > REFUSED_IDS) this.refusedIds.delete(this.refusedIds.keys().next().value);
+    this.refusals[cause]++;
+  }
+  #ring(list, v, max) { list.push(v); if (list.length > max) list.splice(0, list.length - max); }
   /** Starts the hourly prune (the fetches need no start: a want() runs them). */
   start() {
     if (this.started || this.stopped) return this;
@@ -262,6 +352,7 @@ export class XPosts {
       if (n) { this.stats.pruned += n; this.lru.clear(); this.links.clear(); this.db?.linkPrune?.(); }
     } catch (e) { this.log.warn?.(`posts: prune failed: ${String(e?.message ?? e).slice(0, 160)}`); }
     for (const [id, at] of this.failed) if (this.now() - at >= RETRY_MS) this.failed.delete(id);
+    for (const [id, s] of this.steps) if (this.now() - s.at >= STEP_FORGET_MS) this.steps.delete(id);
     return n;
   }
 
@@ -293,6 +384,12 @@ export class XPosts {
   #store(id, state, recheckS, { handle = null, text = null } = {}) {
     const prev = this.#rec(id), nowS = this.#nowS();
     this.failed.delete(id);
+    const s = this.steps.get(id);
+    if (s) {
+      // a stored answer ends the steps; shadow counts what the steps would have saved for an id a refused ask wanted sooner
+      this.steps.delete(id);
+      if (state === "ok") { this.retryStats.okAfter++; if (s.wouldAt > 0) this.#ring(this.saved, Math.max(0, this.now() - s.wouldAt), SAVED_RING); }
+    }
     this.#put({ id, state, handle, text, fetchedAt: nowS, askedAt: nowS, recheckAt: nowS + recheckS });
     return prev;
   }
@@ -343,39 +440,50 @@ export class XPosts {
    * fewer than `reserve` requests of the day are left, so coin pages and wake-ups keep those. `low: "new"` has limits
    * of its own (NEW_WAITING), and never asks for a post that is stored, due a recheck or not.
    */
-  canQueue(id, { low = false, reserve = 0 } = {}) {
-    if (this.stopped || !isId(id)) return "stopped";
+  canQueue(id, { low = false, reserve = 0 } = {}) { return this.#verdict(id, { low, reserve })[0]; }
+  /** canQueue's answer and, for a refusal, its cause for health (REFUSAL_CAUSES; null otherwise). */
+  #verdict(id, { low = false, reserve = 0 } = {}) {
+    if (this.stopped || !isId(id)) return ["stopped", null];
     const r = this.#rec(id);
-    if (r && (low === "new" || r.recheckAt > this.#nowS())) return "cached";
-    if (this.inFlight === id || this.queue.includes(id)) return "queued";
-    if (this.queue.length >= MAX_WAITING || this.#paused()) return "busy";
-    if (this.spent()) return "budget";
-    const failedAt = this.failed.get(id);
-    if (failedAt !== undefined && this.now() - failedAt < RETRY_MS) return "retry";
+    if (r && (low === "new" || r.recheckAt > this.#nowS())) return ["cached", null];
+    if (this.inFlight === id || this.queue.includes(id)) return ["queued", null];
+    if (this.#paused()) return ["busy", "paused"];
+    if (this.queue.length >= MAX_WAITING) return ["busy", "lineFull"];
+    if (this.spent()) return ["budget", "budget"];
+    const at = this.retryAt(id);
+    if (at !== null && this.now() < at) return ["retry", "retry"];
     if (low === "new") {
-      if (this.newIds.size >= NEW_WAITING || this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return "busy";
-      return (this.daily > 0 && this.budget.used >= this.daily - NEW_RESERVE) || (this.newDaily > 0 && this.budget.newUsed + this.newIds.size >= this.newDaily) ? "budget" : "ok";
+      if (this.newIds.size >= NEW_WAITING) return ["busy", "newCap"];
+      if (this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return ["busy", "lineFull"];
+      return (this.daily > 0 && this.budget.used >= this.daily - NEW_RESERVE) || (this.newDaily > 0 && this.budget.newUsed + this.newIds.size >= this.newDaily) ? ["budget", "budget"] : ["ok", null];
     }
     if (low || r) {
-      if (this.queue.length >= MAX_WAITING / 2) return "busy";
-      if (this.daily > 0 && this.#others() >= this.daily / 2) return "budget";
+      if (this.queue.length >= MAX_WAITING / 2) return ["busy", "lineFull"];
+      if (this.daily > 0 && this.#others() >= this.daily / 2) return ["budget", "budget"];
     }
-    if (low === "link" && this.daily > 0 && this.#others() >= this.daily * LINK_SHARE) return "budget";
+    if (low === "link" && this.daily > 0 && this.#others() >= this.daily * LINK_SHARE) return ["budget", "budget"];
     if (!low && reserve > 0) {
       // Discover's asks leave room in the line too: the last RESERVE_SLOTS places are for coin pages and wake-ups
-      if (this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return "busy";
-      if (this.daily > 0 && this.budget.used >= this.daily - reserve) return "budget";
+      if (this.queue.length >= MAX_WAITING - RESERVE_SLOTS) return ["busy", "lineFull"];
+      if (this.daily > 0 && this.budget.used >= this.daily - reserve) return ["budget", "budget"];
     }
-    return "ok";
+    return ["ok", null];
   }
   /**
    * canQueue, and on "ok" the id joins the line: a `low` ask at its end, a full-priority one before the first `low` id
    * waiting (so a page's own post is not held behind the low asks already in line); a `low: "new"` one between the two.
    */
   want(id, { low = false, reserve = 0 } = {}) {
-    let r = this.canQueue(id, { low, reserve });
+    let [r, why] = this.#verdict(id, { low, reserve });
     // in line as a low ask: a new launch's ask moves it ahead
     if (low === "new" && r === "queued" && this.lowIds.has(id)) { const i = this.queue.indexOf(id); this.queue.splice(i, 1); r = this.canQueue(id, { low }); if (r === "ok") this.lowIds.delete(id); else { this.queue.splice(i, 0, id); r = "queued"; } }
+    if (why) this.#refused(id, why);
+    if (r === "retry" && this.retryMode === "shadow") {
+      // the steps would have let this ask in: noted once per failure, what a stored answer later is measured from
+      const s = this.steps.get(id), at = this.#steppedAt(id);
+      if (s && !(s.wouldAt > 0) && at !== null && this.now() >= at) { s.wouldAt = this.now(); this.retryStats.wouldAsk++; }
+    }
+    if (r === "ok" && this.retryMode === "on" && this.steps.has(id)) this.retryStats.retried++; // an ask of an id still on the steps
     if (r === "ok") {
       if (low && low !== "new") { this.queue.push(id); this.lowIds.add(id); }
       else { const i = this.queue.findIndex((x) => this.lowIds.has(x) || (!low && this.newIds.has(x))); if (low) this.newIds.add(id); if (i < 0) this.queue.push(id); else this.queue.splice(i, 0, id); }
@@ -401,7 +509,7 @@ export class XPosts {
           try { await this.#fetchOne(id); }
           catch (e) { this.log.warn?.(`posts: ${id}: ${String(e?.message ?? e).slice(0, 160)}`); }
           finally { this.inFlight = null; }
-          if (this.onStored && !this.stopped && this.lru.has(id)) { try { this.onStored(id); } catch (e) { this.log.warn?.(`posts: onStored: ${String(e?.message ?? e).slice(0, 160)}`); } }
+          if (!this.stopped && this.lru.has(id)) this.#told(id);
         } else {
           const id = this.linkQueue.shift();
           this.linkInFlight = id; this.lastAt = this.now();
@@ -420,11 +528,21 @@ export class XPosts {
     return wait;
   }
   /** A parsed post or a 404: the endpoint is answering, the run of failed answers is over. */
-  #good() { this.bad = 0; this.badRows = []; this.backoffMs = 0; }
-  /** `id` is not queued again for RETRY_MS. */
-  #fail(id) {
+  #good() { this.bad = 0; this.badRows = []; this.backoffMs = 0; this.runCauses = []; this.runIds = []; }
+  /**
+   * `id` is not queued again for RETRY_MS; a `cause` in STEPPED_CAUSES (POST_RETRY shadow / on) also counts its step,
+   * any other cause takes the id off the steps (the flat wait).
+   */
+  #fail(id, cause = null) {
     this.failed.delete(id); this.failed.set(id, this.now());
     while (this.failed.size > FAILED_MAX) this.failed.delete(this.failed.keys().next().value);
+    if (this.retryMode === "off") return;
+    if (!STEPPED_CAUSES.includes(cause)) { this.steps.delete(id); return; }
+    const s = this.steps.get(id) ?? { n: 0, at: 0, first: this.now(), releaseAt: 0, wouldAt: 0 };
+    s.n++; s.at = this.now(); s.releaseAt = 0; s.wouldAt = 0;
+    this.steps.delete(id); this.steps.set(id, s);
+    while (this.steps.size > FAILED_MAX) this.steps.delete(this.steps.keys().next().value);
+    this.retryStats.stepped++;
   }
   /**
    * An answer that suggests the endpoint itself is failing. The BREAK_AFTER-th in a row trips the breaker: the "none"
@@ -433,19 +551,35 @@ export class XPosts {
    * pause (`paused`: this answer, a 429, set its own pause already). The run then starts again from zero, so after the
    * pause it takes BREAK_AFTER more to pause again; the pause keeps doubling until #good.
    */
-  #badAnswer(paused = false) {
+  #badAnswer(paused = false, cause = "other") {
+    this.runCauses.push(cause);
     if (++this.bad < BREAK_AFTER) return;
-    for (const { id, prev } of this.badRows.reverse()) { if (prev) this.#put(prev); else this.#drop(id); this.#fail(id); this.failed.set(id, this.now() + RECHECK_DENIED_S * 1000 - RETRY_MS); }
-    const n = this.bad;
-    this.bad = 0; this.badRows = [];
+    for (const { id, prev } of this.badRows.reverse()) { if (prev) this.#put(prev); else this.#drop(id); this.#fail(id, "unparsed"); this.failed.set(id, this.now() + RECHECK_DENIED_S * 1000 - RETRY_MS); }
+    const n = this.bad, causes = this.runCauses, ids = this.runIds;
+    this.bad = 0; this.badRows = []; this.runCauses = []; this.runIds = [];
     this.stats.tripped++;
+    // the trip's cause: the most frequent in the run (the last answer's on a tie)
+    const by = new Map(); for (const c of causes) by.set(c, (by.get(c) ?? 0) + 1);
+    let top = cause; for (const [c, k] of by) if (k > (by.get(top) ?? 0)) top = c;
+    if (top in this.trips) this.trips[top]++;
     const wait = paused ? this.pausedUntil - this.now() : this.#pause();
+    // POST_RETRY: a run of timeouts and network errors (5xx too) says nothing of its posts: once the pause ends, each id
+    // that failed in it may be asked once more (on), or is counted as such (shadow)
+    if (this.retryMode !== "off" && causes.length && causes.every((c) => STEPPED_CAUSES.includes(c))) {
+      for (const id of new Set(ids)) {
+        const s = this.steps.get(id);
+        if (!s) continue;
+        if (this.retryMode === "on") { s.releaseAt = this.pausedUntil; this.retryStats.released++; } else this.retryStats.wouldRelease++;
+      }
+    }
     this.log.warn?.(`posts: ${n} answers in a row failed (${this.stats.lastError ?? "?"}); no post text is fetched for ${Math.round(wait / 1000)} s`);
   }
-  #transient(id, stat, message) {
+  #transient(id, stat, message, cause) {
     this.stats[stat]++; this.stats.lastError = message;
-    this.#fail(id);
-    this.#badAnswer();
+    this.retryStats.failed++;
+    this.#fail(id, cause);
+    this.runIds.push(id);
+    this.#badAnswer(false, cause);
   }
 
   async #fetchOne(id) {
@@ -463,11 +597,13 @@ export class XPosts {
     } catch (e) {
       this.stats.lastMs = this.now() - t0;
       if (this.stopped) return;
-      if (e?.tooLarge) return this.#transient(id, "tooLarge", `answer over ${XPOST_MAX_BYTES} bytes`);
-      if (timeout.aborted) return this.#transient(id, "timeouts", `no answer within ${this.timeoutMs} ms`);
-      return this.#transient(id, "errors", `unreachable: ${String(e?.message ?? e).slice(0, 160)}`);
+      this.#ring(this.answerMs, this.stats.lastMs, ANSWER_RING);
+      if (e?.tooLarge) return this.#transient(id, "tooLarge", `answer over ${XPOST_MAX_BYTES} bytes`, "tooLarge");
+      if (timeout.aborted) return this.#transient(id, "timeouts", `no answer within ${this.timeoutMs} ms`, "timeout");
+      return this.#transient(id, "errors", `unreachable: ${String(e?.message ?? e).slice(0, 160)}`, "network");
     } finally { this.spent(); }
     this.stats.lastMs = this.now() - t0;
+    if (!this.stopped) this.#ring(this.answerMs, this.stats.lastMs, ANSWER_RING);
     if (this.stopped) return;
     const { status } = res;
     if (status === 404) { this.stats.notFound++; this.#store(id, "none", RECHECK_GONE_S); return this.#good(); }
@@ -476,12 +612,12 @@ export class XPosts {
       const ra = Number(res.headers?.get?.("retry-after"));
       const wait = this.#pause(Number.isFinite(ra) && ra > 0 ? Math.min(ra * 1000, XPOST_PAUSE_MAX_MS) : null);
       this.stats.lastError = `429: every request waits ${Math.round(wait / 1000)} s`;
-      return this.#badAnswer(true);
+      return this.#badAnswer(true, "rateLimited");
     }
     let post = null;
     if (status === 200) {
       let body;
-      try { body = JSON.parse(text); } catch { return this.#transient(id, "badJson", "not JSON"); }
+      try { body = JSON.parse(text); } catch { return this.#transient(id, "badJson", "not JSON", "badJson"); }
       post = parseOembed(body, id);
     } else if (status === 401 || status === 403) {
       // X refuses this one post (protected, withheld): nothing to show, asked again sooner than a 404. It says nothing
@@ -489,12 +625,12 @@ export class XPosts {
       this.stats.denied++; this.stats.lastError = `HTTP ${status}`;
       this.#store(id, "none", RECHECK_DENIED_S);
       return;
-    } else return this.#transient(id, "errors", `HTTP ${status}`);
+    } else return this.#transient(id, "errors", `HTTP ${status}`, status >= 500 && status <= 599 ? "http5xx" : "httpOther");
     if (!post) {
       // A 200 that is not this post: stored like a refusal, and taken back if the breaker trips in this run.
       this.stats.unparsed++; this.stats.lastError = "an answer that is not the post";
       this.badRows.push({ id, prev: this.#store(id, "none", RECHECK_DENIED_S) });
-      return this.#badAnswer();
+      return this.#badAnswer(false, "unparsed");
     }
     const at = postTime(id, this.now());
     this.#store(id, "ok", at != null && this.#nowS() - at < RECHECK_YOUNG_S ? RECHECK_NEW_S : RECHECK_OLD_S, { handle: post.handle, text: post.text });

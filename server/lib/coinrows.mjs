@@ -116,6 +116,14 @@ export const EARLY_MAX = 20_000, EARLY_BUILD_MIN_MS = 250;
  * seconds to ~18 s on a busy scheduler) would otherwise land already mostly stale and the next asks would wait again.
  */
 export const STALE_MS = 20_000;
+/** POST_PUSH=on (CoinRows postStored): a stories body built this recently is being read; an older one waits for its next read. */
+export const PUSH_VIEW_MS = 60_000;
+/** Whether a stories build (`input`: its storyIn entry; `body`: what it served) shows post `id`: a row links it, or a card's post, quoted post or chain is it. */
+export function storyShowsPost(input, body, id) {
+  if (input?.ids) for (const v of input.ids.values()) if (v === id) return true;
+  for (const c of body?.cards ?? []) if (c?.post?.id === id || c?.quoted?.id === id || c?.chain?.id === id) return true;
+  return false;
+}
 /** The hard cap on a stale body's data: its snapshot is never older than this when served (a build slower than STALE_MS waits). */
 export const STALE_SNAP_MAX_MS = 60_000;
 export { MIN_USD };
@@ -425,6 +433,8 @@ export class CoinRows {
     this.hit = null; this.job = null;          // the latest snapshot and the build under way
     this.trend = new Map(); this.trendJobs = new Map(); // tf → { at, snap, body, builtAt }, tf → its build
     this.story = new Map(); this.storyJobs = new Map(); // the same for the stories body
+    // POST_PUSH=on (postStored): tf → { started, p } the rebuild waiting for a stored post, tf → when the last one began (ms)
+    this.pushBuilds = new Map(); this.pushBuiltAt = new Map(); this.pushStats = { asked: 0, shown: 0, builds: 0, errors: 0 };
     this.firstSeen = new Map(); // undated coin mint → its first stored trade's time (null when none), oldest first
     this.launchCount = new Map(); // creator key → { at (ms), size, n }: its launches of the last LAUNCH_S (#launches24h)
     // tf → lib/story-memory.mjs: where the grouping placed each coin, each card's key, story, shown post and header coin
@@ -616,7 +626,7 @@ export class CoinRows {
       await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
     } finally { this.gateBusy = false; }
   }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, kindNews: { ...this.kindNewsStats }, ...(this.waveStats ? { waveCards: this.#waveHealth() } : null) }; }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, postPush: { ...this.pushStats }, kindNews: { ...this.kindNewsStats }, ...(this.waveStats ? { waveCards: this.#waveHealth() } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -1224,16 +1234,23 @@ export class CoinRows {
    * would move the time forward and "seen 40m+" would shrink; the first value read stays a true lower bound.
    */
   firstSeenOf(mint) { return this.#firstSeenOf(mint); }
+  /** firstSeenOf from what is remembered only (no read): null when the first trade was never read and no bound is known. */
+  firstSeenKnown(mint) { return this.#floorOf(mint, this.firstSeen.get(mint) ?? null); }
   #firstSeenOf(mint) {
     const F = this.firstSeen;
-    if (F.has(mint)) return F.get(mint);
+    if (F.has(mint)) return this.#floorOf(mint, F.get(mint));
     let v = null;
     this.stats.firstReads++;
     try { v = num(this.model.db.tradeFirstTime(mint)); } catch { v = null; }
     F.set(mint, v);
     if (F.size > FIRST_MAX) F.delete(F.keys().next().value);
-    return v;
+    return this.#floorOf(mint, v);
   }
+  /**
+   * `v` moved back to the coin's `createdBefore` when older: the oldest curve signature the age look-up read (AGE_PROBE,
+   * lib/age-probe.mjs). The coin is at least that old, so "seen Xm+" stays a lower bound, only a better one.
+   */
+  #floorOf(mint, v) { const b = this.model.coins?.get?.(mint)?.createdBefore; return Number.isFinite(b) && b > 0 && !(v != null && v <= b) ? b : v; }
 
   /** `{ devPct, top10Pct, sniperPct, state }`: holder facts from lib/holders.mjs (state theirs; "unknown" without one), the sniper share from the recorded launch (lib/wakeups.mjs). `holders` false asks for no holder facts (no chain read is queued): the sniper share only. */
   safetyOf(c, { holders = true } = {}) {
@@ -1355,6 +1372,44 @@ export class CoinRows {
     const job = this.#storyJob(tf);
     if (stale && this.#fresh(hit)) { this.stats.servedStale++; return hit.body; }
     return job;
+  }
+  /**
+   * POST_PUSH=on (lib/post-push.mjs, the speed review's "Build first" 1): post `id` was just stored. A stories body is
+   * built once per snapshot and then served unchanged (stale-while-revalidate up to STALE_MS), so a page that reads
+   * again on the `post` event would get the body without the post. Every stories body served in the last PUSH_VIEW_MS
+   * that shows the post (a row links it, or a card's post, quoted post or chain is it) is therefore built again, and the
+   * promise settles when that build is installed (the event is sent after it, bounded by the caller); null when no body
+   * shows it. At most one such rebuild per timeframe per SNAP_TTL_MS, the rate a read view rebuilds at anyway, and one
+   * waiting rebuild per timeframe takes every post stored before it starts. It reads the stored posts like any build
+   * (asks for posts go through the same line, pace and caps): nothing else is fetched.
+   */
+  postStored(id) {
+    if (typeof id !== "string" || !id) return null;
+    this.pushStats.asked++;
+    const now = this.now(), waits = [];
+    for (const [tf, hit] of this.story) {
+      if (!(now - (hit?.builtAt ?? -Infinity) < PUSH_VIEW_MS) || !storyShowsPost(this.storyIn.get(tf), hit.body, id)) continue;
+      waits.push(this.#pushBuild(tf));
+    }
+    if (!waits.length) return null;
+    this.pushStats.shown++;
+    return Promise.all(waits).then(() => {});
+  }
+  /** The rebuild of `tf` for stored posts: the waiting one, else a new one (after the one under way, and SNAP_TTL_MS after the last). */
+  #pushBuild(tf) {
+    const q = this.pushBuilds.get(tf);
+    if (q && !q.started) return q.p;
+    const e = { started: false, p: null };
+    e.p = (q ? q.p : Promise.resolve()).then(() => new Promise((r) => { this.later(Math.max(0, (this.pushBuiltAt.get(tf) ?? -Infinity) + SNAP_TTL_MS - this.now()), r); })).then(async () => {
+      // a build under way may have read the posts before this one was stored: the rebuild starts after it
+      const busy = this.storyJobs.get(tf);
+      if (busy) await busy.catch(() => {});
+      e.started = true; this.pushBuiltAt.set(tf, this.now()); this.pushStats.builds++;
+      await this.#storyJob(tf);
+    }).catch((err) => { this.pushStats.errors++; this.log.warn?.(`coinrows: post rebuild ${tf}: ${err?.message ?? err}`); })
+      .finally(() => { if (this.pushBuilds.get(tf) === e) this.pushBuilds.delete(tf); });
+    this.pushBuilds.set(tf, e);
+    return e.p;
   }
   /** The stories build of `tf` in flight, started when none is (its failure is logged when nobody waits for it). */
   #storyJob(tf) {

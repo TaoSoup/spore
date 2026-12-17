@@ -9,6 +9,8 @@
 //             hour is full) as Discover-only coins: everything but the map has them until they are a parent (model.mapHidden)
 // All RPC traffic shares one budget (rpc.mjs), so the backfill never starves the live path.
 import { TrendGate } from "./trend-gate.mjs";
+import { MissedCoins } from "./missed-coins.mjs";
+import { AgeProbe } from "./age-probe.mjs";
 import { USDC_MINT, PUMP_SDK, PUMP_PROGRAM_ID, PUMP_AMM_PROGRAM_ID, GLOBAL_PDA, QUOTE_CONTROL_PDA, PublicKey, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, NATIVE_MINT,
   bondingCurvePda, canonicalPumpPoolPdaWithQuote, normalizeQuoteMint, feeSharingConfigPda, metaplexPda, pk, b58 } from "./sdk.mjs";
 import { BONDING_CURVE_DISCRIMINATOR, decodeCurve, decodeEvent, decodeMint, decodeMetaplex, decodePool, decodeShares, decodeTokenAccount, eventsInLogs, plain } from "./decode.mjs";
@@ -143,6 +145,23 @@ export class Indexer {
     this.waves = opts.waves ?? null; // lib/waves.mjs (WAVES=shadow): every launch's name features, recorded only
     this.storyEvents = opts.storyEvents ?? null; // lib/story-events.mjs (STORY_EVENTS=shadow): every launch's subject words, recorded only
     this.gate = this.gateMode === "off" ? null : new TrendGate({ cfg: tg?.cfg ?? {}, onPass: (c, why) => this.#gatePass(c, why) }); this.stopped = false;
+    // MISSED_COINS (lib/missed-coins.mjs): trades of coins the model never learned (launched in a stream gap) are queued and,
+    // with "on", added through fetchCoin on this indexer's own RPC (the free lane), one at a time on a timer of their own.
+    const mc = opts.missedCoins ?? null;
+    this.missed = mc && (mc.mode === "on" || mc.mode === "shadow") ? new MissedCoins({ mode: mc.mode, roots: this.gateMode === "on", cfg: mc.cfg ?? {}, log: this.log, now: opts.missedNow ?? Date.now,
+      resolve: mc.mode === "on" ? (q) => this.#resolveMissed(q) : null,
+      extraGaps: () => [...(mc.gaps ?? []), ...(this.model.tradeFill?.gaps?.gaps ?? []).map((g) => [g.from, g.to])],
+      store: { get: () => this.model.db?.kvGet?.("missedCoins", null) ?? null, set: (v) => this.model.db?.kvSet?.("missedCoins", v) },
+      verdicts: { get: () => this.model.db?.kvGet?.("missedVerdicts", null) ?? null, set: (v) => this.model.db?.kvSet?.("missedVerdicts", v) } }) : null;
+    // AGE_PROBE (lib/age-probe.mjs): a tracked coin with no createdAt that trades, or joins the tree after start-up, gets one
+    // deep look-up of its curve's oldest signature on this indexer's own RPC (the free lane), its pages counted in the
+    // missed-coin look-up's daily page budget (#deepPages), stopping `opts.ageProbe.reserve` pages short of it (default a
+    // quarter: those stay the missed-coin look-up's). Off unless `opts.ageProbe.mode` is "on".
+    const ap = opts.ageProbe ?? null;
+    this.ages = ap?.mode === "on" ? new AgeProbe({ cfg: { maxPages: ap.pages ?? opts.ageProbePages, perMin: ap.perMin }, log: this.log, now: opts.ageNow ?? Date.now,
+      probe: (curve, o) => this.probeCreated(curve, { rpc: this.rpc, ...o }), get: (m) => this.model.get(m),
+      budget: () => { const P = this.#deepPages(), daily = this.#deepDaily(), reserve = this.#ageReserve(); return { day: P.day, left: Math.max(0, daily - reserve - P.n), daily, reserve }; }, spend: () => this.#deepSpend(),
+      store: (m, r) => this.#ageStore(m, r) }) : null;
     this.globalRaw = null; this.quoteControlRaw = null; this.globalAt = 0;
     // `cursor` comes back from the db on the first refresh with a non-empty list (#restoreCursor).
     this.hot = new Set(); this.cursor = 0; this.cursorRestored = false; this.pricingCursor = 0; this.refreshing = false;
@@ -191,6 +210,9 @@ export class Indexer {
     if (this.gate) this.timers.push(setInterval(() => { this.gate.sweep(); this.confirmRetry(); }, 60_000));
     if (this.gate && this.gateMode === "on" && this.gateHoldS > 0) this.timers.push(setInterval(() => { try { this.gateRelease(); } catch (e) { this.log.warn(`trend gate: release: ${e.message}`); } }, this.gateReleaseMs));
     if (this.wordBursts) this.timers.push(setInterval(() => this.wordBursts.sweep(), 60_000));
+    if (this.missed) this.timers.push(setInterval(() => { try { this.missed.tick()?.catch?.(() => {}); } catch (e) { this.log.warn(`missed coins: ${e.message}`); } }, this.missed.cfg.drainMs));
+    // the age look-up starts once live: the start-up probe (probeCreatedAt) has had the coins it reads by then
+    if (this.ages) this.timers.push(setInterval(() => { if (!this.stopped && this.state.phase === "live") this.ages.tick().catch((e) => this.log.warn(`age probe: ${e.message}`)); }, Math.min(10_000, Math.ceil(60_000 / this.ages.cfg.perMin))));
     this.refreshQuoteUsd().catch(() => {});
     this.timers.push(setInterval(() => this.refreshQuoteUsd().catch(() => {}), QUOTE_USD_MS));
     this.backfillPoolVq().then(() => this.refreshPricingPools()).catch(() => {}); // pool virtual quotes never read, then every pool that prices other coins (biggest families first)
@@ -204,7 +226,7 @@ export class Indexer {
     if (this.opts.backfill) this.runBackfill().catch((e) => { this.state.lastError = e.message; this.log.error(`backfill failed: ${e.stack ?? e}`); });
     else { this.model.setBackfill({ done: true, ...this.model.db.backfillStats() }); this.state.phase = "live"; }
   }
-  stop() { this.stopped = true; this.live?.stop(); this.livePools?.stop(); for (const t of this.timers) clearInterval(t); }
+  stop() { this.stopped = true; this.live?.stop(); this.livePools?.stop(); for (const t of this.timers) clearInterval(t); try { this.missed?.flush(); } catch { /* kept verdicts are a saving only */ } this.#deepSave(); }
   /**
    * The curve stream's gap report: the trade fill's (when the server runs one), the name waves' (lib/waves.mjs: an
    * hour the stream was silent in is partial in their counts) and the story events' (lib/event-times.mjs: a first coin
@@ -214,11 +236,11 @@ export class Indexer {
    */
   curveGaps() {
     const fill = this.model.tradeFill;
-    if (!fill && !this.waves && !this.storyEvents) return {};
-    return { resumeAt: fill?.resumeAt ?? 0, onGap: (a, b) => { fill?.addGap(a, b); this.waves?.gap(a, b); this.storyEvents?.gap?.(a, b); } };
+    if (!fill && !this.waves && !this.storyEvents && !this.missed) return {};
+    return { resumeAt: fill?.resumeAt ?? 0, onGap: (a, b) => { fill?.addGap(a, b); this.waves?.gap(a, b); this.storyEvents?.gap?.(a, b); this.missed?.gap(a, b); } };
   }
 
-  snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? this.#gateSnapshot() : null }; }
+  snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? this.#gateSnapshot() : null, missedCoins: this.missed?.snapshot() ?? null, ageProbe: this.ages?.snapshot() ?? null }; }
   /** Health's trendGate: the gate's counters, the hourly cap and what waits for it, decisions since start and all time. */
   #gateSnapshot() {
     if (!this.gateTotals) { try { this.gateTotals = this.model.db?.trendGateCounts?.() ?? {}; } catch { this.gateTotals = {}; } }
@@ -660,6 +682,7 @@ export class Indexer {
     }
     const migrated = addedMints.map((m) => this.model.get(m)).filter((c) => c?.migrated);
     if (migrated.length) await this.ensurePools(migrated, { rpc });
+    for (const m of addedMints) this.#ageOffer(this.model.get(m)); // after start-up: an ancestor comes with no createdAt
   }
   /**
    * SOL, the Global's whitelisted quote mints and the QuoteControl mints, as base58 strings in one Set. Rebuilt only
@@ -933,20 +956,93 @@ export class Indexer {
       while (i < todo.length && !this.stopped) {
         const c = todo[i++];
         try {
-          let before, oldest = null, pages = 0, full = true;
-          while (full && pages < 4) {
-            const sigs = await this.rpc.getSignaturesForAddress(c.curve, before ? { before } : {});
-            pages++;
-            if (sigs.length) { oldest = sigs[sigs.length - 1]; before = oldest.signature; }
-            full = sigs.length >= 1000;
-          }
+          const found = await this.probeCreated(c.curve);
           this.state.created.probed++;
-          if (oldest && !full) { this.state.created.found++; this.model.upsertCoin({ mint: c.mint, createdAt: oldest.blockTime ?? null, createdSlot: oldest.slot ?? null, createdProbe: true }); }
+          if (found) { this.state.created.found++; this.model.upsertCoin({ mint: c.mint, createdAt: found.createdAt, createdSlot: found.createdSlot, createdProbe: true }); }
           else this.model.upsertCoin({ mint: c.mint, createdProbe: true });
         } catch (e) { this.log.warn(`createdAt ${c.mint}: ${e.message}`); }
       }
     }));
     if (todo.length) this.log.info(`createdAt: ${this.state.created.found}/${todo.length} resolved`);
+  }
+
+  /**
+   * A curve's creation (the oldest signature on it): { createdAt, createdSlot }, or null when it has none or more than
+   * four pages (4 000 signatures). Throws on an RPC failure. probeCreatedAt, the missed-coin look-up and the age look-up
+   * (AGE_PROBE) share it; `onPage(oldestSig | null, n)` is called after each page read (n signatures on it); it returns
+   * false to stop there (the result is then null unless that page was the last).
+   */
+  async probeCreated(curve, { rpc = this.rpc, maxPages = 4, stopBefore = null, onPage = null } = {}) {
+    let before, oldest = null, pages = 0, full = true;
+    while (full && pages < maxPages) {
+      const sigs = await rpc.getSignaturesForAddress(curve, before ? { before } : {});
+      pages++;
+      if (sigs.length) { oldest = sigs[sigs.length - 1]; before = oldest.signature; }
+      // the page's oldest signature (the age look-up keeps it as a lower bound); false: no further page (a page budget spent)
+      const more = onPage?.(sigs.length ? oldest : null, sigs.length) !== false;
+      full = sigs.length >= 1000;
+      // `stopBefore` (unix s): paging back past it already shows the curve is older than that: no need for its first one
+      if (full && stopBefore != null && Number.isFinite(oldest?.blockTime) && oldest.blockTime < stopBefore) return { createdAt: oldest.blockTime, createdSlot: oldest.slot ?? null, olderThan: true };
+      if (!more) break; // a full page last: null below, as for maxPages
+    }
+    return oldest && !full ? { createdAt: oldest.blockTime ?? null, createdSlot: oldest.slot ?? null } : null;
+  }
+
+  /**
+   * The free lane's daily page budget for deep creation probes (a UTC day, MISSED_COINS_PAGES_DAILY): `{ day, n }`, n the
+   * pages read today. The missed-coin look-up and the age look-up (AGE_PROBE) both count into it. Kept in kv `deepPages`
+   * (read back at the first use when it is today's; written every 10 pages and at stop): a restart does not refill the day.
+   */
+  #deepPages() {
+    const day = Math.floor(nowS() / 86_400);
+    if (!this.missedPages) {
+      let saved = null;
+      try { saved = this.model.db?.kvGet?.("deepPages", null) ?? null; } catch { saved = null; }
+      this.missedPages = { day, n: saved?.day === day && Number.isFinite(saved.n) && saved.n > 0 ? saved.n : 0 };
+      this.deepSaved = this.missedPages.n;
+    }
+    const P = this.missedPages;
+    if (P.day !== day) { P.day = day; P.n = 0; this.deepSaved = 0; }
+    return P;
+  }
+  /** One deep-probe page read (either lane): counted, and saved every 10. */
+  #deepSpend() {
+    const P = this.#deepPages();
+    P.n++;
+    if (P.n - (this.deepSaved ?? 0) >= 10) this.#deepSave();
+    return P;
+  }
+  #deepSave() {
+    const P = this.missedPages;
+    if (!P) return;
+    try { this.model.db?.kvSet?.("deepPages", { day: P.day, n: P.n }); this.deepSaved = P.n; } catch { /* the count starts again at worst */ }
+  }
+  #deepDaily() { return this.opts.missedPagesDaily ?? 5000; }
+  /** The pages of the day's budget the age look-up leaves to the missed-coin look-up (AGE_PROBE_RESERVE, default a quarter). */
+  #ageReserve() {
+    const daily = this.#deepDaily(), r = this.opts.ageProbe?.reserve;
+    return Math.min(daily, Math.max(0, Number.isFinite(r) ? r : Math.floor(daily / 4)));
+  }
+  /** AGE_PROBE: a tracked undated coin to look up (queued once; lib/age-probe.mjs). Outside the trade paths, only once live: the start-up probe reads the rest. */
+  #ageOffer(c, { trade = false } = {}) {
+    if (!this.ages || !c || c.createdAt != null) return;
+    if (!trade && this.state.phase !== "live") return;
+    this.ages.offer(c, { front: !trade }); // a coin joining the tree goes ahead of the busy traders
+  }
+  /**
+   * An age look-up's outcome: the creation time found, or the oldest signature time read as a lower bound (`createdBefore`,
+   * only ever moved older; lib/coinrows.mjs firstSeenOf reads it), and `done`: created_probe 2, never looked up again. The
+   * upsert bumps the model, so the next coin-row build has it.
+   */
+  #ageStore(mint, { createdAt = null, createdSlot = null, createdBefore = null, done = false } = {}) {
+    const c = this.model.get(mint);
+    if (!c) return;
+    const patch = { mint };
+    if (createdAt != null && c.createdAt == null) { patch.createdAt = createdAt; patch.createdSlot = createdSlot; }
+    if (createdBefore != null && (c.createdBefore == null || createdBefore < c.createdBefore)) patch.createdBefore = createdBefore;
+    if (done) patch.createdProbe = 2;
+    if (Object.keys(patch).length > 1) this.model.upsertCoin(patch);
+    if (patch.createdAt != null) this.log.info(`age probe: ${mint} created ${new Date(createdAt * 1000).toISOString()}`);
   }
 
   // ---------------------------------------------------------------- live
@@ -971,13 +1067,17 @@ export class Indexer {
           // a coin held only as a cached look-up (untracked) still stores its trades as before, and stays watched by the gate
           const mint = peekMint(data), known = this.model.coins.has(mint), watched = !!this.gate?.has(mint) && (!this.model.get(mint)?.tracked || !!this.model.provisional?.has(mint));
           const held = this.gateHeld.size ? this.gateHeld.get(mint) : undefined; // a pass waiting for the hourly cap keeps its trades
+          // MISSED_COINS: a mint nobody tracks (not in the model, or only cached untracked by a look-up such as a coin page
+          // view or Portfolio; not watched or held by the gate) is handed over, decoded only if wanted
+          const missed = !watched && !held && this.missed && !(known && this.model.get(mint)?.tracked) ? this.missed : null;
           if (known || ll || watched || held) {
             const e = decodeEvent(name, data);
             ll?.trade(e, signature, slot, idx);
             if (known) this.#onTrade(e, signature, slot, idx);
             if (watched && accept === LIVE_EVENT_PROGRAMS) { this.gate.trade(e, signature, slot, idx); if (this.earlyMode !== "off") this.#early(mint, e); }
             if (held && accept === LIVE_EVENT_PROGRAMS) { held.c.last = e; if (held.c.trades.length < this.gate.cfg.maxTrades) held.c.trades.push({ e, sig: signature, slot: slot ?? null, idx }); }
-          }
+            if (missed) missed.curve(mint, () => e, "curve");
+          } else if (missed) missed.curve(mint, () => decodeEvent(name, data), "curve");
         }
         else if (name === "CompleteEvent") { const e = decodeEvent(name, data); if (this.model.coins.has(e.mint)) this.#onComplete(e); }
         else if (name === "BuyEvent" || name === "SellEvent") {
@@ -986,7 +1086,15 @@ export class Indexer {
           if (counted) this.poolStats.events++;
           const pool = peekPool(data);
           const mint = this.model.pools.get(pool) ?? (this.poolsExpected.size ? this.#adoptPool(pool) : null);
-          if (mint) { if (counted) this.poolStats.tracked++; if (this.#onPoolTrade(mint, decodeEvent(name, data, ix), signature, slot, idx) && counted) this.poolStats.trades++; }
+          // MISSED_COINS: an unknown pool, or one of a coin cached untracked (a look-up maps its pool), from the pool stream
+          // alone when it runs (the curve stream sees only some of them)
+          const missed = this.missed && pool && (counted || !this.livePools) && !(mint && this.model.get(mint)?.tracked) ? this.missed : null;
+          if (mint) {
+            if (counted) this.poolStats.tracked++;
+            const e = decodeEvent(name, data, ix);
+            if (this.#onPoolTrade(mint, e, signature, slot, idx) && counted) this.poolStats.trades++;
+            if (missed) missed.pool(pool, () => e, counted ? "pools" : "curve");
+          } else if (missed) missed.pool(pool, () => decodeEvent(name, data, ix), counted ? "pools" : "curve");
         }
       } catch (e) { this.state.lastError = `${name}: ${e.message}`; }
     });
@@ -999,6 +1107,7 @@ export class Indexer {
    * (model.assetFamilies), so it joins the tree like a spawn. A depth ≥ 1 coin is a spawn and joins the tree.
    */
   onCreate(e, slot) {
+    this.missed?.launched(e.mint); // the launch path (or the gate) has it: never a missed coin
     this.wordBursts?.add(e);
     this.waves?.add(e, slot); // every launch, the dropped SOL ones included; never throws
     this.storyEvents?.add(e); // the same launches; memory only, never throws
@@ -1194,10 +1303,95 @@ export class Indexer {
     // A parent that was only looked at on demand (untracked, memory only) is a parent now: it
     // joins the tree so the map and the leaderboard can draw the pair.
     const parent = quoteMint ? this.model.get(quoteMint) : null;
-    if (parent && !parent.tracked) this.model.upsertCoin({ mint: quoteMint, tracked: true });
+    if (parent && !parent.tracked) this.#ageOffer(this.model.upsertCoin({ mint: quoteMint, tracked: true }));
     const self = [this.model.get(mint)].filter(Boolean);
     await this.ensureMintInfo(self);
     await this.ensureShares(self, { force: true });
+  }
+
+  /**
+   * MISSED_COINS look-up of one queued entry (lib/missed-coins.mjs drains them one at a time, under its caps), on this
+   * indexer's own RPC (the free lane: never the user lane, never a socket). A pool entry is read for its coin first. Then:
+   *  - tracked by now (the launch path, the gate or a child's ancestor walk got there first): "known", nothing done;
+   *  - a plain SOL coin (curve trade quoted in SOL, or a pool quoted in WSOL): only with the gate on, never one the gate
+   *    already decided (a trend_gate row), and only when its curve's oldest signature lies in a known stream gap: otherwise
+   *    the gate watched its launch and it is "skipped". One that qualifies joins as the gate's promotions do: Discover-only
+   *    (trend_gate outcome "missed" keeps the flag across restarts), offered to the tagger, told to the New list;
+   *  - anything else (a spawn, a coin quoted in a listed asset): the launch path tracks every one, so it joins the tree as
+   *    onCreate would have it (the SSE coin event, its pair), with its true creation time when the curve has 4 000
+   *    signatures or fewer.
+   * The coin itself comes from fetchCoin (curve, mint record, ancestors, pool and vaults: the existing on-demand path). A
+   * mint without a pump curve is "skipped" (not-pump). Throws on an RPC failure, so the queue retries it later.
+   */
+  async #resolveMissed(q) {
+    const rpc = this.rpc;
+    let mint = q.kind === "mint" ? q.key : null, poolQuote = null;
+    if (q.kind === "pool") {
+      const pool = q.key.slice(5);
+      // a mapped pool is "known" only when its coin is tracked (a look-up caches a coin and maps its pool untracked)
+      const mapped = this.model.pools.get(pool);
+      if (mapped && this.model.get(mapped)?.tracked) return { outcome: "known", mint: mapped };
+      const [info] = await rpc.getMultipleAccounts([pool]);
+      const p = info && info.owner === PUMP_AMM_PROGRAM_ID.toBase58() ? decodePool(info.data) : null;
+      if (!p) return { outcome: "skipped", why: "not-a-pool" };
+      mint = p.baseMint; poolQuote = p.quoteMint;
+    }
+    const tracked = () => !!this.model.get(mint)?.tracked;
+    if (tracked()) return { outcome: "known", mint };
+    if (this.missed?.isLaunched(mint)) return { outcome: "skipped", why: "seen-launch", mint };
+    const curveKey = bondingCurvePda(mint).toBase58();
+    const root = q.cls === "root" || (q.kind === "pool" && poolQuote === SOL_MINT);
+    let created = null;
+    if (root) {
+      if (this.gateMode !== "on") return { outcome: "skipped", why: "gate-off", mint };
+      // a "missed" row is this look-up's own, cut off before the insert (a failed upsert retried): go on with the add
+      const decided = this.model.db?.trendGateOutcome?.(mint);
+      if (decided && decided !== "missed") return { outcome: "skipped", why: "gate-decided", mint };
+      if (q.kind === "pool") {
+        // a graduated coin: one small read first. Its curve's newest signature older than every gap (less the window)
+        // means it was created before all of them; most busy unknown WSOL pools are such old coins, and the full
+        // probe below pages up to 4 000 signatures. No gap at all: nothing can be in one.
+        const first = this.missed?.earliestGap() ?? null;
+        if (first == null) return { outcome: "skipped", why: "launched-while-up", mint, createdAt: nowS(), exact: false };
+        const [newest] = await rpc.getSignaturesForAddress(curveKey, { limit: 1 });
+        if (newest?.blockTime && newest.blockTime < first) return { outcome: "skipped", why: "launched-while-up", mint, createdAt: newest.blockTime, exact: false };
+      }
+      // a busy coin (Matrioshka: tens of thousands of trades since an outage) pages further back, on its own daily page
+      // budget (MISSED_COINS_PAGES_DAILY), and stops once it is past the earliest known gap (older: launched while up)
+      // (shared with the age look-up, #deepPages: a deep probe reads no more pages than the day has left)
+      // Each page is checked against the day (the age look-up may spend pages beside it): a deep probe stops once it is spent.
+      const daily = this.#deepDaily(), left = daily - this.#deepPages().n;
+      const deep = left > 4;
+      created = await this.probeCreated(curveKey, { rpc, maxPages: deep ? Math.min(this.opts.missedProbePages ?? 60, left) : 4, stopBefore: deep ? (this.missed?.earliestGap?.({ minS: 600 }) ?? null) : null, onPage: () => { const n = this.#deepSpend().n; return !deep || n < daily; } });
+      if (created?.olderThan) return { outcome: "skipped", why: "launched-while-up", mint, createdAt: created.createdAt, exact: false };
+      if (!created?.createdAt) return { outcome: "skipped", why: "age-unknown", mint };
+      if (!this.missed?.inGap(created.createdAt)) return { outcome: "skipped", why: "launched-while-up", mint, createdAt: created.createdAt, exact: true };
+    }
+    const c = await this.fetchCoin(mint, { rpc });
+    if (!c) return { outcome: "skipped", why: "not-pump", mint };
+    if (tracked()) return { outcome: "known", mint };
+    const spawn = c.depth >= 1 || (!!c.quoteMint && c.quoteMint !== SOL_MINT);
+    if (root === spawn) return { outcome: "skipped", why: "class-mismatch", mint }; // a WSOL pool of a non-SOL coin, or the reverse
+    if (!created) { try { created = await this.probeCreated(c.curve ?? curveKey, { rpc }); } catch (e) { this.log.warn(`missed coins: createdAt ${mint}: ${e.message}`); } }
+    if (tracked()) return { outcome: "known", mint };
+    const createdAt = created?.createdAt ?? null, m = this.model.mint(mint), at = nowS();
+    if (root) {
+      // flagged and recorded before the insert, as a gate promotion: the insert's own map stamp already leaves it out
+      this.model.markDiscoverOnly?.(mint);
+      try { this.model.db?.trendGatePut?.({ mint, at, createdAt, outcome: "missed", symbol: m?.symbol ?? null, name: m?.name ?? null, mcapUsd: null, why: { missed: true, at, stream: q.stream, trades: q.trades, ...(q.why ?? {}) } }); }
+      catch (x) { this.log.warn(`missed coins: record ${mint}: ${x.message}`); }
+    }
+    this.#ageOffer(this.model.upsertCoin({ mint, tracked: true, createdAt, createdSlot: created?.createdSlot ?? null, createdProbe: createdAt != null }));
+    try { await this.#enrich(mint, c.quoteMint); } catch (x) { this.log.warn(`missed coins: enrich ${mint}: ${x.message}`); }
+    this.hot.add(mint);
+    if (root) this.#announceIn({ mint }, { counted: q.why?.counted ?? 0 });
+    else {
+      const fresh = this.model.get(mint);
+      if (fresh && (this.model.mode === "all" || this.model.isOurCoin(fresh))) this.hub?.emit("coin", this.model.view(fresh, { all: true }));
+      this.announcePair(mint);
+    }
+    this.log.info(`missed coins: added ${m?.symbol ?? "?"} (${mint}) depth ${c.depth} under ${c.quoteMint ?? "SOL"}${createdAt ? `, created ${new Date(createdAt * 1000).toISOString()}` : ""}${root ? ", Discover-only" : ""}`);
+    return { outcome: "added", mint };
   }
 
   #onTrade(e, sig, slot, idx) {
@@ -1205,9 +1399,11 @@ export class Indexer {
     if (!coin || coin.migrated) return;
     const c = this.model.upsertCoin({ mint: e.mint, virtualQuoteReserves: e.virtualQuoteReserves, virtualTokenReserves: e.virtualTokenReserves, realQuoteReserves: e.realQuoteReserves, realTokenReserves: e.realTokenReserves });
     this.#recordTrade(c, tradeOfEvent(this.model, c, "TradeEvent", e, { sig, slot: slot ?? 0, idx, time: e.timestamp || nowS() }));
+    if (c.createdAt == null) this.#ageOffer(c, { trade: true });
   }
   #onPoolTrade(mint, e, sig, slot, idx) {
     const c = this.model.upsertCoin({ mint, poolBase: e.poolBaseReserves, poolQuote: e.poolQuoteReserves });
+    if (c.createdAt == null) this.#ageOffer(c, { trade: true });
     const t = tradeOfEvent(this.model, c, e.isBuy ? "BuyEvent" : "SellEvent", e, { sig, slot: slot ?? 0, idx, time: e.timestamp || nowS() });
     if (!t) return false;
     // Not hot: the event gives the pool's reserves after the trade (decode.mjs), so the next tick has nothing to

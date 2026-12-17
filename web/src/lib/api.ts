@@ -784,7 +784,8 @@ export const api = {
   agentCoin: (mint: string) => request<AgentCoin>(`/agents/coin/${encodeURIComponent(mint)}`),
   /// The posts linked by a family's coins, as a timeline (see `Narrative`). 404 for a mint that is not a subject, and on a server
   /// without the route; the UI then shows nothing.
-  narrative: (mint: string) => request<Narrative>(`/narrative/${encodeURIComponent(mint)}`),
+  /// `fresh`: past the browser's HTTP cache (a read on a `post` event, lib/post-push.ts: the cached answer is the old one).
+  narrative: (mint: string, fresh = false) => request<Narrative>(`/narrative/${encodeURIComponent(mint)}`, fresh ? { cache: "no-store" } : {}),
   /// One X post by its link (server README §API GET /api/post-fill): its handle and text once stored, else "wait" (ask
   /// again) or "idle"; 404 when the server does not fetch post texts. Only x.com / twitter.com status links are taken.
   postFill: (url: string) => request<PostFill>(`/post-fill${qs({ url })}`),
@@ -796,7 +797,8 @@ export const api = {
   /// The coins most wallets bought over the timeframe (see `Trending`); the server caches it 5 s.
   trending: (tf?: Tf) => request<Trending>(`/trending${qs({ tf })}`),
   /// The same coins grouped by story (see `Stories`); the server caches it 5 s.
-  stories: (tf?: Tf) => request<Stories>(`/stories${qs({ tf })}`),
+  /// `fresh`: past the browser's HTTP cache (a read on a `post` event: the server rebuilt the list with the post first).
+  stories: (tf?: Tf, fresh = false) => request<Stories>(`/stories${qs({ tf })}`, fresh ? { cache: "no-store" } : {}),
   newCoins: () => request<NewCoins>("/new"),
   /// The other coins of one New card (see `NewGroup`); the server caches it 15 s.
   newGroup: (key: string) => request<NewGroup>(`/new/group/${encodeURIComponent(key)}`),

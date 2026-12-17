@@ -30,6 +30,7 @@ import { Gecko } from "./lib/gecko.mjs";
 import { ChartHistory } from "./lib/chart-history.mjs";
 import { Narrative } from "./lib/narrative.mjs";
 import { XPosts } from "./lib/xposts.mjs";
+import { PostPush } from "./lib/post-push.mjs";
 import { SiteMeta } from "./lib/site-meta.mjs";
 import { Posters, knownReader } from "./lib/posters.mjs";
 import { Profiles } from "./lib/profiles.mjs";
@@ -182,7 +183,11 @@ if (cfg.waveThemes.mode !== "off") {
   log.info(`wave themes: ${cfg.waveThemes.mode}${cfg.waveThemes.mode === "on" ? " (behaves as shadow for now: themes are not counted by the wave pass)" : ""}, links asked of the local model only, page unchanged (WAVE_BASES +${cfg.waveThemes.bases.length}; log ${join(cfg.dataDir, "theme-links.log")})${why.length ? ` (${why.join("; ")})` : ""}`);
 }
 if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
-const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, wordBursts, waves, storyEvents } });
+const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, ageProbe: cfg.ageProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, missedCoins: cfg.missedCoins, missedProbePages: cfg.missedCoins.probePages, missedPagesDaily: cfg.missedCoins.pagesDaily, wordBursts, waves, storyEvents } });
+// MISSED_COINS (lib/missed-coins.mjs): live trades of coins the index never learned (launched in a stream gap) are queued; "on"
+// adds them on the indexer's own free RPC lane under its caps. Its timer is the indexer's (indexer.stop() clears it).
+if (cfg.missedCoins.mode !== "off") { const m = cfg.missedCoins.cfg; log.info(`missed coins: ${cfg.missedCoins.mode}${cfg.missedCoins.mode === "on" ? ` (at most ${m.perMin} look-ups a minute, ${m.daily} a day, queue ${m.queueMax}, free RPC lane)` : " (counted in health missedCoins; no RPC)"}; plain SOL coins ${cfg.trendGate.mode === "on" ? `once ${m.buyers} counted buyers put in ${m.sol} SOL within ${m.windowS} s, created in a stream gap` : "left out (TREND_GATE is not on)"}`); }
+if (cfg.ageProbe.mode === "on") log.info(`age probe: on (undated coins that trade: up to ${cfg.ageProbe.pages} pages each, ${cfg.ageProbe.perMin} a minute, ${cfg.missedCoins.pagesDaily} pages a day shared with missed coins less ${cfg.ageProbe.reserve ?? Math.floor(cfg.missedCoins.pagesDaily / 4)} kept for them, free RPC lane)`);
 // Partner keys for /v1 (DESIGN §12): verified per request, usage counters written every 30 s.
 const apiKeys = new ApiKeys(db, { log }).start();
 const treasury = new Treasury({ model, rpc, platformWallet: cfg.platformWallet, ttlMs: cfg.treasuryTtlMs, log });
@@ -233,7 +238,7 @@ const chartHistory = cfg.history.enabled
 // Linked posts: the X posts a family's coins link in their metadata (GET /api/narrative/:mint); their texts come from
 // X's public embed API, a few a minute, each stored once (no text is ever withheld for its words).
 const narrative = cfg.narrative.enabled
-  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, db, log }) : null, log })
+  ? new Narrative({ model, posts: cfg.narrative.posts ? new XPosts({ perMin: cfg.narrative.perMin, daily: cfg.narrative.daily, newDaily: cfg.narrative.newDaily, retry: cfg.postRetry.mode, db, log }) : null, log })
   : null;
 // Poster roles (lib/posters.mjs, POSTER_STATS, default on): the handles of the stored posts coins link, counted from
 // stored rows only (no network, no model): a measured role per handle and the curated labels of data/known-posters.json
@@ -287,10 +292,17 @@ const rewards = cfg.rewards.mode === "on"
   : null;
 model.holderBook = holderBook;
 if (holderBook) model.coinRows?.attach({ facts: { rewards, book: holderBook } });
-const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, gapMs: cfg.newView.gapMs, settleMs: cfg.newView.settleMs, announcePromoted: cfg.newView.announcePromoted, postMcap: cfg.newView.postMcap, log }) : null;
+const newCoins = cfg.newView.mode === "on" ? new NewCoins({ model, gate: () => indexer.gate ?? null, hub, posts: narrative?.posts ?? null, narr: narrTags ?? null, details: meta, older: cfg.newView.ogTag ? new OlderNames({ model, log }) : null, gapMs: cfg.newView.gapMs, settleMs: cfg.newView.settleMs, announcePromoted: cfg.newView.announcePromoted, postMcap: cfg.newView.postMcap, push: cfg.postPush.mode, log }) : null;
 model.newCoins = newCoins; // told of each live trade: a new launch crossing a minimum is announced at once (SSE `newcoins`)
 if (newCoins) warmLines();
-if (newCoins && narrative?.posts) narrative.posts.onStored = (id) => newCoins.postCame(id);
+// POST_PUSH (lib/post-push.mjs; default shadow): each stored post answer is announced as SSE `post` (on) or counted
+// (shadow, health narrative.push); told first, so the New list's coins waiting on the post are still known
+const postPush = narrative?.posts && cfg.postPush.mode !== "off" ? new PostPush({ mode: cfg.postPush.mode, hub, mintsOf: (id) => newCoins?.mintsOfPost(id) ?? null, freshen: (id) => model.coinRows?.postStored?.(id) ?? null, log }) : null;
+if (postPush) { narrative.push = postPush; narrative.posts.addStored((id) => postPush.stored(id)); }
+if (newCoins && narrative?.posts) narrative.posts.addStored((id) => newCoins.postCame(id));
+// a listed coin's site text came (LORE_SITE): POST_PUSH builds the list again while it is read
+if (newCoins && siteMeta) { newCoins.sites = siteMeta; siteMeta.addStored((url, state) => newCoins.siteCame(url, state)); }
+if (postPush || cfg.postRetry.mode !== "off") log.info(`post push: ${cfg.postPush.mode}${cfg.postPush.mode === "on" ? " (SSE `post` on every stored post; New built when details, sites or posts come)" : cfg.postPush.mode === "shadow" ? " (counted in health narrative.push / newView.push; nothing sent)" : ""}; post retry: ${cfg.postRetry.mode}${cfg.postRetry.mode === "on" ? " (30 s, 2 min, 10 min after a timeout, network error or 5xx)" : cfg.postRetry.mode === "shadow" ? " (flat 10 min; savings counted in health narrative.posts.retry)" : ""}`);
 if (newCoins && narrTags) narrTags.onLine = (mint) => newCoins.lineCame(mint);
 if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);
 if (newCoins) log.info(`new view: on (GET /api/new${waves ? "" : "; WAVES is off: launches are not counted"})`);

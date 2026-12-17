@@ -289,6 +289,10 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
     // The pump-amm stream (graduated coins' pool trades): its socket, and Buy/SellEvents seen, of tracked pools, stored.
     launchLog: snap.launchLog ?? null,
     trendGate: snap.trendGate ?? null,
+    // MISSED_COINS (lib/missed-coins.mjs): queued, watched, added / known / skipped / failed / dropped, the caps, the gaps, examples; null when off.
+    missedCoins: snap.missedCoins ?? null,
+    // AGE_PROBE (lib/age-probe.mjs): undated tracked coins queued for a deep creation look-up, outcomes, pages, the shared page budget; null when off.
+    ageProbe: snap.ageProbe ?? null,
     // Coins the gate promoted (Discover-only, lib/model.mjs mapHidden): all time, off the map now, parents since (on the map).
     discoverOnly: model.discoverOnlyStats?.() ?? null,
     wordBursts: model.wordBursts?.snapshot?.() ?? null,

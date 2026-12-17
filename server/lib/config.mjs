@@ -120,6 +120,18 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     daily: num("XPOST_DAILY", 3_000, { min: 0, integer: true }),
     newDaily: num("XPOST_NEW_DAILY", 1_000, { min: 0, integer: true }), // of those, at most this many for the New list (0 = no cap of its own)
   };
+  // POST_PUSH=off|shadow|on (lib/post-push.mjs, lib/new-coins.mjs `push`; default shadow): every stored post answer is
+  // announced on the event stream as `post` (its id's digits, and the listed New coins that link it), and the New list is
+  // also built and announced when details, a site text or a post asked between builds arrive (the nudge gap kept), so a
+  // page shows a header about 1 s after it is stored instead of at its next poll. shadow: nothing sent, the would-be
+  // events counted (health narrative.push, newView.push). off: nothing constructed, nothing counted.
+  // POST_RETRY=off|shadow|on (lib/xposts.mjs; default shadow): a post read that failed for a timeout, a network error or a
+  // 5xx may be asked again after 30 s, 2 min, then 10 min (per id), and the ids of a breaker run of such failures once
+  // after the pause; the New list waits for that time instead of asking every 6 s. shadow: the flat 10 min as before, with
+  // what the steps would have saved counted (health narrative.posts.retry). Every retry is an ordinary ask: same line, pace,
+  // day caps and breaker.
+  const postPush = { mode: oneOf("POST_PUSH", "shadow", ["off", "shadow", "on"]) };
+  const postRetry = { mode: oneOf("POST_RETRY", "shadow", ["off", "shadow", "on"]) };
   // Holder facts of the Discover rows (dev and top-10 shares, lib/holders.mjs): off by default. On the free RPC its
   // getTokenLargestAccounts calls were rate limited for minutes (Nov 20) and compete with the indexer for the same
   // endpoint, so rows show the sniper share (from our own trades) only. HOLDERS=1 turns the reads on.
@@ -351,6 +363,16 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   if (topicTagsRaw === "on" && !narrTags.on) errors.push("TOPIC_TAGS=on needs NARRATIVES=on (topic tags are read by the narrative tagger)");
   narrTags.topics = narrTags.on && topicTagsRaw === "on";
   const createdAtProbe = bool("CREATED_AT_PROBE", true);
+  // AGE_PROBE=on|off (lib/age-probe.mjs; default on when CREATED_AT_PROBE is on, else off): a tracked coin with no
+  // creation time (a busy curve the start-up probe gave up on, an ancestor added after start-up) gets one deep look-up of
+  // its curve's oldest signature when it trades or joins the tree: AGE_PROBE_PAGES pages of 1 000 signatures at most, at
+  // most AGE_PROBE_PER_MIN look-ups a minute, one at a time, on the indexer's free RPC lane, its pages counted in
+  // MISSED_COINS_PAGES_DAILY (shared with the missed-coin look-up), stopping AGE_PROBE_RESERVE pages short of it (default a
+  // quarter of it: kept for the missed coins). Not found: the oldest signature read is kept as a lower bound.
+  const ageRaw = get("AGE_PROBE", createdAtProbe ? "on" : "off").toLowerCase();
+  if (!["on", "off", "1", "0", "true", "false", "yes", "no"].includes(ageRaw)) errors.push(`AGE_PROBE=${JSON.stringify(ageRaw)} must be on or off`);
+  const ageProbe = { mode: ["on", "1", "true", "yes"].includes(ageRaw) ? "on" : "off", pages: num("AGE_PROBE_PAGES", 60, { min: 1, max: 1000, integer: true }), perMin: num("AGE_PROBE_PER_MIN", 6, { min: 1, max: 600, integer: true }),
+    reserve: get("AGE_PROBE_RESERVE", "") === "" ? null : num("AGE_PROBE_RESERVE", 0, { min: 0, max: 1_000_000, integer: true }) };
   const livePools = bool("LIVE_POOLS", true);
   // WS_HELIUS=1: the curve stream (new launches and curve trades, about 0.3 MB/s) uses RPC_USER_URL's WebSocket instead of
   // WS_URL, because the public socket drops for long stretches. Helius meters sockets by data (2 credits per 0.1 MB), so
@@ -374,6 +396,32 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     early: { mode: oneOf("TREND_EARLY", "off", ["off", "shadow", "on"]), mcap: num("TREND_EARLY_MCAP", 4000, { min: 0, max: 10_000_000 }), buyers: num("TREND_EARLY_BUYERS", 5, { min: 1, max: 1000, integer: true }),
       perMin: num("TREND_EARLY_PER_MIN", 15, { min: 1, max: 1000, integer: true }), perHour: num("TREND_EARLY_PER_HOUR", 300, { min: 1, max: 10_000, integer: true }) },
     cfg: { minCounted: num("TREND_GATE_BUYERS", 12, { min: 1, max: 1000, integer: true }), minInflowSol: num("TREND_GATE_SOL", 3, { min: 0, max: 10_000 }), windowS: num("TREND_GATE_WINDOW_S", 600, { min: 30, max: 3600, integer: true }), earlyAfterS: num("TREND_GATE_EARLY_S", 0, { min: 0, max: 600, integer: true }), earlySlots: num("TREND_GATE_EARLY_SLOTS", 3, { min: 0, max: 150, integer: true }) } };
+  // MISSED_COINS=off|shadow|on (lib/missed-coins.mjs, default off): coins launched while the curve stream delivered nothing
+  // (an outage, a reconnect) were never learned and their trades dropped. With it, a live trade of a mint (or a pump-amm
+  // pool) the model does not know is queued once (spawns and coins quoted in a listed asset at their first real trade;
+  // plain SOL coins, only with TREND_GATE=on, once MISSED_COINS_BUYERS counted buyers put in MISSED_COINS_SOL SOL within
+  // MISSED_COINS_WINDOW_S of first sight, and later only if created in a known stream gap). "shadow" counts and keeps
+  // examples (health missedCoins), no RPC; "on" adds them through the existing look-up (fetchCoin) on the indexer's free
+  // RPC lane, one at a time, at most MISSED_COINS_PER_MIN look-ups a minute and MISSED_COINS_DAILY a UTC day, the queue
+  // held to MISSED_COINS_QUEUE (oldest dropped), a failure retried after MISSED_COINS_BACKOFF_S doubling, MISSED_COINS_TRIES tries.
+  // MISSED_COINS_GAPS: known outages beside the ones the streams report, "from/to" ISO times, comma separated.
+  // MISSED_COINS_POOL_BUYERS: distinct net-buying wallets an unknown pool needs in the window (its quote mint is not known
+  // before the look-up, so no SOL amount test there).
+  // MISSED_COINS_PROBE_PAGES: pages (1 000 signatures each) a busy root's creation probe may read; MISSED_COINS_PAGES_DAILY:
+  // the deep-probe pages a UTC day, shared with AGE_PROBE (read whatever MISSED_COINS is).
+  const missedGaps = [];
+  for (const part of get("MISSED_COINS_GAPS", "").split(",").map((x) => x.trim()).filter(Boolean)) {
+    const [a, b] = part.split("/").map((x) => Date.parse(x));
+    if (Number.isFinite(a) && Number.isFinite(b) && b > a) missedGaps.push([Math.floor(a / 1000), Math.ceil(b / 1000)]);
+    else errors.push(`MISSED_COINS_GAPS entry ${JSON.stringify(part)} must be <from>/<to> in ISO time, from before to`);
+  }
+  const missedCoins = { mode: oneOf("MISSED_COINS", "off", ["off", "shadow", "on"]), gaps: missedGaps,
+    cfg: { perMin: num("MISSED_COINS_PER_MIN", 20, { min: 1, max: 600, integer: true }), daily: num("MISSED_COINS_DAILY", 3000, { min: 1, max: 100_000, integer: true }),
+      queueMax: num("MISSED_COINS_QUEUE", 500, { min: 1, max: 10_000, integer: true }), tries: num("MISSED_COINS_TRIES", 4, { min: 1, max: 20, integer: true }),
+      backoffS: num("MISSED_COINS_BACKOFF_S", 60, { min: 1, max: 86_400, integer: true }), buyers: num("MISSED_COINS_BUYERS", 12, { min: 1, max: 1000, integer: true }),
+      poolBuyers: num("MISSED_COINS_POOL_BUYERS", 12, { min: 1, max: 1000, integer: true }),
+      sol: num("MISSED_COINS_SOL", 3, { min: 0, max: 10_000 }), windowS: num("MISSED_COINS_WINDOW_S", 600, { min: 30, max: 3600, integer: true }) },
+    probePages: num("MISSED_COINS_PROBE_PAGES", 60, { min: 4, max: 1000, integer: true }), pagesDaily: num("MISSED_COINS_PAGES_DAILY", 5000, { min: 0, max: 1_000_000, integer: true }) };
   // STORY_GATE=off|shadow|on (lib/story-gate.mjs, default off): which Discover stories are drawing real buyers now, over 30
   // min: STORY_GATE_BUYERS counted buyers, STORY_GATE_LIFT times their normal (the median 30-min window of the prior 24 h,
   // never below 3), STORY_GATE_SOL capped net inflow, and 2+ coins with 5+ buyers or STORY_GATE_WORD_CREATORS creators
@@ -618,5 +666,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

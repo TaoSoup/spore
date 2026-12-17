@@ -605,6 +605,31 @@ test("stories: a waking family whose chosen post may be shown joins that post's 
   w.close();
 });
 
+test("POST_PUSH: a post stored after a stories build is in the body read once postStored settles; a post no body shows builds nothing", async () => {
+  const w = world();
+  const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
+  const T0 = K0 * B, X = idAt(T0 - 600, 1);
+  const E = [0, 1, 2].map((i) => w.coin(mintN(190 + i), `E${i}`));
+  for (const m of E.slice(0, 2)) w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: null, description: null, twitter: `https://x.com/a/status/${X}`, telegram: null, website: null, fetchedAt: 1, ok: true });
+  for (let i = 0; i < 51; i++) w.trade(E[i % 3], `w${i}`, T0 + i);
+  const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "old words", flagged: false }]]);
+  const posts = { peek: (id) => records.get(id) ?? null, canQueue: () => "cached", want: () => "cached", state: () => "idle", snapshot: () => ({}), start() {}, stop() {} };
+  w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
+  w.clock.t = (T0 + 100) * 1000;
+  const b0 = await w.rows.stories("1h", { stale: true });
+  assert.equal(b0.cards[0].post.text, "old words");
+  assert.equal(w.rows.postStored("1990000000000000777"), null, "no body shows it");
+  records.set(X, { id: X, state: "ok", handle: "poster", text: "new words", flagged: false });
+  assert.equal(await w.rows.stories("1h", { stale: true }), b0, "without it the snapshot's body is served unchanged");
+  const p = w.rows.postStored(X);
+  assert.ok(p && typeof p.then === "function");
+  await p;
+  const b1 = await w.rows.stories("1h", { stale: true });
+  assert.equal(b1.cards[0].post.text, "new words", "the read on the event finds the post");
+  assert.deepEqual(w.rows.snapshot().postPush, { asked: 2, shown: 1, builds: 1, errors: 0 });
+  w.close();
+});
+
 test("stories with post lines: a listed card that shows a post offers it with its coins (the one that links it first), and carries `line` from the next build; nothing else changes", async () => {
   const { PostLines } = await import("../lib/post-lines.mjs");
   const w = world();

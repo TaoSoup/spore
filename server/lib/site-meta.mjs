@@ -332,6 +332,17 @@ export class SiteMeta {
     this.stats = { asked: 0, queued: 0, calls: 0, ok: 0, empty: 0, placeholder: 0, unreachable: 0, refused: 0, busy: 0, budget: 0, hostCap: 0, domainBusy: 0, errors: 0, pruned: 0, lastError: null, lastMs: null, maxMs: 0 };
     this.recent = []; // the last SITE_RING stored texts { url, host, state, text }
     this.countsAt = 0; this.counts = null;
+    this.storedListeners = []; // addStored: told `(url, state)` after each stored read (the New list, POST_PUSH)
+  }
+  /**
+   * Adds `fn(url, state)`, told after every read is stored (whatever its state), in the order added; returns its remover.
+   * A listener that throws is skipped; the read stays stored. (POST_PUSH: the New list is built again at once while
+   * read, instead of at its next ask, when a listed coin's site text came.)
+   */
+  addStored(fn) {
+    if (typeof fn !== "function") return () => {};
+    this.storedListeners.push(fn);
+    return () => { const i = this.storedListeners.indexOf(fn); if (i >= 0) this.storedListeners.splice(i, 1); };
   }
   #day() { return Math.floor(this.now() / DAY_MS); }
   #nowS() { return Math.floor(this.now() / 1000); }
@@ -457,6 +468,7 @@ export class SiteMeta {
     try { this.db?.siteSet?.(rec); } catch (e) { this.log.warn?.(`sites: ${host} not stored: ${String(e?.message ?? e).slice(0, 160)}`); }
     this.recent.push({ url, host: rec.host, state, text: rec.text, at: nowS });
     while (this.recent.length > SITE_RING) this.recent.shift();
+    for (const fn of this.storedListeners) { try { fn(url, state); } catch { /* a listener never undoes the read */ } }
   }
   /** Health: the day's count, the line, what was read since the start, the stored pages by state (counted at most once a minute) and the last reads. */
   snapshot() {

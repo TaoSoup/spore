@@ -261,7 +261,7 @@ export class GroupRows {
             if (x.all.has(mint) || pool.has(mint)) continue;
             const k = fold(this.model.mints.get(mint)?.name), cc = this.model.coins.get(mint);
             if (!cc || x.keys.has(k)) continue; // a coin of the card's names is the same-name path's
-            const at = cc.createdAt ?? null, seen = at === null ? this.rows.firstSeen?.get(mint) ?? null : null;
+            const at = cc.createdAt ?? null, seen = at === null ? (this.rows.firstSeenKnown ? this.rows.firstSeenKnown(mint) : this.rows.firstSeen?.get(mint) ?? null) : null;
             pool.set(mint, { mint, key: k, tick: s, c: cc, row: null, at, seen, born: at ?? seen, ring: null, gap: false, usd: 0, last: 0, top3Pct: null, buyers: null, broad: null, live: false, trading: false, d: null, reasons: [] });
           }
         }
