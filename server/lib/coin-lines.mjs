@@ -50,16 +50,13 @@ export const COIN_LINE_SHOWN = 3;
  * stated). Dec 4: short and plain under the coin's name ("Bonk Cat: No story yet"), from "No story stated in its name,
  * description or post". */
 export const NO_STORY = "No story yet";
-/** The header of a card whose coins state no story, after their count: "3 coins, no story yet" (noStoryMany). */
-export const NO_STORY_MANY = "coins, no story yet";
-/** The header of a card of `n` coins that state no story: "3 coins, no story yet". */
-export const noStoryMany = (n) => `${Number.isInteger(n) && n >= 2 ? n : "Several"} ${NO_STORY_MANY}`;
 /** How a coin's line starts while what it has was not read by the model yet ("Not read yet: its description"). */
 export const NOT_READ = "Not read yet";
 /** The header of a card whose coins have something, none of it read by the model yet. */
 export const NO_STORY_UNREAD = "Not read yet: what these coins say";
-// The names these lines had before ("Name only: ..."), kept for callers: they are the lines above now.
-export const NAME_ONLY = NO_STORY, NAME_ONLY_MANY = NO_STORY_MANY, NAME_ONLY_UNREAD = NO_STORY_UNREAD, NAME_ONLY_SOME = NO_STORY_MANY;
+// The names these lines had before ("Name only: ..."), kept for callers: they are the lines above now. No counted
+// header is left (owner, Dec 18: "3 coins, no story yet" and "6 new coins named for this word" are gone).
+export const NAME_ONLY = NO_STORY, NAME_ONLY_UNREAD = NO_STORY_UNREAD;
 export const SOURCES = Object.freeze(["description", "picture", "post", "name"]);
 
 const hasWords = (s) => typeof s === "string" && /[\p{L}\p{N}]/u.test(s);
@@ -383,8 +380,8 @@ export function linkFact(f) {
  * chips: ["ai", "coin_line"], keys, of }`, a quote `{ kind: "thin", by: "server", quote: true, chips: ["coin_line"],
  * of }` (`of`: `{ mint, symbol }` of that coin, so the page can say whose line it is). No such coin: one row keeps its
  * own "No story stated" / "Not read yet" line; several get their shared name (sharedWord, else the title, the family's
- * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else "N coins, no story
- * yet" (noStoryMany, N the rows given). A filed line ("Filed under: ...", COIN_LINE_FALLBACK=on) is name only: one row
+ * ticker, the first coin's name) with NO_STORY_UNREAD when what they have was not read yet, else NO_STORY (never a
+ * count: owner, Dec 18). A filed line ("Filed under: ...", COIN_LINE_FALLBACK=on) is name only: one row
  * keeps it with the "ai_group" chip, several read it as NO_STORY. A line
  * that describes a picture (lineVisual) is never chosen. "ai_group" is added for a grouping
  * a model made (`grouped`). `from` (a Set of mints, or null for every row): only those rows' lines may head the card
@@ -424,7 +421,7 @@ export function headerLine(rows, { keep = null, title = null, familySymbol = nul
   // a filed line counts as NO_STORY here: the card of several coins shows its narrative already (header as without it)
   const h = list.map((r) => (r.storyLine.filed === true ? NO_STORY : r.storyLine.happened));
   // every coin not read yet (or with nothing at all), at least one not read: "Not read yet"; else "No story stated"
-  const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : noStoryMany(list.length);
+  const happened = h.some((x) => x.startsWith(NOT_READ)) && h.every((x) => x === NO_STORY || x.startsWith(NOT_READ)) ? NO_STORY_UNREAD : NO_STORY;
   return { mint: null, line: { subject, happened, kind: "thin", by: "server", quote: false, chips: g } };
 }
 
@@ -639,38 +636,6 @@ export function honestFact(fact, kind = null) {
   // k 2 is also a post that can never be read (refused, deleted: linkFact's "cannot be read"): no "yet" for that one
   const text = k === 1 || k === 5 ? fact.text : k === 2 && !/cannot be read$/u.test(fact.text) ? NO_STORY_TOLD_YET : NO_STORY_TOLD;
   return { k, text, ...(kind ? { linkKind: kind.kind, link: kind.text } : null) };
-}
-
-/**
- * The header of a card led by a burst of one word (lib/stories.mjs `card.burst`, BURST_LINKS) while nothing has read its
- * coins: counts only, `{ subject: the word (`burst.word`, else the stem), happened: "6 new coins named for this word within 9 min, from 5 deployers", kind:
- * "thin", by: "server", quote: false, chips: ["burst"] }` ("within N min": from the first to the last of their launch times,
- * left out when fewer than two are known). null when there is no stem or fewer than two coins carry it by name.
- * A model's line (a post's, a group line, a story header) takes its place once stored.
- */
-export function burstHeader(burst) {
-  // the word as the coins wrote it (lib/burst-links.mjs shownWord); the stem is only a key and often no word (christma, trend)
-  const shown = typeof burst?.word === "string" && burst.word ? burst.word : burst?.stem;
-  const stem = typeof shown === "string" ? cleanField(cleanText(shown, SUBJECT_MAX)) : "";
-  const named = Number(burst?.named) || 0, deps = Number(burst?.deployers) || 0;
-  if (!stem || named < 2) return null;
-  const span = Number.isFinite(burst?.spanS) && burst.spanS >= 0 ? ` within ${Math.max(1, Math.ceil(burst.spanS / 60))} min` : "";
-  const from = deps >= 2 ? `, from ${deps} deployers` : "";
-  return { subject: stem, happened: `${named} new coins named for this word${span}${from}`, kind: "thin", by: "server", quote: false, chips: ["burst"] };
-}
-
-/**
- * The header of a card led by the same name and ticker (lib/stories.mjs `card.twin`, SAME_NAME=on) while no coin of it
- * has a line that says more than its name: `{ subject: the name as written, happened: "3 coins with this name and
- * ticker, from 2 deployers", kind: "thin", by: "server", quote: false, chips: [] }` ("from 1 deployer" for one, left out
- * when none is known). null without a name or with fewer than two coins. A model's line or a quote keeps its place.
- */
-export function twinHeader(twin) {
-  const name = typeof twin?.name === "string" ? cleanField(cleanText(twin.name, SUBJECT_MAX)) : "";
-  const n = Number(twin?.coinsN) || 0, deps = Number(twin?.deployers) || 0;
-  if (!name || n < 2) return null;
-  const from = deps >= 2 ? `, from ${deps} deployers` : deps === 1 ? ", from 1 deployer" : "";
-  return { subject: name, happened: `${n} coins with this name and ticker${from}`, kind: "thin", by: "server", quote: false, chips: [] };
 }
 
 /**

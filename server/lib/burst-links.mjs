@@ -3,7 +3,7 @@
 //
 // - BurstBook (memory only, a restart starts it empty): which word stems are bursting now. It reads lib/word-bursts.mjs
 //   (every launch's name stems, the dropped plain SOL launches included, and the launches per minute) and the name
-//   baseline (lib/name-counts.mjs Baseline, WAVES=shadow: 30 days of launches minus the last 24 h). With n distinct
+//   baseline (lib/name-counts.mjs Baseline, always counted: 30 days of launches minus the last 24 h). With n distinct
 //   creators of a stem in the last `windowS`, N all launches in that window, share the baseline share of the stem's
 //   written forms (stemForms: stem, plurals, -ing/-ed forms; +0.5 prior, as the waves) and e = share x N, a stem is a burst when
 //     share <= maxShare (a word common over the baseline never links, whatever its burst),

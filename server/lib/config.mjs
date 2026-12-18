@@ -19,8 +19,38 @@ export const DEFAULT_RATES = { api: [300, 60_000], img: [6000, 60_000], rpc: [60
 // A flag wins over the environment, as that prefix did; other arguments are ignored, as before.
 export const FLAG_VARS = { "--backfill-limit": "BACKFILL_LIMIT" };
 
+/**
+ * Settings the server no longer reads (owner decisions, Dec 18): still set in an env file, each is ignored with one
+ * warning line (returned in `warnings`, logged by index.mjs), never an error, so an older env file keeps starting the
+ * server. Name -> why it is gone.
+ */
+export const RETIRED_SETTINGS = Object.freeze({
+  NARRATIVE_KEY_FILE: "the Claude API paths were deleted; the local model (NARRATIVE_LOCAL) is the only model path",
+  NARRATIVE_KEY: "the Claude API paths were deleted",
+  NARRATIVE_MODEL: "the Claude API paths were deleted; the model is NARRATIVE_LOCAL_MODEL",
+  NARRATIVE_DAILY_USD: "the Claude spend cap was deleted with the Claude API paths",
+  NARRATIVE_IN_USD_PER_M: "model prices were deleted with the Claude API paths",
+  NARRATIVE_OUT_USD_PER_M: "model prices were deleted with the Claude API paths",
+  NARRATIVE_BATCH_MODEL: "the Claude API paths were deleted; first reads use NARRATIVE_LOCAL_MODEL",
+  NARRATIVE_BATCH_IN_USD_PER_M: "model prices were deleted with the Claude API paths",
+  NARRATIVE_BATCH_OUT_USD_PER_M: "model prices were deleted with the Claude API paths",
+  NARRATIVE_CAREFUL_SHARE: "the careful reads' share of the Claude spend cap was deleted; careful reads settle every quorum disagreement",
+  ANTHROPIC_CUSTOM_HEADERS: "no Anthropic client is made any more",
+  POST_LINES_LOCAL: "post lines always go to the local model now",
+  STORY_HEADERS_LOCAL: "story headers always go to the local model now",
+  STORY_GATE: "the story gate was retired; its table story_gate is kept",
+  STORY_GATE_BUYERS: "the story gate was retired",
+  STORY_GATE_LIFT: "the story gate was retired",
+  STORY_GATE_SOL: "the story gate was retired",
+  STORY_GATE_WORD_CREATORS: "the story gate was retired (burst links use BURST_MIN_CREATORS)",
+  WAVES: "the name-wave recording was retired; its wave_* tables are kept, and the launch ring and name counts always run",
+});
+
 export function loadConfig(env = process.env, { here = process.cwd(), argv = [] } = {}) {
   const errors = [];
+  // one line per setting that is set but no longer read (RETIRED_SETTINGS) or read differently now: never an error
+  const warnings = [];
+  for (const [k, why] of Object.entries(RETIRED_SETTINGS)) if (env[k] !== undefined && env[k] !== "") warnings.push(`${k} is no longer read and is ignored: ${why}`);
   for (const arg of argv) {
     const eq = arg.indexOf("="), flag = eq < 0 ? arg : arg.slice(0, eq);
     if (!Object.hasOwn(FLAG_VARS, flag)) continue;
@@ -168,49 +198,88 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     mode: oneOf("HEADER_NOW", "off", ["off", "shadow", "on"]),
     max: num("HEADER_NOW_MAX", 20_000, { min: 100, max: 200_000, integer: true }),
   };
+  // STORY_INDEX=off|shadow (lib/story-index.mjs; default off; needs READ_ALL shadow or on; "on" is slice 5's and runs as
+  // shadow): stories grown launch by launch from hard links only (same post, quoted post, same article url, a member's
+  // mint or a ticker naming one live story), word links logged as candidates, every join kept with its reason and
+  // reversible (scripts/story-undo.mjs), an outcome row per launch; tables sx_* only, nothing shown (health storyIndex).
+  // Kept STORY_INDEX_KEEP_DAYS, at most STORY_INDEX_MAX_ROWS rows per table; a ticker joins only a story active in the
+  // last STORY_INDEX_RECENT_H; a join after STORY_INDEX_CHAPTER_H quiet starts a chapter.
+  const storyIndex = {
+    mode: oneOf("STORY_INDEX", "off", ["off", "shadow", "on"]),
+    keepDays: num("STORY_INDEX_KEEP_DAYS", 7, { min: 1, max: 30 }),
+    maxRows: num("STORY_INDEX_MAX_ROWS", 500_000, { min: 1_000, max: 10_000_000, integer: true }),
+    recentH: num("STORY_INDEX_RECENT_H", 6, { min: 1, max: 168 }),
+    chapterH: num("STORY_INDEX_CHAPTER_H", 6, { min: 1, max: 168 }),
+    // BORROWED_POST=on|off (lib/borrowed-post.mjs; default on): a "post" join of a coin with no shared word and an own
+    // separate site is held (a candidate row; health storyIndex.borrowedPost). Inside the shadow index only while
+    // STORY_CARDS is off.
+    borrowedPost: oneOf("BORROWED_POST", "on", ["on", "off"]),
+  };
+  // STORY_CARDS=off|shadow|on (lib/story-cards.mjs; default off; needs STORY_INDEX shadow and READ_ALL, else nothing runs):
+  // the story index on Discover's cards: New groups by its story (x:) too, a card says "Also: ..." and "Earlier: ...", its
+  // earlier coins under "Show all"; Trending joins a story's cards. shadow: counted (health storyCards), the page unchanged.
+  const storyCards = { mode: oneOf("STORY_CARDS", "off", ["off", "shadow", "on"]) };
+  // STORY_LOGO=off|shadow|on (lib/story-logo.mjs; default off; needs STORY_INDEX): logo links in the story index, after
+  // its five rules: logo_url (the logo address names another coin's mint or wraps its logo address) and logo_hash (the
+  // 64 px thumbnail's pHash within STORY_LOGO_MAX_DIST bits of an earlier coin's; junk, same-creator, default-picture and
+  // chaining guards). shadow: candidate rows only; on: joins (the index itself is still shadow: nothing shown). Health
+  // storyIndex.logo. STORY_LOGO_WAIT_S: on, how long a launch that would start a story waits for its hash;
+  // STORY_LOGO_HOURS: launches kept for matching (and the one-time seed from coin_file when sx_logos is empty).
+  const storyLogo = {
+    mode: oneOf("STORY_LOGO", "off", ["off", "shadow", "on"]),
+    maxDist: num("STORY_LOGO_MAX_DIST", 0, { min: 0, max: 4, integer: true }),
+    waitS: num("STORY_LOGO_WAIT_S", 20, { min: 0, max: 120 }),
+    hours: num("STORY_LOGO_HOURS", 72, { min: 1, max: 168 }),
+  };
+  // OUTCOME_LOG=off|shadow (lib/outcome-log.mjs; smart-filter plan S2 + S3; default off): what became of the coins Spore
+  // shows (first on New, Trending or a story card, per surface), from the live trade stream; table outcome_rows only,
+  // nothing shown (health outcomeLog). The DEAD_* thresholds are provisional (to be set from the recorded data).
+  const outcomeLog = {
+    mode: oneOf("OUTCOME_LOG", "off", ["off", "shadow"]),
+    keepDays: num("OUTCOME_LOG_KEEP_DAYS", 90, { min: 1, max: 365 }),
+    closeH: Number(oneOf("OUTCOME_LOG_CLOSE_H", "24", ["24", "72"])),
+    maxOpen: num("OUTCOME_LOG_MAX_OPEN", 30_000, { min: 100, max: 200_000, integer: true }),
+    maxRows: num("OUTCOME_LOG_MAX_ROWS", 1_000_000, { min: 1_000, max: 10_000_000, integer: true }),
+    deadHeldPct: num("OUTCOME_LOG_DEAD_HELD_PCT", 7, { min: 0, max: 100 }),
+    deadQuietMin: num("OUTCOME_LOG_DEAD_QUIET_MIN", 30, { min: 1, max: 1_440 }),
+    deadHolders: num("OUTCOME_LOG_DEAD_HOLDERS", 5, { min: 0, max: 100_000, integer: true }),
+    selfView: oneOf("OUTCOME_LOG_SELF_VIEW", "off", ["off", "on"]),
+    wide: oneOf("OUTCOME_LOG_WIDE", "off", ["off", "on"]),
+  };
   // Holder facts of the Discover rows (dev and top-10 shares, lib/holders.mjs): off by default. On the free RPC its
   // getTokenLargestAccounts calls were rate limited for minutes (Nov 20) and compete with the indexer for the same
   // endpoint, so rows show the sniper share (from our own trades) only. HOLDERS=1 turns the reads on.
   const holders = bool("HOLDERS", false);
   // Narrative tags (lib/narrtags.mjs): a language model files coins under short story titles for the Discover story
-  // cards. Off by default. It runs only with NARRATIVES=on, a readable NARRATIVE_KEY_FILE (none with NARRATIVE_LOCAL=on)
-  // and a model whose price is known (its own table, or both NARRATIVE_*_USD_PER_M); otherwise the server behaves as without it. The key itself
-  // is read only by lib/narrtags.mjs when it makes its client; here the file is checked, and no message carries it.
-  const narrKeyFile = get("NARRATIVE_KEY_FILE", "") || null;
-  if (narrKeyFile) { try { accessSync(narrKeyFile, FS.R_OK); } catch (e) { errors.push(`NARRATIVE_KEY_FILE=${JSON.stringify(narrKeyFile)} is not a readable file (${e.code ?? "error"})`); } }
-  if (env.NARRATIVE_KEY !== undefined && env.NARRATIVE_KEY !== "") errors.push("NARRATIVE_KEY is not read from the environment: put the key in a file and set NARRATIVE_KEY_FILE to its path");
+  // cards. Off by default. It runs only with NARRATIVES=on, on the local model (NARRATIVE_LOCAL below: the only model
+  // path since Dec 18, when every Claude API path, key file, price and spend cap was deleted).
   const narrTags = {
     on: oneOf("NARRATIVES", "off", ["off", "on"]) === "on",
-    keyFile: narrKeyFile,
-    model: get("NARRATIVE_MODEL", "claude-haiku-5-5"),
-    dailyUsd: num("NARRATIVE_DAILY_USD", 1, { min: 0, max: 1_000 }),
     minBuyers: num("NARRATIVE_MIN_BUYERS", 10, { min: 1, max: 100_000, integer: true }),
-    // The price of a model lib/narrtags.mjs has no price for (USD per million tokens; both or neither).
-    inUsdPerM: get("NARRATIVE_IN_USD_PER_M", "") ? num("NARRATIVE_IN_USD_PER_M", 0, { min: 0, max: 10_000 }) : null,
-    outUsdPerM: get("NARRATIVE_OUT_USD_PER_M", "") ? num("NARRATIVE_OUT_USD_PER_M", 0, { min: 0, max: 10_000 }) : null,
     // NARRATIVE_IMAGES=on sends each coin's picture (its logo, the PNG thumbnail of NARRATIVE_IMAGE_PX: 128 or 256) with
     // its text; a 256 px picture is about 90 input tokens (pixels / 750). Off: the requests are those without pictures.
     images: oneOf("NARRATIVE_IMAGES", "off", ["off", "on"]) === "on",
     imagePx: Number(oneOf("NARRATIVE_IMAGE_PX", "256", ["128", "256"])),
   };
-  if ((narrTags.inUsdPerM == null) !== (narrTags.outUsdPerM == null)) errors.push("NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M must be set together");
-  // NARRATIVE_LOCAL=off|fallback|on (lib/local-model.mjs, default off): the tagger's coin reads (the quick, second and
-  // careful reads; never post lines or story headers) go to a model on this machine through Ollama: "on" every one (no
-  // key file needed), "fallback" only while Claude refuses the account for billing or auth (back to Claude when it
-  // answers again, tried every 10 min). Local answers cost $0 and stay out of the day's cap. NARRATIVE_LOCAL_URL must be
-  // an http(s) URL on a loopback host, so coin text never leaves the machine this way; NARRATIVE_LOCAL_TIMEOUT_MS is its
-  // own (requests queue on one GPU). It needs NARRATIVES=on. Off: every request, stored row and health field as without it.
+  // NARRATIVE_LOCAL=on (lib/local-model.mjs; the default with NARRATIVES=on): every model request (the tagger's quick,
+  // second and careful reads, post lines, story headers, topics, themes) goes to the local model, the only model path.
+  // "fallback" (it meant: only while Claude refused the account) and "off" are read as "on" with a warning while
+  // NARRATIVES=on. NARRATIVE_LOCAL_URL must be an http(s) URL on a loopback host: a model server on this machine, or the
+  // local end of a tunnel to a GPU elsewhere (then coin text leaves the machine through that tunnel).
+  // NARRATIVE_LOCAL_TIMEOUT_MS is its own (requests queue on one GPU). Nothing is priced.
   // NARRATIVE_LOCAL_API=ollama|openai (default ollama): how the local model is asked. openai: an OpenAI-compatible
   // server on this machine (llama.cpp llama-server, lib/local-openai.mjs; default URL http://127.0.0.1:8090), with
   // NARRATIVE_LOCAL_TUNE=on|off (default on): the tagger's coin reads go out in the measured fast shape (one entry per
   // coin, one shape per kind, short keys, no empty fields, the same-new note; docs/LOCAL-OPENAI-RUNTIME.md); every other
   // request (post lines, story headers, topics, themes) as it is. With ollama NARRATIVE_LOCAL_TUNE is not read.
-  const narrLocalRaw = oneOf("NARRATIVE_LOCAL", "off", LOCAL_MODES);
+  const narrLocalSet = oneOf("NARRATIVE_LOCAL", narrTags.on ? "on" : "off", LOCAL_MODES);
+  if (narrTags.on && narrLocalSet !== "on") warnings.push(`NARRATIVE_LOCAL=${narrLocalSet} is read as on (the local model is the only model path since the Claude API paths were deleted)`);
+  const narrLocalRaw = narrTags.on ? "on" : narrLocalSet;
   const narrLocalApi = oneOf("NARRATIVE_LOCAL_API", "ollama", LOCAL_APIS);
   const narrLocalTune = oneOf("NARRATIVE_LOCAL_TUNE", "on", ["on", "off"]);
   if (narrLocalRaw !== "off" && !narrTags.on) errors.push(`NARRATIVE_LOCAL=${narrLocalRaw} needs NARRATIVES=on (the local model reads coins for the narrative tagger)`);
   const narrLocalUrlRaw = get("NARRATIVE_LOCAL_URL", narrLocalApi === "openai" ? DEFAULT_OPENAI_URL : DEFAULT_LOCAL_URL), narrLocalUrl = loopbackOrigin(narrLocalUrlRaw);
-  if (!narrLocalUrl) errors.push(`NARRATIVE_LOCAL_URL must be an http(s) URL on this machine (host 127.0.0.1, localhost or [::1], no path), so coin text never leaves it`);
+  if (!narrLocalUrl) errors.push(`NARRATIVE_LOCAL_URL must be an http(s) URL on a loopback host (127.0.0.1, localhost or [::1], no path): a model server on this machine or the local end of a tunnel`);
   const narrLocalModel = get("NARRATIVE_LOCAL_MODEL", narrLocalApi === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_LOCAL_MODEL);
   if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/.test(narrLocalModel)) errors.push("NARRATIVE_LOCAL_MODEL must be a local model name (letters, digits and . _ : / -)");
   narrTags.local = {
@@ -222,31 +291,33 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     numCtx: num("NARRATIVE_LOCAL_CTX", DEFAULT_LOCAL_CTX, { min: 2_048, max: 131_072, integer: true }),
     timeoutMs: num("NARRATIVE_LOCAL_TIMEOUT_MS", DEFAULT_LOCAL_TIMEOUT_MS, { min: 5_000, max: 1_800_000, integer: true }),
   };
+  // LOCAL_FAST=off|on (default off; local/qwen-usage-review-2026-12-18.md changes 1-3): while a request goes to the local
+  // model, post lines and story headers drop their slow pacing (2 a minute, 20 s fill; 20 headers an hour) for a 2 s fill
+  // and no minute or hour limit (the route's serial queue sends one at a time); first reads fill 1 s, careful reads go
+  // after 3 s (3 coins) or 30 s at most; a local network / 5xx failure pauses at most 60 s and /props is probed every
+  // 15 s (resume when it answers); after 2 minutes with no OK answer no coin joins a story by name alone. It needs
+  // NARRATIVES=on (the local model). Off: the object is the one without it.
+  const localFastRaw = oneOf("LOCAL_FAST", "off", ["off", "on"]);
+  if (localFastRaw === "on" && narrTags.local.mode === "off") errors.push("LOCAL_FAST=on needs NARRATIVES=on (it paces requests to the local model)");
+  if (localFastRaw === "on" && narrTags.local.mode !== "off") narrTags.local.fast = true;
   // NARRATIVE_BATCH=off|on (docs/BURST-BATCH-SPEC.md P2, default off): a coin's first read goes with the coins of its
-  // Discover card (a burst, a post, a story) in one request to NARRATIVE_BATCH_MODEL, without pictures, which also writes
-  // one line for the group; the careful read (NARRATIVE_MODEL, with pictures when NARRATIVE_IMAGES=on) then only re-reads
-  // a listed card's steady lead coin and a listed coin bought by NARRATIVE_CAREFUL_BUYERS+ wallets in the 30 minutes before
-  // a check at least NARRATIVE_CAREFUL_AFTER_S (and 30 minutes) after its first read, and stops at NARRATIVE_CAREFUL_SHARE of the day's cap. One cap (NARRATIVE_DAILY_USD) for both. The batch
-  // model's price is its own (lib/narrtags.mjs PRICES, or both NARRATIVE_BATCH_*_USD_PER_M): NARRATIVE_*_USD_PER_M never
-  // prices it. Off: the requests and the queue are those without it.
+  // Discover card (a burst, a post, a story) in one request, without pictures, which also writes one line for the
+  // group; the careful read (with pictures when NARRATIVE_IMAGES=on) then only re-reads a listed card's steady lead coin
+  // and a listed coin bought by NARRATIVE_CAREFUL_BUYERS+ wallets in the 30 minutes before a check at least
+  // NARRATIVE_CAREFUL_AFTER_S (and 30 minutes) after its first read. Off: the requests and the queue are those without it.
   narrTags.batch = {
     on: oneOf("NARRATIVE_BATCH", "off", ["off", "on"]) === "on",
-    model: get("NARRATIVE_BATCH_MODEL", "claude-haiku-5-5"),
     size: num("NARRATIVE_BATCH_SIZE", 16, { min: 4, max: 20, integer: true }),
-    inUsdPerM: get("NARRATIVE_BATCH_IN_USD_PER_M", "") ? num("NARRATIVE_BATCH_IN_USD_PER_M", 0, { min: 0, max: 10_000 }) : null,
-    outUsdPerM: get("NARRATIVE_BATCH_OUT_USD_PER_M", "") ? num("NARRATIVE_BATCH_OUT_USD_PER_M", 0, { min: 0, max: 10_000 }) : null,
     carefulBuyers: num("NARRATIVE_CAREFUL_BUYERS", 25, { min: 1, max: 100_000, integer: true }),
     carefulAfterS: num("NARRATIVE_CAREFUL_AFTER_S", 1800, { min: 0, max: 86_400, integer: true }),
-    carefulShare: num("NARRATIVE_CAREFUL_SHARE", 0.5, { min: 0, max: 1 }),
   };
-  if ((narrTags.batch.inUsdPerM == null) !== (narrTags.batch.outUsdPerM == null)) errors.push("NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M must be set together");
   // NARRATIVE_QUORUM=off|on (docs/BURST-BATCH-SPEC.md "Quorum", default off): every batched first read is followed by a
-  // second cheap read of the same coin (the batch model, the plain first-read instructions, card-mates in different
-  // requests); the answer stands only when both agree, otherwise the coin is unsure (linked to no story) and goes to the
-  // careful read, inside NARRATIVE_CAREFUL_SHARE. It needs NARRATIVE_BATCH=on. Off: exactly the reads without it.
+  // second read of the same coin (the plain first-read instructions, card-mates in different requests); the answer
+  // stands only when both agree, otherwise the coin is unsure (linked to no story) and goes to the careful read, which
+  // settles it. It needs NARRATIVE_BATCH=on. Off: exactly the reads without it.
   // NARRATIVE_QUORUM_FAST=off|on (docs/TAG-SPEED-SPEC.md, default off): a coin's second read goes as soon as it waits
   // (no fill wait), in a lane of its own beside the serial pump: up to QUORUM_FAST_INFLIGHT requests in flight, at least
-  // QUORUM_FAST_GAP_MS between sends, the same day's cap, spend ledger and pauses. It needs NARRATIVE_QUORUM=on. Off:
+  // QUORUM_FAST_GAP_MS between sends, the same pauses. It needs NARRATIVE_QUORUM=on. Off:
   // every request, stored row and health field is the one without it.
   const quorumFastRaw = oneOf("NARRATIVE_QUORUM_FAST", "off", ["off", "on"]);
   narrTags.quorum = { on: oneOf("NARRATIVE_QUORUM", "off", ["off", "on"]) === "on", fast: false };
@@ -260,13 +331,8 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const narrTimingRaw = oneOf("NARRATIVE_TIMING", "off", ["off", "on"]);
   if (narrTimingRaw === "on" && !narrTags.on) errors.push("NARRATIVE_TIMING=on needs NARRATIVES=on (the timing log follows the narrative tagger)");
   narrTags.timing = narrTags.on && narrTimingRaw === "on";
-  // The Anthropic SDK adds the headers of ANTHROPIC_CUSTOM_HEADERS to every request and no option turns that off, so
-  // the tagger does not run beside it. (ANTHROPIC_BASE_URL and ANTHROPIC_LOG need no check: lib/narrtags.mjs fixes the
-  // host and the logging in code.) The value is never echoed.
-  if (narrTags.on && env.ANTHROPIC_CUSTOM_HEADERS) errors.push("ANTHROPIC_CUSTOM_HEADERS is set in the environment: unset it to run with NARRATIVES=on (its headers would go out with every narrative request)");
   // POST_LINES=off|on (lib/post-lines.mjs, default off): one model-written "subject: what happened" line per starting
-  // post on Discover. It runs only when the narrative tags run too (NARRATIVES=on, the key file, a priced model): the
-  // same model, the same key file and the same day's spend (NARRATIVE_DAILY_USD covers both together).
+  // post on Discover. It runs only when the narrative tags run too (NARRATIVES=on), on the same local model.
   const postLines = { on: oneOf("POST_LINES", "off", ["off", "on"]) === "on" };
   // POST_LINES_KEEP=off|on (lib/post-lines.mjs, default off): a line that passed the checks but kept none of its post's
   // numbers, or none of its 2+ names, is asked once more alone with them named; the second line is used only when it
@@ -275,7 +341,7 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   if (keepRaw === "on" && !postLines.on) errors.push("POST_LINES_KEEP=on needs POST_LINES=on (it re-asks post lines)");
   if (postLines.on && keepRaw === "on") postLines.keep = true; // off: the object is the one without the setting
   // STORY_LINKS=off|shadow|on (docs/STORY-LINKS-SPEC.md, default off): the tagger also reads each coin's named things
-  // and joke tickers (lib/entities.mjs) in the same request, inside the same day's spend; "shadow" records the linked
+  // and joke tickers (lib/entities.mjs) in the same request; "shadow" records the linked
   // grouping beside the page's, "on" shows it. It needs NARRATIVES=on. Off: every request is the one without it.
   const storyLinksRaw = oneOf("STORY_LINKS", "off", ["off", "shadow", "on"]);
   if (storyLinksRaw !== "off" && !narrTags.on) errors.push(`STORY_LINKS=${storyLinksRaw} needs NARRATIVES=on (story links read named things with the narrative tagger)`);
@@ -289,20 +355,6 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const thinRaw = oneOf("STORY_HEADERS_THIN", "off", ["off", "on"]), checksRaw = oneOf("STORY_HEADERS_CHECKS", "off", ["off", "on"]);
   for (const [k, v] of [["STORY_HEADERS_THIN", thinRaw], ["STORY_HEADERS_CHECKS", checksRaw]]) if (v === "on" && storyLinks.mode !== "on") errors.push(`${k}=on needs STORY_LINKS=on (story headers are written only then)`);
   const storyHeaders = { thin: storyLinks.mode === "on" && thinRaw === "on", checks: storyLinks.mode === "on" && checksRaw === "on" };
-  // POST_LINES_LOCAL=off|on and STORY_HEADERS_LOCAL=off|on (lib/post-lines.mjs, lib/story-headers.mjs, default off):
-  // post lines / story headers also go to the local model, on the tagger's NARRATIVE_LOCAL route: with "fallback" only
-  // while Claude refuses the account (they switch with the coin reads), with "on" always. A local request uses the
-  // local instructions (LOCAL_SYSTEM_TEXT), passes the same checks, is paid nothing and is stored under the local
-  // model's name (a line's model, a header's by "local", which Claude rewrites once it answers again). Each needs
-  // NARRATIVE_LOCAL fallback or on and its own switch (POST_LINES=on; STORY_LINKS=on). Off: as without the setting.
-  const plLocalRaw = oneOf("POST_LINES_LOCAL", "off", ["off", "on"]), shLocalRaw = oneOf("STORY_HEADERS_LOCAL", "off", ["off", "on"]);
-  const localRoute = narrTags.local.mode !== "off";
-  if (plLocalRaw === "on" && !postLines.on) errors.push("POST_LINES_LOCAL=on needs POST_LINES=on");
-  if (plLocalRaw === "on" && !localRoute) errors.push("POST_LINES_LOCAL=on needs NARRATIVE_LOCAL=fallback or on (the local model's route)");
-  if (shLocalRaw === "on" && storyLinks.mode !== "on") errors.push("STORY_HEADERS_LOCAL=on needs STORY_LINKS=on (story headers are written only then)");
-  if (shLocalRaw === "on" && !localRoute) errors.push("STORY_HEADERS_LOCAL=on needs NARRATIVE_LOCAL=fallback or on (the local model's route)");
-  if (plLocalRaw === "on" && postLines.on && localRoute) postLines.local = true; // off: the objects are the ones without the setting
-  if (shLocalRaw === "on" && storyLinks.mode === "on" && localRoute) storyHeaders.local = true;
   // NARRATIVE_KIND=off|on (docs/NARRATIVE-PROFILES-SPEC.md 2, default off): the tagger also says per narrative what the
   // story is about (person, meme_character, news_event, product_company, crypto_internal, animal, other) and its short
   // name, in the same requests (about +8% output tokens; the cached instructions change once). It needs NARRATIVES=on.
@@ -393,7 +445,7 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   // TOPIC_TAGS=off|on (docs/THEME-CARDS-SPEC.md Stage 1, lib/topics.mjs; default off): every read of the tagger also
   // asks per coin what it is ABOUT as 1 to 3 topic tags ("hanukkah", "jewish"), also for an answer "none", stored per
   // coin (coin_tags.topics, topics_v); page coins read before it are asked for their topics alone, only on the local
-  // model (NARRATIVE_LOCAL fallback or on, while it answers), 12 coins a request, at most 20 requests an hour. Nothing on
+  // model (while it answers), 12 coins a request, at most 20 requests an hour. Nothing on
   // the page changes. It needs NARRATIVES=on. Off: every request, schema and stored row is the one without it.
   const topicTagsRaw = oneOf("TOPIC_TAGS", "off", ["off", "on"]);
   if (topicTagsRaw === "on" && !narrTags.on) errors.push("TOPIC_TAGS=on needs NARRATIVES=on (topic tags are read by the narrative tagger)");
@@ -432,6 +484,18 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     early: { mode: oneOf("TREND_EARLY", "off", ["off", "shadow", "on"]), mcap: num("TREND_EARLY_MCAP", 4000, { min: 0, max: 10_000_000 }), buyers: num("TREND_EARLY_BUYERS", 5, { min: 1, max: 1000, integer: true }),
       perMin: num("TREND_EARLY_PER_MIN", 15, { min: 1, max: 1000, integer: true }), perHour: num("TREND_EARLY_PER_HOUR", 300, { min: 1, max: 10_000, integer: true }) },
     cfg: { minCounted: num("TREND_GATE_BUYERS", 12, { min: 1, max: 1000, integer: true }), minInflowSol: num("TREND_GATE_SOL", 3, { min: 0, max: 10_000 }), windowS: num("TREND_GATE_WINDOW_S", 600, { min: 30, max: 3600, integer: true }), earlyAfterS: num("TREND_GATE_EARLY_S", 0, { min: 0, max: 600, integer: true }), earlySlots: num("TREND_GATE_EARLY_SLOTS", 3, { min: 0, max: 150, integer: true }) } };
+  // TREND_REJUDGE=off|shadow|on (lib/trend-rejudge.mjs, default off; needs TREND_GATE=on): a coin let in early and still
+  // provisional after the gate's window, and a launch the gate dropped (the last TREND_REJUDGE_MINTS remembered, LRU),
+  // judged again on the gate's own bar (TREND_GATE_BUYERS + TREND_GATE_SOL within TREND_GATE_WINDOW_S, the same filters)
+  // over an episode that opens at a buy and ends at its window or after TREND_REJUDGE_IDLE_S with no trade; at most
+  // TREND_REJUDGE_EPISODES open at once. shadow: counted in health trendRejudge; on: confirmed / promoted (the hourly cap).
+  trendGate.rejudge = {
+    mode: oneOf("TREND_REJUDGE", "off", ["off", "shadow", "on"]),
+    mints: num("TREND_REJUDGE_MINTS", 50_000, { min: 1_000, max: 200_000, integer: true }),
+    episodes: num("TREND_REJUDGE_EPISODES", 2_000, { min: 10, max: 20_000, integer: true }),
+    idleS: num("TREND_REJUDGE_IDLE_S", 120, { min: 10, max: 3600, integer: true }),
+    maxTrades: 500, maxKept: 10_000,
+  };
   // MISSED_COINS=off|shadow|on (lib/missed-coins.mjs, default off): coins launched while the curve stream delivered nothing
   // (an outage, a reconnect) were never learned and their trades dropped. With it, a live trade of a mint (or a pump-amm
   // pool) the model does not know is queued once (spawns and coins quoted in a listed asset at their first real trade;
@@ -458,46 +522,35 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
       poolBuyers: num("MISSED_COINS_POOL_BUYERS", 12, { min: 1, max: 1000, integer: true }),
       sol: num("MISSED_COINS_SOL", 3, { min: 0, max: 10_000 }), windowS: num("MISSED_COINS_WINDOW_S", 600, { min: 30, max: 3600, integer: true }) },
     probePages: num("MISSED_COINS_PROBE_PAGES", 60, { min: 4, max: 1000, integer: true }), pagesDaily: num("MISSED_COINS_PAGES_DAILY", 5000, { min: 0, max: 1_000_000, integer: true }) };
-  // STORY_GATE=off|shadow|on (lib/story-gate.mjs, default off): which Discover stories are drawing real buyers now, over 30
-  // min: STORY_GATE_BUYERS counted buyers, STORY_GATE_LIFT times their normal (the median 30-min window of the prior 24 h,
-  // never below 3), STORY_GATE_SOL capped net inflow, and 2+ coins with 5+ buyers or STORY_GATE_WORD_CREATORS creators
-  // launching with one of its words in the hour. "shadow" records passes (table story_gate); "on" also lists passing
-  // stories first on Discover. Every launch's words are counted for it (lib/word-bursts.mjs).
-  const storyGate = { mode: oneOf("STORY_GATE", "off", ["off", "shadow", "on"]),
-    cfg: { minBuyers: num("STORY_GATE_BUYERS", 15, { min: 1, max: 10_000, integer: true }), minLift: num("STORY_GATE_LIFT", 3, { min: 0, max: 1000 }), minInflowSol: num("STORY_GATE_SOL", 10, { min: 0, max: 100_000 }), minWordCreators: num("STORY_GATE_WORD_CREATORS", 5, { min: 2, max: 1000, integer: true }) } };
-  // WAVES=off|shadow (lib/waves.mjs, lib/name-counts.mjs; default off): count every launch's name features per hour and
-  // record "name waves" (a feature launched by far more creators than its own 30-day share predicts) with their member
-  // coins in their own tables. Shadow only: nothing reaches a card, the page or a model; "on" is refused until cards
-  // exist. WAVES_KEEP_DAYS (7-90, default 30): how long the hourly feature counts are kept (the baseline reads 30 days).
-  // WAVES_BOOTSTRAP (default 1): once, seed the counts from the LAUNCH_LOG file's complete hours, if one is set.
-  const wavesRaw = get("WAVES", "off");
-  if (wavesRaw === "on") errors.push('WAVES="on" is not available yet: name waves are recorded in shadow only (WAVES=shadow) until their cards exist');
-  const waves = { mode: wavesRaw === "on" ? "off" : oneOf("WAVES", "off", ["off", "shadow"]), keepDays: num("WAVES_KEEP_DAYS", 30, { min: 7, max: 90, integer: true }), bootstrap: bool("WAVES_BOOTSTRAP", true) };
+  // STORY_GATE and WAVES were retired on Dec 18 (RETIRED_SETTINGS: ignored with a warning; tables story_gate and wave_*
+  // kept). The launch ring and the hourly name counts (lib/launch-ring.mjs, lib/name-counts.mjs) always run: the New view,
+  // BURST_LINKS, STORY_EVENTS, ALIAS_STRICT and the vocabulary read them. WAVES_KEEP_DAYS (7-90, default 30): how long the
+  // hourly name counts are kept (the baseline reads 30 days). WAVES_BOOTSTRAP (default 1): once, seed the counts from the
+  // LAUNCH_LOG file's complete hours, if one is set.
+  const names = { keepDays: num("WAVES_KEEP_DAYS", 30, { min: 7, max: 90, integer: true }), bootstrap: bool("WAVES_BOOTSTRAP", true) };
   // BURST_LINKS=off|shadow|on (lib/burst-links.mjs, docs/BURST-BATCH-SPEC.md P1; default off): coins several deployers named
   // with one word that is bursting now (beyond its share of the name baseline) join one Discover card, before any model
   // read. "shadow" groups a second time with them once a minute and stores the difference (story_link_diffs, detail
-  // src "burst"); "on" shows them. It needs WAVES=shadow (the baseline that says which words are rare). BURST_WINDOW_S
+  // src "burst"); "on" shows them. The name baseline (always counted) says which words are rare. BURST_WINDOW_S
   // (60-3600, default 600): the window creators are counted over; BURST_MIN_CREATORS (2-100, default 4); BURST_MAX_SHARE
   // (default 0.001): a word whose forms are more than this share of the baseline's launches never links; BURST_HOLD_S
   // (default 1800): how long a burst stays open after it last passed; BURST_MAX_LIFE_S (default 21600): at most this long.
   const burstRaw = oneOf("BURST_LINKS", "off", ["off", "shadow", "on"]);
-  if (burstRaw !== "off" && waves.mode === "off") errors.push(`BURST_LINKS=${burstRaw} needs WAVES=shadow (the name baseline says which words are rare)`);
-  const burstLinks = { mode: waves.mode === "off" ? "off" : burstRaw,
+  const burstLinks = { mode: burstRaw,
     cfg: { windowS: num("BURST_WINDOW_S", 600, { min: 60, max: 3600, integer: true }), minCreators: num("BURST_MIN_CREATORS", 4, { min: 2, max: 100, integer: true }), maxShare: num("BURST_MAX_SHARE", 0.001, { min: 0, max: 1 }),
       holdS: num("BURST_HOLD_S", 1800, { min: 0, max: 86_400, integer: true }), maxLifeS: num("BURST_MAX_LIFE_S", 21_600, { min: 60, max: 7 * 86_400, integer: true }) } };
   // STORY_EVENTS=off|shadow (lib/story-events.mjs; default off): the event detector in shadow. Code records, per subject
   // named by launches, when many independent launchers named it (against the name baseline), when event words (RIP, a
   // year span) stood beside the name in one coin, and when a post line of an event kind from a curated news account or an
-  // independent poster sourced it (table story_events, health storyEvents). Nothing is shown anywhere. It needs
-  // WAVES=shadow (the name baseline). "on" is not available yet: nothing may be shown in this step.
+  // independent poster sourced it (table story_events, health storyEvents). Nothing is shown anywhere. It reads the
+  // name baseline (always counted). "on" is not available yet: nothing may be shown in this step.
   const eventsRaw = get("STORY_EVENTS", "off");
   if (eventsRaw === "on") errors.push('STORY_EVENTS="on" is not available yet: story events are recorded in shadow only (STORY_EVENTS=shadow)');
   const storyEventsMode = eventsRaw === "on" ? "off" : oneOf("STORY_EVENTS", "off", ["off", "shadow"]);
-  if (storyEventsMode !== "off" && waves.mode === "off") errors.push(`STORY_EVENTS=${storyEventsMode} needs WAVES=shadow (the name baseline says which names are rare)`);
   // EVENT_TIMES=on|off (lib/event-times.mjs; Fable plan step 7; default on, read only with STORY_EVENTS=shadow): each event
   // row's timing records (first coin of its run, source post times, ties to story keys, buyer peaks read by index from
   // story_buckets) in event_times / event_coins. Records only, like the detector it rides on; off turns its reads off.
-  const storyEvents = { mode: waves.mode === "off" ? "off" : storyEventsMode, times: oneOf("EVENT_TIMES", "on", ["on", "off"]) };
+  const storyEvents = { mode: storyEventsMode, times: oneOf("EVENT_TIMES", "on", ["on", "off"]) };
   // EVENT_HEADERS=off|shadow|on (lib/story-events.mjs eventHeader, lib/coinrows.mjs cardEvent; Fable plan step 5; default
   // off): a sourced world-news event heads the Discover cards tied to it ("Watcher.Guru reports ..."), built by code from
   // the source post's checked line (no model). shadow: computed and recorded on the story_events row (evidence.header,
@@ -569,6 +622,18 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
     // NEW_POST_MCAP (default 4000, lib/new-coins.mjs POST_MCAP): a New launch's linked X post is read from this market cap
     // on; under 4000 only while more than 500 of the day's New reads (XPOST_NEW_DAILY) are left (LOW_POST_KEEP)
     postMcap: num("NEW_POST_MCAP", 4000, { min: 0, max: 10_000_000 }) };
+  // OG_WOKE=off|shadow|on (lib/og-woke.mjs; default off; needs GROUP_ROWS on, else one log line and off): an older coin whose
+  // ticker or name is a new launch's ticker or name (folded), on the same pair, known a day before the launch, goes on the
+  // launch's New card as "Older · woke now" / "Older · trading" from its first counted trade ($1+) after the launch (or in the
+  // 30 min before it), whatever its volume; 3 a card at most. shadow: computed, counted (health newView.groups.woke) and
+  // logged (table og_woke_links), /api/new unchanged. OG_WOKE_MATCH: the pairings linked, comma separated, of tt (ticker =
+  // ticker), nn (name = name), nt (the launch's name = the older coin's ticker), tn (the launch's ticker = the older coin's
+  // name); default all four. OG_WOKE_COMMON (default 100): a match through a name is refused when more coins carry the key;
+  // OG_WOKE_TICK_COMMON (default 0: no guard): the same for a ticker match. OG_WOKE_TICK_WORD (default 300; 0: off): a
+  // ticker match whose ticker more coins carry also needs the two names to share a word (lib/og-woke.mjs sharesNameWord).
+  const wokeMatch = get("OG_WOKE_MATCH", "tt,nn,nt,tn").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
+  for (const m of wokeMatch) if (!["tt", "nn", "nt", "tn"].includes(m)) errors.push(`OG_WOKE_MATCH entry ${JSON.stringify(m)} must be one of tt, nn, nt, tn`);
+  newView.ogWoke = { mode: oneOf("OG_WOKE", "off", ["off", "shadow", "on"]), match: [...new Set(wokeMatch)].filter((m) => ["tt", "nn", "nt", "tn"].includes(m)), common: num("OG_WOKE_COMMON", 100, { min: 1, max: 1_000_000, integer: true }), tickCommon: num("OG_WOKE_TICK_COMMON", 0, { min: 0, max: 1_000_000, integer: true }), tickWord: num("OG_WOKE_TICK_WORD", 300, { min: 0, max: 1_000_000, integer: true }) };
   const rewards = { mode: oneOf("REWARDS", "off", ["off", "on"]), rpcUrl: url("REWARDS_RPC_URL", DEFAULT_RPC_URL, ["http:", "https:"]), names: oneOf("REWARD_NAMES", "on", ["on", "off"]) === "on", refused: null };
   const rewardHost = new URL(rewards.rpcUrl).hostname.toLowerCase(), hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return null; } };
   if (rewardHost.includes("helius")) rewards.refused = "its host is Helius";
@@ -593,7 +658,7 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   const waveWords = { mode: oneOf("WAVE_WORDS", "off", ["off", "on"]) };
   // WAVE_THEMES=off|shadow|on (lib/themes.mjs, docs/THEME-CARDS-SPEC.md Stage 5; default off; only with WAVE_CARDS and
   // the tagger's local route, NARRATIVE_LOCAL): the local model is asked which page tags name the same subject (tags
-  // only, never Claude), the confirmed links are stored (table tag_links, 24 h) and joined into themes, reported in health
+  // only), the confirmed links are stored (table tag_links, 24 h) and joined into themes, reported in health
   // coinRows.waveCards.themes and theme-links.log. shadow: the page unchanged. on: accepted, behaves as shadow for now
   // (the wave pass does not count themes yet). WAVE_BASES (comma-separated symbols, empty by default): pricing tokens
   // added to the base list (SOL, USDC, USDT, WBTC, BTC, ETH, PUMP) that never make a "$SYMBOL" tag.
@@ -702,5 +767,5 @@ export function loadConfig(env = process.env, { here = process.cwd(), argv = [] 
   };
 
   if (errors.length) throw new Error(`invalid configuration:\n  - ${errors.join("\n  - ")}\nSee deploy/env.example for every variable.`);
-  return { agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, storyGate, waves, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, headerOne, readAll, xLine, headerNow, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
+  return { warnings, agents, llm, port, rpcUrl, wsUrl, dataDir, imgDir, platformWallet, splitBps, platformMinBps, launchFeeSol, refreshMs, fullRefreshMs, backfill, backfillLimit, concurrency, rpcRps, rpcApiRps, rpcProxyRps, rpcUser, wsHelius, launchLog, trendGate, missedCoins, names, burstLinks, storyEvents, eventHeaders, storyCues, storyHeads, sameName, lineFallback, lore, kindNews, newView, rewards, waveCards, waveHeader, waveWords, waveThemes, createdAtProbe, ageProbe, livePools, origins, show, pagesDomain, pagesProject, metaDir, trustProxy, hsts, logSample, rates, cspConnect, treasuryTtlMs, sseMaxClients, ssePerIp, uploadQuota, metaGcHours, imgCacheBytes, imgThumbBytes, distDir, publicUrl, v1Limits, jupiter, pnl, fill, history, narrative, postPush, postRetry, headerOne, readAll, xLine, headerNow, storyIndex, storyCards, storyLogo, outcomeLog, holders, narrTags, postLines, storyLinks, storyHeaders, posterStats, profiles };
 }

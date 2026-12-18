@@ -17,6 +17,10 @@
 // All of it only adds `group` to a card: a fault in it drops that field, never the card or the list.
 // SAME_TICKER=on (`ticks`, lib/same-ticker.mjs; docs/NEW-VIEW-SPEC.md 9.1) adds coins of another name with the lead's ticker that rule D
 // links to the card: the second row only when no coin of the name trades, "Show all" after the coins of the name. A fault in it drops only those.
+// STORY_CARDS=on (lib/story-cards.mjs): a card's `story.earlier` coins (the story index's members on no line of the card) are
+// "Show all"'s story rows (`group.storyN`, the opened body's `story`, each with tag "story" and its join rule), after every
+// other part: a coin that is one of the card's own, a same-ticker or an OG_WOKE row is shown there and not again. They are
+// never the lead or the second row, and count in neither `n` nor the "differ" flags. A fault in them drops only those.
 import { runSliced } from "./sliced.mjs";
 import { twinPart } from "./stories.mjs";
 import { imageProxyUrl } from "./meta.mjs";
@@ -168,6 +172,7 @@ export class GroupRows {
   constructor({ model, rows = model?.coinRows, older, spreads, ticks = null, now = Date.now, log = console } = {}) {
     this.model = model; this.rows = rows; this.older = older; this.spreads = spreads; this.now = now; this.log = log;
     this.ticks = ticks;      // lib/same-ticker.mjs SameTicker (SAME_TICKER=on, index.mjs) or null: nothing of it runs
+    this.woke = null;        // lib/og-woke.mjs OgWoke (OG_WOKE=shadow|on, index.mjs) or null: nothing of it runs
     older.keepMints = true;
     this.state = new Map();  // card key → { seen (ms), lead: leadOrder's, second: secondRow's, tag: holdTag's with its mint, tick?: secondRow's over the same-ticker coins }
     this.views = new Map();  // card key → { seen (ms), lead, second, n, members }: what "Show all" opens
@@ -194,14 +199,22 @@ export class GroupRows {
     return r.value;
   }
 
-  /** Puts `group` on the cards of a list build's `body` (not served yet); `launches`: the hour's (lib/waves.mjs ring) or null, `names`: their name keys kept by launch. */
-  async add(body, snap, ctx, launches, names = new WeakMap()) {
+  /** Puts `group` on the cards of a list build's `body` (not served yet); `launches`: the hour's (lib/launch-ring.mjs) or null, `names`: their name keys kept by launch. */
+  // `fast` (OG_WOKE on, an older coin woke for a listed launch): the spread wait is skipped (the spreads are still asked
+  // for: the next build has them); `hurry()`: a promise that ends the wait early (a wake during this build); `waitedMs`: the
+  // build's holder wait, for OG_WOKE's lag counts
+  async add(body, snap, ctx, launches, names = new WeakMap(), { fast = false, hurry = null, waitedMs = 0 } = {}) {
     this.ms = 0;
     try {
       const { sets, first } = await this.#run(this.#gatherGen(body.cards, snap, launches, names)), t = this.now();
-      if (first.length && !(await this.spreads.settled(first, SPREAD_WAIT_MS))) this.stats.late++;
+      if (first.length && !fast) {
+        const w = this.spreads.settled(first, SPREAD_WAIT_MS);
+        if (!(await (hurry ? Promise.race([w, hurry()]) : w))) this.stats.late++;
+      }
       this.stats.waitMs = this.now() - t;
+      this.waited = Math.max(0, waitedMs) + this.stats.waitMs;
       await this.#run(this.#groupsGen(body.cards, sets, snap, ctx));
+      this.woke?.bind(body);
     } catch (e) { for (const c of body.cards) delete c.group; this.#fail(e, "list"); }
     this.stats.lastMs = cents(this.ms);
   }
@@ -310,6 +323,8 @@ export class GroupRows {
       if ((++i & 63) === 0) yield "tick fields";
       const mt = model.metaFor({ mint: m.mint }), mp = !!post && postIdOf(mt) === post, mi = !!img && cidOf(mt?.image) === img, mc = !!wallet && (m.c.launcher ?? m.c.creator) === wallet;
       m.d = { tick: true, pair: pairOf(m.c) === pair, post: mp, postFan: mp ? Math.max(1, got.postFan) : 0, img: mi, imgFan: mi ? Math.max(1, got.imgFan) : 0, creator: mc, creatorLaunches: mc ? launches : 0, ageH: m.born === null ? Infinity : (first - m.born) / HOUR, tickIsLeadName: m.tick === L.key };
+      // OG_WOKE: a launch not seen but known since a day before the card is that old, not "this hour" (on: D reads that age; shadow: a changed link counted)
+      if (this.woke && m.at === null) this.woke.tickAge(m, first, card.key, (d) => matchD({ ...d, usd: this.model.activity.get(m.mint)?.usd ?? 0 }, x.tickC).length > 0);
     }
   }
   /**
@@ -408,6 +423,13 @@ export class GroupRows {
     if (this.ticks && x.tick && x.tickC && x.tickLead === L.mint) {
       try { ({ tick, list, row, tag } = yield* this.#tickGen(x, L, others, named.length > 0, row, tag, was, nowS, now, ctx)); } catch (e) { tick = list = null; this.ticks.fail(e, card.key); }
     }
+    // OG_WOKE (lib/og-woke.mjs): older coins of the card's tickers or names that trade since the launch, whatever their volume
+    let old = null;
+    if (this.woke) {
+      const K0 = row?.tag === "tick" ? list?.find((m) => m.mint === row.mint) ?? null : null;
+      try { old = yield* this.#oldGen(card, x, L, S, ctx, nowS, now, K0); } catch (e) { old = null; this.woke.fail(e); }
+      if (old?.second) { row = old.rows[0]; list = list && list.filter((m) => !old.mints.has(m.mint)); }
+    }
     this.state.set(card.key, { seen: now, lead, second, tag, ...(tick ? { tick } : null) });
     // every coin known now: the ones above, and the counted older ones nobody traded in 24 h
     let quiet = 0;
@@ -420,19 +442,73 @@ export class GroupRows {
       quiet += Math.max(0, c.n - in24);
       mixes.push(yield* this.#mixGen(c, now));
     }
-    const rest = others.filter((m) => m !== S), hourN = rest.filter((m) => m.born > from).length, total = all.length + quiet;
+    // an older coin drawn as the second row is not one of the rest either (as S is not); one also counted among the card's
+    // own coins (x.all, in n) or the same-ticker ones (tickN) is not counted again in oldN
+    const O2 = old?.second ? old.rows[0]?.mint ?? null : null;
+    const rest = others.filter((m) => m !== S && m.mint !== O2), hourN = rest.filter((m) => m.born > from).length, total = all.length + quiet;
+    const oldN = old?.on ? old.ms.filter((o) => !x.all.has(o.m.mint) && !list?.some((m) => m.mint === o.m.mint)).length : 0;
     const pairs = new Set(), fees = new Set();
     for (const m of all) { if ((++i & 63) === 0) yield "group mix"; this.#mix(m.mint, m.c, pairs, fees); }
     for (const x2 of mixes) { for (const p of x2.pairs) pairs.add(p); for (const f of x2.fees) fees.add(f); }
     const T = rest.reduce((a, b) => (b.usd > (a?.usd ?? (S ?? L).usd) ? b : a), null);
     const of = {};
     for (const r of card.coins) { yield "group of"; const m = x.all.get(r.mint); of[r.mint] = { ...this.#facts(m), pair: this.#pair(m.c) }; }
-    const K = row?.tag === "tick" ? row.mint : null;
-    this.views.set(card.key, { seen: now, lead: L.mint, second: S?.mint ?? K, n: total, all: x.all, ...(list ? { tick: list, tickC: x.tickC, tickSecond: K !== null } : null) });
+    const K = row?.tag === "tick" ? row.mint : null, O = row?.tag === "old" ? row.mint : null;
+    // STORY_CARDS on: the story's earlier coins that no other part of the card shows (a mint shows once)
+    let story = null;
+    if (Array.isArray(card.story?.earlier) && card.story.earlier.length) {
+      // the same set the page leaves out when it opens (lib/discover-group.ts openedView: the card's coins, its older coins
+      // drawn on the card (OG_TAG `older`), same-ticker and OG_WOKE rows), so storyN is the number of rows "Show all" draws
+      const shown = new Set([...x.all.keys(), ...(list ?? []).map((m) => m.mint), ...(old?.on ? old.ms.map((o) => o.m.mint) : []), ...(Array.isArray(card.older) ? card.older.map((o) => o?.mint).filter(Boolean) : [])]);
+      story = card.story.earlier.filter((e) => e && typeof e.mint === "string" && !shown.has(e.mint));
+    }
+    this.views.set(card.key, { seen: now, lead: L.mint, second: S?.mint ?? K ?? O, n: total, all: x.all, ...(list ? { tick: list, tickC: x.tickC, tickSecond: K !== null } : null), ...(old?.on ? { old: old.ms, oldSecond: O !== null && !x.all.has(O) } : null), ...(story ? { story } : null) });
     return {
       v: 1, leads: lead.order, leadWhy: lead.why, of, second: row, n: total, hourN, olderN: rest.length - hourN + quiet, feesDiffer: fees.size > 1, pairsDiffer: pairs.size > 1,
-      top: T && { mint: T.mint, volume24hUsd: T.usd, live: T.live, buyers24h: T.buyers, top3Pct: T.top3Pct }, ...(list ? { tickN: list.length } : null),
+      top: T && { mint: T.mint, volume24hUsd: T.usd, live: T.live, buyers24h: T.buyers, top3Pct: T.top3Pct }, ...(list ? { tickN: list.length } : null), ...(old?.on ? { oldN } : null),
+      ...(story ? { storyN: story.length } : null),
     };
+  }
+  /**
+   * OG_WOKE: the card's older coins (lib/og-woke.mjs forCard), the most bought first; the first with the evidence for it
+   * (OgWoke.strong: $25 of buys or two buying wallets since the launch) takes the second row when no coin of the name with
+   * TRADING_VOL holds it (`S` null), in place of a same-ticker row `K` unless that coin has more broad volume. No spreads, no
+   * waits, no counts: the row stands from the build after its trade. Shadow: placed and counted the same, the card unchanged
+   * (`on` false, no rows made).
+   */
+  *#oldGen(card, x, L, S, ctx, nowS, now, K = null) {
+    const W = this.woke, got = W.forCard(card.coins.map((r) => r.mint), now).filter((w) => w.mint !== L.mint && w.mint !== S?.mint);
+    if (!got.length) return null;
+    const on = W.mode === "on", ms = [], rows = [];
+    for (const w of got) {
+      yield "old coin";
+      let m = x.all.get(w.mint);
+      if (!m) {
+        const c = this.model.coins.get(w.mint);
+        if (!c) continue;
+        const at = c.createdAt ?? null, seen = at === null ? (this.rows.firstSeenKnown ? this.rows.firstSeenKnown(w.mint) : null) : null;
+        m = { mint: w.mint, key: null, c, row: null, at, seen, born: at ?? seen, ring: null, gap: false, usd: 0, last: 0, top3Pct: null, buyers: null, broad: null, live: false, trading: false };
+      }
+      this.#figures(m, nowS);
+      ms.push({ m, w });
+    }
+    if (!ms.length) return null;
+    let second = false;
+    if (!S) {
+      const j = ms.findIndex((o) => W.strong(o.w));
+      if (j < 0) W.stats.weakSecond++;
+      else if (K && K.mint !== ms[j].m.mint && boundOf(K) > boundOf(ms[j].m)) W.stats.tickKept++;
+      else { second = true; if (j > 0) ms.unshift(...ms.splice(j, 1)); }
+    }
+    for (const [i, { m, w }] of ms.entries()) {
+      const r = on ? { ...this.#row(m, ctx.px), tag: "old", old: W.oldOf(w) } : null;
+      let cap = r ? r.mcapUsd : null;
+      if (!r) try { cap = this.rows.mcapUsdOf(m.c, ctx.px); } catch { cap = null; }
+      W.placed(w, { second: second && i === 0, mcapUsd: cap, now, waitedMs: this.waited ?? 0 });
+      if (r) rows.push(r);
+    }
+    yield "old rows";
+    return { on, second: on && second, rows, ms, mints: new Set(ms.map((o) => o.m.mint)) };
   }
   /** Adds a coin's pair and, when it is known, its fee label to the group's. */
   #mix(mint, c, pairs, fees) {
@@ -499,9 +575,21 @@ export class GroupRows {
     const ticked = tick ? tick.slice(0, OPEN_TICK_MAX) : [];
     await this.rows.facts?.rewards?.peek?.([...two, ...shown, ...ticked].map((m) => m.mint));
     const made = await this.#run(this.#rowsGen([...two, ...shown])), also = made.slice(0, two.length), rows = made.slice(two.length);
-    const body = { key, asOf: nowS, rows, also, rest: Math.max(0, v.n - 1 - (v.second && !v.tickSecond ? 1 : 0) - rows.length), cut: picked.length > OPEN_MAX };
+    const body = { key, asOf: nowS, rows, also, rest: Math.max(0, v.n - 1 - (v.second && !v.tickSecond && !v.oldSecond ? 1 : 0) - rows.length), cut: picked.length > OPEN_MAX };
     // the same-ticker rows apart: a fault in one of them leaves `tick` off the body, the rows of the name stand
     if (tick) try { const tr = await this.#run(this.#rowsGen(ticked)); Object.assign(body, { tick: tr.map((r, i) => ({ ...r, reasons: ticked[i].reasons })), tickCut: tick.length > OPEN_TICK_MAX }); } catch (e) { this.ticks.fail(e, key); }
+    // OG_WOKE on: the card's older coins with the figures of now (the second row among them when it is one; the page leaves out the one it draws)
+    if (v.old && this.woke) try {
+      const ms = v.old.map((o) => ({ ...o.m, row: null })), made2 = await this.#run(this.#oldOpenGen(ms, nowS)), olds = new Set(ms.map((m) => m.mint));
+      body.old = made2.map((r, i) => ({ ...r, tag: "old", old: this.woke.oldOf(v.old[i].w) }));
+      body.rows = body.rows.filter((r) => !olds.has(r.mint));
+      if (body.tick) body.tick = body.tick.filter((r) => !olds.has(r.mint));
+    } catch (e) { this.woke.fail(e); }
+    // STORY_CARDS on: the story's earlier coins, after every other part, none of them shown twice
+    if (v.story?.length) try {
+      const made = await this.#run(this.#storyRowsGen(v.story, nowS)), shown = new Set([...body.rows, ...body.also, ...(body.tick ?? []), ...(body.old ?? [])].map((r) => r.mint));
+      body.story = made.filter((r) => !shown.has(r.mint));
+    } catch (e) { this.#fail(e, key); }
     this.opened.delete(key); this.opened.set(key, { at: this.now(), lead: v.lead, second: v.second, body });
     while (this.opened.size > OPEN_KEPT) this.opened.delete(this.opened.keys().next().value);
     return body;
@@ -540,6 +628,29 @@ export class GroupRows {
     }
     return yield* this.#pickGen(on, nowS, from);
   }
+  *#oldOpenGen(ms, nowS) {
+    for (const m of ms) { this.#figures(m, nowS); yield "open old"; }
+    return yield* this.#rowsGen(ms);
+  }
+  /** STORY_CARDS: an earlier coin of the story as a row (figures when the coin is tracked; else its name and age), tag "story". */
+  *#storyRowsGen(list, nowS) {
+    const px = new Map(), out = [];
+    for (const e of list) {
+      const c = this.model.coins.get(e.mint) ?? null, story = { rule: e.rule ?? null, at: Number.isFinite(e.at) ? e.at : null };
+      if (c) {
+        const at = c.createdAt ?? (Number.isFinite(e.at) ? Math.floor(e.at / 1000) : null);
+        const m = { mint: e.mint, key: null, c, row: null, at, seen: null, born: at, ring: null, gap: false, usd: 0, last: 0, top3Pct: null, buyers: null, broad: null, live: false, trading: false };
+        this.#figures(m, nowS);
+        out.push({ ...this.#row(m, px), tag: "story", story });
+      } else {
+        let image = null;
+        try { image = imageProxyUrl(this.model.imageOfMint?.(e.mint) ?? null) ?? null; } catch { image = null; }
+        out.push({ mint: e.mint, name: e.name ?? null, symbol: e.ticker ?? null, image, createdAt: Number.isFinite(e.at) ? Math.floor(e.at / 1000) : null, mcapUsd: null, volume24hUsd: 0, buyers24h: null, top3Pct: null, live: false, trading: false, pair: null, fee: null, tag: "story", story });
+      }
+      yield "open story";
+    }
+    return out;
+  }
   *#rowsGen(shown) {
     const px = new Map(), out = [];
     for (const m of shown) { out.push(this.#row(m, px)); yield "open row"; }
@@ -547,5 +658,5 @@ export class GroupRows {
   }
 
   /** Health `newView.groups`. */
-  snapshot() { return { ...this.stats, views: this.views.size, spreads: this.spreads.snapshot(), ...(this.ticks ? { ticks: this.ticks.snapshot() } : null) }; }
+  snapshot() { return { ...this.stats, views: this.views.size, spreads: this.spreads.snapshot(), ...(this.ticks ? { ticks: this.ticks.snapshot() } : null), ...(this.woke ? { woke: this.woke.snapshot() } : null) }; }
 }

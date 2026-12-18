@@ -9,7 +9,6 @@ import { BurstBook, burstStems, nameWords, textStems } from "../lib/burst-links.
 import { WordBursts } from "../lib/word-bursts.mjs";
 import { Baseline } from "../lib/name-counts.mjs";
 import { StoryMemory } from "../lib/story-memory.mjs";
-import { burstHeader } from "../lib/coin-lines.mjs";
 
 const NOW_MS = 1_770_000_000_000;
 /** A snowflake id made at unix s `s`. */
@@ -606,7 +605,6 @@ test("burst links: the stem is only a key: card title, burst.word, header, part 
   assert.equal(card.narrative.title, "everything");
   assert.equal(card.burst.word, "everything");
   assert.equal(card.burst.stem, "everyth", "the stem stays the key");
-  assert.equal(burstHeader(card.burst).subject, "everything");
   assert.ok(card.coins.every((r) => r.why.how === "burst" && r.why.ref === "everything"), JSON.stringify(card.coins.map((r) => r.why)));
   mem.record(g, B_NOW);
   assert.equal(mem.coins.get("ev0").ref, "everyth", "the memory keeps the stem: it checks the coin still carries it");

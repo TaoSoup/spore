@@ -193,12 +193,10 @@ test("early lane: the stories and trending bodies are the same with a provisiona
   w.db.close();
 });
 
-test("early lane, the review's cases: the pass gives the early build its trigger back, a confirmation sqlite refused is written again, the launcher's index leaves provisional coins out, a release lets a few go", () => {
+test("early lane, the review's cases: the pass gives the early build its trigger back, a confirmation sqlite refused is written again, a release lets a few go", () => {
   const w = world({ mode: "on", cfg: { ...CFG, minCounted: 3 }, perHour: 400, holdS: 600, early: EARLY }), A = key(160), u = [161, 162, 163].map(key); vq = 60e9;
   feed(w.ix, createEv(A)); feed(w.ix, buyEv(u[0], 0.5, T + 20, A)); feed(w.ix, buyEv(u[1], 0.5, T + 21, A));
   assert.equal(w.m.provisional.has(A), true);
-  const spree = () => { const c = w.m.get(A); w.m.wakeups.deadWhy(c, Date.now()); return w.m.wakeups.creatorIdx.get(CREATOR)?.times.length ?? null; };
-  assert.equal(spree(), 0, "not among its launcher's launches yet");
   w.m.coinRows.early.set(A, { at: T, users: null });
   const real = w.db.trendGateConfirm.bind(w.db); w.db.trendGateConfirm = () => { throw new Error("database is locked"); };
   feed(w.ix, buyEv(u[2], 0.5, T + 22, A));
@@ -206,7 +204,6 @@ test("early lane, the review's cases: the pass gives the early build its trigger
   assert.deepEqual([w.m.provisional.has(A), outcome(), w.ix.unconfirmed.size, w.m.coinRows.early.has(A)], [false, "early", 1, false]);
   w.db.trendGateConfirm = real; w.ix.confirmRetry();
   assert.deepEqual([outcome(), w.ix.unconfirmed.size], ["promoted", 0]);
-  w.m.wakeups.facts.clear(); assert.equal(spree(), 1);
   w.db.close();
   const b = world({ mode: "on", cfg: CFG, perHour: 400, holdS: 600, perMin: 5 }); vq = 30e9;
   for (let i = 0; i < 12; i++) { const m = new PublicKey(Buffer.alloc(32, 60 + i)).toBase58(); feed(b.ix, createEv(m)); for (const x of u) feed(b.ix, buyEv(x, 0.5, T + 30, m)); }

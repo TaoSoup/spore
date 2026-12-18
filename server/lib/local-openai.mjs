@@ -18,7 +18,8 @@
 //
 // Sampling (parseSampling): the tagger's requests to Ollama use temperature 0; the same here unless the probe passes
 // another set (Qwen's own non-thinking card values: temperature=0.7,top_p=0.8,top_k=20,min_p=0,presence_penalty=1.5).
-// Coin text sent here never leaves the machine: `host` must be a loopback origin (loopbackOrigin), checked at make.
+// `host` must be a loopback origin (loopbackOrigin), checked at make: a model server on this machine, or the local end
+// of a tunnel to a GPU elsewhere (then coin text leaves the machine through that tunnel).
 import { loopbackOrigin, DEFAULT_LOCAL_CTX, DEFAULT_LOCAL_TIMEOUT_MS } from "./local-model.mjs";
 
 export const DEFAULT_OPENAI_URL = "http://127.0.0.1:8090";
@@ -162,7 +163,10 @@ export const TOPICS_ONLY_BASE = 64, TOPICS_ONLY_OUT = 40;
  */
 export const ORDERS = Object.freeze(["answer", "evidence"]);
 export function toOpenAI(req, opts) {
-  const { model, sampling = DEFAULT_SAMPLING, tune = false, pairNote = PAIR_NOTE, voice = true } = opts;
+  // thinking (Dec 10, probe only; 0 = off as always): N > 0 lets Qwen think before the JSON, with N more max_tokens for
+  // it. Needs llama-server started without `--reasoning off` (its `--reasoning-budget` caps the thinking); requests
+  // without it keep NO_THINKING, so the live tagger is unchanged.
+  const { model, sampling = DEFAULT_SAMPLING, tune = false, pairNote = PAIR_NOTE, voice = true, thinking = 0 } = opts;
   const pick = (k, d) => (opts[k] !== undefined ? opts[k] : tune ? TUNE[k] : d);
   let exact = pick("exact", true), lean = pick("lean", false), compact = pick("compact", false), trim = pick("trim", false), sameNew = pick("sameNew", false), ids = opts.ids ?? false;
   let qwenText = !!pick("qwenText", false), order = pick("order", "answer"), keepNoneLine = !!pick("keepNoneLine", false), qwenPictures = !!pick("qwenPictures", false);
@@ -227,9 +231,10 @@ export function toOpenAI(req, opts) {
     model, stream: false, max_tokens: maxTokens,
     messages: [{ role: "system", content: system }, { role: "user", content: user }],
     response_format: schema ? { type: "json_schema", json_schema: { name: "answer", strict: true, schema } } : { type: "json_object" },
-    chat_template_kwargs: { ...NO_THINKING },
+    chat_template_kwargs: thinking > 0 ? { enable_thinking: true } : { ...NO_THINKING },
     ...sampling,
   };
+  if (thinking > 0 && body.max_tokens != null) body.max_tokens += thinking;
   if (trimmed) TRIMMED.add(body);
   if (shortened) SHORTENED.add(body);
   if (qwenMissed) QWEN_MISSED.add(body);
@@ -627,7 +632,7 @@ function originOf(host) {
 export const VISION_TTL_MS = 5 * 60_000;
 /** After a failed /props read, the next one waits this long (ms). */
 export const VISION_RETRY_MS = 15_000;
-export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, exact, compact, lean, trim, ids = false, sameNew, qwenText, order, keepNoneLine, qwenPictures, pairNote = PAIR_NOTE, voice = true, fetchFn = fetch, stats = null, now = Date.now }) => {
+export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx = DEFAULT_LOCAL_CTX, timeoutMs = DEFAULT_LOCAL_TIMEOUT_MS, sampling = DEFAULT_SAMPLING, tune = false, exact, compact, lean, trim, ids = false, sameNew, qwenText, order, keepNoneLine, qwenPictures, pairNote = PAIR_NOTE, voice = true, thinking = 0, fetchFn = fetch, stats = null, now = Date.now }) => {
   const base = originOf(host);
   void numCtx;
   // retryAt: after a failed read (server down, or 503 while it loads the model) the value is not kept, but the next read
@@ -654,7 +659,7 @@ export const openaiClientFactory = ({ host = DEFAULT_OPENAI_URL, model, numCtx =
     messages: {
       create: async (req, opts = {}) => {
         const t0 = Date.now();
-        const body = toOpenAI(req, { model, sampling, tune, exact, compact, lean, trim, ids, sameNew, qwenText, order, keepNoneLine, qwenPictures, pairNote, voice });
+        const body = toOpenAI(req, { model, sampling, tune, exact, compact, lean, trim, ids, sameNew, qwenText, order, keepNoneLine, qwenPictures, pairNote, voice, thinking });
         if (stats && isQwenPicturesMissed(body)) stats.qwenPicturesMisses = (stats.qwenPicturesMisses ?? 0) + 1;
         if (stats && isQwenTextMissed(body)) stats.qwenTextMisses = (stats.qwenTextMisses ?? 0) + 1;
         const j = await post(fetchFn, `${base}/v1/chat/completions`, body, { timeoutMs, signal: opts.signal });

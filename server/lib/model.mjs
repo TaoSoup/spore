@@ -519,6 +519,10 @@ export class Model {
   setMint(info) {
     const prev = this.mints.get(info.mint) ?? { mint: info.mint, decimals: null, tokenProgram: null, supply: null, name: null, symbol: null, uri: null, onchainAt: 0 };
     const m = { ...prev, ...stripUndefined(info) };
+    // onchainAt is the last read (a re-read moves it to now; one finding no metadata sets 0): the earliest positive read of
+    // this process is kept beside it once a later one replaced it, a bound that only moves earlier (lib/og-woke.mjs knownBy)
+    const was = prev.firstOnchainAt ?? (prev.onchainAt > 0 ? prev.onchainAt : null);
+    if (was !== null && !(m.onchainAt > 0 && m.onchainAt <= was)) m.firstOnchainAt = was; else delete m.firstOnchainAt;
     this.mints.set(m.mint, m);
     // decimalsOf reads a missing value as 6 and SOL as 9 whatever is stored: only a change of that effective value
     // invalidates the per-coin memo (every new mint went null → 6 and forced ~1.4M decimalsOf calls on the next pass).

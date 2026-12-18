@@ -1193,6 +1193,7 @@ export class ImageCache {
     this.stats = { hits: 0, misses: 0, failed: 0, failedTemp: 0, failedGone: 0, staleServed: 0, evicted: 0, bytes: 0, thumbs: 0, thumbHits: 0, thumbFailed: 0, noThumb: 0, thumbBytes: 0, thumbsEvicted: 0, sheets: 0, sheetCells: 0, sheetPending: 0, sheetDead: 0, sheetMs: 0, bgDownloads: 0, freshQueued: 0, freshDropped: 0, freshMade: 0, freshFull: 0, freshEvicted: 0, warmFull: 0, svgDrawn: 0, svgFailed: 0 };
     this.thumbInFlight = new Map(); // `${w}:${url}` → { promise, job } of a render
     this.renderCrashes = new Map(); // url → renders of it the image worker died under, in a row (THUMB_CRASHES_MAX)
+    this.thumbHooks = []; // (url, w) after a thumbnail was written (STORY_LOGO hashes the 64 px ones); addThumbHook
     this.#measure();
     this.#loadFails();
   }
@@ -1533,6 +1534,8 @@ export class ImageCache {
     const f = this.failureOf(url);
     return !!f && f.kind !== "temp";
   }
+  /** Calls `fn(url, w)` after each thumbnail this cache writes (it only queues work: it runs inside the render's turn). */
+  addThumbHook(fn) { if (typeof fn === "function") this.thumbHooks.push(fn); }
   /** A temporary download failure holds `url` back right now (a 503 / a pending sheet cell). */
   isPending(url) { return this.failureOf(url)?.kind === "temp"; }
 
@@ -1559,6 +1562,7 @@ export class ImageCache {
         const tmp = `${out}.${process.pid}.tmp`;
         writeFileSync(tmp, png); renameSync(tmp, out);
         this.#indexThumb(out, png.length); this.stats.thumbs++;
+        for (const fn of this.thumbHooks) try { fn(url, w); } catch { /* a hook never fails a render */ }
         this.#clearFail(url, ["nothumb"]);
         this.renderCrashes.delete(url);
         this.#evictThumbs();

@@ -226,24 +226,19 @@ test("refused answers are stored as refused (no header, not asked again on the s
   s.db.close();
 });
 
-test("the day's cap is the tagger's: spend lands in the same rows, and a spent day sends nothing", async () => {
-  const s = setup({ answers: [{ name: "World Liberty Financial", claim: "Insiders sold their tokens, per the linked posts" }] });
+test("no day's cap (the local model costs no money): nothing is booked, and an old spent ledger row holds nothing back", async () => {
   const day = new Date(T0 * 1000).toISOString().slice(0, 10);
-  s.h.headerOf(s.card, inputOf(s.card)); await s.h.pump();
-  const after = s.db.spendGet(day);
-  assert.equal(after.requests, 1);
-  assert.ok(after.usd > 0);
-  const t = setup({ answers: [{ name: "x", claim: "y" }], dailyUsd: 1 });
-  t.db.spendAdd(day, { usd: 1 }); // the tagger spent the day
+  const t = setup({ answers: [{ name: "x", claim: "y" }] });
+  t.db.spendAdd(day, { usd: 1 }); // a row from the Claude days
   t.h.headerOf(t.card, inputOf(t.card)); await t.h.pump();
-  assert.equal(t.f.sent.length, 0);
-  assert.equal(t.h.stats.refusedCap, 1);
-  assert.equal(t.h.snapshot().waiting, 1, "it waits for tomorrow");
-  s.db.close(); t.db.close();
+  assert.equal(t.f.sent.length, 1);
+  assert.deepEqual([t.db.spendGet(day).usd, t.db.spendGet(day).requests], [1, 0], "nothing booked");
+  for (const k of ["refusedCap", "usd", "cacheUse"]) assert.equal(k in t.h.stats, false, k);
+  t.db.close();
 });
 
 test("off (no switch, no ids): no client, nothing served", () => {
-  const h = new StoryHeaders({ db: null, ids: null, cfg: { on: true, model: "claude-sonnet-5-5" }, on: true, clientFactory: async () => { throw new Error("never"); }, log: quiet });
+  const h = new StoryHeaders({ db: null, ids: null, cfg: { on: true }, on: true, clientFactory: async () => { throw new Error("never"); }, log: quiet });
   assert.equal(h.on, false);
   assert.equal(h.headerOf({ sid: "s:1" }, {}), null);
 });
@@ -309,10 +304,10 @@ test("Dec 4 header rules: a header written under older rules (no basis.v) is sho
   s.db.close();
 });
 
-test("Dec 4 thin header: short and plain, the count only for a group", () => {
+test("thin header: short and plain, never a count (owner, Dec 18)", () => {
   const one = { key: "m:x", kind: "coin", coinsN: 1, subject: { title: "Dolly" }, coins: [rowOf("x", { name: "Dolly" })] };
   const many = { key: "n:5", kind: "narrative", coinsN: 3, subject: { title: "Dolly" }, coins: ["a", "b", "c"].map((m) => rowOf(m, { name: "Dolly" })) };
-  for (const [card, claim] of [[one, "No story yet"], [many, "3 coins, no story yet"]]) {
+  for (const [card, claim] of [[one, "No story yet"], [many, "No story yet"]]) {
     const h = thinHeader(card, headerInput(card, { postsOf: () => [] }));
     assert.deepEqual([h.title, h.claim], ["Dolly", claim]);
   }

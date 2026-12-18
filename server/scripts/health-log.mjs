@@ -21,7 +21,7 @@ export function snapshotOf(h, at = Date.now()) {
   return {
     at: Math.floor(at / 1000), uptimeS: h?.uptimeS ?? null,
     narr: pick(n, ["tagged", "none", "pending", "requests", "failed", "malformed", "refusals", "cutOff", "forcedNone", "gaveUp", "dropped", "lastError", "lastMs"]),
-    local: pick(n.local, ["mode", "api", "model", "routing", "vision", "requests", "ok", "failed", "lastError", "p50Ms", "p95Ms", "sinceFallbackAt", "textMisses", "picturesMisses", "thinkingLeaks"]),
+    local: pick(n.local, ["mode", "api", "model", "vision", "requests", "ok", "failed", "lastError", "p50Ms", "p95Ms", "textMisses", "picturesMisses", "thinkingLeaks"]),
     // failures by class (LocalRoute failedBy: timeout, network, server_error, too_large, ...) and the serial queue's state
     localFailedBy: pick(n.local?.failedBy, Object.keys(n.local?.failedBy ?? {})),
     queue: pick(n.local?.queue, ["waiting", "lastWaitMs", "maxWaitMs"]),
@@ -90,7 +90,7 @@ export function rates(snaps, hours = 1) {
         if (g === "local" && k === "requests" && byClass) cur.classReq = (cur.classReq ?? 0) + inc;
       }
     }
-    cur.to = s.at; cur.last = { routing: s.local?.routing ?? null, api: s.local?.api ?? null, vision: s.local?.vision ?? null, lastError: s.local?.lastError ?? null, p50Ms: s.local?.p50Ms ?? null, p95Ms: s.local?.p95Ms ?? null, pending: s.narr?.pending ?? null, queueWaiting: s.queue?.waiting ?? null, maxWaitMs: s.queue?.maxWaitMs ?? null, themesPending: s.themes?.pendingAsks ?? null, themesAsked: s.themes?.asked ?? null, themesLinks: s.themes?.links ?? null, themesBridges: s.themes?.bridges ?? null };
+    cur.to = s.at; cur.last = { api: s.local?.api ?? null, vision: s.local?.vision ?? null, lastError: s.local?.lastError ?? null, p50Ms: s.local?.p50Ms ?? null, p95Ms: s.local?.p95Ms ?? null, pending: s.narr?.pending ?? null, queueWaiting: s.queue?.waiting ?? null, maxWaitMs: s.queue?.maxWaitMs ?? null, themesPending: s.themes?.pendingAsks ?? null, themesAsked: s.themes?.asked ?? null, themesLinks: s.themes?.links ?? null, themesBridges: s.themes?.bridges ?? null };
     prev = s;
   }
   if (cur) out.push(cur);

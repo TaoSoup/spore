@@ -3,11 +3,10 @@
 // NARRATIVE_BATCH=on), does AGREEMENT between two INDEPENDENT cheap reads predict that the careful read agrees? If it
 // does, a "quorum" design (two cheap reads, a careful read only where they disagree) is worth building.
 //
-//   node scripts/quorum-probe.mjs --db <path to spore.sqlite> --key-file <path> --out <dir>
-//        [--sample 150] [--since-hours 24] [--max-usd 1.00] [--seed 1] [--min-buyers 5] [--tagged-share 0.5]
+//   node scripts/quorum-probe.mjs --db <path to spore.sqlite> --out <dir>
+//        [--sample 150] [--since-hours 24] [--seed 1] [--min-buyers 5] [--tagged-share 0.5]
 //        [--img-dir <the image cache directory>] [--image-px 256] [--b-angle both|isolated|no-post]
-//        [--quick-model claude-haiku-5-5] [--careful-model claude-sonnet-5-5]
-//        [--careful-in-usd-per-m N --careful-out-usd-per-m N (a model lib/narrtags.mjs PRICES does not list)] [--companions 5] [--per-min 20]
+//        [--local-url http://127.0.0.1:8090] [--quick-model qwen4-35b-a3b] [--careful-model qwen4-35b-a3b] [--companions 5] [--per-min 20]
 //        [--until <unix seconds>] [--live] [--continue] [--topics] [--refs] [--quorum-fast [--fast-size 8]] [--dry-run]
 //
 // It reads the server's sqlite file READ-ONLY (never written), picks recent coins the tagger read (coin_tags), active
@@ -54,18 +53,19 @@
 // Outcomes are compared by the code's own sameness: the same listed narrative id, or new titles with the same
 // titleKey (a new title that equals a listed one is merged into it by the engine, as on the server), or none = none.
 //
-// --max-usd is a hard stop for the whole run (all three reads together): a request goes out only when its worst case
-// (all input written to the cache, all of max_tokens) still fits; afterwards it is corrected to the usage reported.
-// Coins are read in rounds (A, B and C of the same coins), so a stop leaves complete triples. --dry-run sends
-// nothing: it builds every request and reports their estimated cost. The key is read by the client from --key-file
-// and never printed; a failed request is named by its class only. Output: <out>/quorum.json and <out>/quorum.md.
+// Every read goes to the local model (an OpenAI-compatible llama-server at --local-url, lib/local-openai.mjs, the switch's
+// tuned settings), the only model path since the Claude API paths were deleted (owner, Dec 18); scripts/local-model-probe.mjs
+// drives this probe with its own client settings. Coins are read in rounds (A, B and C of the same coins), so a stop
+// leaves complete triples. --dry-run sends nothing: it builds every request and reports their estimated tokens. A
+// failed request is named by its class only. Output: <out>/quorum.json and <out>/quorum.md.
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, writeFileSync, readFileSync, accessSync, constants as FS } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
-import { TagEngine, MemoryTagStore, anthropicClientFactory, estimateInputTokens, costOf, priceOf, titleKey, userText, NARR_ACTIVE, PAGE_STORIES_MAX, CAREFUL_BATCH, CAREFUL_FILL, PAGE_MIN_BUYERS, GAVE_UP, descText } from "../lib/narrtags.mjs";
+import { TagEngine, MemoryTagStore, estimateInputTokens, titleKey, userText, NARR_ACTIVE, PAGE_STORIES_MAX, CAREFUL_BATCH, CAREFUL_FILL, PAGE_MIN_BUYERS, GAVE_UP, descText } from "../lib/narrtags.mjs";
 import { postOf } from "../lib/narrative.mjs";
+import { openaiClientFactory, DEFAULT_OPENAI_URL, DEFAULT_OPENAI_MODEL } from "../lib/local-openai.mjs";
 import { SOL_MINT } from "../lib/jupiter.mjs";
 import { readThumb } from "../lib/thumbs.mjs";
 import { burstStems, stemOk } from "../lib/burst-links.mjs";
@@ -80,9 +80,9 @@ export { rng, shuffle, sameOutcome, dealB, QUICK_SIZE };
 export const BURST_SPAN_S = 1_800;
 /** --fast-size's default: production's fast lane takes at most half a full request of one first-read request (pickB). */
 export const FAST_SIZE = Math.ceil(QUICK_SIZE / 2);
-const DEFAULTS = { sample: 150, sinceHours: 24, maxUsd: 1, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", quickModel: "claude-haiku-5-5", carefulModel: "claude-sonnet-5-5", carefulInUsdPerM: null, carefulOutUsdPerM: null, companions: 5, perMin: 20, round: 48, live: false, cont: false, topics: false, refs: false, quorumFast: false, fastSize: FAST_SIZE, dryRun: false };
-const FLAGS = { "--db": "db", "--key-file": "keyFile", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--max-usd": "maxUsd", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--careful-in-usd-per-m": "carefulInUsdPerM", "--careful-out-usd-per-m": "carefulOutUsdPerM", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until", "--fast-size": "fastSize" };
-const NUMERIC = new Set(["sample", "sinceHours", "maxUsd", "seed", "minBuyers", "taggedShare", "imagePx", "carefulInUsdPerM", "carefulOutUsdPerM", "companions", "perMin", "round", "until", "fastSize"]);
+const DEFAULTS = { sample: 150, sinceHours: 24, seed: 1, minBuyers: PAGE_MIN_BUYERS, taggedShare: 0.5, imagePx: 256, bAngle: "both", localUrl: DEFAULT_OPENAI_URL, quickModel: DEFAULT_OPENAI_MODEL, carefulModel: DEFAULT_OPENAI_MODEL, companions: 5, perMin: 20, round: 48, live: false, cont: false, topics: false, refs: false, quorumFast: false, fastSize: FAST_SIZE, dryRun: false };
+const FLAGS = { "--db": "db", "--out": "out", "--sample": "sample", "--since-hours": "sinceHours", "--local-url": "localUrl", "--seed": "seed", "--min-buyers": "minBuyers", "--tagged-share": "taggedShare", "--img-dir": "imgDir", "--image-px": "imagePx", "--b-angle": "bAngle", "--quick-model": "quickModel", "--careful-model": "carefulModel", "--companions": "companions", "--per-min": "perMin", "--round": "round", "--until": "until", "--fast-size": "fastSize" };
+const NUMERIC = new Set(["sample", "sinceHours", "seed", "minBuyers", "taggedShare", "imagePx", "companions", "perMin", "round", "until", "fastSize"]);
 
 /** The options of a command line; throws with a readable message for a bad one (never echoing a value). */
 export function parseArgs(argv) {
@@ -106,7 +106,6 @@ export function parseArgs(argv) {
   }
   if (!o.db) throw new Error("--db <path to the server's sqlite file> is required");
   if (!o.out) throw new Error("--out <dir> is required");
-  if (!o.dryRun && !o.keyFile) throw new Error("--key-file <path> is required (or --dry-run)");
   if (!(o.sinceHours > 0)) throw new Error("--since-hours must be above 0");
   if (!(o.sample >= 1)) throw new Error("--sample must be 1 or more");
   if (!(o.taggedShare >= 0 && o.taggedShare <= 1)) throw new Error("--tagged-share must be between 0 and 1");
@@ -382,7 +381,7 @@ class ProbeStore extends MemoryTagStore {
   }
   narrRecent() { return this.offered; }
   spendGet() { return { inTokens: 0, outTokens: 0, requests: 0, ...this.ledger }; }
-  spendAdd(_day, { inTokens = 0, outTokens = 0, usd = 0, requests = 0 } = {}) { const l = this.ledger; l.inTokens += inTokens; l.outTokens += outTokens; l.usd = Math.max(0, l.usd + usd); l.requests += requests; }
+  spendAdd(_day, { inTokens = 0, outTokens = 0, requests = 0 } = {}) { const l = this.ledger; l.inTokens += inTokens; l.outTokens += outTokens; l.requests += requests; }
 }
 
 /** A client that asks nobody (dry run): every coin "none", the request's estimated input as its usage and about 70 output tokens a coin. */
@@ -399,15 +398,10 @@ const BAD_RUN_STOP = 8;
 
 /**
  * Runs the probe and returns its report (also written to <out>/quorum.json and quorum.md). `clientFactory` (tests),
- * `print`, `sleep` and `now` are injectable; without a clientFactory the real client is used, or the stand-in with dryRun.
+ * `print`, `sleep` and `now` are injectable; without a clientFactory the local model at --local-url is asked, or the stand-in with dryRun.
  */
 export async function runProbe(opts, { clientFactory = null, print = console.log, sleep = sleepMs, now = Date.now } = {}) {
   const o = { ...DEFAULTS, ...opts };
-  const qPrice = priceOf(o.quickModel), cPrice = priceOf(o.carefulModel, { inUsdPerM: o.carefulInUsdPerM, outUsdPerM: o.carefulOutUsdPerM });
-  if (!qPrice) throw new Error(`no price is known for the quick model ${String(o.quickModel).slice(0, 60)}`);
-  if (!cPrice) throw new Error("no price is known for the careful model: give --careful-in-usd-per-m and --careful-out-usd-per-m");
-  if (!clientFactory && !o.dryRun && process.env.ANTHROPIC_CUSTOM_HEADERS) throw new Error("ANTHROPIC_CUSTOM_HEADERS is set in the environment: unset it first (its headers would go out with every request)");
-  if (!clientFactory && !o.dryRun) { try { accessSync(o.keyFile, FS.R_OK); } catch (e) { throw new Error(`--key-file is not a readable file (${e.code ?? "error"})`); } }
   const db = new DatabaseSync(resolve(o.db), { readOnly: true });
   let report, rows;
   try {
@@ -471,10 +465,10 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     const cards = cardsOf(sample, pool, launches);
     const rounds = planRounds(sample, cards, { round: o.round, companions: o.companions, seed: o.seed, ...(o.quorumFast ? { fast: o.fastSize } : null) });
 
-    const ledger = { inTokens: 0, outTokens: 0, usd: 0, requests: 0 }, dry = [];
-    const factory = o.dryRun ? dryClientFactory(dry) : clientFactory ?? anthropicClientFactory(o.keyFile);
+    const ledger = { inTokens: 0, outTokens: 0, requests: 0 }, dry = [];
+    const factory = o.dryRun ? dryClientFactory(dry) : clientFactory ?? openaiClientFactory({ host: o.localUrl, model: o.quickModel, tune: true });
     const quietLog = { info() {}, warn: (m) => print(String(m)) };
-    const cap = o.dryRun ? Infinity : o.maxUsd, perMin = o.dryRun ? 1e6 : o.perMin;
+    const perMin = o.dryRun ? 1e6 : o.perMin;
     // the reads: B is the whole-text angle unless --b-angle no-post; B2 (no post) only with --b-angle both
     const two = o.bAngle === "both", keys = two ? ["A", "B", "B2", "C"] : ["A", "B", "C"];
     const stores = Object.fromEntries(keys.map((k) => [k, new ProbeStore(seed, ledger, o.cont ? asOf : null)]));
@@ -491,10 +485,10 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     // window are not handed to the reads), and no read's new things reach another
     const shape = (k) => ({ ...(o.topics ? { topics: true } : null), ...(o.refs ? { entities: seededEntities(db, from) } : null) });
     const opt = (k) => ({ ...shape(k), ...(o.live || o.cont ? { live: o.live, ...(o.cont ? { recall: new NarrRecall({ at: from }).load(asOf), kind: k === "A" || k === "C" } : null) } : null) });
-    const quickEngine = (k, quick) => new TagEngine({ store: stores[k], model: o.quickModel, clientFactory: factory, dailyUsd: cap, perMin, quick, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt(k) });
+    const quickEngine = (k, quick) => new TagEngine({ store: stores[k], model: o.quickModel, clientFactory: factory, perMin, quick, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt(k) });
     const engines = {
       A: quickEngine("A", true), B: quickEngine("B", false), ...(two ? { B2: quickEngine("B2", false) } : {}),
-      C: new TagEngine({ store: stores.C, model: o.carefulModel, clientFactory: factory, dailyUsd: cap, perMin, price: { inUsdPerM: o.carefulInUsdPerM, outUsdPerM: o.carefulOutUsdPerM }, pictures: true, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt("C") }),
+      C: new TagEngine({ store: stores.C, model: o.carefulModel, clientFactory: factory, perMin, pictures: true, badRunPause: BAD_RUN_STOP, now, log: quietLog, ...opt("C") }),
     };
     const reqCoins = Object.fromEntries(keys.map((k) => [k, 0])), reqScored = { ...reqCoins }, pauses = { ...reqCoins };
     const facts = new Map(); // mint → { hadPost, hadPic }
@@ -514,7 +508,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
         return d;
       },
     };
-    print(`quorum probe${o.dryRun ? " (DRY RUN: nothing is sent to a model)" : ""}: ${read} coins read by the tagger in the ${o.sinceHours} h before ${new Date(end * 1000).toISOString()}, ${pool.length} with ${o.minBuyers}+ buyers (${pool.filter((c) => c.tagged).length} tagged), sampling ${sample.length} (seed ${o.seed}) in ${rounds.length} rounds; ${seed.length} narratives offered (as of the window start); reads ${keys.join(", ")}; at most $${o.maxUsd}`);
+    print(`quorum probe${o.dryRun ? " (DRY RUN: nothing is sent to a model)" : ""}: ${read} coins read by the tagger in the ${o.sinceHours} h before ${new Date(end * 1000).toISOString()}, ${pool.length} with ${o.minBuyers}+ buyers (${pool.filter((c) => c.tagged).length} tagged), sampling ${sample.length} (seed ${o.seed}) in ${rounds.length} rounds; ${seed.length} narratives offered (as of the window start); reads ${keys.join(", ")}`);
     let stopped = null;
     /** One planned request through `engine`; a failed batch is halved (as the replay does), a single failure leaves the coin unanswered. */
     const send = async (key, coins, ctx) => {
@@ -530,12 +524,11 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
           continue;
         }
         if (r.why === "rate" || r.why === "paused") { work.unshift(part); await sleep(r.waitMs ?? 1000); continue; }
-        if (r.why === "capped") { stopped = "max_usd"; break; }
         if (r.why === "malformed" && r.systemic) { stopped = `${key}:${r.cls}`; break; }
         // a refused picture: those coins again without it, the same batch (production: #noPic, the coins requeued without their pictures)
         if (r.why === "picture_refused") { for (const d of batch) if (d.picture) { noPic.add(d.mint); picRefused++; } work.unshift(part); continue; }
         if (r.why === "malformed" || r.why === "too_large") { if (part.length > 1) { const h = Math.ceil(part.length / 2); work.unshift(part.slice(0, h), part.slice(h)); } continue; }
-        if (["auth", "billing", "model_not_found", "bad_request", "no_client", "no_price", "store"].includes(r.why)) { stopped = `${key}:${r.why}`; break; }
+        if (["auth", "billing", "model_not_found", "bad_request", "no_client", "store"].includes(r.why)) { stopped = `${key}:${r.why}`; break; }
         // a passing failure (overloaded, 5xx, a timeout): again, unless this read has had BAD_RUN_STOP of them in a row
         if (++pauses[key] > BAD_RUN_STOP) { stopped = `${key}:${r.why}`; break; }
         work.unshift(part);
@@ -552,36 +545,35 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
     }
     const storedOutcome = (c) => (c.storedId == null ? { kind: "none" } : { kind: "existing", id: c.storedId });
     rows = sample.map((c) => ({ mint: c.mint, name: c.name, symbol: c.symbol, stratum: c.tagged ? "tagged" : "none", storedIn: storedIn(c), hadPost: !!facts.get(c.mint)?.hadPost, hadPic: !!facts.get(c.mint)?.hadPic, card: cards.get(c.mint)?.key ?? null, stored: storedOutcome(c), ...Object.fromEntries(keys.map((k) => [k, outcomeOf(stores[k], c.mint, seedIds)])) }));
-    const per = (k) => { const s = engines[k].stats; return { model: engines[k].model, requests: s.requests, coinsSent: reqCoins[k], scoredSent: reqScored[k], failed: s.failed, malformed: s.malformed, refusals: s.refusals, cutOff: s.cutOff, missed: s.coinsMissed, forcedNone: s.forcedNone, imagesSent: s.imagesSent, inTokens: s.inTokens, outTokens: s.outTokens, cacheReadTokens: s.cacheReadTokens, usd: s.usd, usdPerCoinRead: reqCoins[k] ? s.usd / reqCoins[k] : null, coinsPerRequest: s.requests ? reqCoins[k] / s.requests : null }; };
+    const per = (k) => { const s = engines[k].stats; return { model: engines[k].model, requests: s.requests, coinsSent: reqCoins[k], scoredSent: reqScored[k], failed: s.failed, malformed: s.malformed, refusals: s.refusals, cutOff: s.cutOff, missed: s.coinsMissed, forcedNone: s.forcedNone, imagesSent: s.imagesSent, inTokens: s.inTokens, outTokens: s.outTokens, inTokensPerCoinRead: reqCoins[k] ? s.inTokens / reqCoins[k] : null, coinsPerRequest: s.requests ? reqCoins[k] / s.requests : null }; };
     const reads = Object.fromEntries(keys.map((k) => [k, per(k)]));
     const pa = pool.length, pt = pool.filter((c) => c.tagged).length;
     const poolShare = pa ? { tagged: pt / pa, none: (pa - pt) / pa } : null;
     const body = summarize(rows, { poolShare });
     // B2 in B's place: the same report body for the no-post angle (only with --b-angle both)
     const bodyB2 = two ? summarize(rows.map((r) => ({ ...r, B: r.B2 })), { poolShare }) : null;
-    // cost a coin read (every coin in a successful request, companions included; failed requests' spend included): the
-    // per-coin cost of a quick read whatever the run's early stop. C at this run's fill: an escalation-only stream
-    // would fill its requests less (CAREFUL_FILL_MS waits), so its cost a coin would be higher than this
-    const unit = (k) => reads[k].usdPerCoinRead ?? 0;
+    // input tokens a coin read (every coin in a successful request, companions included; failed requests' tokens
+    // included): the local model's work a coin, whatever the run's early stop. C at this run's fill: an escalation-only
+    // stream would fill its requests less (CAREFUL_FILL_MS waits), so its tokens a coin would be higher than this
+    const unit = (k) => reads[k].inTokensPerCoinRead ?? 0;
     const econ = (b, bKey) => {
       const g = b.overallPool ?? b.overall, esc = g.escalation.share;
       return { escalatedShare: esc, quorum: esc == null ? null : unit("A") + unit(bKey) + esc * unit("C"), weighting: b.overallPool ? "pool" : "sample" };
     };
     const economics = {
-      usdPerCoin: Object.fromEntries(keys.map((k) => [k, unit(k)])), carefulForAll: unit("C"), quickPlusCarefulForAll: unit("A") + unit("C"), cCoinsPerRequest: reads.C.coinsPerRequest,
+      inTokensPerCoin: Object.fromEntries(keys.map((k) => [k, unit(k)])), carefulForAll: unit("C"), quickPlusCarefulForAll: unit("A") + unit("C"), cCoinsPerRequest: reads.C.coinsPerRequest,
       ...econ(body, "B"), ...(two ? { withB2: econ(bodyB2, "B2") } : {}),
-      note: "per coin read; C at this run's request fill (an escalation-only stream fills less, so costs more a coin)",
+      note: "input tokens per coin read; C at this run's request fill (an escalation-only stream fills less, so takes more a coin)",
     };
     const bPairs = (k) => rounds.reduce((s, rd) => ({ aMates: { shared: s.aMates.shared + rd.pairs[k].aMates.shared, of: s.aMates.of + rd.pairs[k].aMates.of }, cardMates: { shared: s.cardMates.shared + rd.pairs[k].cardMates.shared, of: s.cardMates.of + rd.pairs[k].cardMates.of } }), { aMates: { shared: 0, of: 0 }, cardMates: { shared: 0, of: 0 } });
     let dryEst = null;
     if (o.dryRun) {
       const sum = (model, f) => dry.filter((d) => d.model === model).reduce((s, d) => s + f(d), 0);
-      const pr = (m) => (m === o.carefulModel ? cPrice : qPrice);
       const models = [...new Set(dry.map((d) => d.model))];
-      dryEst = Object.fromEntries(models.map((m) => [m, { requests: dry.filter((d) => d.model === m).length, coins: sum(m, (d) => d.coins), estInputTokens: sum(m, (d) => d.estIn), worstUsd: sum(m, (d) => costOf({ cache_creation_input_tokens: d.estIn, output_tokens: d.maxOut }, pr(m))), likelyUsd: sum(m, (d) => costOf({ input_tokens: d.estIn, output_tokens: 70 * d.coins + 20 }, pr(m))) }]));
+      dryEst = Object.fromEntries(models.map((m) => [m, { requests: dry.filter((d) => d.model === m).length, coins: sum(m, (d) => d.coins), estInputTokens: sum(m, (d) => d.estIn), maxOutTokens: sum(m, (d) => d.maxOut) }]));
     }
     report = {
-      at: new Date(now()).toISOString(), dryRun: !!o.dryRun, windowEnd: end, sinceHours: o.sinceHours, seed: o.seed, minBuyers: o.minBuyers, maxUsd: o.maxUsd, stopped, roundsDone, rounds: rounds.length,
+      at: new Date(now()).toISOString(), dryRun: !!o.dryRun, windowEnd: end, sinceHours: o.sinceHours, seed: o.seed, minBuyers: o.minBuyers, stopped, roundsDone, rounds: rounds.length,
       coinsReadInWindow: read, poolActive: pool.length, poolTagged: pool.filter((c) => c.tagged).length, launchesNearWindow: launches.length, sampled: rows.length, sampledTagged: rows.filter((r) => r.stratum === "tagged").length,
       narrativesOffered: seed.length, offeredAsOf: from, offeredIds: seed.map((n) => n.id),
       // sampled coins whose stored narrative was made inside the window (so not offered: production offered it to the coins tagged after it was made),
@@ -600,7 +592,7 @@ export async function runProbe(opts, { clientFactory = null, print = console.log
         weighting: poolShare ? `the sample is ${rows.length ? pct(rows.filter((r) => r.stratum === "tagged").length / rows.length) : "-"} stored-tagged; "pool-weighted" figures reweight it to the active pool's ${pct(poolShare.tagged)}` : "no pool",
       },
       ...(o.live || o.cont ? { settings: { live: !!o.live, cont: !!o.cont, ...(o.cont ? { recall: Object.fromEntries(keys.map((k) => [k, { ...engines[k].cstats, index: engines[k].recall.stats() }])) } : null) } } : null),
-      reads, spentUsd: ledger.usd, ...body, withB2: bodyB2, economics, dryEstimate: dryEst,
+      reads, ...body, withB2: bodyB2, economics, dryEstimate: dryEst,
       rows: rows.map((r) => ({ ...r, ...Object.fromEntries(keys.map((k) => [k, lab(r[k], stores[k])])), stored: lab(r.stored, stores.A) })),
     };
   } finally { db.close(); }
@@ -620,7 +612,7 @@ function lab(x, store) {
 }
 const pct = (x) => (x == null ? "-" : `${(x * 100).toFixed(1)} %`);
 const ci = (c) => (c ? ` (95 %: ${pct(c[0])} to ${pct(c[1])})` : "");
-const usd = (x) => (x == null ? "-" : `$${Number(x).toFixed(4)}`);
+const tok = (x) => (x == null ? "-" : `${Math.round(Number(x))}`);
 /** The short markdown of a report. */
 export function markdown(r) {
   const a = r.overall, h = r.overallPool ?? a, tag = r.overallPool ? "pool-weighted" : "sample mix";
@@ -646,7 +638,7 @@ export function markdown(r) {
     ...(r.design.bFast ? [`- B dealt as ${r.design.bFast}: A~B ${pct((r.overallPool ?? r.overall).aB.rate)}, final answer matches C ${pct((r.overallPool ?? r.overall).escalation.finalMatchesC)} (compare with a run without --quorum-fast on the same sample)`] : []),
     ...head(r, "B"),
     ...(r.withB2 ? head(r.withB2, "B2") : []),
-    `- cost a coin read: ${uk.map((k) => `${k} ${usd(ec.usdPerCoin[k])}`).join(", ")}; quorum (A + B + escalated C, ${ec.weighting}) ${usd(ec.quorum)}${ec.withB2 ? `, with B2 ${usd(ec.withB2.quorum)}` : ""} vs C for all ${usd(ec.carefulForAll)}; C at ${ec.cCoinsPerRequest == null ? "-" : ec.cCoinsPerRequest.toFixed(1)} coins a request (an escalation-only stream fills less: costs more a coin); spent ${usd(r.spentUsd)} of ${usd(r.maxUsd)}`,
+    `- input tokens a coin read: ${uk.map((k) => `${k} ${tok(ec.inTokensPerCoin[k])}`).join(", ")}; quorum (A + B + escalated C, ${ec.weighting}) ${tok(ec.quorum)}${ec.withB2 ? `, with B2 ${tok(ec.withB2.quorum)}` : ""} vs C for all ${tok(ec.carefulForAll)}; C at ${ec.cCoinsPerRequest == null ? "-" : ec.cCoinsPerRequest.toFixed(1)} coins a request (an escalation-only stream fills less: more a coin)`,
     `- unusable replies (refused, cut off): ${uk.map((k) => `${k} ${r.reads[k].malformed} (${r.reads[k].refusals}, ${r.reads[k].cutOff})`).join(", ")}; failed requests ${uk.map((k) => r.reads[k].failed).join("/")}; coins without an answer ${uk.map((k) => r.reads[k].missed).join("/")}; pictures refused ${r.picturesRefused}`,
     `- B batch make-up: ${Object.entries(r.bRequestSharing).map(([k, s]) => `${k} shares a request for ${s.aMates.shared} of ${s.aMates.of} pairs of A request-mates and ${s.cardMates.shared} of ${s.cardMates.of} pairs of card-mates`).join("; ")}`,
     `- fidelity: A gave the stored production answer for ${pct(r.fidelity.rate)} (${r.fidelity.aMatchesStored}/${r.fidelity.of}; ${r.fidelity.leftOutNotOffered} coins whose stored narrative was not offered left out)`,
@@ -665,7 +657,7 @@ export function markdown(r) {
     `- C: ${r.design.C}`,
     `- Named things: ${r.design.namedThings}.`,
     `- Weighting: ${r.design.weighting}.`,
-    r.dryEstimate ? `\n## Dry-run estimate\n${Object.entries(r.dryEstimate).map(([m, d]) => `- ${m}: ${d.requests} requests, ${d.coins} coins, about ${d.estInputTokens} input tokens; likely ${usd(d.likelyUsd)}, worst ${usd(d.worstUsd)}`).join("\n")}` : "",
+    r.dryEstimate ? `\n## Dry-run estimate\n${Object.entries(r.dryEstimate).map(([m, d]) => `- ${m}: ${d.requests} requests, ${d.coins} coins, about ${d.estInputTokens} input tokens, at most ${d.maxOutTokens} output tokens`).join("\n")}` : "",
     "",
     "C is a reference, not the truth. The grouping is a language model's reading of public coin text; it says nothing about any coin's price.",
     "",

@@ -17,7 +17,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { Wakeups, BUCKET_S, BASE_BUCKETS, REFIRE_S, DROP_S, GRACE_S, LIST_MAX, COINS_MAX, WAKE_TTL_MS, SET_MAX, MIN_SEEN, FACT_UNKNOWN_MS, DEAD_SOLD_S, QUIET_SCAN, ROLL_S, ROLL_MAX, EXISTING_S, HELD_UNTIL_S, WIDE_PARENT_KIDS, WIDE_PARENT_LAUNCHES_24H, WIDE_RATE_TTL_S } from "../lib/wakeups.mjs";
+import { Wakeups, BUCKET_S, BASE_BUCKETS, REFIRE_S, DROP_S, GRACE_S, LIST_MAX, COINS_MAX, WAKE_TTL_MS, SET_MAX, MIN_SEEN, DEAD_SOLD_S, QUIET_SCAN, ROLL_S, ROLL_MAX, EXISTING_S, HELD_UNTIL_S, WIDE_PARENT_KIDS, WIDE_PARENT_LAUNCHES_24H, WIDE_RATE_TTL_S } from "../lib/wakeups.mjs";
 import { Narrative, postUrl, postTime } from "../lib/narrative.mjs";
 import { createApp } from "../lib/api.mjs";
 import { EventHub } from "../lib/events.mjs";
@@ -429,7 +429,7 @@ test("the family body: its numbers, the spark, coins by buyers then volume (at m
   assert.deepEqual(f.coins.map((c) => c.symbol), ["E0", "E1", "NEWC", "E7", "E6", "E5"], "buyers, then volume since the start (E0's 60/3 count in it)");
   assert.deepEqual(f.coins.map((c) => c.buyers5m), [6, 3, 2, 1, 1, 1]);
   const e0 = f.coins[0], nc = f.coins[2];
-  assert.deepEqual(Object.keys(e0), ["mint", "name", "symbol", "image", "createdAt", "existing", "mcapUsd", "priceUsd", "sinceStart", "buyers5m", "tf", "liqUsd", "spark", "safety", "firstSeenAt", "graduated", "thin", "copyOf"]);
+  assert.deepEqual(Object.keys(e0), ["mint", "name", "symbol", "image", "createdAt", "existing", "mcapUsd", "priceUsd", "sinceStart", "buyers5m", "tf", "liqUsd", "spark", "safety", "firstSeenAt", "graduated", "thin", "fl", "copyOf"]);
   assert.deepEqual([e0.tf.buyers, e0.tf.buys, e0.tf.sells], [6, 6, 0], "the 5m timeframe: the trailing 5 minutes");
   assert.deepEqual(e0.safety, { devPct: null, top10Pct: null, sniperPct: null, state: "unknown" }, "no holder reads in this world, no launcher");
   assert.deepEqual([e0.existing, e0.createdAt, nc.existing, nc.createdAt, e0.copyOf, nc.copyOf], [true, OLD, false, NOW_S + 60, null, null], "no post: no copyOf");
@@ -441,47 +441,25 @@ test("the family body: its numbers, the spark, coins by buyers then volume (at m
   w.close();
 });
 
-test("creator facts: sold its buy within 10 min, 10+ launches in the hour before, a relaunch of its ticker under the same parent", async () => {
+test("no creator exclusion (owner, Dec 18): a launcher who sold its buy, launched 10+ coins in the hour or relaunched its ticker keeps its coin in the family, counted in no `hidden`", async () => {
   const w = three();
-  const L = mintN(900, 9), M = mintN(901, 9), N = mintN(902, 9), Q = mintN(903, 9);
+  const L = mintN(900, 9), M = mintN(901, 9), N = mintN(902, 9);
   const flow = (mint, ops) => ops.forEach(([dt, isBuy, amt], i) => w.db.insertTrade({ sig: `CF${mint.slice(0, 6)}${i}`, mint, idx: 0, slot: i, time: OLD + dt, isBuy, user: L, baseAmount: String(amt), quoteAmount: "1", priceQuote: 1e-3, priceUsd: 1e-5, valueUsd: 5 }));
-  const s90 = w.coin(mintN(500), "S90", { launcher: L }); flow(s90, [[1, true, 1000], [599, false, 900]]);
-  const s89 = w.coin(mintN(501), "S89", { launcher: L, createdAt: OLD - 2 * HOUR }); flow(s89, [[1 - 2 * HOUR, true, 1000], [599 - 2 * HOUR, false, 899]]);
-  const late = w.coin(mintN(502), "LATE", { launcher: L, createdAt: OLD - 4 * HOUR }); flow(late, [[1 - 4 * HOUR, true, 1000], [600 - 4 * HOUR, false, 1000]]);
-  const why = (m) => w.wk.deadWhy(w.model.get(m));
-  assert.deepEqual([why(s90), why(s89), why(late)], ["sold", null, null], "90 % within 600 s; 89.9 %; a sale at 600 s is after the window");
-  // M launched 9 coins in the hour before X and one 3 601 s before: X is fine; Y, one more inside the hour, is not
-  for (let i = 0; i < 9; i++) w.coin(mintN(600 + i), `M${i}`, { parent: PAR2, launcher: M, createdAt: NOW_S - 100 - i * 300 });
-  w.coin(mintN(610), "M9", { parent: PAR2, launcher: M, createdAt: NOW_S - 3601 });
-  const x = w.coin(mintN(611), "MX", { launcher: M, createdAt: NOW_S });
-  assert.equal(why(x), null, "9 in the hour");
-  const y = w.coin(mintN(613), "MY", { launcher: M, createdAt: NOW_S + 1 });
-  assert.equal(why(y), "spree", "10 in the hour before it, under any parent (M0-M8 and MX)");
-  // N: "JEN" under PAR, then " jen" under PAR again (dead), "JEN" under PAR2 (fine); Q's "JEN" under PAR is fine
-  const j1 = w.coin(mintN(700), "JEN", { launcher: N, createdAt: NOW_S - 5000 });
-  const j2 = w.coin(mintN(701), " jen", { launcher: N, createdAt: NOW_S - 4000 });
-  const j3 = w.coin(mintN(702), "JEN", { parent: PAR2, launcher: N, createdAt: NOW_S - 3000 });
-  const j4 = w.coin(mintN(703), "JEN", { launcher: Q, createdAt: NOW_S - 2000 });
-  assert.deepEqual([why(j1), why(j2), why(j3), why(j4)], [null, "relaunch", null, null]);
-  // in a family: dead coins are left out of `coins`, counted in `hidden`; their buyers still count for the rule
-  w.burst(K0, 50, [w.E[0], w.E[1], s90, j2]);
+  const s90 = w.coin(mintN(500), "S90", { launcher: L }); flow(s90, [[1, true, 1000], [599, false, 1000]]); // sold all of its buy at launch
+  for (let i = 0; i < 10; i++) w.coin(mintN(600 + i), `M${i}`, { parent: PAR2, launcher: M, createdAt: OLD - 100 - i * 300 });
+  const spree = w.coin(mintN(613), "MY", { launcher: M, createdAt: OLD }); // the 11th launch in the hour
+  w.coin(mintN(700), "JEN", { launcher: N, createdAt: OLD - 5000 });
+  const relaunch = w.coin(mintN(701), " jen", { launcher: N, createdAt: OLD - 4000 }); // the same ticker under the same parent again
+  assert.equal(typeof w.wk.deadWhy, "undefined", "the creator checks are gone");
+  w.burst(K0, 50, [w.E[0], w.E[1], s90, spree, relaunch]);
   const [f] = (await w.list(closeAt(K0))).families;
-  assert.deepEqual([f.coins.map((c) => c.symbol).sort(), f.hidden, f.more, f.coinsTrading], [["E0", "E1"], 2, 0, 4]);
-  // a coin under 10 min old is asked again after 30 s (its creator may still sell); an old one is final
-  const young = w.coin(mintN(800), "YNG", { launcher: L, createdAt: NOW_S - 60 });
-  assert.equal(why(young), null);
-  w.db.insertTrade({ sig: "Y1", mint: young, idx: 0, slot: 1, time: NOW_S - 59, isBuy: true, user: L, baseAmount: "100", quoteAmount: "1", priceQuote: 1, priceUsd: 1, valueUsd: 5 });
-  w.db.insertTrade({ sig: "Y2", mint: young, idx: 0, slot: 2, time: NOW_S - 50, isBuy: false, user: L, baseAmount: "100", quoteAmount: "1", priceQuote: 1, priceUsd: 1, valueUsd: 5 });
-  assert.equal(why(young), null, "cached");
-  w.clock.t += 30_000;
-  assert.equal(why(young), "sold");
+  assert.deepEqual([f.coins.map((c) => c.symbol).sort(), f.hidden, f.more, f.coinsTrading], [[" jen", "E0", "E1", "MY", "S90"], 0, 0, 5]);
   w.close();
 });
 
-test("the creator's 10-minute flow: recorded from the trades, kept past the trim and a restart; without it an old coin's fact is unknown, counted and asked again", () => {
+test("the creator's 10-minute flow: recorded from the trades as a plain fact, kept past the trim and a restart", () => {
   const w = three();
   const L = mintN(910, 9), at = NOW_S - 100;
-  const why = (m, wk = w.wk) => wk.deadWhy(wk.model.get(m));
   const dump = w.coin(mintN(520), "DUMP", { launcher: L, createdAt: at }), kept = w.coin(mintN(521), "KEPT", { launcher: L, createdAt: at });
   const nodev = w.coin(mintN(522), "NODEV", { launcher: L, createdAt: at }), late = w.coin(mintN(523), "LATE", { launcher: L, createdAt: at });
   w.trade(dump, L, at, { baseAmount: "1000" }); w.trade(dump, "x", at + 5); w.trade(dump, L, at + 300, { isBuy: false, baseAmount: "950" });
@@ -494,26 +472,13 @@ test("the creator's 10-minute flow: recorded from the trades, kept past the trim
   w.wk.tick(at + DEAD_SOLD_S + GRACE_S);
   assert.deepEqual([dump, kept, nodev, late].map((m) => w.db.launchFlowGet(m)), [{ bought: 1000, sold: 950, createdAt: at, sniped: 0 }, { bought: 1000, sold: 100, createdAt: at, sniped: 0 }, { bought: 0, sold: 0, createdAt: at, sniped: 1000 }, null], "x bought NODEV 2 s after its launch: a sniper buy; DUMP's at 5 s is not");
   assert.deepEqual([w.wk.snapshot().launchSaved, w.wk.snapshot().launchSkipped, w.wk.snapshot().launching], [3, 1, 0]);
-  // the trim took every row: the record decides, and after a restart too
+  // the trim took every row: the record stays, and after a restart too
   w.db.db.exec("DELETE FROM trades");
   w.clock.t = (at + 700) * 1000;
-  assert.deepEqual([why(dump), why(kept), why(nodev), w.wk.snapshot().factsUnknown], ["sold", null, null, 0]);
   const again = new Model(w.db, { ...OPTS, now: w.clock.now });
   again.load();
-  assert.deepEqual([why(dump, again.wakeups), why(kept, again.wakeups)], ["sold", null]);
-  // LATE and an old coin whose launch rows are gone: unknown (shown, counted), asked again after 10 min, never cached as "not sold"
-  const lost = w.coin(mintN(524), "LOST", { launcher: L, createdAt: OLD });
-  row(w.db, "R1", lost, NOW_S, { user: L });
-  const q0 = w.wk.snapshot().factQueries;
-  assert.deepEqual([why(late), why(lost), w.wk.snapshot().factsUnknown], [null, null, 2]);
-  w.clock.t += FACT_UNKNOWN_MS - 1;
-  assert.deepEqual([why(lost), w.wk.snapshot().factQueries - q0], [null, 2], "cached");
-  w.clock.t += 1;
-  assert.deepEqual([why(lost), w.wk.snapshot().factQueries - q0, w.wk.snapshot().factsUnknown], [null, 3, 2], "asked again, still one unknown");
-  // rows that still reach back to the launch decide, and are recorded
-  const rows = w.coin(mintN(525), "ROWS", { launcher: L, createdAt: OLD });
-  row(w.db, "R2", rows, OLD + 1, { user: L, baseAmount: "10" }); row(w.db, "R3", rows, OLD + 60, { user: L, isBuy: false, baseAmount: "10" });
-  assert.deepEqual([why(rows), w.db.launchFlowGet(rows)], ["sold", { bought: 10, sold: 10, createdAt: OLD, sniped: 0 }]);
+  assert.deepEqual([dump, kept].map((m) => w.db.launchFlowGet(m)?.sold), [950, 100]);
+  assert.equal(w.wk.snapshot().factsUnknown, undefined, "no creator facts are asked any more");
   again.wakeups.stop(); w.close();
   // a database made before the table gets it on open
   const dir = mkdtempSync(join(tmpdir(), "spore-wake-db-")), file = join(dir, "old.db");
@@ -590,7 +555,7 @@ test("the list: live first, newest start first, then cooling; at most 12; a fami
   w.close();
 });
 
-test("the quiet answer: the 3 children most wallets bought in the last 15 min (dead coins left out); SOL and unknown mints are none", async () => {
+test("the quiet answer: the 3 children most wallets bought in the last 15 min (a relaunch is listed like any coin); SOL and unknown mints are none", async () => {
   const w = three();
   const q = [0, 1, 2, 3, 4].map((i) => w.coin(mintN(140 + i), `Q${i}`));
   const dead = w.coin(mintN(150), "DEAD", { launcher: mintN(5, 9) }), dead2 = w.coin(mintN(151), " dead", { launcher: mintN(5, 9), createdAt: OLD + 10 });
@@ -601,19 +566,19 @@ test("the quiet answer: the 3 children most wallets bought in the last 15 min (d
   for (let i = 2; i < 7; i++) w.trade(q[0], `a${i}`, K0 * B + i);           // 7 distinct over 15 min, 5 in the latest bucket
   for (let i = 0; i < 6; i++) w.trade(q[1], `b${i}`, K0 * B + i);
   w.trade(q[3], "d0", K0 * B);
-  for (let i = 0; i < 9; i++) w.trade(dead2, `f${i}`, K0 * B + i);          // DEAD's relaunch: left out
+  for (let i = 0; i < 9; i++) w.trade(dead2, `f${i}`, K0 * B + i);          // DEAD's relaunch: listed (owner, Dec 18)
   // under PAR2: one child bought, one only sold, one bought for $0.99: only the first is moving
   const p2 = [0, 1, 2].map((i) => w.coin(mintN(170 + i), `T${i}`, { parent: PAR2 }));
   for (let i = 0; i < 5; i++) w.trade(p2[0], `g${i}`, K0 * B + 10 + i);
   w.trade(p2[1], "g0", K0 * B + 20, { isBuy: false }); w.trade(p2[2], "g1", K0 * B + 21, { usd: 0.99 });
-  assert.equal(w.wk.deadWhy(w.model.get(dead)), null);
+  void dead;
   w.clock.t = closeAt(K0) * 1000;
   const body = await w.wk.serveOne(PAR);
   assert.deepEqual(Object.keys(body), FAMILY_KEYS);
   assert.deepEqual([body.sparkEx, body.buyersEx5m, body.bought5mUsd, body.sold5mUsd, body.coins5, body.topShare, body.topMint, body.topSymbol, body.silent, body.high24], [null, 21, null, null, null, null, null, null, false, null], "a quiet parent: the wake-up measures are null");
   assert.deepEqual([body.state, body.startedAt, body.ratio, body.peakRatio, body.spark, body.sparkFrom, body.baseline, body.post, body.more, body.hidden, body.dust], ["quiet", null, null, null, null, null, null, null, 0, 0, 0]);
   assert.deepEqual([body.buyers5m, body.trades5m, body.coinsTrading], [5 + 6 + 1 + 9, 5 + 6 + 1 + 9, 4]);
-  assert.deepEqual(body.coins.map((c) => [c.symbol, c.buyers15m, c.buyers5m, c.sinceStart, c.copyOf, c.existing]), [["Q0", 7, 1, null, null, true], ["Q1", 6, 0, null, null, true], ["Q2", 2, 0, null, null, true]], "buyers5m: the trailing 5 min (from K0 * B + 5 on): Q0's a6 only");
+  assert.deepEqual(body.coins.map((c) => [c.symbol, c.buyers15m, c.buyers5m, c.sinceStart, c.copyOf, c.existing]), [[" dead", 9, 3, null, null, true], ["Q0", 7, 1, null, null, true], ["Q1", 6, 0, null, null, true]], "buyers5m: the trailing 5 min (from K0 * B + 5 on): Q0's a6 only; the relaunch is listed first");
   assert.deepEqual((await w.wk.serveOne(PAR2)).coins.map((c) => [c.symbol, c.buyers15m]), [["T0", 5]], "no \"0 buyers\" row");
   assert.equal(await w.wk.serveOne(SOL_MINT), null);
   assert.equal(await w.wk.serveOne(mintN(999, 4)), null, "unknown");
@@ -627,19 +592,17 @@ test("the quiet answer: the 3 children most wallets bought in the last 15 min (d
   w.close();
 });
 
-test("the quiet answer looks at most QUIET_SCAN children (many left out are no long step)", async () => {
+test("the quiet answer lists 400 relaunches of one ticker like any coins (no creator exclusion, owner Dec 18)", async () => {
   const w = three();
   const L = mintN(7, 9);
-  // 400 relaunches of one ticker launched in the last 20 min (new: no wake-up; the first, never traded, is the original):
-  // left out, each bought by 2 wallets, ranked above the 3 clean children bought by 1 wallet each
   w.coin(mintN(1999), "SAME", { launcher: L, createdAt: OLD });
   const dead = Array.from({ length: 400 }, (_, i) => w.coin(mintN(2000 + i), "SAME", { launcher: L, createdAt: NOW_S - 1000 + i }));
   dead.forEach((m, i) => { w.trade(m, `a${i}`, K0 * B + (i % 290)); w.trade(m, `b${i}`, K0 * B + (i % 290)); });
   w.E.forEach((m, i) => w.trade(m, `c${i}`, K0 * B + 295));
   w.clock.t = closeAt(K0) * 1000;
   const body = await w.wk.serveOne(PAR);
-  assert.deepEqual(body.coins, [], "the clean ones are past the cap");
-  assert.equal(w.wk.facts.size, QUIET_SCAN, "one creator check per child looked at");
+  assert.deepEqual(body.coins.map((c) => [c.symbol, c.buyers15m]), [["SAME", 2], ["SAME", 2], ["SAME", 2]], "the most-bought, relaunches included");
+  assert.ok(QUIET_SCAN > 0);
   w.close();
 });
 
@@ -844,13 +807,13 @@ test("a card's counts on the headline's basis: rows + more + hidden + dust = coi
   const S = Array.from({ length: 5 }, (_, i) => w.coin(mintN(320 + i), `S${i}`));
   const L = mintN(9, 9);
   w.coin(mintN(330), "DUP", { launcher: L, createdAt: OLD - 100 });
-  const re1 = w.coin(mintN(331), "DUP", { launcher: L }), re2 = w.coin(mintN(332), "DUP", { launcher: L }); // two relaunches: creator-fact coins
+  const re1 = w.coin(mintN(331), "DUP", { launcher: L }), re2 = w.coin(mintN(332), "DUP", { launcher: L }); // two relaunches: counted like any coin
   w.burst(K0, 64, E);
   w.trade(re1, "r", K0 * B + 70);
   for (const m of [...S, re2]) w.trade(m, "seller", K0 * B + 80, { isBuy: false, usd: 40 });
   w.trade(S[0], "cheap", K0 * B + 81, { usd: 0.5 }); // a buy under $1 is no buyer
   const [f] = (await w.list(K0 * B + 100)).families;
-  assert.deepEqual([f.coinsTrading, f.coins.length, f.more, f.hidden, f.dust], [9, COINS_MAX, 2, 1, 0], "8 coins and one relaunch were bought; the 5 only sold and the relaunch only sold are counted nowhere");
+  assert.deepEqual([f.coinsTrading, f.coins.length, f.more, f.hidden, f.dust], [9, COINS_MAX, 3, 0, 0], "8 coins and one relaunch were bought (the relaunch is a row or in `more`, never hidden); the 5 only sold and the relaunch only sold are counted nowhere");
   assert.equal(f.coinsTrading, f.coins.length + f.more + f.hidden + f.dust);
   w.close();
 });
@@ -1017,38 +980,6 @@ test("one cache level: a body is built once per coin-row snapshot and never serv
   for (const x of [s.lastWaitMs, rows.stats.lastTrendWaitMs]) assert.ok(x.total >= x.build && x.snap >= 0 && x.build >= 0);
   assert.deepEqual([Object.keys(s.lastWaitMs), Object.keys(rows.stats.lastTrendWaitMs)], [["snap", "groups", "build", "total"], ["snap", "build", "total"]]);
   assert.ok([s.lastQuietMs, s.quietMaxSliceMs, rows.stats.lastTrendMs, rows.stats.trendMaxSliceMs].every((x) => typeof x === "number"));
-  w.close();
-});
-
-test("cost: cold creator facts on a slow database stay in slices (trending, the list and a quiet answer step after every coin)", async (t) => {
-  const w = world();
-  const N = 60, READ_MS = 2;
-  // 60 dated children with a launcher each and no recorded launch: a coin's first creator check reads sqlite
-  const kids = Array.from({ length: N }, (_, i) => w.coin(mintN(3000 + i), `K${i}`, { launcher: mintN(i, 8) }));
-  const others = Array.from({ length: 40 }, (_, i) => w.coin(mintN(3100 + i), `Q${i}`, { parent: PAR2, launcher: mintN(100 + i, 8) })); // 40 buyers: PAR2 stays quiet
-  w.burst(K0, N, kids);
-  others.forEach((m, i) => w.trade(m, `o${i}`, K0 * B + 10));
-  const db = w.db, real = db.tradeFirstTime.bind(db);
-  let reads = 0;
-  db.tradeFirstTime = (m) => { reads++; const until = performance.now() + READ_MS; while (performance.now() < until); return real(m); };
-  w.clock.t = closeAt(K0) * 1000;
-  const cold = () => { w.wk.facts.clear(); w.wk.snipes.clear(); reads = 0; };
-  const body = await w.model.coinRows.trending("5m");
-  const tr = w.model.coinRows.stats, trendReads = reads;
-  assert.ok(body.rows.length === 50 && trendReads >= 50, `${trendReads} slow reads`);
-  cold();
-  const list = await w.wk.serve();
-  const s = w.wk.snapshot(), listReads = reads;
-  assert.ok(list.families.length === 1 && listReads >= N, `${listReads} slow reads`);
-  cold();
-  const quietBody = await w.wk.serveOne(PAR2);
-  const q = w.wk.snapshot();
-  assert.equal(quietBody.state, "quiet");
-  t.diagnostic(`cold facts at ${READ_MS} ms a read: trending ${tr.lastTrendMs} ms of CPU over ${trendReads} reads, longest slice ${tr.trendMaxSliceMs} ms; list ${s.lastBuildMs} ms over ${listReads} reads, longest slice ${s.maxSliceMs} ms; quiet ${q.lastQuietMs} ms, longest slice ${q.quietMaxSliceMs} ms`);
-  // 32 coins a step was 64 ms and more of reads in one slice here; a step per coin is the 8 ms budget plus one coin's reads
-  assert.ok(tr.lastTrendMs >= 50 * READ_MS && tr.trendMaxSliceMs < 40, `trending: longest slice ${tr.trendMaxSliceMs} ms`);
-  assert.ok(s.lastBuildMs >= N * READ_MS && s.maxSliceMs < 40, `list: longest slice ${s.maxSliceMs} ms`);
-  assert.ok(q.quietMaxSliceMs < 40, `quiet: longest slice ${q.quietMaxSliceMs} ms`);
   w.close();
 });
 

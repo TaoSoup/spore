@@ -150,8 +150,8 @@ test("9. the chart's legend names only the marks drawn; the foot's count links t
   assert.deepEqual(D.markLegend({ start: 80, post: 70 }), [{ kind: "start", text: "buying jumped" }, { kind: "post", text: "linked post" }]);
   assert.deepEqual(D.markLegend({ start: 80, post: null }), [{ kind: "start", text: "buying jumped" }]);
   assert.deepEqual(D.markLegend({ start: null, post: null }), []);
-  assert.deepEqual(D.footParts(37, 24, 2).map((p) => [p.text, !!p.map]), [["37 more trading", true], ["24 hidden: creator sold out or repeat launch", false], ["2 dust", false]]);
-  assert.deepEqual(D.footParts(0, 24).map((p) => !!p.map), [false]);
+  assert.deepEqual(D.footParts(37, 24, 2).map((p) => [p.text, !!p.map]), [["37 more trading", true], ["2 dust", false]]);
+  assert.deepEqual(D.footParts(0, 24), [], "a hidden count is never shown (owner, Dec 18)");
 });
 
 test("10. held: a family not on screen or a card that turned live is named; cleared by what the server stops listing", () => {
@@ -318,7 +318,7 @@ test("16. Buyers is one figure (no \"not sold\"); Trending says what it is ranke
 });
 
 test("16b. the 1m count and the rows listed are both said when they differ; an empty list never contradicts the count", () => {
-  // the server counts candidates before the creator checks, dust and the cap of 50
+  // the server counts candidates before dust and the cap of 50
   assert.equal(D.floorLine({ floor: 5, candidates: 14 }, "1m", 9), "14 coins with 5+ buyers in the last minute · 9 listed");
   assert.equal(D.floorLine({ floor: 5, candidates: 14 }, "1m", 14), "14 coins with 5+ buyers in the last minute", "equal: one number");
   assert.equal(D.floorLine({ floor: 5, candidates: 60 }, "1m", 50), "60 coins with 5+ buyers in the last minute · 50 listed");
@@ -328,13 +328,13 @@ test("16b. the 1m count and the rows listed are both said when they differ; an e
   const b = { floor: 5, candidates: 2, rows: [] as unknown[] };
   const head = D.floorLine(b, "1m", b.rows.length), empty = D.emptyTrending("1m", b.floor, b.candidates);
   assert.equal(head, "2 coins with 5+ buyers in the last minute · none listed");
-  assert.equal(empty, "2 coins had 5 or more buyers in the last minute; none is listed (left out by the creator checks or under a $1,000 market cap).");
+  assert.equal(empty, "2 coins had 5 or more buyers in the last minute; none is listed (under a $1,000 market cap).");
   assert.doesNotMatch(empty, /^No coin/);
-  assert.equal(D.emptyTrending("1m", 5, 1), "1 coin had 5 or more buyers in the last minute; none is listed (left out by the creator checks or under a $1,000 market cap).");
+  assert.equal(D.emptyTrending("1m", 5, 1), "1 coin had 5 or more buyers in the last minute; none is listed (under a $1,000 market cap).");
   assert.equal(D.emptyTrending("1m", 5, 0), "No coin had 5 or more buyers in the last minute.");
   // 30m / 1h list the coins bought in the window: empty only when nothing was
   assert.equal(D.emptyTrending("1h", 0, 0), "Nothing is being bought in the last hour.");
-  assert.equal(D.emptyTrending("30m", 0, 4), "4 coins met the list's buyer count for the last 30 min; none is listed (left out by the creator checks or under a $1,000 market cap).");
+  assert.equal(D.emptyTrending("30m", 0, 4), "4 coins met the list's buyer count for the last 30 min; none is listed (under a $1,000 market cap).");
   assert.equal(D.emptyTrending("5m", 0, 0), "Nothing is being bought in the last 5 min.");
 });
 

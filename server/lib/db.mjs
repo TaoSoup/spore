@@ -191,7 +191,7 @@ CREATE INDEX IF NOT EXISTS event_coins_started ON event_coins(started_at);
 -- The trending gate (lib/trend-gate.mjs): every launch it passed, in shadow mode too, with what it measured (why: JSON)
 -- and what was done: "shadow" (only recorded), "promoted" (inserted into the tree), "capped" (over the hourly cap) or
 -- "tree" (already in the tree another way, e.g. a child launched in it pulled it in: nothing promoted, no slot used).
--- The story gate (lib/story-gate.mjs): a story that passed, once per story per hour (the first pass of the hour), with
+-- The story gate (retired Dec 18; the table is kept, no longer written; the timeline reads old rows): a story that passed, once per story per hour (the first pass of the hour), with
 -- what it measured (why: JSON) and the mode it ran in.
 CREATE TABLE IF NOT EXISTS story_gate (story_key TEXT NOT NULL, hour INTEGER NOT NULL, at INTEGER NOT NULL, mode TEXT NOT NULL, title TEXT, buyers INTEGER, lift REAL, inflow_sol REAL, coins5 INTEGER, word TEXT, why TEXT NOT NULL, PRIMARY KEY (story_key, hour)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS story_gate_at ON story_gate(at);
@@ -330,7 +330,8 @@ CREATE TABLE IF NOT EXISTS event_buckets (
   pre_coins INTEGER NOT NULL, new_coins INTEGER NOT NULL, site_buyers INTEGER NOT NULL, flags INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (event_id, t)
 ) WITHOUT ROWID;
--- Name waves, shadow only (lib/name-counts.mjs, lib/waves.mjs; WAVES=shadow). Times are unix s, h = floor(t / 3600).
+-- Name waves (lib/name-counts.mjs; the wave recording, WAVES=shadow, was retired Dec 18: waves, wave_coins, wave_cands,
+-- wave_hours and wave_tests are kept, no longer written; wave_launches is the launch ring's, lib/launch-ring.mjs). Times are unix s, h = floor(t / 3600).
 -- name_hours: one row per hour the counter closed (partial: 1 process start, 2 stream gap or silence, 4 thin, 16 rows
 -- dropped; src 0 live, 1 bootstrap from the launch log); name_counts: per clean hour and feature its distinct creators,
 -- launches and whole-word carriers (insert-only; readers join on name_hours.partial = 0, so an orphan row is never read).
@@ -443,6 +444,48 @@ CREATE INDEX IF NOT EXISTS coin_file_seen ON coin_file(seen_at);
 CREATE INDEX IF NOT EXISTS coin_file_uri ON coin_file(uri);
 CREATE INDEX IF NOT EXISTS coin_file_post ON coin_file(post_id);
 `;
+// STORY_INDEX=shadow (lib/story-index.mjs, slice 4 of docs/system-review-2026-12-17): stories grown launch by launch from
+// hard links only (same post, a quoted post, same article url, a member's mint or a ticker in the text), with every join
+// and its reason kept and reversible, word-only links logged as candidates (never joined), and an outcome row for every
+// launch. Tables of their own (sx_): the older `stories` / `story_members` / `story_joins` feed live Trending ids and
+// SUBJECT_JOIN and are not touched. Times in ms. Created by ensureStoryIndex() only (STORY_INDEX=off creates nothing);
+// trimmed by age (STORY_INDEX_KEEP_DAYS) and row cap (STORY_INDEX_MAX_ROWS per table), oldest first, in chunks.
+//  - sx_stories: one row per story (members: live members; chapters: joins after STORY_INDEX_CHAPTER_H quiet;
+//    merged_into: a one-coin story folded into another; start_mint / start_rule: the launch and key that started it).
+//  - sx_members: one story per launch (rule: how it joined, 'start' for the first; join_id: the sx_joins row it holds by).
+//    sx_keys: what finds a story (p:<post id>, u:<url>, t:<FOLDED TICKER>:<story id>; join_id / mint: the join row and
+//    launch that registered it). sx_joins: every decision (kind 'join' | 'key' (keys a member learnt later) | 'candidate'
+//    | 'bridge'; evidence JSON; signs / would_join for candidates; via_join: the row that registered the key or held the
+//    member it matched (undo follows it); undone_at when undone by scripts/story-undo.mjs). Join and key rows are trimmed
+//    with their member (never apart while it is held); candidate and bridge rows by age and the row cap.
+//  - sx_outcomes: per launch what became of it (bar 'watching' | 'never' | 'dropped' | 'tracked', the trend gate's counts
+//    when its watch ended, market cap and holders 1 h / 6 h / 24 h after launch for tracked coins; checked: bits 1/2/4 for
+//    the 1 h / 6 h / 24 h checks done, so a restart does them once).
+const STORY_INDEX_SCHEMA = `
+CREATE INDEX IF NOT EXISTS post_links_to ON post_links(to_post_id);
+CREATE INDEX IF NOT EXISTS post_links_url ON post_links(url);
+CREATE TABLE IF NOT EXISTS sx_stories (id INTEGER PRIMARY KEY, first_at INTEGER, last_at INTEGER, members INTEGER NOT NULL DEFAULT 0, chapters INTEGER NOT NULL DEFAULT 0, merged_into INTEGER, start_mint TEXT, start_rule TEXT);
+CREATE INDEX IF NOT EXISTS sx_stories_last ON sx_stories(last_at);
+CREATE TABLE IF NOT EXISTS sx_members (mint TEXT PRIMARY KEY, story_id INTEGER NOT NULL, rule TEXT, at INTEGER, join_id INTEGER) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sx_members_story ON sx_members(story_id);
+CREATE INDEX IF NOT EXISTS sx_members_at ON sx_members(at);
+CREATE INDEX IF NOT EXISTS sx_members_story_at ON sx_members(story_id, at);
+CREATE TABLE IF NOT EXISTS sx_keys (key TEXT PRIMARY KEY, story_id INTEGER NOT NULL, at INTEGER, join_id INTEGER, mint TEXT) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sx_keys_at ON sx_keys(at);
+CREATE TABLE IF NOT EXISTS sx_joins (id INTEGER PRIMARY KEY, story_id INTEGER, mint TEXT, rule TEXT, evidence TEXT, at INTEGER, chapter INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, signs INTEGER, would_join INTEGER, undone_at INTEGER, via_join INTEGER);
+CREATE INDEX IF NOT EXISTS sx_joins_at ON sx_joins(at);
+CREATE INDEX IF NOT EXISTS sx_joins_kind ON sx_joins(kind, at);
+CREATE INDEX IF NOT EXISTS sx_joins_mint ON sx_joins(mint);
+CREATE INDEX IF NOT EXISTS sx_joins_rule ON sx_joins(rule, at);
+CREATE TABLE IF NOT EXISTS sx_outcomes (mint TEXT PRIMARY KEY, seen_at INTEGER, story_id INTEGER, bar TEXT, counted INTEGER, inflow_sol REAL, trades INTEGER, buys INTEGER, swept_at INTEGER,
+  mcap_1h REAL, holders_1h INTEGER, mcap_6h REAL, holders_6h INTEGER, mcap_24h REAL, holders_24h INTEGER, checked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sx_outcomes_seen ON sx_outcomes(seen_at);
+CREATE INDEX IF NOT EXISTS sx_outcomes_due ON sx_outcomes(seen_at) WHERE bar = 'tracked' AND checked < 7;
+`;
+/** Columns added to the sx_ tables after their first version (a file made by an earlier build gets them, NULL). */
+const SX_ADDED = Object.freeze([["sx_members", "join_id", "INTEGER"], ["sx_keys", "join_id", "INTEGER"], ["sx_keys", "mint", "TEXT"], ["sx_joins", "via_join", "INTEGER"]]);
+/** The sx_ tables and the column each is trimmed by (oldest first). */
+export const SX_TABLES = Object.freeze({ sx_stories: ["id", "last_at"], sx_members: ["mint", "at"], sx_keys: ["key", "at"], sx_joins: ["id", "at"], sx_outcomes: ["mint", "seen_at"] });
 
 export class Db {
   /**
@@ -566,7 +609,7 @@ export class Db {
     // ('YYYY-MM-DD') its high, low and close USD price, buyers, buys, trades and volume (never trimmed); and per
     // pre-registered event (server/prereg/events.json) the buyers of its matching coins per 5 minutes (never trimmed).
     // `name_hours`, `name_counts`, `wave_launches`, `waves`, `wave_coins`, `wave_cands`, `wave_hours` and `wave_tests`
-    // (name waves, lib/name-counts.mjs and lib/waves.mjs, recorded with WAVES=shadow only and read by nothing on a page)
+    // (name counts, lib/name-counts.mjs, and the launch ring, lib/launch-ring.mjs; the wave rows are no longer written)
     // are new tables only too: per closed hour the launches, distinct creators and whether the hour was seen whole, and
     // per clean hour each name feature's creators, launches and whole-word carriers (the 30-day baseline and the known-
     // token vocabulary; kept WAVES_KEEP_DAYS); every launch with its features as counted, when it arrived and which
@@ -585,6 +628,10 @@ export class Db {
     // `post_lines.keys` (the key phrases, Nov 27) the same way, without a new rules version: NULL in older rows, which
     // keep their lines and simply have no keys.
     // `post_links` (what a starting post's link leads to) is a new table only.
+    // `post_links.url` (STORY_INDEX, Dec 17): an article's or website's address as a label (host + path + query, no utm_*
+    // parameters, no fragment, at most 300 characters; lib/xposts.mjs classifyTarget), never fetched. Added NULL in older
+    // rows (a metadata-only ALTER); written for every link read from then on, whatever STORY_INDEX is.
+    if (!this.db.prepare("PRAGMA table_info(post_links)").all().some((c) => c.name === "url")) this.db.exec("ALTER TABLE post_links ADD COLUMN url TEXT");
     { const lineCols = this.db.prepare("PRAGMA table_info(post_lines)").all(); for (const c of ["source", "quoted_id", "chain_id", "chips", "keys"]) if (!lineCols.some((x) => x.name === c)) this.db.exec(`ALTER TABLE post_lines ADD COLUMN ${c} TEXT`); if (!lineCols.some((x) => x.name === "rules_v")) this.db.exec("ALTER TABLE post_lines ADD COLUMN rules_v INTEGER"); }
     // `post_lines.rules_v` (Dec 4, lib/post-lines.mjs LINE_RULES_VERSION 4): added NULL in older rows (version 3), which
     // keep their lines; no rows are rewritten (a metadata-only ALTER, instant on the live table).
@@ -730,6 +777,8 @@ export class Db {
       trendGateOutcome: p("SELECT outcome FROM trend_gate WHERE mint = ?"),
       trendGateEarly: p("SELECT mint FROM trend_gate WHERE outcome = 'early'"),
       trendGateConfirm: p("UPDATE trend_gate SET outcome = 'promoted', at = ?, mcap_usd = ?, why = ? WHERE mint = ? AND outcome = 'early'"),
+      // TREND_REJUDGE: a launch recorded capped (or shadow) that a later burst let in
+      trendGateRedo: p("UPDATE trend_gate SET outcome = ?, at = ?, mcap_usd = ?, why = ? WHERE mint = ? AND outcome IN ('capped', 'shadow')"),
       trendGateCounts: p("SELECT outcome, count(*) n FROM trend_gate GROUP BY outcome"),
       // The first whole record wins: a late print in a coin's window seen after it was written must not replace it.
       launchFlowPut: p("INSERT OR IGNORE INTO launch_flow (mint, bought, sold, created_at, sniped) VALUES (?, ?, ?, ?, ?)"),
@@ -786,9 +835,9 @@ export class Db {
       xpostPruneOver: p("DELETE FROM x_posts WHERE id IN (SELECT id FROM x_posts ORDER BY asked_at ASC, id ASC LIMIT ?)"),
       xpostCount: p("SELECT COUNT(*) AS n FROM x_posts"),
       // What a starting post's link leads to (lib/xposts.mjs).
-      linkGet: p("SELECT post_id, to_kind, to_post_id, host, tries, next_try_at, at FROM post_links WHERE post_id = ?"),
-      linkSet: p(`INSERT OR REPLACE INTO post_links (post_id, to_kind, to_post_id, host, tries, next_try_at, at)
-        VALUES (:postId, :kind, :toId, :host, :tries, :nextTryAt, :at)`),
+      linkGet: p("SELECT post_id, to_kind, to_post_id, host, tries, next_try_at, at, url FROM post_links WHERE post_id = ?"),
+      linkSet: p(`INSERT OR REPLACE INTO post_links (post_id, to_kind, to_post_id, host, tries, next_try_at, at, url)
+        VALUES (:postId, :kind, :toId, :host, :tries, :nextTryAt, :at, :url)`),
       linkPrune: p("DELETE FROM post_links WHERE post_id NOT IN (SELECT id FROM x_posts)"),
       linkCount: p("SELECT COUNT(*) AS n FROM post_links"),
       // What coins' linked websites say (lib/site-meta.mjs).
@@ -995,7 +1044,7 @@ export class Db {
       coinDaysOf: p("SELECT day, high_usd, low_usd, close_usd, close_t, buyers, buys, trades, volume_usd FROM coin_days WHERE mint = ? AND day >= ? ORDER BY day ASC"),
       eventBucketPut: p(`INSERT OR REPLACE INTO event_buckets (event_id, t, buyers, pre_buyers, new_buyers, pre_coins, new_coins, site_buyers, flags)
         VALUES (:id, :t, :buyers, :preBuyers, :newBuyers, :preCoins, :newCoins, :siteBuyers, :flags)`),
-      // Name waves (lib/name-counts.mjs, lib/waves.mjs): insert-only rows, time-first keys, trims oldest first in chunks.
+      // Name counts and the launch ring (lib/name-counts.mjs, lib/launch-ring.mjs): insert-only rows, time-first keys, trims oldest first in chunks.
       nameCountPut: p("INSERT OR IGNORE INTO name_counts (h, feature, creators, launches, whole) VALUES (?, ?, ?, ?, ?)"),
       nameHourPut: p("INSERT OR IGNORE INTO name_hours (h, launches, creators, non_ascii, partial, gap_s, src, feats, at) VALUES (:h, :launches, :creators, :nonAscii, :partial, :gapS, :src, :feats, :at)"),
       nameHoursIn: p("SELECT h, launches, creators, non_ascii, partial, gap_s, src, feats, at FROM name_hours WHERE h >= ? AND h < ? ORDER BY h"),
@@ -1248,7 +1297,7 @@ export class Db {
   eventCoinsOf(key, startedAt) { return this.q.eventCoinsOf.all(key, startedAt).map((x) => ({ mint: x.mint, t: x.t, how: x.how, narrativeId: x.narrative_id, postId: x.post_id, unit: x.unit ?? null, fold: x.fold ?? null, at: x.at })); }
   /** Deletes up to `limit` timing records and `limit` coins of rows that started before `cut` (unix s); the count deleted. */
   eventTimesTrim(cut, limit) { return Number(this.q.eventTimesTrim.run(cut, limit).changes) + Number(this.q.eventCoinsTrim.run(cut, limit).changes); }
-  /** A story gate pass (lib/story-gate.mjs `v`), once per story per hour; false when that hour already has one. */
+  /** A story gate pass (the gate was retired Dec 18: no longer called by the server), once per story per hour; false when that hour already has one. */
   /**
    * Wave cards: one hour's page tags (`rows`: `[{ tag, coins, deployers }]`, tag "" the page itself; `pageCoins` the
    * page's coins), one transaction; rows of an hour already written stay (the first write wins). Returns rows inserted.
@@ -1278,6 +1327,8 @@ export class Db {
   /** Every mint let in early that has not passed (model.provisional), and the pass of one: its row becomes a promotion's. */
   trendGateEarly() { return this.q.trendGateEarly.all().map((x) => x.mint); }
   trendGateConfirm({ mint, at, mcapUsd = null, why }) { return Number(this.q.trendGateConfirm.run(at, mcapUsd, JSON.stringify(why ?? {}), mint).changes) > 0; }
+  /** TREND_REJUDGE: an earlier capped / shadow row of `mint` takes `outcome` (promoted); whether a row changed. */
+  trendGateRedo({ mint, outcome = "promoted", at, mcapUsd = null, why }) { return Number(this.q.trendGateRedo.run(outcome, at, mcapUsd, JSON.stringify(why ?? {}), mint).changes) > 0; }
   /** The Discover-only coins: the gate's promotions and the missed plain SOL coins added later (MISSED_COINS, outcome "missed"). */
   trendGatePromoted() { return this.q.trendGatePromoted.all().map((x) => x.mint); }
   /** The gate's (or the missed-coin look-up's) outcome for one mint, null when it has no row: one primary-key read. */
@@ -1347,6 +1398,191 @@ export class Db {
     const q = this.ensureCoinFile();
     let n = Number(q.trimOld.run(cutMs, limit).changes);
     if (!n && Number.isFinite(maxRows)) { const over = (rows ?? this.coinFileCount()) - maxRows; if (over > 0) n += Number(q.trimOver.run(Math.min(over, limit)).changes); }
+    return n;
+  }
+  /**
+   * STORY_INDEX (lib/story-index.mjs): creates the sx_ tables, the post_links indexes it reads and their statements.
+   * Called by the StoryIndex constructor and the story scripts only, so STORY_INDEX=off creates nothing. Idempotent.
+   */
+  ensureStoryIndex() {
+    if (this.qs) return this.qs;
+    for (const [t, col, type] of SX_ADDED) {
+      const has = this.db.prepare(`PRAGMA table_info(${t})`).all();
+      if (has.length && !has.some((c) => c.name === col)) this.db.exec(`ALTER TABLE ${t} ADD COLUMN ${col} ${type}`);
+    }
+    this.db.exec(STORY_INDEX_SCHEMA);
+    const p = (sql) => this.db.prepare(sql);
+    const q = {
+      storyGet: p("SELECT * FROM sx_stories WHERE id = ?"),
+      storyPut: p(`INSERT INTO sx_stories (id, first_at, last_at, members, chapters, merged_into, start_mint, start_rule) VALUES (:id, :first_at, :last_at, :members, :chapters, :merged_into, :start_mint, :start_rule)
+        ON CONFLICT(id) DO UPDATE SET first_at = excluded.first_at, last_at = excluded.last_at, members = excluded.members, chapters = excluded.chapters, merged_into = excluded.merged_into, start_mint = excluded.start_mint, start_rule = excluded.start_rule`),
+      storyMax: p("SELECT max(id) AS n FROM sx_stories"),
+      memberGet: p("SELECT * FROM sx_members WHERE mint = ?"),
+      memberHas: p("SELECT 1 FROM sx_members WHERE mint = ?"),
+      memberPut: p("INSERT OR REPLACE INTO sx_members (mint, story_id, rule, at, join_id) VALUES (:mint, :story_id, :rule, :at, :join_id)"),
+      memberDel: p("DELETE FROM sx_members WHERE mint = ?"),
+      membersOf: p("SELECT count(*) AS n FROM sx_members WHERE story_id = ?"),
+      // STORY_CARDS (lib/story-index.mjs membersOfStory): a story's first members, index sx_members_story_at (no sort)
+      membersOfStory: p("SELECT mint, rule, at FROM sx_members WHERE story_id = ? ORDER BY at LIMIT ?"),
+      // BORROWED_POST (lib/story-index.mjs #borrowGuard): a hold row already written for this coin and story (index sx_joins_mint)
+      heldHas: p("SELECT 1 FROM sx_joins WHERE mint = ? AND story_id = ? AND kind = 'candidate' AND rule = 'post' AND evidence LIKE '%\"reason\":\"borrowed_post\"%' LIMIT 1"),
+      keyGet: p("SELECT * FROM sx_keys WHERE key = ?"),
+      keyRange: p("SELECT * FROM sx_keys WHERE key >= ? AND key < ? LIMIT 50"),
+      keyPut: p("INSERT OR IGNORE INTO sx_keys (key, story_id, at, join_id, mint) VALUES (:key, :story_id, :at, :join_id, :mint)"),
+      // the live stories holding ticker keys t:<T>:* (a story active since ?), at most ? (a full page: treat as more)
+      tickerLive: p("SELECT DISTINCT k.story_id AS id FROM sx_keys k JOIN sx_stories s ON s.id = k.story_id WHERE k.key >= ? AND k.key < ? AND s.last_at >= ? AND s.members > 0 LIMIT ?"),
+      keyMove: p("UPDATE sx_keys SET story_id = :to WHERE key = :key AND story_id = :from"),
+      keyDel: p("DELETE FROM sx_keys WHERE key = ? AND story_id = ?"),
+      joinPut: p("INSERT INTO sx_joins (id, story_id, mint, rule, evidence, at, chapter, kind, signs, would_join, via_join) VALUES (:id, :story_id, :mint, :rule, :evidence, :at, :chapter, :kind, :signs, :would_join, :via_join)"),
+      joinGet: p("SELECT * FROM sx_joins WHERE id = ?"),
+      joinMax: p("SELECT max(id) AS n FROM sx_joins"),
+      // the join / key rows that matched a key (or member) row ? registered: undo follows them
+      joinsVia: p("SELECT * FROM sx_joins WHERE via_join = ? AND kind IN ('join', 'key') AND undone_at IS NULL LIMIT 5000"),
+      // the keys a member learnt later in a story
+      keyRowsOf: p("SELECT * FROM sx_joins WHERE mint = ? AND story_id = ? AND kind = 'key' AND undone_at IS NULL"),
+      joinLive: p("SELECT * FROM sx_joins WHERE mint = ? AND kind = 'join' AND undone_at IS NULL ORDER BY id DESC LIMIT 1"),
+      joinsByRule: p("SELECT * FROM sx_joins WHERE rule = ? AND kind = 'join' AND at >= ? AND undone_at IS NULL AND id > ? ORDER BY id LIMIT ?"),
+      joinUndo: p("UPDATE sx_joins SET undone_at = ? WHERE id = ? AND undone_at IS NULL"),
+      joinMints: p("SELECT DISTINCT mint FROM sx_joins WHERE mint > ? ORDER BY mint LIMIT ?"),
+      storyRecount: p("UPDATE sx_stories SET members = :n, merged_into = CASE WHEN :n > 0 THEN NULL ELSE merged_into END WHERE id = :id"),
+      storyIds: p("SELECT id FROM sx_stories WHERE id > ? ORDER BY id LIMIT ?"),
+      outWatch: p("INSERT INTO sx_outcomes (mint, seen_at, bar) VALUES (:mint, :seen_at, 'watching') ON CONFLICT(mint) DO NOTHING"),
+      outSwept: p(`INSERT INTO sx_outcomes (mint, seen_at, bar, counted, inflow_sol, trades, buys, swept_at) VALUES (:mint, :seen_at, :bar, :counted, :inflow_sol, :trades, :buys, :swept_at)
+        ON CONFLICT(mint) DO UPDATE SET bar = CASE WHEN sx_outcomes.bar = 'tracked' THEN 'tracked' ELSE excluded.bar END, counted = excluded.counted, inflow_sol = excluded.inflow_sol, trades = excluded.trades, buys = excluded.buys, swept_at = excluded.swept_at`),
+      outTracked: p("INSERT INTO sx_outcomes (mint, seen_at, bar) VALUES (:mint, :seen_at, 'tracked') ON CONFLICT(mint) DO UPDATE SET bar = 'tracked'"),
+      outStory: p("UPDATE sx_outcomes SET story_id = :story_id WHERE mint = :mint"),
+      outCheck1: p("UPDATE sx_outcomes SET mcap_1h = :mcap, holders_1h = :holders, checked = checked | 1 WHERE mint = :mint"),
+      outCheck6: p("UPDATE sx_outcomes SET mcap_6h = :mcap, holders_6h = :holders, checked = checked | 2 WHERE mint = :mint"),
+      outCheck24: p("UPDATE sx_outcomes SET mcap_24h = :mcap, holders_24h = :holders, checked = checked | 4 WHERE mint = :mint"),
+      outGet: p("SELECT * FROM sx_outcomes WHERE mint = ?"),
+      // tracked launches seen at or after ? (ms) with a check still to do, oldest first (index sx_outcomes_seen)
+      // (the partial index sx_outcomes_due holds only these rows)
+      outDue: p("SELECT mint, seen_at, checked FROM sx_outcomes WHERE seen_at >= ? AND bar = 'tracked' AND checked < 7 ORDER BY seen_at LIMIT ?"),
+      // trimming: members with their join / key rows; candidate and bridge rows apart; join / key rows of no member
+      trimMembersOld: p("SELECT mint FROM sx_members WHERE at < ? ORDER BY at LIMIT ?"),
+      trimMembersOver: p("SELECT mint FROM sx_members ORDER BY at LIMIT ?"),
+      joinsOfMintDel: p("DELETE FROM sx_joins WHERE mint = ? AND kind IN ('join', 'key')"),
+      trimKindOld: p("DELETE FROM sx_joins WHERE id IN (SELECT id FROM sx_joins WHERE kind = ? AND at < ? ORDER BY at LIMIT ?)"),
+      trimKindOver: p("DELETE FROM sx_joins WHERE id IN (SELECT id FROM sx_joins WHERE kind = ? ORDER BY at LIMIT ?)"),
+      trimHeldOld: p("DELETE FROM sx_joins WHERE id IN (SELECT j.id FROM sx_joins j WHERE j.kind = ? AND j.at < ? AND NOT EXISTS (SELECT 1 FROM sx_members m WHERE m.mint = j.mint) ORDER BY j.at LIMIT ?)"),
+      linksTo: p("SELECT post_id FROM post_links WHERE to_post_id = ? AND to_kind = 'post' LIMIT 20"),
+      linksUrl: p("SELECT post_id FROM post_links WHERE url = ? LIMIT 20"),
+    };
+    for (const [t, [pk, col]] of Object.entries(SX_TABLES)) {
+      q[`count_${t}`] = p(`SELECT count(*) AS n FROM ${t}`);
+      if (t === "sx_members" || t === "sx_joins") continue; // trimmed by sxTrim's own rules
+      q[`trimOld_${t}`] = p(`DELETE FROM ${t} WHERE ${pk} IN (SELECT ${pk} FROM ${t} WHERE ${col} < ? ORDER BY ${col} LIMIT ?)`);
+      q[`trimOver_${t}`] = p(`DELETE FROM ${t} WHERE ${pk} IN (SELECT ${pk} FROM ${t} ORDER BY ${col} LIMIT ?)`);
+    }
+    this.qs = q;
+    return q;
+  }
+  /**
+   * Runs buffered story-index writes `ops` (`[statement name, params, table?]`, params named, an array of positional
+   * values or one value; in order) in one transaction; returns how many ran. `added` (optional): per `table` named in an
+   * op, how many of its statements changed a row (an ignored insert adds nothing). A statement that throws ends the
+   * transaction (rolled back) and is rethrown.
+   */
+  sxPutMany(ops, added = null) {
+    const q = this.ensureStoryIndex();
+    let n = 0;
+    const got = {};
+    if (ops?.length) this.transaction(() => { for (const [name, params, table] of ops) { const st = q[name]; if (!st) throw new Error(`sx: no statement ${name}`); const r = Array.isArray(params) ? st.run(...params) : st.run(params); n++; if (table && Number(r.changes) > 0) got[table] = (got[table] ?? 0) + 1; } });
+    if (added) for (const [t, v] of Object.entries(got)) added[t] = (added[t] ?? 0) + v;
+    return n;
+  }
+  /**
+   * STORY_LOGO (lib/story-logo.mjs): table sx_logos (one row per launch with a logo: its launch time, logo address, pHash
+   * as 16 hex digits (null until its thumbnail was hashed), grey spread, creator, folded ticker, launchpad class, and
+   * linked = 1 once it joined (or in shadow would join) a story by its logo) and its statements, added to the story
+   * index's (sxPutMany runs them). Called only when STORY_LOGO is not off, so off creates nothing. Idempotent.
+   */
+  ensureStoryLogo() {
+    const q = this.ensureStoryIndex();
+    if (q.logoPut) return q;
+    this.ensureCoinFile(); // the boot seed reads it (STORY_INDEX runs only with READ_ALL, which made it already)
+    this.db.exec(`CREATE TABLE IF NOT EXISTS sx_logos (mint TEXT PRIMARY KEY, at INTEGER NOT NULL, url TEXT, hash TEXT, sd INTEGER, creator TEXT, ticker TEXT, pad TEXT, linked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS sx_logos_at ON sx_logos(at);`);
+    const p = (sql) => this.db.prepare(sql);
+    q.logoPut = p(`INSERT INTO sx_logos (mint, at, url, hash, sd, creator, ticker, pad, linked) VALUES (:mint, :at, :url, :hash, :sd, :creator, :ticker, :pad, :linked)
+      ON CONFLICT(mint) DO UPDATE SET url = excluded.url, hash = COALESCE(excluded.hash, sx_logos.hash), sd = COALESCE(excluded.sd, sx_logos.sd), creator = COALESCE(excluded.creator, sx_logos.creator), ticker = excluded.ticker, pad = excluded.pad, linked = max(sx_logos.linked, excluded.linked)`);
+    q.logoLinked = p("UPDATE sx_logos SET linked = 1 WHERE mint = ?");
+    q.logoUnlink = p("UPDATE sx_logos SET linked = 0 WHERE mint = ?"); // undoJoins of a logo join
+    q.logoPage = p("SELECT * FROM sx_logos WHERE (at > ? OR (at = ? AND mint > ?)) ORDER BY at, mint LIMIT ?");
+    q.logoCount = p("SELECT count(*) AS n FROM sx_logos");
+    q.logoTrim = p("DELETE FROM sx_logos WHERE mint IN (SELECT mint FROM sx_logos WHERE at < ? ORDER BY at LIMIT ?)");
+    // the boot seed (an empty sx_logos): coin_file rows with a logo seen after (seen_at, mint) (index coin_file_seen, which
+    // holds the primary key, so the order needs no sort), with the launch wallet where the coins table has the coin
+    q.logoSeedPage = p(`SELECT f.mint, f.seen_at, f.symbol, f.image, COALESCE(c.launcher, c.creator) AS creator FROM coin_file f LEFT JOIN coins c ON c.mint = f.mint
+      WHERE f.seen_at >= ? AND (f.seen_at > ? OR f.mint > ?) AND f.image IS NOT NULL ORDER BY f.seen_at, f.mint LIMIT ?`);
+    q.logoGet = p("SELECT linked FROM sx_logos WHERE mint = ?");
+    // a launch's wallet after a restart (the index's launch cache lost it): its CreateEvent wallet, else the curve creator
+    q.logoCreator = p("SELECT COALESCE(launcher, creator) AS creator FROM coins WHERE mint = ?");
+    return q;
+  }
+  /** sx_logos row of `mint` ({ linked }) or null. */
+  sxLogoGet(mint) { return this.ensureStoryLogo().logoGet.get(mint) ?? null; }
+  /** The launch wallet of `mint` from the coins table, or null. */
+  sxCreatorOf(mint) { return this.ensureStoryLogo().logoCreator.get(mint)?.creator ?? null; }
+  /** sx_logos rows launched after (`at`, `mint`) in launch order, at most `limit`. */
+  sxLogoPage(at, mint, limit = 2_000) { return this.ensureStoryLogo().logoPage.all(at, at, mint ?? "", limit); }
+  sxLogoCount() { return Number(this.ensureStoryLogo().logoCount.get().n); }
+  /** Deletes up to `limit` sx_logos rows launched before `cutMs`; returns how many. */
+  sxLogoTrim(cutMs, limit = 500) { return Number(this.ensureStoryLogo().logoTrim.run(cutMs, limit).changes); }
+  /** coin_file rows with a logo seen after (`sinceMs`, `afterMint`), oldest first (the logo index's boot seed). */
+  sxLogoSeedPage(sinceMs, limit = 500, afterMint = "") { return this.ensureStoryLogo().logoSeedPage.all(sinceMs, sinceMs, afterMint ?? "", limit); }
+  sxStory(id) { return this.ensureStoryIndex().storyGet.get(id) ?? null; }
+  sxStoryMax() { return Number(this.ensureStoryIndex().storyMax.get()?.n ?? 0); }
+  sxJoinMax() { return Number(this.ensureStoryIndex().joinMax.get()?.n ?? 0); }
+  /** The live stories (members > 0, last_at >= `sinceMs`) holding a t:<ticker>: key, at most `limit` ids. */
+  sxTickerLive(ticker, sinceMs, limit = 4) { return this.ensureStoryIndex().tickerLive.all(`t:${ticker}:`, `t:${ticker}:\uffff`, sinceMs, limit).map((r) => Number(r.id)); }
+  sxMember(mint) { return this.ensureStoryIndex().memberGet.get(mint) ?? null; }
+  /** The first `limit` members of story `id`, oldest first (STORY_CARDS; index sx_members_story_at). */
+  sxMembersOfStory(id, limit = 12) { return this.ensureStoryIndex().membersOfStory.all(id, limit); }
+  /** Whether a BORROWED_POST hold row exists for `mint` in story `id` (one per coin and story, across restarts). */
+  sxHeldHas(mint, id) { return !!this.ensureStoryIndex().heldHas.get(mint, id); }
+  sxKey(key) { return this.ensureStoryIndex().keyGet.get(key) ?? null; }
+  /** Keys starting with `prefix` (at most 50, in key order: a listing for scripts and tests, never a decision; the ticker rule uses sxTickerLive). */
+  sxKeysWith(prefix) { return this.ensureStoryIndex().keyRange.all(prefix, `${prefix}￿`); }
+  sxOutcome(mint) { return this.ensureStoryIndex().outGet.get(mint) ?? null; }
+  /** Starting posts whose link quotes post `id` (index post_links_to; at most 20). */
+  sxLinksTo(id) { return this.ensureStoryIndex().linksTo.all(id).map((r) => r.post_id); }
+  /** Starting posts whose link leads to `url` (index post_links_url; at most 20). */
+  sxLinksUrl(url) { return this.ensureStoryIndex().linksUrl.all(url).map((r) => r.post_id); }
+  /** Tracked launches seen at or after `sinceMs` with a 1 h / 6 h / 24 h check still to do, oldest first, at most `limit`. */
+  sxDue(sinceMs, limit = 500) { return this.ensureStoryIndex().outDue.all(sinceMs, limit); }
+  /** count(*) of each sx_ table (index scans). */
+  sxCounts() { return Object.fromEntries(Object.keys(SX_TABLES).map((t) => [t, this.sxCount(t)])); }
+  /** count(*) of one sx_ table. */
+  sxCount(t) { if (!SX_TABLES[t]) throw new Error(`sx: no table ${t}`); return Number(this.ensureStoryIndex()[`count_${t}`].get().n); }
+  /**
+   * One chunk of trimming of table `t`: up to `limit` rows older than `cutMs`; when none were that old, up to `limit` of
+   * the oldest over `maxRows` (`rows`: the caller's count). Returns rows deleted from `t` (coinFileTrim's shape); `also`
+   * (optional) gets the rows deleted from other tables with them. sx_members: each member goes with its join and key rows
+   * (one transaction), so a held member always keeps its stored reason. sx_joins: candidate rows, then bridge rows, by
+   * age and over the cap; join and key rows only by age and only once no member holds their launch.
+   */
+  sxTrim(t, cutMs, limit = 500, maxRows = Infinity, rows = null, also = null) {
+    const q = this.ensureStoryIndex();
+    if (!SX_TABLES[t]) throw new Error(`sx: no table ${t}`);
+    const over = () => (Number.isFinite(maxRows) ? (rows ?? Number(q[`count_${t}`].get().n)) - maxRows : 0);
+    if (t === "sx_members") {
+      let mints = q.trimMembersOld.all(cutMs, limit);
+      if (!mints.length) { const o = over(); if (o > 0) mints = q.trimMembersOver.all(Math.min(o, limit)); }
+      let n = 0, j = 0;
+      if (mints.length) this.transaction(() => { for (const { mint } of mints) { n += Number(q.memberDel.run(mint).changes); j += Number(q.joinsOfMintDel.run(mint).changes); } });
+      if (also && j) also.sx_joins = (also.sx_joins ?? 0) + j;
+      return n;
+    }
+    if (t === "sx_joins") {
+      let n = 0;
+      for (const kind of ["candidate", "bridge"]) if (n < limit) n += Number(q.trimKindOld.run(kind, cutMs, limit - n).changes);
+      for (const kind of ["join", "key"]) if (n < limit) n += Number(q.trimHeldOld.run(kind, cutMs, limit - n).changes);
+      if (!n) { let o = over(); for (const kind of ["candidate", "bridge"]) if (o > 0) { const d = Number(q.trimKindOver.run(kind, Math.min(o, limit - n)).changes); n += d; o -= d; } }
+      return n;
+    }
+    let n = Number(q[`trimOld_${t}`].run(cutMs, limit).changes);
+    if (!n) { const o = over(); if (o > 0) n += Number(q[`trimOver_${t}`].run(Math.min(o, limit)).changes); }
     return n;
   }
   trendGateRecent(since, limit = 200) { return this.q.trendGateRecent.all(since, limit).map((x) => ({ mint: x.mint, at: x.at, createdAt: x.created_at, outcome: x.outcome, symbol: x.symbol, name: x.name, mcapUsd: x.mcap_usd, why: JSON.parse(x.why) })); }
@@ -1480,8 +1716,8 @@ export class Db {
   xpostCount() { return this.q.xpostCount.get().n; }
   // ---- what a starting post's link leads to (lib/xposts.mjs link reading): one row per starting post id, times in unix s
   /** `{ postId, kind, toId, host, tries, nextTryAt, at }` or null: `kind` null while the redirect could not be read. */
-  linkGet(postId) { const r = this.q.linkGet.get(postId); return r ? { postId: r.post_id, kind: r.to_kind ?? null, toId: r.to_post_id ?? null, host: r.host ?? null, tries: r.tries, nextTryAt: r.next_try_at, at: r.at } : null; }
-  linkSet(l) { this.q.linkSet.run({ postId: l.postId, kind: l.kind ?? null, toId: l.toId ?? null, host: l.host ?? null, tries: l.tries ?? 0, nextTryAt: l.nextTryAt ?? 0, at: l.at ?? 0 }); }
+  linkGet(postId) { const r = this.q.linkGet.get(postId); return r ? { postId: r.post_id, kind: r.to_kind ?? null, toId: r.to_post_id ?? null, host: r.host ?? null, url: r.url ?? null, tries: r.tries, nextTryAt: r.next_try_at, at: r.at } : null; }
+  linkSet(l) { this.q.linkSet.run({ postId: l.postId, kind: l.kind ?? null, toId: l.toId ?? null, host: l.host ?? null, url: l.url ?? null, tries: l.tries ?? 0, nextTryAt: l.nextTryAt ?? 0, at: l.at ?? 0 }); }
   /** Drops the link rows whose starting post is no longer stored; returns how many went. */
   linkPrune() { return Number(this.q.linkPrune.run().changes); }
   linkCount() { return this.q.linkCount.get().n; }
@@ -1968,7 +2204,7 @@ export class Db {
     this.transaction(() => { for (const r of rows) this.q.eventBucketPut.run({ id: r.id, t: r.t, buyers: r.buyers, preBuyers: r.preBuyers, newBuyers: r.newBuyers, preCoins: r.preCoins, newCoins: r.newCoins, siteBuyers: r.siteBuyers, flags: r.flags ?? 0 }); });
   }
 
-  // ---------------------------------------------------------------- name waves (lib/name-counts.mjs, lib/waves.mjs)
+  // ---------------------------------------------------------------- name counts and the launch ring (lib/name-counts.mjs, lib/launch-ring.mjs); the wave rows are kept, no longer written
   // Single-row writers are called inside the caller's own transaction (one per flush); the plural ones open their own.
   /** `rows`: `[[h, feature, creators, launches, whole]]`, one transaction. Returns rows inserted. */
   nameCountsPut(rows) { let n = 0; if (rows.length) this.transaction(() => { for (const r of rows) n += Number(this.q.nameCountPut.run(r[0], r[1], r[2], r[3], r[4]).changes); }); return n; }
@@ -2067,10 +2303,10 @@ export class Db {
   profileCoinsTrim(cutAt, limit) { return Number(this.q.profileCoinsTrim.run(cutAt, limit).changes); }
   profilesTrim(cutAt, limit) { return Number(this.q.profilesTrim.run(cutAt, limit).changes); }
   profileCountsAll() { const o = this.q.outcomesN.get(); return { profiles: this.q.profilesN.get().n, profileCoins: this.q.profileCoinsN.get().n, outcomes: o.n, outcomesOpen: o.open }; }
-  /** Whether waves or wave_coins hold any row (lib/waves.mjs: a rules-version change resets only a non-empty store). */
+  /** Whether waves or wave_coins hold any row (the retired wave recording: a rules-version change reset only a non-empty store). */
   wavesAnyRows() { return !!this.q.wavesAnyRows.get().n; }
   /**
-   * A rules-version change (lib/waves.mjs WAVE_RULES_V): every row of waves, wave_coins, wave_cands and wave_hours goes,
+   * A rules-version change (the retired wave recording's WAVE_RULES_V): every row of waves, wave_coins, wave_cands and wave_hours goes,
    * in one transaction, so rows of two rule sets are never mixed. wave_tests (it has a v column), wave_launches and the
    * hourly counts stay. Returns the rows deleted per table.
    */

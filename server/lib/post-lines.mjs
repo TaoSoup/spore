@@ -23,11 +23,9 @@
 //   whose link is not read yet (never tried, or failed with a retry scheduled) waits for it, at most LINK_WAIT_MS.
 // - Posts go out in batches of BATCH per request, when BATCH wait or the oldest has waited FILL_WAIT_MS, at most
 //   `perMin` requests a minute, one at a time. Each request carries the fixed instructions (one cacheable system
-//   block) and the cards as JSON; the answer is forced into a JSON schema. No temperature is sent: the models this runs
-//   on (Claude Haiku 5.5, Claude Sonnet 5.5) answer a non-default one with HTTP 400, as lib/narrtags.mjs sends none.
-// - It shares the tagger's model, key file and THE SAME day's spend (table narrative_spend, store.spendGet /
-//   spendAdd): the worst case of a request is written there before it goes and it is refused when the UTC day would
-//   pass NARRATIVE_DAILY_USD, so the tagger and the lines together never pass the cap.
+//   block) and the cards as JSON; the answer is forced into a JSON schema. No temperature is sent.
+// - It runs on the tagger's local model (the route lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL: the only model path
+//   since Dec 18, when the Claude API paths were deleted), with the local instructions (LOCAL_SYSTEM_TEXT).
 // - What the model says is checked here before anything is shown (checkLine): the length caps (characters and words),
 //   an empty field, a subject that is what the poster does ("Sending 10%"), a number the texts do not have, a sentence
 //   that opens with its own subject again, a claim or pitch stated as plain fact (no verb saying whose word it is, no
@@ -55,11 +53,10 @@
 //   line is written only in the quoted or the chain post, "mismatch" for a post that does not name the coin.
 // - LINE_RULES_VERSION names these rules. Lines stored under older rules are deleted once (applyLineRules), so a
 //   change of the checks never leaves a line on the page that the new checks would refuse.
-// - The key lives only inside the client (lib/narrtags.mjs anthropicClientFactory); failures are named by class
-//   ("rate_limited", "auth", ...), never by a provider's or the SDK's own words.
-import { accessSync, constants as FS } from "node:fs";
-import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
+// - Failures are named by class ("network", "server_error", ...), never by the model server's own words.
+import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, BAD_RUN_PAUSE, GAVE_UP, GAVE_UP_S, cleanText, descText, sayText, classifyError, estimateInputTokens } from "./narrtags.mjs";
 import { knownReader } from "./posters.mjs";
+import { LOCAL_FAST_YIELD_MAX_MS } from "./local-model.mjs";
 import { sideFact } from "./lore.mjs";
 export { sayText };
 
@@ -87,13 +84,20 @@ export const HAPPENED_TARGET = 60, WORDS_TARGET = 10;
 export const WORDS_SHORT = 9;
 /** Cards per request; how long the oldest may wait for a batch to fill; requests a minute at most. */
 export const BATCH = 6, FILL_WAIT_MS = 20_000, PER_MIN = 2;
+/**
+ * LOCAL_FAST=on (the route's `fast`, lib/local-model.mjs), while the next request goes to the local model: the oldest
+ * waits at most LOCAL_FAST_FILL_MS, no per-minute limit (the route's serial queue sends one request at a time), the
+ * timer looks every LOCAL_FAST_TICK_MS, and a pause for an unreachable local server is capped (LocalRoute.fastPauseCap)
+ * and ends when it answers again. Otherwise requests keep FILL_WAIT_MS, PER_MIN and the backoff.
+ */
+export const LOCAL_FAST_FILL_MS = 2_000, LOCAL_FAST_TICK_MS = 1_000;
 /** Posts waiting at most; how often the timer looks for work; lines kept in memory in front of sqlite. */
 export const MAX_WAITING = 500, TICK_MS = 5_000, LINE_LRU = 20_000;
 /** Caps on what one card contributes (characters; `coins`: how many coins), and the output allowance: a base plus this many tokens per card. */
 export const CAPS = Object.freeze({ text: 600, chain: 300, handle: 20, coinName: 60, coinSymbol: 20, coinText: 160, hint: 40, coins: 4 });
 // OUT_PER_POST: a card's answer is about 50-60 tokens of JSON (n, a subject, a sentence of about 70 characters, a kind);
 // the key phrases (keys: up to 3 of up to 4 words, Nov 27) add 10-25 more, so 96 became 120 to keep a batch of 6 from
-// being cut off (a cut reply is unusable and billed). The day's worst-case reserve grows by the same 24 tokens a card.
+// being cut off (a cut reply is unusable).
 export const OUT_BASE = 64, OUT_PER_POST = 120;
 /** A request whose estimated input is over this many tokens is not sent. */
 export const MAX_INPUT_TOKENS = 30_000;
@@ -121,7 +125,7 @@ export const LINK_WAIT_MS = 1_200_000, LINK_WAIT_MAX = 2_000;
  * first count that says other people picked the post up; the Buffett post passed it 15 minutes after it was posted.
  * An early post goes to the head of the line (behind early ones already waiting), its batch goes without waiting to
  * fill, a waiting post that becomes early is moved up, and a full line makes room for it by letting its newest
- * ordinary post go (the next build offers that one again). The minute's limit, the day's cap and the local route hold
+ * ordinary post go (the next build offers that one again). The minute's limit and the local route hold
  * as for any post.
  */
 export const NEWS_POST_MIN_CREATORS = 3;
@@ -151,8 +155,7 @@ export const LINE_RULES_UNSTAMPED = 3;
 /**
  * Re-asking lines of older rules (LINE_RULES_VERSION): at most RESTYLE_WAITING such posts wait at once (behind every new
  * post: they join the line at its back), and at most RESTYLE_PER_HOUR are put in line an hour. They go in the ordinary
- * batches, under the same minute's limit and the same day's cap; the stories build offers them in page order (most
- * buyers first), only for cards it may spend on.
+ * batches, under the same minute's limit; the stories build offers them in page order (most buyers first).
  */
 export const RESTYLE_WAITING = 12, RESTYLE_PER_HOUR = 60;
 /** The chip codes a line can carry (the page words them). Set by the server only, never by the model. */
@@ -1166,12 +1169,12 @@ export const REPLY_SCHEMA = Object.freeze({
 });
 
 /**
- * Few-shot lines for the 'local' instructions (LOCAL_SYSTEM_TEXT): stored Claude Sonnet lines of the live server
+ * Few-shot lines for the 'local' instructions (LOCAL_SYSTEM_TEXT): stored lines (written by Claude Sonnet before Dec 18) of the live server
  * (post_lines, state 'ok') with their posts (x_posts), picked from a list of candidates that does not overlap the items
  * the local text probe judges (scripts/local-text-probe.mjs). Chosen to keep numbers and names, one per kind of the
  * common five and more of event / claim / pitch; the post texts are cut to what the line needs (links out; the Brian
  * post lost a clause about a price move the line leaves out). Each passes checkLine and the keep check (keepMissing)
- * against its own text (test/post-lines-keep.test.mjs). Never sent to Claude (the standard instructions have no examples).
+ * against its own text (test/post-lines-keep.test.mjs). The standard instructions have no examples.
  * Dec 2: the Dahuang line (a famous dog's death told by others) was stored as "personal" and taught the local model that
  * a public figure's death is personal (every Warren Buffett line that day was); it is an "event" now, and the one
  * "personal" example (Biscuit) is written here, not stored: the poster's own pet. No stored line was a clean case.
@@ -1199,7 +1202,7 @@ export const LOCAL_LINE_EXAMPLES = Object.freeze([
 ]);
 
 /**
- * The instructions for a local model (variant 'local': the request goes to a model on this machine, never to Claude):
+ * The instructions for the local model (variant 'local', what the server sends):
  * shorter and more explicit than SYSTEM_TEXT (the Dec 1 blind test: a local model's lines dropped names and numbers,
  * 10.8 words against Claude's 13.6), the reply's shape in words, and few-shot examples (LOCAL_LINE_EXAMPLES). The same
  * data, the same schema and the same checks.
@@ -1253,7 +1256,7 @@ One JSON object: {"posts": [{"n": 1, "subject": "...", "happened": "...", "kind"
 
 EXAMPLES (a card's post, then its entry)
 ${LOCAL_LINE_EXAMPLES.map((e) => `${JSON.stringify(e.coins ? { post: e.post, coins: e.coins } : { post: e.post })}\n-> ${JSON.stringify({ subject: e.subject, happened: e.happened, kind: e.kind, keys: e.keys, from: "post" })}`).join("\n")}`;
-/** The variants of the instructions: 'standard' (SYSTEM_TEXT, what Claude reads) and 'local' (a model on this machine). */
+/** The variants of the instructions: 'standard' (SYSTEM_TEXT, written for Claude before Dec 18; scripts and tests) and 'local' (the local model: the server's). */
 export const VARIANTS = Object.freeze(["standard", "local"]);
 
 /** What `link_kind` says for a link that is not a post (the kinds of lib/xposts.mjs). */
@@ -1348,11 +1351,9 @@ export function planOf(info) {
 
 /**
  * The Messages API request for `posts` (in order: card 1 is posts[0]): the fixed instructions as one cacheable system
- * block, the cards as data in the user turn, the answer forced into REPLY_SCHEMA. No sampling setting is sent
- * (temperature, top_p): Claude Haiku 5.5 and Claude Sonnet 5.5 refuse a non-default one with HTTP 400; the schema and a
- * low effort keep the answer steady instead. No thinking is asked for (a short rewrite), as lib/narrtags.mjs
- * buildRequest sets it per model, and the output allowance grows with the batch. `variant` 'local' (a model on this
- * machine only) takes LOCAL_SYSTEM_TEXT; 'standard' (the default) is the request as it always was.
+ * block, the cards as data in the user turn, the answer forced into REPLY_SCHEMA. No sampling setting is sent; the
+ * output allowance grows with the batch. `variant` 'local' (the local model: what the server sends) takes
+ * LOCAL_SYSTEM_TEXT; 'standard' takes SYSTEM_TEXT (the older instructions, kept for the scripts and tests).
  */
 export function buildRequest({ model = DEFAULT_MODEL, posts, nowS, variant = "standard" }) {
   const blocks = posts.map((p, i) => JSON.stringify(postBlock(p, i + 1, nowS)));
@@ -1363,8 +1364,6 @@ export function buildRequest({ model = DEFAULT_MODEL, posts, nowS, variant = "st
     messages: [{ role: "user", content: `<posts>\n[\n${blocks.join(",\n")}\n]\n</posts>\nWrite the line for each of the ${posts.length} cards above.` }],
     output_config: { format: { type: "json_schema", schema: REPLY_SCHEMA } },
   };
-  if (model === "claude-haiku-5-5") { req.thinking = { type: "disabled" }; req.output_config.effort = "low"; }
-  else if (model === "claude-sonnet-5-5") { req.thinking = { type: "between_tools" }; req.output_config.effort = "medium"; }
   return req;
 }
 
@@ -1399,7 +1398,7 @@ export function readReply(text, { count }) {
 
 /**
  * Deletes the lines made under older rules, once: when the rules version stored in `db` (lib/db.mjs lineRulesReset) is
- * behind LINE_WIPE_VERSION every row of `post_lines` goes (never `narrative_spend`: the day's cap survives) and the
+ * behind LINE_WIPE_VERSION every row of `post_lines` goes (never `narrative_spend`) and the
  * version is stored; one log line says how many went. A database without a stored version holds lines of version 1.
  * Called when the post lines start; a second call does nothing. Returns `{ reset, from, lines }`. Never throws.
  * Since rules 4 (Dec 4) a new rules version no longer wipes: a wipe would blank every post card while the model reads
@@ -1408,7 +1407,7 @@ export function readReply(text, { count }) {
 export function applyLineRules(db, log = console, version = LINE_WIPE_VERSION) {
   try {
     const r = db.lineRulesReset(LINE_RULES_KEY, version);
-    if (r.reset && r.lines) log.info?.(`post-lines: line rules version ${version} (was ${r.from}): ${r.lines} stored lines made under the old rules were deleted; the day's spend is kept`);
+    if (r.reset && r.lines) log.info?.(`post-lines: line rules version ${version} (was ${r.from}): ${r.lines} stored lines made under the old rules were deleted`);
     return r;
   } catch (e) { log.warn?.(`post-lines: the stored lines could not be checked against rules version ${version} (${e?.code ?? e?.name ?? "error"})`); return { reset: false, from: null, lines: 0 }; }
 }
@@ -1416,11 +1415,11 @@ export function applyLineRules(db, log = console, version = LINE_WIPE_VERSION) {
 // ---------------------------------------------------------------- the server's queue
 export class PostLines {
   /**
-   * `db`: sqlite (lib/db.mjs: lineGet, lineSet, lineCounts, lineRulesReset, spendGet, spendAdd); `cfg`: the tagger's
-   * settings (lib/config.mjs `narrTags`: `{ on, keyFile, model, dailyUsd, inUsdPerM, outUsdPerM }`); `on`: the
-   * POST_LINES switch (lib/config.mjs `postLines.on`). `clientFactory` (tests pass a fake), `now` and `perMin` are
+   * `db`: sqlite (lib/db.mjs: lineGet, lineSet, lineCounts, lineRulesReset); `cfg`: the tagger's settings (lib/config.mjs
+   * `narrTags`: `{ on, local }`); `on`: the POST_LINES switch (lib/config.mjs `postLines.on`); `route`: the tagger's local
+   * route (lib/local-model.mjs LocalRoute). `clientFactory` (tests pass a fake), `now` and `perMin` are
    * injectable; `onResult(result)` is told of every post that is settled (the replay tool's log; the server passes it only
-   * with STORY_EVENTS=shadow, lib/story-events.mjs). It is `on` only with both switches, a readable key file (or a given clientFactory) and a known price;
+   * with STORY_EVENTS=shadow, lib/story-events.mjs). It is `on` only with both switches and the local route (or a given clientFactory);
    * otherwise every method is a no-op, no client is ever made and no timer runs. `keep` (POST_LINES_KEEP=on): a line
    * that keeps none of its post's numbers or names is asked once more alone (keepMissing). `variant` 'local' only when
    * the client is a model on this machine, `batch` the cards per request (both scripts/local-text-probe.mjs). Off,
@@ -1429,11 +1428,12 @@ export class PostLines {
   constructor({ db, cfg = {}, on = false, clientFactory = null, now = Date.now, perMin = PER_MIN, fillMs = FILL_WAIT_MS, log = console, onResult = null, keep = false, variant = "standard", batch = BATCH, route = null, known = null, creatorsOf = null } = {}) {
     this.db = db; this.now = now; this.log = log; this.fillMs = fillMs; this.perMin = Math.max(1, perMin); this.onResult = typeof onResult === "function" ? onResult : null;
     this.keep = keep === true; this.variant = VARIANTS.includes(variant) ? variant : "standard"; this.batch = Number.isInteger(batch) && batch >= 1 ? batch : BATCH;
-    // POST_LINES_LOCAL=on: the tagger's local route (lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL fallback or on). Its
-    // client is this engine's; a request it will send to the local model is built with the local instructions
-    // (LOCAL_SYSTEM_TEXT), is paid nothing (no reserve, never capped) and its stored line names the local model
+    // The tagger's local route (lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL). Its client is this engine's; a request
+    // it sends is built with the local instructions (LOCAL_SYSTEM_TEXT) and its stored line names the local model
     this.route = route && typeof route.routesLocal === "function" && typeof route.factory === "function" ? route : null;
-    this.modelId = cfg.model || DEFAULT_MODEL; this.dailyUsd = cfg.dailyUsd ?? 1;
+    // LOCAL_FAST=on on that route (LOCAL_FAST_FILL_MS); false: every pace as without it
+    this.fast = this.route?.fast === true; this.localPausedAt = null;
+    this.modelId = this.route?.model || cfg.model || DEFAULT_MODEL;
     // early posts (NEWS_POST_MIN_CREATORS): `known` (tests) is anything with isNews(handle), else the curated file is
     // read (once the engine is asked); `creatorsOf(id, handle)` (tests) a post's wallet count, else poster_coins (dbCreators)
     this.known = known && typeof known.isNews === "function" ? known : null;
@@ -1447,27 +1447,19 @@ export class PostLines {
     this.linkWait = new Map(); // post id → when it was first offered with its link not read yet (ms), oldest first
     this.counts = { ok: 0, rejected: 0, gaveUp: 0, thin: 0 };
     this.restyleAt = []; // when each restyle re-ask of the last hour was put in line (ms), oldest first (RESTYLE_PER_HOUR)
-    this.client = null; this.sent = []; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null; this.badRun = 0;
+    this.client = null; this.sent = []; this.pausedUntil = 0; this.backoffMs = 0; this.badRun = 0;
     this.ac = new AbortController();
     this.running = false; this.stopped = false; this.started = false; this.idleWaiters = []; this.timer = null;
-    this.stats = { offered: 0, reasked: 0, dropped: 0, served: 0, waitedLink: 0, requests: 0, ok: 0, failed: 0, malformed: 0, refusedCap: 0, checkFailed: 0, missed: 0, sourceWeak: 0, inTokens: 0, outTokens: 0, cacheReadTokens: 0, cacheUse: newCacheUse(), usd: 0, lastError: null, lastReject: null, lastMs: null, early: { news: 0, creators: 0, promoted: 0, madeRoom: 0 }, restyle: { offered: 0, used: 0, kept: 0 } };
+    this.stats = { offered: 0, reasked: 0, dropped: 0, served: 0, waitedLink: 0, requests: 0, ok: 0, failed: 0, malformed: 0, checkFailed: 0, missed: 0, sourceWeak: 0, inTokens: 0, outTokens: 0, lastError: null, lastReject: null, lastMs: null, early: { news: 0, creators: 0, promoted: 0, madeRoom: 0 }, restyle: { offered: 0, used: 0, kept: 0 } };
     // POST_LINES_KEEP=on: keep re-asks (`asked`), the second line used (`used`), the first line kept (`kept`); only while on
     if (this.keep) this.stats.keep = { asked: 0, used: 0, kept: 0 };
-    // POST_LINES_LOCAL=on: requests the local model answered, their lines stored, the local model's failures
+    // the local route: requests the local model answered, their lines stored, the local model's failures
     if (this.route) this.stats.local = { answered: 0, lines: 0, failed: 0 };
-    this.on = false; this.price = null; this.clientFactory = null;
+    this.on = false; this.clientFactory = null;
     if (!cfg.on || !on) return;
-    let why = null;
-    // the route in "on" never asks Claude, so it needs no key file (as the tagger's coin reads). BATCH (6) is the batch
-    // size the Dec 2 blind tests of the local model used, so a local request needs no other size.
-    if (!clientFactory && this.route?.mode !== "on") {
-      if (!cfg.keyFile) why = "NARRATIVE_KEY_FILE is not set";
-      else { try { accessSync(cfg.keyFile, FS.R_OK); } catch (e) { why = `the key file is not readable (${e?.code ?? "error"})`; } }
-    }
-    this.price = priceOf(this.modelId, cfg);
-    if (!why && !this.price) why = `no price is known for model ${cleanText(this.modelId, 60)}`;
-    if (why) { log.warn?.(`post-lines: POST_LINES=on but ${why}; post lines stay off`); return; }
-    this.clientFactory = clientFactory ?? this.route?.factory ?? anthropicClientFactory(cfg.keyFile);
+    // BATCH (6) is the batch size the Dec 2 blind tests of the local model used.
+    if (!clientFactory && !this.route) { log.warn?.("post-lines: POST_LINES=on but the local model's route is missing (NARRATIVE_LOCAL); post lines stay off"); return; }
+    this.clientFactory = clientFactory ?? this.route.factory;
     this.on = true;
     applyLineRules(db, log);
     try { this.counts = { ok: 0, rejected: 0, gaveUp: 0, thin: 0, ...db.lineCounts() }; } catch { /* counted from here on */ }
@@ -1477,8 +1469,8 @@ export class PostLines {
   start() {
     if (!this.on || this.started || this.stopped) return this;
     this.started = true;
-    this.timer = setInterval(() => { this.pump(); }, TICK_MS); this.timer.unref?.();
-    this.log.info?.(`post-lines: on (model ${this.modelId}, sharing the tagger's $${this.dailyUsd} a UTC day; at most ${this.perMin} requests a minute)`);
+    this.timer = setInterval(() => { this.pump(); }, this.fast ? LOCAL_FAST_TICK_MS : TICK_MS); this.timer.unref?.();
+    this.log.info?.(`post-lines: on (model ${this.modelId}; at most ${this.perMin} requests a minute${this.fast ? `; LOCAL_FAST: no minute limit and a ${LOCAL_FAST_FILL_MS / 1000} s fill while the local model answers` : ""})`);
     return this;
   }
   stop() {
@@ -1546,16 +1538,26 @@ export class PostLines {
   }
   pending() { return this.queue.size + this.solo.size + this.flight.size; }
   day() { return dayOf(this.now()); }
-  /** The day's spend so far, the tagger's requests included (it is one ledger). */
-  spent() { try { return this.db.spendGet(this.day()); } catch { return { inTokens: 0, outTokens: 0, usd: Infinity, requests: 0 }; } }
-  /** The day's cap limits what Anthropic is paid: a request the local model will answer (routesLocal) is never capped. */
-  capped() { return this.cappedDay === this.day() && !this.routesLocal(); }
-  /** POST_LINES_LOCAL=on: whether the next request goes to the local model (lib/local-model.mjs LocalRoute.routesLocal). */
+  /** Whether the next request goes to the local model (lib/local-model.mjs LocalRoute.routesLocal; false: a test's fake client). */
   routesLocal() { return this.route?.routesLocal() === true; }
-  pausedMs() { return Math.max(0, this.pausedUntil - this.now()); }
-  /** ms until the per-minute limit allows another request (0: now). */
+  pausedMs() {
+    // LOCAL_FAST=on: a pause a local server failure set ends as soon as the local model answers again (LocalRoute.upAfter)
+    if (this.localPausedAt != null && this.pausedUntil > this.now() && this.route?.upAfter?.(this.localPausedAt) === true) { this.pausedUntil = 0; this.localPausedAt = null; } // backoffMs kept (a request's OK resets it)
+    return Math.max(0, this.pausedUntil - this.now());
+  }
+  /** LOCAL_FAST=on and the next request goes to the local model (LocalRoute.fastNow). */
+  fastNow() { return this.fast && this.route?.fastNow?.() === true; }
+  /** ms until the per-minute limit allows another request (0: now). LOCAL_FAST while local: none (the route's serial queue paces). */
+  // LOCAL_FAST: ms to wait while another request is with (or waiting for) the local model; 0 when it is idle or this
+  // engine has given way for LOCAL_FAST_YIELD_MAX_MS. yieldSince: when it began giving way (null: not now).
+  #fastYieldMs(t) {
+    if ((this.route?.inFlight ?? 0) > 0) { this.yieldSince ??= t; if (t - this.yieldSince < LOCAL_FAST_YIELD_MAX_MS) return Math.max(1, LOCAL_FAST_YIELD_MAX_MS - (t - this.yieldSince)); }
+    this.yieldSince = null; return 0;
+  }
   rateWaitMs() {
     const t = this.now();
+    // LOCAL_FAST while local: no limit, but it gives way to the coin reads (LOCAL_FAST_YIELD_MAX_MS at most)
+    if (this.fastNow()) return this.#fastYieldMs(t);
     while (this.sent.length && t - this.sent[0] >= 60_000) this.sent.shift();
     const gap = Math.ceil(60_000 / this.perMin), last = this.sent[this.sent.length - 1];
     let wait = last === undefined ? 0 : Math.max(0, last + gap - t);
@@ -1563,16 +1565,15 @@ export class PostLines {
     return wait;
   }
   /**
-   * Health: counts and spend; `lastError` is a class name, never a provider's text, and `lastReject` a checkLine
-   * reason. `usdToday` / `requestsToday` are the shared ledger (tagger and lines together); `usd` is what the lines
-   * alone cost since the process started. `thin`: posts the model found nothing stated in; `served`: offers the server
+   * Health: counts; `lastError` is a class name, never a provider's text, and `lastReject` a checkLine
+   * reason. `thin`: posts the model found nothing stated in; `served`: offers the server
    * kept for its own line (no model call); `sourceWeak`: stored lines with a clause the log-only source check doubts;
    * `reasked`: settled posts queued once more because their quoted post could be read only later.
    */
   snapshot() {
     if (!this.on) return { on: false };
-    const s = this.spent(), e = this.stats;
-    return { ...e, cacheUse: cacheUseView(e.cacheUse), on: true, model: this.modelId, rules: LINE_RULES_VERSION, lines: this.counts.ok, rejected: this.counts.rejected, gaveUp: this.counts.gaveUp, thin: this.counts.thin, pending: this.pending(), requestsToday: s.requests, usdToday: Math.round(s.usd * 1e6) / 1e6, dailyUsd: this.dailyUsd, usd: Math.round(e.usd * 1e6) / 1e6, capped: this.capped(), pausedMs: this.pausedMs() };
+    const e = this.stats;
+    return { ...e, on: true, model: this.modelId, rules: LINE_RULES_VERSION, lines: this.counts.ok, rejected: this.counts.rejected, gaveUp: this.counts.gaveUp, thin: this.counts.thin, pending: this.pending(), pausedMs: this.pausedMs() };
   }
 
   // ---------------------------------------------------------------- the queue
@@ -1707,7 +1708,7 @@ export class PostLines {
   }
   /**
    * Whether post `id` has a line made under older rules that may be asked once more now (#restyleOk): the stories build
-   * then offers it again (lib/coinrows.mjs, for the cards it may spend on, in page order: most buyers first). Not while
+   * then offers it again (lib/coinrows.mjs, in page order: most buyers first). Not while
    * it waits or is in a request. Memory, and one indexed read the first time.
    */
   restyles(id) {
@@ -1733,7 +1734,7 @@ export class PostLines {
     const kept = !keep && p.again === true && p.prev?.state === "ok";
     if (kept) rec = { ...p.prev, quotedId: p.quoted?.id ?? null, asks: p.asks, rulesV: p.restyle ? LINE_RULES_VERSION : p.prev.rulesV ?? LINE_RULES_UNSTAMPED };
     if (p.restyle) { if (kept) this.stats.restyle.kept++; else if (keep) this.stats.restyle.used++; }
-    // a kept line keeps the model that wrote it (a local model's line must never be re-saved under Claude's name)
+    // a kept line keeps the model that wrote it (a local model's line must never be re-saved under another model's name)
     let keptModel = null;
     if (kept) { try { keptModel = this.db.lineGet(p.id)?.model ?? null; } catch { keptModel = null; } }
     try { this.db.lineSet({ postId: p.id, ...rec, model: state === GAVE_UP && !kept ? GAVE_UP : kept && keptModel ? keptModel : keep && typeof line?.by === "string" ? line.by : this.modelId }); } catch { this.stats.lastError = "store"; /* kept in memory */ }
@@ -1775,18 +1776,19 @@ export class PostLines {
     if (solo) this.solo = new Map([...batch.map((p) => [p.id, p]), ...this.solo]);
     else this.queue = new Map([...batch.map((p) => [p.id, p]), ...this.queue]);
   }
-  #pause(ms = null) {
+  #pause(ms = null, capMs = null) {
     if (ms == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, PAUSE_MAX_MS) : PAUSE_MS; ms = this.backoffMs; }
+    // LOCAL_FAST=on, a local server failure (`capMs`, LocalRoute.fastPauseCap): at most that long, ended early by pausedMs
+    if (capMs != null) { ms = Math.min(ms, capMs); this.backoffMs = Math.min(this.backoffMs, capMs); this.localPausedAt = this.now(); }
+    else this.localPausedAt = null;
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + ms);
     return ms;
   }
 
   /**
-   * One request for `posts`: resolves `{ ok: true, answers }` (readReply's, per card) or `{ ok: false, why }`: "capped",
+   * One request for `posts`: resolves `{ ok: true, answers }` (readReply's, per card) or `{ ok: false, why }`:
    * "rate", "paused", "no_client", "too_large", "store", "malformed" (`cls` "refusal", "cut_off" or "malformed";
-   * `systemic` when it is one of a run), or the class of a failed request. The spend is reserved in the shared ledger
-   * before the request and corrected to the reported usage after, exactly as lib/narrtags.mjs TagEngine does, so the
-   * day's cap holds for both together, across restarts and crashes. It never throws.
+   * `systemic` when it is one of a run), or the class of a failed request. It never throws.
    */
   async #ask(posts) {
     if (this.pausedMs() > 0) return { ok: false, why: "paused" };
@@ -1794,64 +1796,40 @@ export class PostLines {
       try { this.client = await this.clientFactory(); }
       catch (e) { this.stats.lastError = "no_client"; this.#pause(PAUSE_CONFIG_MS); this.log.warn?.(`post-lines: no model client (${e?.code ?? "error"}); no line is written for ${PAUSE_CONFIG_MS / 60_000} min`); return { ok: false, why: "no_client" }; }
     }
-    // POST_LINES_LOCAL=on: a request the local model will answer is paid nothing and built with the local instructions
+    // a request the local model answers is built with the local instructions
     const free = this.routesLocal();
     const req = buildRequest({ model: this.modelId, posts, nowS: Math.floor(this.now() / 1000), variant: free ? "local" : this.variant });
     const estIn = estimateInputTokens(req);
     if (estIn > MAX_INPUT_TOKENS) return { ok: false, why: "too_large" };
-    // Worst case: every input token written to the cache at the write rate, and all of max_tokens used.
-    const worst = free ? 0 : costOf({ cache_creation_input_tokens: estIn, output_tokens: req.max_tokens }, this.price);
-    const day = this.day(), before = free ? null : this.spent();
-    if (!free && !(before.usd + worst <= this.dailyUsd)) {
-      if (this.cappedDay !== day) this.log.info?.(`post-lines: the day's $${this.dailyUsd} is spent ($${before.usd.toFixed(4)} in ${before.requests} requests, the tagger's included); post lines pause until tomorrow (UTC)`);
-      this.cappedDay = day; this.stats.refusedCap++;
-      return { ok: false, why: "capped" };
-    }
     if (this.rateWaitMs() > 0) return { ok: false, why: "rate" };
-    if (!free) { try { this.db.spendAdd(day, { usd: worst, requests: 1 }); } catch { return { ok: false, why: "store" }; } }
     const t0 = this.now();
-    this.sent.push(t0); this.stats.requests++;
+    if (!(free && this.fastNow())) this.sent.push(t0); // LOCAL_FAST: a local request counts against no minute limit
+    this.stats.requests++;
     let res;
-    // a request built for Claude that the route re-sends to the local model (Claude refused the account) goes there
-    // built with the local instructions (`localReq`, read by lib/local-model.mjs LocalRoute)
-    const opts = this.route && !free ? { signal: this.ac.signal, localReq: () => buildRequest({ model: this.modelId, posts, nowS: Math.floor(this.now() / 1000), variant: "local" }) } : { signal: this.ac.signal };
+    const opts = { signal: this.ac.signal };
     try { res = await this.client.messages.create(req, opts); }
     catch (e) {
       // Too large for the local model's context (LocalRoute, NARRATIVE_LOCAL_CTX), found before it was sent: as for
-      // MAX_INPUT_TOKENS (the caller asks the cards alone); nothing pauses, nothing is paid (a reserve goes back)
-      if (e?.tooLarge === true) {
-        if (!free) { try { this.db.spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } }
-        return { ok: false, why: "too_large" };
-      }
+      // MAX_INPUT_TOKENS (the caller asks the cards alone); nothing pauses
+      if (e?.tooLarge === true) return { ok: false, why: "too_large" };
       const c = classifyError(e);
       this.stats.failed++; this.stats.lastError = c.cls; this.stats.lastMs = this.now() - t0;
       if (e?.local === true && this.stats.local) this.stats.local.failed++;
-      // A failure of the local model (`local`: unreachable, timed out, the model not loaded) was billed by nobody:
-      // Claude refused that request for the account before the route re-sent it, and the local model is free
-      if ((!c.billed || e?.local === true) && !free) { try { this.db.spendAdd(day, { usd: -worst }); } catch { /* the reserve stays: the cap errs on the low side */ } }
       let ms = null;
       if (c.config) { ms = PAUSE_CONFIG_MS; this.client = null; }
       else { const ra = Number(e?.headers?.get?.("retry-after")); if (Number.isFinite(ra) && ra > 0) ms = Math.min(Math.max(ra * 1000, PAUSE_MS), PAUSE_MAX_MS); }
-      const paused = this.#pause(ms);
+      // LOCAL_FAST=on: a local request the local server could not answer (unreachable, 5xx) pauses at most 60 s
+      const cap = free && e?.local === true && !c.config ? this.route?.fastPauseCap?.(c.cls) ?? null : null;
+      const paused = this.#pause(ms, cap);
       if (!this.ac.signal.aborted) this.log.warn?.(`post-lines: request failed (${c.cls}${c.status ? `, HTTP ${c.status}` : ""}); nothing is sent for ${Math.round(paused / 1000)} s`);
       return { ok: false, why: c.cls };
     }
     this.stats.lastMs = this.now() - t0;
-    // An answer of the local model (`local`, lib/local-model.mjs) is paid nothing: a Claude reserve made for it (the
-    // fallback answered a request Claude refused) goes back whole and no tokens or dollars reach the ledger; its lines
-    // are stored under the local model's name (`by`), never as Claude's
+    // a local answer's lines are stored under the local model's name (`by`)
     const local = res?.local === true, by = local && typeof res.model === "string" && res.model ? cleanText(res.model, 60) : null;
-    const u = res?.usage ?? {}, real = local ? 0 : costOf(u, this.price);
-    const inTok = (Number(u.input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0), outTok = Number(u.output_tokens) || 0;
-    if (local) {
-      if (!free) { try { this.db.spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } }
-      if (this.stats.local) this.stats.local.answered++;
-    } else {
-      // An answer without usage keeps its reserve: the cap must never read lower than what was billed.
-      try { this.db.spendAdd(day, res?.usage ? { usd: real - worst, inTokens: inTok, outTokens: outTok } : {}); } catch { /* the reserve stays */ }
-      this.stats.inTokens += inTok; this.stats.outTokens += outTok; this.stats.cacheReadTokens += Number(u.cache_read_input_tokens) || 0; this.stats.usd += res?.usage ? real : worst;
-      addCacheUse(this.stats.cacheUse, res?.usage, this.price);
-    }
+    const u = res?.usage ?? {};
+    this.stats.inTokens += (Number(u.input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0); this.stats.outTokens += Number(u.output_tokens) || 0;
+    if (local && this.stats.local) this.stats.local.answered++;
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
     const reply = typeof text === "string" ? readReply(text, { count: posts.length }) : { ok: false };
     if (!reply.ok) {
@@ -1867,7 +1845,7 @@ export class PostLines {
   }
 
   /**
-   * Sends what is waiting, one request at a time, until the line is empty, the day is capped, a pause is on or the
+   * Sends what is waiting, one request at a time, until the line is empty, a pause is on or the
    * minute's limit says wait (the next tick goes on). A batch is ready when BATCH cards wait or the oldest has waited
    * FILL_WAIT_MS. A card waiting alone goes first, but never twice in a row while a batch is ready: they take turns, so
    * a card that keeps failing alone cannot hold up the line behind it. Never throws.
@@ -1877,10 +1855,11 @@ export class PostLines {
     this.running = true;
     try {
       while (!this.stopped) {
-        if (this.capped() || this.pausedMs() > 0 || this.rateWaitMs() > 0) break;
+        if (this.pausedMs() > 0 || this.rateWaitMs() > 0) break;
         // an early post at the head (NEWS_POST_MIN_CREATORS) goes without waiting for its batch to fill
         const head = this.queue.size > 0 ? this.queue.values().next().value : null;
-        const ready = this.queue.size >= this.batch || (!!head && (head.early || this.now() - head.since >= this.fillMs));
+        const fill = this.fastNow() ? Math.min(this.fillMs, LOCAL_FAST_FILL_MS) : this.fillMs; // LOCAL_FAST: a short fill while local
+        const ready = this.queue.size >= this.batch || (!!head && (head.early || this.now() - head.since >= fill));
         const solo = this.solo.size > 0 && !(ready && this.soloLast);
         if (!solo && !ready) break;
         const batch = this.#take(solo);

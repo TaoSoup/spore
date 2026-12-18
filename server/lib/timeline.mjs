@@ -41,7 +41,7 @@ export function buildTimeline({ peaks, starts = () => new Map(), rowsOf = () => 
     return { ...p, startAt, startSource: st?.source ?? "first-bucket", carried: startAt < from || (!st && p.firstT <= from) };
   });
   placed.sort((a, b) => b.startAt - a.startAt || b.peak - a.peak || (a.key < b.key ? -1 : 1));
-  // a story the story gate passed in the window is always kept; the cut takes the newest of the rest
+  // a story the story gate passed in the window (old rows: the gate was retired Dec 18) is always kept; the cut takes the newest of the rest
   const gated = new Set(storyPasses.filter((p) => p.at >= from && p.at < to).map((p) => p.key));
   const keepG = placed.filter((p) => gated.has(p.key)), rest = placed.filter((p) => !gated.has(p.key));
   const shown = keepG.length >= STORIES_MAX ? keepG : [...keepG, ...rest.slice(0, STORIES_MAX - keepG.length)];
@@ -77,7 +77,7 @@ export function buildTimeline({ peaks, starts = () => new Map(), rowsOf = () => 
     });
   }
   const site = siteRows.filter((r) => r.t >= from && r.t < to).sort((a, b) => a.t - b.t).map((r) => ({ t: r.t, buyers: r.buyers }));
-  // The gates (lib/story-gate.mjs, lib/trend-gate.mjs), what they passed in the window: a listed story carries its passes
+  // The gates (the story gate's old rows, retired Dec 18; lib/trend-gate.mjs), what they passed in the window: a listed story carries its passes
   // (`gate`: how many hours it passed, the first, and the pass with the highest lift); a story the gate passed that is not
   // a timeline row (a subject block, "t:...", files the same coins again) comes apart in `gateStories`; the coin gate's
   // passes come in `gateCoins` (compact, oldest first).

@@ -132,19 +132,19 @@ test("6. a damaged or unknown line is not shown: the card falls back to the post
   assert.equal(D.lineOf({ line: { subject: "A", happened: "B", kind: "event", by: "admin", quote: true } })!.by, "model", "an unknown writer is a model: marked AI, never quoted");
 });
 
-test("7. a story with no post and no server line: the title or the parent's ticker, how many coins, and chips instead of sentences about our data", () => {
+test("7. a story with no post and no server line: the title or the parent's ticker, the neutral placeholder (never a count, owner Dec 18), and chips instead of sentences about our data", () => {
   const L = D.subjectLine(card({ kind: "narrative", key: "n:8", coinsN: 3, narrative: { id: 8, title: "turkey pardon", theme: "politics" } }), NOW)!;
-  assert.deepEqual([L.subject, L.happened, L.auto, L.badge, L.tone, L.quote, texts(L)], ["Turkey pardon", "3 coins", false, null, "light", false, ["AI group", "no post"]]);
+  assert.deepEqual([L.subject, L.happened, L.auto, L.badge, L.tone, L.quote, texts(L)], ["Turkey pardon", "No story yet", false, null, "light", false, ["AI group", "no post"]]);
   assert.deepEqual([L.who, L.when, L.old, L.href, L.words], [null, "", null, null, null], "nothing to open");
-  // the count is the entry's own when given (a size filter)
-  assert.equal(D.subjectLine(card({ kind: "narrative", key: "n:8", coinsN: 5, narrative: { id: 8, title: "turkey pardon", theme: "politics" } }), NOW, true, { coinsN: 2 })!.happened, "2 coins");
+  // never counted, whatever the entry shows
+  assert.equal(D.subjectLine(card({ kind: "narrative", key: "n:8", coinsN: 5, narrative: { id: 8, title: "turkey pardon", theme: "politics" } }), NOW, true, { coinsN: 2 })!.happened, "No story yet");
   // a family card whose coins share a narrative: the title leads, when narratives are shown
   const fam = card({ kind: "family", key: "F", coinsN: 2, family: { mint: "F", symbol: "FAM", image: null, startedAt: NOW - 600 }, narrative: { id: 4, title: "moo deng the hippo", theme: "animals" } });
-  assert.deepEqual([D.subjectLine(fam, NOW, true)!.subject, D.subjectLine(fam, NOW, true)!.happened], ["Moo deng the hippo", "2 coins launched under $FAM"]);
+  assert.deepEqual([D.subjectLine(fam, NOW, true)!.subject, D.subjectLine(fam, NOW, true)!.happened], ["Moo deng the hippo", "No story yet"]);
   const bare = D.subjectLine(fam, NOW, false)!;
-  assert.deepEqual([bare.subject, bare.happened, bare.badge, texts(bare)], ["FAM", "2 coins launched under $FAM", null, ["no post"]]);
+  assert.deepEqual([bare.subject, bare.happened, bare.badge, texts(bare)], ["FAM", "No story yet", null, ["no post"]]);
   const noSym = D.subjectLine(card({ kind: "family", key: "F", coinsN: 2, family: { mint: "FaMiLyMiNt1111111111111111111111111111111111", symbol: null, image: null, startedAt: null } }), NOW)!;
-  assert.ok(noSym.subject.length > 0 && noSym.happened.startsWith("2 coins launched under "));
+  assert.ok(noSym.subject.length > 0 && noSym.happened === "No story yet");
   // a subject block's title is the server's own table's: no "AI group"
   const subj = D.subjectLine(card({ kind: "narrative", key: "t:jensen", coinsN: 4, narrative: { id: 3, title: "Jensen Huang", theme: "tech & products" }, subject: { key: "t:jensen", title: "Jensen Huang", angles: [] } }), NOW)!;
   assert.deepEqual([subj.subject, texts(subj)], ["Jensen Huang", ["no post"]]);
@@ -188,31 +188,31 @@ test("8. a post whose line is not decided yet: the title or the coin's name as t
   assert.deepEqual([bare.happened, bare.quote, bare.tone], ["Linked post has no text", false, "light"]);
 });
 
-test("9. a counted sentence never disagrees with the coins shown beside it: with rows left the page counts what it shows; one row is a plain row", () => {
+test("9. an older server's counted sentence never disagrees with the coins shown beside it: with rows left the page says the neutral placeholder (no count of its own); one row is a plain row", () => {
   const SENT = "3 of 4 coins are named Ansem; 2 launched under $Slingoor";
   const ansem = card({ kind: "narrative", key: "n:1144", coinsN: 4, narrative: { id: 1144, title: "ansem hacked black bull rug", theme: "crypto native" }, line: own({ subject: "Ansem", happened: SENT, chips: ["ai_group", "no_post"], n: 4 }) });
   assert.equal(D.lineOf(ansem)!.n, 4);
   // drawn whole: the server's sentence
   assert.equal(D.subjectLine(ansem, NOW, true, { coinsN: 4 })!.happened, SENT);
-  // cut to two coins: the same subject, the page's own count, the same chips; never "3 of 4" beside "2 coins"
+  // cut to two coins: the same subject, the neutral placeholder, the same chips; never "3 of 4" beside two rows
   const two = D.subjectLine(ansem, NOW, true, { coinsN: 2 })!;
-  assert.deepEqual([two.subject, two.happened, two.tone, two.quote, two.auto, texts(two)], ["Ansem", "2 coins", "light", false, false, ["AI group", "no post"]]);
+  assert.deepEqual([two.subject, two.happened, two.tone, two.quote, two.auto, texts(two)], ["Ansem", "No story yet", "light", false, false, ["AI group", "no post"]]);
   // cut to one row: a single coin, a plain row
   assert.equal(D.subjectLine(ansem, NOW, true, { row: row(), coinsN: 1 }), null);
   // a family's counted sentence, cut: still said of the family
   const fam = card({ kind: "family", key: "F", coinsN: 3, family: { mint: "F", symbol: "PAR", image: null, startedAt: NOW - 600 }, line: own({ subject: "$PAR", happened: "3 coins launched under $PAR", chips: ["no_post"], n: 3 }) });
   assert.equal(D.subjectLine(fam, NOW, true, { coinsN: 3 })!.happened, "3 coins launched under $PAR");
-  assert.deepEqual([D.subjectLine(fam, NOW, true, { coinsN: 2 })!.subject, D.subjectLine(fam, NOW, true, { coinsN: 2 })!.happened], ["$PAR", "2 coins launched under $PAR"]);
+  assert.deepEqual([D.subjectLine(fam, NOW, true, { coinsN: 2 })!.subject, D.subjectLine(fam, NOW, true, { coinsN: 2 })!.happened], ["$PAR", "No story yet"]);
   // with a post the server chose not to quote (a fee line): the count, never the poster's words in quote marks
   const fee = card({ coinsN: 3, post: post({ text: "Sending 10%https://t.co/Ig0v1Mdtkc" }), line: own({ subject: "ZeroSumEnjoyer", happened: "All 3 coins are named ZeroSumEnjoyer", chips: ["ai_group"], n: 3 }) });
   const cut = D.subjectLine(fee, NOW, true, { coinsN: 2 })!;
-  assert.deepEqual([cut.subject, cut.happened, cut.quote, cut.tone, !!cut.href], ["ZeroSumEnjoyer", "2 coins", false, "light", true], "the post stays one tap away");
+  assert.deepEqual([cut.subject, cut.happened, cut.quote, cut.tone, !!cut.href], ["ZeroSumEnjoyer", "No story yet", false, "light", true], "the post stays one tap away");
   assert.equal(D.subjectLine(fee, NOW, true, { row: row(), coinsN: 1 }), null);
   assert.ok(D.cardPostHref(fee)?.includes(ID), "and its plain row keeps the link to the post");
   // a post that is only a link gets the counted sentence: its own count when the card shows 2, "3 coins" over 3, one row is a plain row
   const pve = card({ coinsN: 3, post: post({ text: "https://t.co/oAQHWDkJWU" }), line: own({ n: 2 }) });
-  assert.equal(D.subjectLine(pve, NOW, true, { coinsN: 2 })!.happened, "2 coins; 1 launched under $PUMP");
-  assert.equal(D.subjectLine(pve, NOW, true, { coinsN: 3 })!.happened, "3 coins");
+  assert.equal(D.subjectLine(pve, NOW, true, { coinsN: 2 })!.happened, "2 coins; 1 launched under $PUMP", "the older server's own sentence where its count holds");
+  assert.equal(D.subjectLine(pve, NOW, true, { coinsN: 3 })!.happened, "No story yet");
   assert.equal(D.subjectLine(pve, NOW, true, { row: row(), coinsN: 1 }), null);
   // the poster's words in quote marks are no header sentence: a single row keeps them
   const q = card({ coinsN: 2, post: post({ text: "the bears are done for this week" }), line: own({ subject: "The White Bull", happened: "the bears are done for this week", quote: true }) });
@@ -223,7 +223,7 @@ test("9. a counted sentence never disagrees with the coins shown beside it: with
   const rows = [row({ mint: "A1", symbol: "ANSEM", mcapUsd: 50_000 }), row({ mint: "A2", symbol: "ANSEM2", mcapUsd: 60_000 }), row({ mint: "A3", symbol: "HACKED", mcapUsd: 900_000 }), row({ mint: "A4", symbol: "ANSEM4", mcapUsd: 9_000_000 })];
   const view = (coins: typeof rows) => ({ cards: [{ ...ansem, coins }], loose: [], dust: [], hiddenDust: 0, hiddenRows: 0, tagging: true, paused: null }) as never;
   const shown = (coins: typeof rows) => { const [e] = D.oneList(D.shownStories(view(coins)), NOW).entries; const L = D.subjectLine(e.card, NOW, true, e.head ? { coinsN: e.coinsN } : { row: e.rows[0], coinsN: e.coinsN }); return [e.coinsN, e.head, L ? L.happened : null]; };
-  assert.deepEqual([shown(rows), shown([rows[0], rows[1], { ...rows[2], left: true }, { ...rows[3], left: true }] as never), shown([rows[0]])], [[4, true, SENT], [2, true, "2 coins"], [1, false, null]]);
+  assert.deepEqual([shown(rows), shown([rows[0], rows[1], { ...rows[2], left: true }, { ...rows[3], left: true }] as never), shown([rows[0]])], [[4, true, SENT], [2, true, "No story yet"], [1, false, null]]);
 });
 
 test("10. one row is a single coin, with or without copies folded under it: no header from the page either", () => {
@@ -231,8 +231,8 @@ test("10. one row is a single coin, with or without copies folded under it: no h
   const fam = card({ kind: "family", key: "F", coinsN: 2, family: { mint: "F", symbol: "Slingoor", image: null, startedAt: NOW - 720 } });
   assert.equal(D.subjectLine(fam, NOW, true, { row: row(), coinsN: 2 }), null);
   assert.equal(D.subjectLine(card({ kind: "narrative", key: "n:8", coinsN: 2, narrative: { id: 8, title: "turkey pardon", theme: "politics" } }), NOW, true, { row: row(), coinsN: 2 }), null);
-  // drawn under a header (two rows or more: no `row`), the same cards are counted as before
-  assert.equal(D.subjectLine(fam, NOW, true, { coinsN: 2 })!.happened, "2 coins launched under $Slingoor");
+  // drawn under a header (two rows or more: no `row`), the same cards get the neutral placeholder (never a count)
+  assert.equal(D.subjectLine(fam, NOW, true, { coinsN: 2 })!.happened, "No story yet");
   // a server that still sent a counted sentence for one row with a copy: not shown over one row
   assert.equal(D.subjectLine(card({ kind: "family", key: "F", coinsN: 2, family: { mint: "F", symbol: "Slingoor", image: null, startedAt: null }, line: own({ subject: "Whited", happened: "Both coins are named Whited; all launched under $Slingoor", chips: ["no_post"], n: 2 }) }), NOW, true, { row: row(), coinsN: 2 }), null);
 });

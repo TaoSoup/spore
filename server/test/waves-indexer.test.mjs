@@ -1,4 +1,4 @@
-// Name waves in the indexer: every live CreateEvent reaches NameWaves.add once (a dropped SOL launch, a depth 1 spawn),
+// The launch ring in the indexer (lib/launch-ring.mjs, once the name waves): every live CreateEvent reaches LaunchRing.add once (a dropped SOL launch, a depth 1 spawn),
 // a trend-gate promotion and a failed transaction do not add one, the curve stream's gap report reaches the counts (the
 // hour turns partial), and without opts.waves nothing changes.
 import { test } from "node:test";
@@ -7,7 +7,7 @@ import { BN, PublicKey, pumpIdl } from "../lib/sdk.mjs";
 import { Db } from "../lib/db.mjs";
 import { Model } from "../lib/model.mjs";
 import { Indexer } from "../lib/indexer.mjs";
-import { NameWaves } from "../lib/waves.mjs";
+import { LaunchRing } from "../lib/launch-ring.mjs";
 import { NameCounts, PARTIAL } from "../lib/name-counts.mjs";
 import { payload, frame, key, CURVE } from "./helpers/chain.mjs";
 import { PLATFORM, quiet } from "./helpers/tree.mjs";
@@ -30,14 +30,14 @@ function world({ trendGate = null, waves = true } = {}) {
   const db = new Db(":memory:");
   const m = new Model(db, { platformWallet: PLATFORM, splitBps: [5000, 0, 0, 5000], mode: "all", log: quiet });
   m.load(); m.setGlobal({ maxCurveDepth: 2, initialRealTokenReserves: "793100000000000", createV2Enabled: true, whitelistedQuoteMints: [] }); m.setSolUsd(100);
-  const w = waves ? new NameWaves({ db, model: m, log: quiet, cfg: { tickMs: 1e9, evidenceMs: 1e9, trimEveryMs: 1e9 } }).start() : null;
+  const w = waves ? new LaunchRing({ db, model: m, log: quiet, cfg: { tickMs: 1e9, trimEveryMs: 1e9 } }).start() : null;
   const ix = new Indexer({ rpc: { snapshot: () => ({}) }, model: m, meta: null, hub: { emit() {} }, log: quiet, opts: { backfill: false, trendGate, waves: w } });
   return { db, m, ix, w };
 }
 let s = 5000;
 const feed = (ix, ev, err = null) => ix.onLogs({ slot: (s += 10), signature: `sig${s}`, err, logs: frame(CURVE, ev) });
 
-test("waves in the indexer: a dropped SOL launch and a depth 1 spawn each reach the waves once, with their creator and name", () => {
+test("launch ring in the indexer: a dropped SOL launch and a depth 1 spawn each reach the ring once, with their creator and name", () => {
   const w = world();
   feed(w.ix, createEv());
   assert.equal(w.m.coins.has(ROOT), false, "dropped from the tree");
@@ -52,7 +52,7 @@ test("waves in the indexer: a dropped SOL launch and a depth 1 spawn each reach 
   w.ix.stop(); w.db.close();
 });
 
-test("waves in the indexer: a trend-gate promotion is not a second launch; a failed transaction is none", () => {
+test("launch ring in the indexer: a trend-gate promotion is not a second launch; a failed transaction is none", () => {
   const w = world({ trendGate: { mode: "on", cfg: { minCounted: 3, minInflowSol: 1, uni: 1, conc: 1 } } });
   feed(w.ix, createEv());
   for (const u of [key(230), key(231), key(232)]) feed(w.ix, buyEv(u, 0.5));
@@ -63,7 +63,7 @@ test("waves in the indexer: a trend-gate promotion is not a second launch; a fai
   w.ix.stop(); w.db.close();
 });
 
-test("waves in the indexer: without opts.waves nothing changes", () => {
+test("launch ring in the indexer: without opts.waves nothing changes", () => {
   const w = world({ waves: false });
   assert.equal(w.ix.waves, null);
   assert.deepEqual(w.ix.curveGaps(), {}, "no fill and no waves: the stream gets no gap report, as before");
@@ -72,11 +72,11 @@ test("waves in the indexer: without opts.waves nothing changes", () => {
   w.db.close();
 });
 
-test("waves in the indexer: the curve stream's gap report reaches the counts and the hour it covers is partial (bit 2); the trade fill still hears it", async () => {
+test("launch ring in the indexer: the curve stream's gap report reaches the counts and the hour it covers is partial (bit 2); the trade fill still hears it", async () => {
   const db = new Db(":memory:");
   const H = 498_600, clock = { s: H * 3600 - 60 };
   const counts = new NameCounts({ db, now: () => clock.s * 1000, log: quiet, cfg: { writeStepMs: 1e9, tickMs: 1e9, everyMs: 1e9, trimEveryMs: 1e9, firstMs: 1e9 } });
-  const waves = new NameWaves({ db, counts, now: () => clock.s * 1000, log: quiet, cfg: { tickMs: 1e9, evidenceMs: 1e9, trimEveryMs: 1e9 } }).start();
+  const waves = new LaunchRing({ db, counts, now: () => clock.s * 1000, log: quiet, cfg: { tickMs: 1e9, trimEveryMs: 1e9 } }).start();
   const m = new Model(db, { platformWallet: PLATFORM, splitBps: [5000, 0, 0, 5000], mode: "all", log: quiet });
   m.load();
   const fillGaps = [];

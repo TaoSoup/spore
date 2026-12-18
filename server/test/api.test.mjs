@@ -196,10 +196,11 @@ test("isMint", () => {
   assert.equal(isMint(""), false);
 });
 
-test("GET /api/health: waves is null when WAVES is off, the waves' snapshot when it runs", async () => {
-  assert.equal((await get("/api/health")).body.waves, null);
-  model.waves = { snapshot: () => ({ mode: "shadow", launches: 3 }) };
-  try { assert.deepEqual((await get("/api/health")).body.waves, { mode: "shadow", launches: 3 }); }
+test("GET /api/health: the launch ring's snapshot as launchRing (null without one); no waves block (the wave recording was retired)", async () => {
+  assert.equal((await get("/api/health")).body.launchRing, null);
+  assert.equal("waves" in (await get("/api/health")).body, false);
+  model.waves = { snapshot: () => ({ ring: 3, holding: 0 }) };
+  try { assert.deepEqual((await get("/api/health")).body.launchRing, { ring: 3, holding: 0 }); }
   finally { model.waves = null; }
 });
 

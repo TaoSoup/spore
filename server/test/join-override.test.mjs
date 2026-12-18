@@ -15,6 +15,9 @@ import { Db } from "../lib/db.mjs";
 import { loadConfig } from "../lib/config.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
+import { splitModels } from "./helpers/roles.mjs";
+/** A tagger whose first reads name DEFAULT_MODEL and careful reads cfg.model, so the fake client can tell them apart. */
+const NT = (o) => splitModels(new NarrTags(o));
 
 const H = 3_600, NO_LINE = { subject: "", happened: "", keys: [] };
 const coin = (mint, name, o = {}) => ({ mint, name, symbol: name.slice(0, 4).toUpperCase(), description: null, website: null, twitter: null, post: null, parent: null, asks: 0, ...o });
@@ -206,7 +209,7 @@ test("NarrTags JOIN_OVERRIDE=shadow: both reads refused (name_only) are counted,
     model.add("w1", "Winston"); // a bare copy: nothing but its name
     const client = fakeClient((role, c) => (c.mint === "w1" || /winston/i.test(c.name) ? { n: c.n, kind: "existing", id: winston, title: "", theme: "other", retitle: "", line: NO_LINE } : null));
     const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 }, quorum: { on: true }, kind: true, live: true, continue: true, joinOverride: mode, joinOverrideLog: null };
-    const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+    const t = NT({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
     t.offer("w1", 30, { hot: true, group: null }); clock.t += 1_000; await t.pump(); clock.t += QUORUM_STALE_MS; await t.pump();
     for (let i = 0; i < 4; i++) { clock.t += QUORUM_FILL_MS; await t.pump(); }
     assert.deepEqual([t.tagOf("w1"), db.tagGet("w1").narrativeId, db.tagGet("w1").qs], [null, null, Q.AGREED], `${mode}: filed as before`);
@@ -230,7 +233,7 @@ test("NarrTags JOIN_OVERRIDE=on: a bare copy both reads pick is filed under the 
     model.add("w1", "Winston");
     const client = fakeClient((role, c) => (role === "A" || (role === "B" && second === "same") ? { n: c.n, kind: "existing", id: winston, title: "", theme: "other", retitle: "", line: NO_LINE } : null));
     const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 }, quorum: { on: true }, kind: true, live: true, continue: true, joinOverride: "on", joinOverrideLog: null };
-    const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+    const t = NT({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
     t.offer("w1", 30, { hot: true, group: null }); clock.t += 1_000; await t.pump(); clock.t += QUORUM_STALE_MS; await t.pump();
     for (let i = 0; i < 4; i++) { clock.t += QUORUM_FILL_MS; await t.pump(); }
     const h = t.snapshot().joinOverride;

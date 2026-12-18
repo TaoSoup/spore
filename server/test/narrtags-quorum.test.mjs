@@ -1,12 +1,12 @@
 // The quorum of the narrative tagger (lib/narrtags.mjs NARRATIVE_QUORUM, lib/quorum.mjs, docs/BURST-BATCH-SPEC.md
 // "Quorum"): every batched first read (A) is followed by a second cheap read (B: the batch model, the plain first-read
 // instructions, card-mates in different requests); the same answer files the coin (confirmed), another leaves it unsure
-// (linked to nothing) and sends it to the careful read, which decides it; with the careful share spent it stays unsure
-// and is counted. Off: exactly the reads without it. The probe (scripts/quorum-probe.mjs) and the tagger share one
-// sameness rule. A fake client and a fake clock: no network, no paid call.
+// (linked to nothing) and sends it to the careful read, which decides it (the careful read stays as the quorum's
+// resolver on the local model; there is no careful share any more). Off: exactly the reads without it. The probe
+// (scripts/quorum-probe.mjs) and the tagger share one sameness rule. A fake client and a fake clock: no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { NarrTags, DEFAULT_MODEL, SYSTEM_TEXT, QUORUM_FILL_MS, QUORUM_STALE_MS, CAREFUL_WAIT_MS, userText, titleKey, shareDayKey } from "../lib/narrtags.mjs";
+import { NarrTags, DEFAULT_MODEL, SYSTEM_TEXT, QUORUM_FILL_MS, QUORUM_STALE_MS, CAREFUL_WAIT_MS, OUT_BASE, OUT_PER_COIN_BATCH, userText, titleKey } from "../lib/narrtags.mjs";
 import * as quorum from "../lib/quorum.mjs";
 import * as probe from "../scripts/quorum-probe.mjs";
 import { groupStories } from "../lib/stories.mjs";
@@ -17,9 +17,11 @@ import { fakeClock, T0 } from "./helpers/chain.mjs";
 const { Q, sameOutcome, normOutcome, dealB, pickB, rng } = quorum;
 const sentCoins = (req) => JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
 const NO_LINE = { subject: "", happened: "", keys: [] };
-const CAREFUL = "careful-model";
+/** The one local model all three reads ask; the reads differ by request: A has the group schema, C a batched read's allowance a coin. */
+const CAREFUL = "local-model";
 const isA = (req) => !!req.output_config.format.schema.properties.group;
-const roleOf = (req) => (req.model === CAREFUL ? "C" : isA(req) ? "A" : "B");
+const isC = (req) => !isA(req) && req.max_tokens === OUT_BASE + OUT_PER_COIN_BATCH * sentCoins(req).length;
+const roleOf = (req) => (isC(req) ? "C" : isA(req) ? "A" : "B");
 const none = (n) => ({ n, kind: "none", id: 0, title: "", theme: "other", retitle: "", line: NO_LINE });
 const fresh = (n, title) => ({ n, kind: "new", id: 0, title, theme: "other", retitle: "", line: NO_LINE });
 const existing = (n, id) => ({ n, kind: "existing", id, title: "", theme: "other", retitle: "", line: NO_LINE });
@@ -43,17 +45,17 @@ function fakeModel() {
   m.add = (mint, o = {}) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: o.createdAt ?? null, tracked: true }); m.mints.set(mint, { name: o.name ?? `${mint} coin`, symbol: o.symbol ?? mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description: o.description ?? "says what it is about", twitter: null, website: null }); return mint; };
   return m;
 }
-const BATCH_ON = { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 };
+const BATCH_ON = { on: true, size: 16, carefulBuyers: 25, carefulAfterS: 1800 };
 const CARD = ["z1", "z2", "z3", "z4"];
 /** Four Zorblax coins on one burst card, two coins of no card; narrative 1 "ai bubble popping" exists. */
-function scene({ quorumCfg = { on: true }, answer, dailyUsd = 1 } = {}) {
+function scene({ quorumCfg = { on: true }, answer } = {}) {
   const model = fakeModel();
   for (const m of CARD) model.add(m, { name: `Zorblax ${m}`, symbol: m.toUpperCase(), description: "the zorblax saga continues" });
   model.add("x1", { name: "Pin", symbol: "PIN", description: "the ai bubble is about to pop" });
   model.add("x2", { name: "Hat Dog", symbol: "HD", description: "a dog wearing a party hat" });
   const db = new Db(":memory:"), clock = fakeClock(T0 * 1000);
   const client = fakeClient(answer);
-  const t = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd, minBuyers: 10, keyFile: null, batch: BATCH_ON, ...(quorumCfg ? { quorum: quorumCfg } : null) }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, minBuyers: 10, batch: BATCH_ON, ...(quorumCfg ? { quorum: quorumCfg } : null) }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   // after the tagger is made (it clears answers made under older rules from an unversioned database)
   db.narrAdd({ title: "ai bubble popping", theme: "ai", key: titleKey("ai bubble popping"), at: T0 - 100 });
   const offerAll = () => {
@@ -111,7 +113,7 @@ test("agree: A's answers wait (no narrative made, nothing linked) until B gives 
   // B: the batch model, SYSTEM_TEXT exactly (no group blocks), every coin once, never two Zorblax coins together
   assert.ok(B.length >= 4, `${B.length} B requests: the card of 4 spread`);
   for (const q of B) {
-    assert.equal(q.model, DEFAULT_MODEL);
+    assert.equal(q.model, CAREFUL, "the one local model");
     assert.equal(q.system[0].text, SYSTEM_TEXT);
     assert.ok(!userText(q.messages[0]).includes("<group>") && !userText(q.messages[0]).includes("<page_stories>"));
     assert.ok(sentCoins(q).filter((c) => /zorblax/i.test(c.name)).length <= 1, "card-mates in different requests");
@@ -126,8 +128,8 @@ test("agree: A's answers wait (no narrative made, nothing linked) until B gives 
   assert.deepEqual([t.tagOf("x1")?.id, t.tagOf("x2"), db.tagGet("x2").qs], [1, null, Q.AGREED]);
   assert.equal(t.newCoins1h(zid), 0, "no creation times in this scene");
   const h = t.snapshot().quorum;
-  assert.deepEqual([h.on, h.bReads, h.agree, h.disagree, h.agreeRate, h.escalated, h.unsureNow, h.pendingNow, h.capStopped], [true, 6, 6, 0, 1, 0, 0, 0, 0]);
-  assert.ok(h.usdB > 0 && h.bRequests === B.length);
+  assert.deepEqual([h.on, h.bReads, h.agree, h.disagree, h.agreeRate, h.escalated, h.unsureNow, h.pendingNow], [true, 6, 6, 0, 1, 0, 0, 0]);
+  assert.ok(h.bRequests === B.length && !("usdB" in h) && !("capStopped" in h), "no spend or cap in the quorum health");
   assert.equal(client.of("C").length, 0, "no careful read for agreeing coins");
   assert.equal(t.snapshot().tagged, 5);
   t.stop();
@@ -146,7 +148,7 @@ test("disagree: the coin is unsure (linked to nothing) and goes to the careful r
   assert.equal(t.tagOf("x1"), null, "unsure: no tag, so no narrative link");
   assert.ok(t.answered("x1"), "read: never placed by name, never read again as a first read");
   let h = t.snapshot().quorum;
-  assert.deepEqual([h.agree, h.disagree, h.escalated, h.unsureNow, h.capStopped], [5, 1, 1, 1, 0]);
+  assert.deepEqual([h.agree, h.disagree, h.escalated, h.unsureNow], [5, 1, 1, 1]);
   assert.equal(t.snapshot().careful.waiting, 1);
   // a busy trigger on the same coin does not put it in line twice; a pending coin is not read carefully yet
   assert.equal(t.careful("x1", { buyers: 99 }), false);
@@ -187,30 +189,6 @@ test("a pending coin is not read carefully by a lead or busy trigger; a second r
   t.stop();
 });
 
-test("careful share spent: a disagreeing coin stays unsure and unlinked, counted once, and is not read carefully", async () => {
-  const answer = (role, c) => (c.name === "Pin" ? (role === "B" ? none(c.n) : existing(c.n, 1)) : agreeing(role, c));
-  const { t, db, clock, client, offerAll, drain, bRounds } = scene({ answer });
-  // the careful reads' share of the day ($0.50 of $1) is spent already
-  db.spendAdd(shareDayKey(new Date(T0 * 1000).toISOString().slice(0, 10)), { usd: 0.5, requests: 3 });
-  offerAll();
-  clock.t += 1_000;
-  await t.pump();
-  await bRounds();
-  assert.deepEqual([db.tagGet("x1").qs, t.tagOf("x1")], [Q.UNSURE, null]);
-  let h = t.snapshot().quorum;
-  assert.deepEqual([h.disagree, h.escalated, h.capStopped, h.unsureNow], [1, 0, 1, 1]);
-  assert.equal(t.snapshot().careful.waiting, 0);
-  // seen again on the page: still stopped, not counted twice; no careful request
-  offerAll();
-  clock.t += CAREFUL_WAIT_MS;
-  await drain(3);
-  h = t.snapshot().quorum;
-  assert.deepEqual([h.capStopped, h.unsureNow, client.of("C").length], [1, 1, 0]);
-  // the agreeing coins were filed meanwhile all the same
-  assert.equal(t.tagOf("z1")?.title, "zorblax saga");
-  t.stop();
-});
-
 test("a restart keeps the quorum open: pending coins go back in line when offered again and are confirmed; health counts read from sqlite", async () => {
   const { t, db, clock, model, offerAll } = scene({ answer: agreeing });
   offerAll();
@@ -219,7 +197,7 @@ test("a restart keeps the quorum open: pending coins go back in line when offere
   t.stop();
   // the server restarts before the second reads: a new tagger over the same database
   const client = fakeClient(agreeing);
-  const t2 = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true } }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t2 = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, minBuyers: 10, batch: BATCH_ON, quorum: { on: true } }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   assert.equal(t2.snapshot().quorum.pendingNow, 6, "read from sqlite at start");
   for (const m of [...CARD, "x1", "x2"]) t2.offer(m, 30, { hot: true, group: CARD.includes(m) ? "b:zorblax" : null });
   for (let i = 0; i < 4; i++) { clock.t += 1_000; await t2.pump(); }
@@ -297,7 +275,7 @@ test("B make-up: dealB never puts two coins of one card in one request and split
 function cardScene(cards, per) {
   const model = fakeModel(), db = new Db(":memory:"), clock = fakeClock(T0 * 1000), client = fakeClient((role, c) => none(c.n));
   const list = Array.from({ length: cards }, (_, i) => ({ key: `n:${i}`, mints: Array.from({ length: per }, (_, j) => model.add(`c${i}_${j}`, { name: `Coin ${i} ${j}` })) }));
-  const t = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true } }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, minBuyers: 10, batch: BATCH_ON, quorum: { on: true } }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   t.cards(list.map((c) => ({ key: c.key, mints: c.mints, lead: null, burst: null, title: null, buyers: 1 })));
   for (const c of list) for (const m of c.mints) t.offer(m, 30, { hot: true, group: c.key });
   const cardsIn = (req) => sentCoins(req).map((c) => c.symbol.replace(/^C(\d+)_\d+$/, "$1"));
@@ -386,7 +364,7 @@ for (const how of ["left out of the reply", "malformed replies"]) {
     for (let i = 0; i < 5; i++) await drain(1, CAREFUL_WAIT_MS);
     assert.equal(client.of("C").length, 2);
     t.stop();
-    const t2 = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true } }, clientFactory: fakeClient(answer), now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+    const t2 = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, minBuyers: 10, batch: BATCH_ON, quorum: { on: true } }, clientFactory: fakeClient(answer), now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
     h = t2.snapshot().quorum;
     assert.deepEqual([h.unsureGaveUpNow, h.unsureNow], [1, 1]);
     t2.stop();

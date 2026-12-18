@@ -81,12 +81,12 @@ test("3. safety chips: measured numbers, amber at or above the stated threshold,
 });
 
 test("4. the foot line: more, hidden, dust, each only when not 0; the two-argument form is unchanged", () => {
-  assert.equal(D.footLine(8, 23, 4), "8 more trading · 23 hidden: creator sold out or repeat launch · 4 dust");
+  assert.equal(D.footLine(8, 23, 4), "8 more trading · 4 dust", "no hidden label (owner, Dec 18)");
   assert.equal(D.footLine(0, 0, 4), "4 dust");
   assert.equal(D.footLine(8, 0, 0), "8 more trading");
-  assert.equal(D.footLine(8, 23), "8 more trading · 23 hidden: creator sold out or repeat launch");
+  assert.equal(D.footLine(8, 23), "8 more trading");
   assert.equal(D.footLine(0, 0, null), null);
-  assert.deepEqual(D.footParts(1, 2, 3).map((p) => p.title), [undefined, D.HIDDEN_TITLE, D.DUST_TITLE]);
+  assert.deepEqual(D.footParts(1, 2, 3).map((p) => p.title), [undefined, D.DUST_TITLE]);
 });
 
 test("5. the post as a block: when against the jump, the text with its paragraphs, the link rebuilt from the id", () => {

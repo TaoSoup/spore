@@ -8,7 +8,7 @@
 // (Run while the server is stopped, sqlite itself leaves an empty <file>-wal and a <file>-shm beside the database, as
 // any reader of it does; the database file's bytes do not change.)
 //
-//   node --env-file=<server.env> scripts/post-lines-replay.mjs --db <spore.sqlite> --out <file.json> [--max-usd 1]
+//   node --env-file=<server.env> scripts/post-lines-replay.mjs --db <spore.sqlite> --out <file.json>
 //        [--limit <n>] [--per-min 2] [--max-links 300] [--link-gap-ms 4000] [--dry-run]
 //
 // What it reads from the file: post_lines (the old lines), x_posts (each post's handle and text; a post that is itself
@@ -19,34 +19,33 @@
 // - X, through lib/xposts.mjs kept in memory: for a post with a t.co link ONE request that reads only the redirect's
 //   Location, and for a quoted post on X one read through the embed API. About one request every 4 s (--link-gap-ms),
 //   at most 300 in all (--max-links). A link that cannot be read is not waited for.
-// - The model, through lib/post-lines.mjs PostLines with a store in memory: the client, model, key file and prices are
-//   the server's own settings (NARRATIVE_KEY_FILE, NARRATIVE_MODEL, NARRATIVE_IN_USD_PER_M / NARRATIVE_OUT_USD_PER_M,
-//   read from the environment, so run it with --env-file). --max-usd (default 1) is a hard stop for the whole run: a
-//   request is sent only when its worst case still fits, and one without an answer stays counted at its worst case.
-// The key is read from the key file by the client and is never printed; a failed request is named by its class only.
+// - The local model, through lib/post-lines.mjs PostLines with a store in memory: an OpenAI-compatible llama-server
+//   (lib/local-openai.mjs, the switch's tuned settings) at the server's own NARRATIVE_LOCAL_URL and NARRATIVE_LOCAL_MODEL
+//   (read from the environment, so run it with --env-file; llama-server's defaults without them). The only model path
+//   since the Claude API paths were deleted (owner, Dec 18). A failed request is named by its class only.
 // --dry-run sends nothing (no X request, no model request): it lists what would be asked and the server-written lines.
 // --limit reads only the first n posts (oldest stored line first), for a small trial.
 //
-// The JSON: { at, db, model, rulesVersion, maxUsd, dryRun, stopped, totals, posts }. Per post: id, handle, text, words,
+// The JSON: { at, db, model, rulesVersion, dryRun, stopped, totals, posts }. Per post: id, handle, text, words,
 // old { subject, happened, kind, state }, state ("ok": a model line; "thin": the model found nothing stated;
 // "rejected": its line failed the checks twice; "gave-up"; "server": no model call; "not_run": the run stopped first;
 // "no_text": no stored post text), new (the line a card would show: the model's, the server's own, or null for no
 // line), rejectReasons, source ("post" | "quoted" | "both"), chips, sourceCheck (the log-only clause check), link
 // { state, kind, host }, quoted { id, handle, text } | null, chain, coins. totals: posts, requests, failedRequests,
-// inputTokens, outputTokens, cacheReadTokens, usd, xRequests, and counts byState, byKind, bySource, byRejectReason.
+// inputTokens, outputTokens, xRequests, and counts byState, byKind, bySource, byRejectReason.
 import { DatabaseSync } from "node:sqlite";
-import { accessSync, writeFileSync, mkdirSync, constants as FS } from "node:fs";
+import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PostLines, serverLine, planOf, wordCount, LINE_RULES_VERSION, BATCH, PER_MIN, CAPS } from "../lib/post-lines.mjs";
 import { XPosts } from "../lib/xposts.mjs";
-import { DEFAULT_MODEL, priceOf } from "../lib/narrtags.mjs";
+import { openaiClientFactory, DEFAULT_OPENAI_URL, DEFAULT_OPENAI_MODEL } from "../lib/local-openai.mjs";
 import { postOf, postTime } from "../lib/narrative.mjs";
 import { SOL_MINT } from "../lib/jupiter.mjs";
 
-const DEFAULTS = { maxUsd: 1, perMin: PER_MIN, maxLinks: 300, linkGapMs: 4_000, dryRun: false };
-const FLAGS = { "--db": "db", "--out": "out", "--max-usd": "maxUsd", "--limit": "limit", "--per-min": "perMin", "--max-links": "maxLinks", "--link-gap-ms": "linkGapMs" };
-const NUMERIC = new Set(["maxUsd", "limit", "perMin", "maxLinks", "linkGapMs"]);
+const DEFAULTS = { perMin: PER_MIN, maxLinks: 300, linkGapMs: 4_000, dryRun: false };
+const FLAGS = { "--db": "db", "--out": "out", "--limit": "limit", "--per-min": "perMin", "--max-links": "maxLinks", "--link-gap-ms": "linkGapMs" };
+const NUMERIC = new Set(["limit", "perMin", "maxLinks", "linkGapMs"]);
 const ID_RE = /^[1-9]\d{0,18}$/;
 
 /** The options of a command line; throws with a readable message for a bad one. */
@@ -69,21 +68,20 @@ export function parseArgs(argv) {
   return o;
 }
 
-/** The model settings the server's post lines use, read from the environment the way lib/config.mjs reads them. Never the key itself. */
+/** The local model the server's post lines use, read from the environment as lib/config.mjs reads it (llama-server's defaults without it). */
 export function settingsOf(env = process.env) {
-  const num = (k) => (env[k] != null && env[k] !== "" && Number.isFinite(Number(env[k])) ? Number(env[k]) : null);
-  return { keyFile: env.NARRATIVE_KEY_FILE || null, model: env.NARRATIVE_MODEL || DEFAULT_MODEL, inUsdPerM: num("NARRATIVE_IN_USD_PER_M"), outUsdPerM: num("NARRATIVE_OUT_USD_PER_M") };
+  return { url: env.NARRATIVE_LOCAL_URL || DEFAULT_OPENAI_URL, model: env.NARRATIVE_LOCAL_MODEL || DEFAULT_OPENAI_MODEL };
 }
 
-/** The store PostLines needs, in memory: the lines of this run and ONE spend sum for the whole run (the cap is --max-usd, whatever the day). */
+/** The store PostLines needs, in memory: the lines of this run and one token sum for the whole run. */
 export class RunStore {
-  constructor() { this.lines = new Map(); this.spend = { inTokens: 0, outTokens: 0, usd: 0, requests: 0 }; }
+  constructor() { this.lines = new Map(); this.spend = { inTokens: 0, outTokens: 0, requests: 0 }; }
   lineGet(id) { return this.lines.get(id) ?? null; }
   lineSet(l) { this.lines.set(l.postId, { ...l, chips: Array.isArray(l.chips) ? l.chips : [] }); }
   lineCounts() { return { ok: 0, rejected: 0, gaveUp: 0, thin: 0 }; }
   lineRulesReset() { return { reset: false, from: LINE_RULES_VERSION, lines: 0 }; }
   spendGet() { return { ...this.spend }; }
-  spendAdd(_day, { inTokens = 0, outTokens = 0, usd = 0, requests = 0 } = {}) { const s = this.spend; s.inTokens += inTokens; s.outTokens += outTokens; s.usd = Math.max(0, s.usd + usd); s.requests += requests; }
+  spendAdd(_day, { inTokens = 0, outTokens = 0, requests = 0 } = {}) { const s = this.spend; s.inTokens += inTokens; s.outTokens += outTokens; s.requests += requests; }
 }
 
 /** A stand-in client for --dry-run: it is never called (a dry run asks nothing), and says so if it ever were. */
@@ -146,7 +144,7 @@ export function offerOf(p, xp, hintQ) {
 
 /**
  * Pumps `lines` (a PostLines with posts offered) until nothing waits, as the replay runs it: returns why it stopped
- * early ("max_usd", a setting's error class, the last error after 8 failed requests) or null. `progress(s)` is told of
+ * early (a setting's error class, the last error after 8 failed requests) or null. `progress(s)` is told of
  * each new request count. Shared with scripts/local-text-probe.mjs.
  */
 export async function driveLines(lines, { sleep = sleepMs, progress = () => {} } = {}) {
@@ -155,8 +153,7 @@ export async function driveLines(lines, { sleep = sleepMs, progress = () => {} }
     await lines.pump();
     const s = lines.snapshot();
     if (lines.pending() === 0) break;
-    if (lines.capped()) return "max_usd";
-    // a setting, not a post: the key, the account, the model's name or the request itself. Waiting does not mend it.
+    // a setting, not a post: the server's auth, the model's name or the request itself. Waiting does not mend it.
     if (["auth", "billing", "model_not_found", "bad_request", "no_client"].includes(s.lastError)) return s.lastError;
     if (s.failed > lastFailed) { lastFailed = s.failed; if (++fails > 8) return s.lastError ?? "failed"; }
     if (s.requests !== lastReq) { lastReq = s.requests; progress(s); }
@@ -168,24 +165,15 @@ export async function driveLines(lines, { sleep = sleepMs, progress = () => {} }
 /**
  * Runs the replay and returns its report (also written to `out`). `clientFactory` (the model client; tests pass a
  * fake), `fetch` (X; tests pass a fake), `sleep(ms)`, `now`, `print` and `env` are injectable. Without a clientFactory
- * the real client is made from the environment's settings (settingsOf). The database is only ever read.
+ * the local model's client is made from the environment's settings (settingsOf). The database is only ever read.
  */
 export async function runReplay(opts, { clientFactory = null, fetch = globalThis.fetch, sleep = sleepMs, now = Date.now, print = console.log, env = process.env } = {}) {
   const o = { ...DEFAULTS, ...opts };
   const dbFile = resolve(o.db), outFile = resolve(o.out);
   if (outFile === dbFile || /\.sqlite(?:-wal|-shm)?$/i.test(outFile)) throw new Error("--out must be a JSON file of its own, never the database");
-  const set = settingsOf(env), cfg = { on: true, keyFile: set.keyFile, model: set.model, dailyUsd: o.maxUsd, inUsdPerM: set.inUsdPerM, outUsdPerM: set.outUsdPerM };
-  if (o.dryRun && !priceOf(cfg.model, cfg)) { cfg.inUsdPerM = 0; cfg.outUsdPerM = 0; } // nothing is sent: no price is needed
-  if (!o.dryRun) {
-    if (!priceOf(cfg.model, cfg)) throw new Error(`no price is known for model ${String(cfg.model).slice(0, 60)}: set NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M as the server has them`);
-    if (!clientFactory) {
-      if (env.ANTHROPIC_CUSTOM_HEADERS) throw new Error("ANTHROPIC_CUSTOM_HEADERS is set in the environment: unset it first (its headers would go out with every request)");
-      if (!cfg.keyFile) throw new Error("NARRATIVE_KEY_FILE is not set: run with --env-file=<the server's env file> (or use --dry-run)");
-      try { accessSync(cfg.keyFile, FS.R_OK); } catch (e) { throw new Error(`NARRATIVE_KEY_FILE is not a readable file (${e.code ?? "error"})`); }
-    }
-  }
+  const set = settingsOf(env), cfg = { on: true, model: set.model };
   const db = new DatabaseSync(dbFile, { readOnly: true });
-  const report = { at: new Date(now()).toISOString(), db: dbFile, model: cfg.model, rulesVersion: LINE_RULES_VERSION, maxUsd: o.maxUsd, dryRun: !!o.dryRun, stopped: null, totals: null, posts: [] };
+  const report = { at: new Date(now()).toISOString(), db: dbFile, model: cfg.model, rulesVersion: LINE_RULES_VERSION, dryRun: !!o.dryRun, stopped: null, totals: null, posts: [] };
   try {
     db.exec("PRAGMA query_only = ON");
     const has = (t) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
@@ -205,7 +193,7 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
       return { id, old: { subject: r.subject ?? null, happened: r.happened ?? null, kind: r.kind ?? null, state: r.state }, post: p && p.state === "ok" && !p.flagged && typeof p.text === "string" ? { handle: p.handle ?? "", text: p.text, at: postTime(id, now()) } : null, coins, lead: coins[0]?.mint ?? (typeof r.coin === "string" ? r.coin : null) };
     });
     const live = posts.filter((p) => p.post);
-    print(`post lines replay${o.dryRun ? " (DRY RUN: nothing is sent to X or to a model)" : ""}: ${posts.length} stored lines, ${live.length} with their post's text, under line rules version ${LINE_RULES_VERSION}, model ${cfg.model}, at most $${o.maxUsd}`);
+    print(`post lines replay${o.dryRun ? " (DRY RUN: nothing is sent to X or to a model)" : ""}: ${posts.length} stored lines, ${live.length} with their post's text, under line rules version ${LINE_RULES_VERSION}, model ${cfg.model}`);
     // ---- the quoted posts: every link's redirect, then the quoted post's text, a few at a time, until nothing moves
     if (!o.dryRun) {
       let pauses = 0;
@@ -227,7 +215,7 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
     }
     // ---- the model, exactly as the server runs it: the same PostLines, a store in memory
     const results = new Map();
-    const lines = new PostLines({ db: new RunStore(), cfg, on: true, clientFactory: clientFactory ?? (o.dryRun ? noClient() : null), now, perMin: Math.max(1, o.perMin), fillMs: 0, log: quiet, onResult: (r) => results.set(r.id, r) });
+    const lines = new PostLines({ db: new RunStore(), cfg, on: true, clientFactory: clientFactory ?? (o.dryRun ? noClient() : openaiClientFactory({ host: set.url, model: set.model, tune: true })), now, perMin: Math.max(1, o.perMin), fillMs: 0, log: quiet, onResult: (r) => results.set(r.id, r) });
     if (!lines.on) throw new Error("the post lines could not start with these settings (see the line above)");
     const cards = new Map();
     for (const p of live) {
@@ -237,11 +225,11 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
     const asked = [...cards.values()].filter((c) => c.offered === "queued").length;
     if (!o.dryRun && asked) {
       print(`  ${asked} posts go to the model in batches of ${BATCH}, ${lines.perMin} requests a minute; ${live.length - asked} are the server's own (no model call)`);
-      report.stopped = await driveLines(lines, { sleep, progress: (s) => print(`  model: ${s.requests} requests, ${results.size} of ${asked} posts settled, $${s.usdToday.toFixed(4)}`) });
+      report.stopped = await driveLines(lines, { sleep, progress: (s) => print(`  model: ${s.requests} requests, ${results.size} of ${asked} posts settled`) });
     }
     lines.stop(); xp.stop();
     // ---- the report
-    const totals = { posts: posts.length, withText: live.length, askedModel: asked, requests: 0, failedRequests: 0, unusableReplies: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, usd: 0, xRequests: 0, links: null, sourceCheckWeak: 0, byState: {}, byKind: {}, bySource: {}, byRejectReason: {}, byOldKind: {}, noLine: 0 };
+    const totals = { posts: posts.length, withText: live.length, askedModel: asked, requests: 0, failedRequests: 0, unusableReplies: 0, inputTokens: 0, outputTokens: 0, xRequests: 0, links: null, sourceCheckWeak: 0, byState: {}, byKind: {}, bySource: {}, byRejectReason: {}, byOldKind: {}, noLine: 0 };
     for (const p of posts) {
       const c = cards.get(p.id) ?? null, r = results.get(p.id) ?? null;
       const row = { id: p.id, handle: p.post?.handle ?? null, text: p.post?.text ?? null, words: p.post ? wordCount(p.post.text) : 0, old: p.old, state: null, new: null, rejectReasons: [], source: null, chips: [], sourceCheck: null,
@@ -264,7 +252,7 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
       report.posts.push(row);
     }
     const s = lines.snapshot(), x = xp.snapshot();
-    Object.assign(totals, { requests: s.requests, failedRequests: s.failed, unusableReplies: s.malformed, inputTokens: s.inTokens, outputTokens: s.outTokens, cacheReadTokens: s.cacheReadTokens, usd: Math.round(s.usdToday * 1e6) / 1e6, xRequests: x.callsToday, links: { read: x.links.calls, posts: x.links.posts, articles: x.links.articles, websites: x.links.websites, pictures: x.links.pictures, unread: x.links.unread } });
+    Object.assign(totals, { requests: s.requests, failedRequests: s.failed, unusableReplies: s.malformed, inputTokens: s.inTokens, outputTokens: s.outTokens, xRequests: x.callsToday, links: { read: x.links.calls, posts: x.links.posts, articles: x.links.articles, websites: x.links.websites, pictures: x.links.pictures, unread: x.links.unread } });
     report.totals = totals;
   } finally { db.close(); }
   mkdirSync(dirname(outFile), { recursive: true });
@@ -272,7 +260,7 @@ export async function runReplay(opts, { clientFactory = null, fetch = globalThis
   const t = report.totals, list = (m) => Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(", ") || "none";
   print(`posts: ${t.posts} (${t.withText} with text); by outcome: ${list(t.byState)}${report.stopped ? `; stopped early: ${report.stopped}` : ""}`);
   print(`lines a card would show: ${list(t.byKind)}; no line at all: ${t.noLine}`);
-  print(`model: ${t.requests} requests (${t.failedRequests} failed, ${t.unusableReplies} unusable replies), ${t.inputTokens} tokens in (${t.cacheReadTokens} from cache), ${t.outputTokens} out, $${t.usd.toFixed(4)}${t.failedRequests ? " (a request without an answer is counted at its worst case)" : ""}`);
+  print(`model: ${t.requests} requests (${t.failedRequests} failed, ${t.unusableReplies} unusable replies), ${t.inputTokens} tokens in, ${t.outputTokens} out`);
   print(`X: ${t.xRequests} requests (${t.links.read} links read: ${t.links.posts} posts, ${t.links.articles} articles, ${t.links.websites} websites, ${t.links.pictures} pictures, ${t.links.unread} unread)`);
   print(`refused by the checks: ${list(t.byRejectReason)}; lines with a clause the log-only source check doubts: ${t.sourceCheckWeak}`);
   print(`written: ${outFile}`);

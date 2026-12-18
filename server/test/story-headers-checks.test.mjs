@@ -74,16 +74,16 @@ test("off: a thin story is asked as before; the request is byte for byte the sta
   assert.equal(checkHeader({ name: "Dolly", claim: "The data contains no claims regarding Dolly" }, input), null);
 });
 
-test("thin: the server writes the header itself, no model call, with the counts right; text arriving brings the model in at once", async () => {
+test("thin: the server writes the header itself, no model call, never a count (owner, Dec 18); text arriving brings the model in at once", async () => {
   const { h, f, ids, card } = setup({ thin: true, answers: [{ name: "Dolly", claim: "Poster says Dolly the sheep was cloned in Scotland in a lab" }] });
   const input = inputOf(card);
   assert.equal(thinInput(input), true);
-  assert.deepEqual(h.headerOf(card, input), { title: "Dolly", claim: "2 coins, no story yet", by: "server", n: 2 });
+  assert.deepEqual(h.headerOf(card, input), { title: "Dolly", claim: "No story yet", by: "server" });
   await h.pump();
   assert.equal(f.made(), 0, "no client was ever made");
   assert.equal(f.sent.length, 0);
   const s = ids.story(card.sid);
-  assert.deepEqual([s.headerBy, s.title, s.claim], ["server", "Dolly", "2 coins, no story yet"]);
+  assert.deepEqual([s.headerBy, s.title, s.claim], ["server", "Dolly", "No story yet"]);
   assert.deepEqual(h.snapshot().thin, { served: 1, written: 1 });
   // the same header again: served, not written again
   h.headerOf(card, input);
@@ -99,15 +99,15 @@ test("thin: the server writes the header itself, no model call, with the counts 
   assert.equal(ids.story(card.sid).headerBy, "model");
 });
 
-test("thinHeader: singular and plural, part of the coins, short posts, and a coin line or an update is never thin", () => {
+test("thinHeader: the neutral placeholder for any number of coins, part of the coins, short posts, and a coin line or an update is never thin", () => {
   const three = dollyCard({ extra: [row("x1", "Sheep clone")] });
-  // Dec 4 (the one-card Discover): short and plain, the count and "no story yet"; the title says what they share
-  assert.equal(thinHeader(three, inputOf(three)).claim, "3 coins, no story yet");
+  // Dec 18 (owner): no counted header; the title says what they share, the page shows the coins
+  assert.equal(thinHeader(three, inputOf(three)).claim, "No story yet");
   const shortPost = dollyCard({ post: "Dolly is back" });
   assert.equal(thinInput(inputOf(shortPost)), true, "a post of 8 words or fewer is no text");
-  assert.equal(thinHeader(shortPost, inputOf(shortPost)).claim, "2 coins, no story yet", "the page shows the short post itself");
+  assert.equal(thinHeader(shortPost, inputOf(shortPost)).claim, "No story yet", "the page shows the short post itself");
   const none = { key: "n:8", narrative: { id: 8, title: "Farm animals" }, coins: [row("a", "Cow", { narrative: { id: 8, title: "Farm animals" } }), row("b", "Goat", { narrative: { id: 8, title: "Farm animals" } })] };
-  assert.deepEqual(thinHeader(none, inputOf(none)), { title: "Farm animals", claim: "2 coins, no story yet", n: 2 });
+  assert.deepEqual(thinHeader(none, inputOf(none)), { title: "Farm animals", claim: "No story yet" });
   assert.equal(thinInput(inputOf(dollyCard({ line: "Dolly the sheep was cloned" }))), false);
   const upd = headerInput(dollyCard(), { update: { id: 3, earlier: null, isLatest: () => false } });
   assert.equal(thinInput(upd), false);
@@ -238,12 +238,12 @@ test("thin, review: a story whose coins are 'Not read yet' is not thin (its hone
   const copies = { key: "n:7", kind: "narrative", coinsN: 6, narrative: { id: 7, title: "Dolly" }, coins: ["d1", "d2", "d3"].map((m) => row(m, "Dolly", { copies: [{ mint: `${m}c` }, { mint: `${m}x`, dust: true }] })) };
   const inC = inputOf(copies);
   assert.equal(inC.facts.coins, 6);
-  assert.deepEqual(thinHeader(copies, inC), { title: "Dolly", claim: "6 coins, no story yet", n: 6 });
+  assert.deepEqual(thinHeader(copies, inC), { title: "Dolly", claim: "No story yet" });
   const one = setup({ card: copies, thin: true });
-  assert.deepEqual(one.h.headerOf(copies, inC), { title: "Dolly", claim: "6 coins, no story yet", by: "server", n: 6 });
+  assert.deepEqual(one.h.headerOf(copies, inC), { title: "Dolly", claim: "No story yet", by: "server" });
   // guests by name are left out of the count (the page's coinsN has them: n lets the page say its own count)
   const guest = dollyCard({ extra: [row("g1", "Dolly", { byName: true })] });
-  assert.equal(thinHeader(guest, inputOf(guest)).n, 2);
+  assert.deepEqual(thinHeader(guest, inputOf(guest)), { title: "Dolly", claim: "No story yet" }, "no count, so no `n` for the page");
 });
 
 test("checks, review: facts about the world that use 'data', 'provided', 'entries' or say what a named actor did not say pass; the material wording is still refused", () => {

@@ -146,6 +146,9 @@ const pos = (x) => typeof x === "number" && Number.isFinite(x) && x > 0;
 //   parseStoryKey rejects it.
 // - with same-name labels (SAME_NAME=on): "w:<name>|<ticker>" (twinKey). No series of its own: parseStoryKey rejects it,
 //   as a burst's.
+// - with story cards (STORY_CARDS=on, lib/story-cards.mjs trendingPass): "x:<sx story id>", a card made of loose coins of
+//   one story index story; joined AFTER this grouping (a hard link wins over a model's split, the chaining guard does not
+//   read it), so it is no label kind here and has no KIND_RANK. No series of its own: parseStoryKey rejects it.
 // The three never collide: an id has only digits, a mint has letters, "n:" has a colon.
 // The series also keeps one row per 5 minutes under SITE_KEY ("*"), the whole site, which is never a card.
 const NARR_KEY_RE = /^n:[1-9]\d{0,11}$/, POST_KEY_RE = /^[1-9]\d{0,18}$/, MINT_KEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -158,6 +161,7 @@ export function storyKey(kind, id) {
   if (kind === "child") return `c:${id}`;
   if (kind === "burst") return `b:${id}`;
   if (kind === "twin") return `w:${id}`;
+  if (kind === "x") return `x:${id}`; // STORY_CARDS (lib/story-cards.mjs): a story index story, joined after the grouping
   throw new Error(`unknown story kind ${kind}`);
 }
 /** `{ kind, id }` of a story key (a narrative id as a number), or null for anything else (SITE_KEY included). */
@@ -419,7 +423,7 @@ function sameNameShadow(off, on) {
   return { mode: "shadow", groups: sn.groups, coinsWouldMove: d.moved, cardsWouldMerge: d.merges, guardCut: sn.guardCut, nameOnly: sn.nameOnly, last };
 }
 
-function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, subjectUpdates = false, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off", affairs = "off", narrCreatedOf = null, standingOf = null, burstDated = "off", sameName = "off", creatorOf = null } = {}) {
+function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wakes = new Map(), nowMs = Date.now(), tagOf = null, newCoins1hOf = () => 0, subjectOf = null, keepAll = false, answeredOf = () => false, sticky = null, links = null, bursts = null, updatePostOf = null, subjectUpdates = false, wideOf = () => false, headFresh = false, unreadPostOf = null, unreadPosts = "off", affairs = "off", narrCreatedOf = null, standingOf = null, burstDated = "off", sameName = "off", creatorOf = null, noGuests = false } = {}) {
   // SAME_NAME: the same-name labels only when "on" (shadow runs this twice: groupStoriesGen)
   const twinOn = sameName === "on";
   // a wide parent (lib/wakeups.mjs wideParent: many children, or many launched in a day): its family and its children glue nothing
@@ -904,6 +908,10 @@ function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wak
   // The row carries `byName: true` and the narrative it fits (a subject's: the narrative whose title fits, else its
   // first coin's).
   const guest = new Map(); // index → the label key it joins by name
+  // GUEST_WHEN_DOWN (`noGuests`, LOCAL_FAST=on: lib/narrtags.mjs guestsOff): the local model has not answered for 2
+  // minutes, so unread coins are unread for that reason: none joins by name; each stays its own row (nothing hidden).
+  // The joins left out are counted (`stats.guestsSkipped`, only then).
+  let guestsSkipped = 0;
   if (tagOf && labels.size) {
     // titleFitsName(title, row), each title and each row prepared once (a side that fails fits nothing)
     const fitT = new Map();
@@ -929,6 +937,7 @@ function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wak
       try { nm = fitName({ name: row.name, symbol: row.symbol }); } catch { nm = null; }
       for (const tg of targets) { const m = tg.titles.find(([title]) => fits(title, nm)); if (m) hits.push([tg, m[1]]); }
       if (hits.length !== 1) continue;
+      if (noGuests) { guestsSkipped++; continue; }
       const [tg, n] = hits[0];
       guest.set(i, tg.L.key);
       byName.set(i, { id: n.id, title: n.title, theme: n.theme });
@@ -1332,7 +1341,7 @@ function* groupOnce({ rows = [], postIdOf = () => null, postOf = () => null, wak
     cards, ...(keepAll ? { all: cards, looseAll: folded } : {}), loose: folded, dust: dustLeft.slice(0, DUST_MAX), themes: cardThemes(cards), hidden: { dust: dustLeft.length, cards: 0, loose: 0 },
     // counters (not part of the body): coins in a card by name (guests), remembered coins let go because their reason no
     // longer stands, coins swept out of a card for want of a reason (0 by construction)
-    stats: { byName: guest.size, released, noWhy, ...(headSwaps ? { headFresh: headSwaps } : null), ...(unread ? { unread } : null), ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null), ...(affairs === "on" || affairs === "shadow" ? { affairs: affairStats } : null), ...(twinStats ? { sameName: twinStatsOut(twinStats, labels, live) } : null) },
+    stats: { byName: guest.size, released, noWhy, ...(noGuests ? { guestsSkipped } : null), ...(headSwaps ? { headFresh: headSwaps } : null), ...(unread ? { unread } : null), ...(headsDropped ? { headsDropped } : null), ...(bridges.cut || bridges.held ? { bridges } : null), ...(linkStats ? { links: linkStats } : null), ...(burstStats ? { bursts: burstStats } : null), ...(affairs === "on" || affairs === "shadow" ? { affairs: affairStats } : null), ...(twinStats ? { sameName: twinStatsOut(twinStats, labels, live) } : null) },
     // with sticky groups, for the caller's memory (never sent): `placed` every coin of every card with a firm reason
     // (copies included, the cards not listed too; guests never) → { key (its card's), how, ref, nid, postId, parent,
     // nids? }; `kept` each card's key → { head (headOf), postId (the post it shows) }; `liveKeys` the key of every label

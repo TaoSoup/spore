@@ -50,10 +50,8 @@ import { postOf, postUrl, postTime, xAccountOf } from "./narrative.mjs";
 import { serverLine, wordCount, THIN_WORDS, CAPS as LINE_CAPS, ONE_FLAGS } from "./post-lines.mjs";
 import { groupStories, groupStoriesGen } from "./stories.mjs";
 import { StoryMemory } from "./story-memory.mjs";
-import { storyGateGen } from "./story-gate.mjs";
-import { launchWords } from "./word-bursts.mjs";
 import { loadSubjects, TABLE_URL } from "./subjects.mjs";
-import { coinStoryLine, headerLine, lineVisual, linkFact, newStoryLine, burstHeader, twinHeader, NO_STORY, nameOnly, thinLine, loreLine, lorePlaceholder, linkKindOf, honestFact, headerQuote, quoteRefusal } from "./coin-lines.mjs";
+import { coinStoryLine, headerLine, lineVisual, linkFact, newStoryLine, NO_STORY, nameOnly, thinLine, loreLine, lorePlaceholder, linkKindOf, honestFact, headerQuote, quoteRefusal } from "./coin-lines.mjs";
 import { sideFact, pairDenied, LORE_MODES, LORE_RING, LORE_RUNGS, NO_STORY_TOLD, NO_STORY_TOLD_YET, NO_STORY_OF_ITS_OWN, PAIR_CARDS_MAX } from "./lore.mjs";
 import { siteUrlOf, siteLoreText } from "./site-meta.mjs";
 import { hasPicture } from "./xposts.mjs";
@@ -76,8 +74,6 @@ const POST_VISUAL = Object.freeze({ figure: false });
 export const TF_S = Object.freeze({ "1m": 60, "5m": 300, "30m": 1800, "1h": 3600 });
 export const TF_KEYS = Object.freeze(Object.keys(TF_S));
 export const TF_DEFAULT = "5m";
-/** The same-name cards' counted lines (lib/coin-lines.mjs twinHeader) set in a build: a story's server header keeps off them (#storyHeader). */
-const TWIN_LINES = new WeakSet();
 /** Lines taken as they are from a post's stored line in a build (#cardLineOf, #viaPostLine) → that post's id (KIND_NEWS). */
 const POST_LINES = new WeakMap();
 /** HEADER_ONE: rows remembered per list for health coinRows.headerOne, the examples kept, the reasons counted. */
@@ -179,8 +175,6 @@ const OFF_N = 8192;
 const SOLD_BIG = OFF_N * OFF_N;
 /** topic_hours (WAVE_CARDS) keeps this many seconds of hours. */
 const TOPIC_KEEP_S = 30 * 86_400;
-/** The gate timer skips its build when a visitor's 5-minute build made the verdicts this many seconds ago or less. */
-const GATE_REUSE_S = 55;
 /** sqlite prices memoized per snapshot, at most. */
 const MEMO_MAX = 4_096;
 const NF = TF_KEYS.length;
@@ -455,7 +449,7 @@ export class CoinRows {
     this.bursts = null;
     // old heads (#staleHead): cards led by their new coins instead of an old post; story headers held back (#storyHeader)
     this.oldHeadStats = { cards: 0, headerHeld: 0 };
-    this.burstStats = { builds: 0, labels: 0, textJoined: 0, cut: 0, headers: 0, errors: 0, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 } };
+    this.burstStats = { builds: 0, labels: 0, textJoined: 0, cut: 0, errors: 0, shadow: { builds: 0, differing: 0, written: 0, merges: 0, splits: 0, moved: 0, lastAt: null, errors: 0 } };
     this.burstShadow = { mem: null, at: 0, hash: null };
     this.storyIn = new Map(); // tf → the last stories grouping's inputs (storiesSnapshot)
     this.sameName = "off"; this.sameStats = null; // SAME_NAME (attach({ sameName }))
@@ -576,18 +570,6 @@ export class CoinRows {
     if (bursts !== undefined) this.bursts = bursts && (bursts.mode === "shadow" || bursts.mode === "on") && bursts.book ? bursts : null;
     return this;
   }
-  /**
-   * The story gate (lib/story-gate.mjs; STORY_GATE in lib/config.mjs): `{ mode: "shadow" | "on", cfg }`. While it runs the
-   * stories view is also built once a minute with nobody asking, so the record (table story_gate) has no holes.
-   */
-  attachStoryGate(gate) {
-    this.storyGate = gate && (gate.mode === "shadow" || gate.mode === "on") ? gate : null;
-    this.gateStats = { built: 0, passing: 0, recorded: 0, lastMs: 0 };
-    clearInterval(this.gateTimer);
-    this.gateVals = null; // { at, vals: Map key → gate value } of the last 5-minute build
-    if (this.storyGate) { this.gateTimer = setInterval(() => { this.#gateTick().catch(() => {}); }, 60_000); this.gateTimer.unref?.(); }
-    return this;
-  }
   /** The early build itself (tests replace it): the tags-only stories pass over the current snapshot; one at a time. */
   async #earlyRun(tf) {
     if (this.earlyBusy) return;
@@ -617,25 +599,9 @@ export class CoinRows {
     if (nt.running || nt.tp?.inFlight) return false;
     return !(nt.hot?.size > 0);
   }
-  stopStoryGate() { clearInterval(this.gateTimer); if (this.earlyTimer != null) { clearTimeout(this.earlyTimer); this.earlyTimer = null; } this.early.clear(); }
-  /**
-   * The gate's own build with nobody asking (once a minute): the 5-minute stories over the current snapshot, run apart
-   * from the served cache and in background mode: it reads stored tags and posts only (no tagger offer, no post fetch,
-   * no holder read), so it costs no paid call and changes nothing a visitor sees. Its verdicts are recorded and cached.
-   */
-  async #gateTick() {
-    if (this.gateBusy) return;
-    // a visitor's 5-minute build in the last minute computed and recorded the verdicts already: no second scan
-    const gv = this.gateVals;
-    if (gv && Math.floor(this.now() / 1000) - gv.at < GATE_REUSE_S) { this.gateStats.reused = (this.gateStats.reused ?? 0) + 1; return; }
-    this.gateBusy = true;
-    try {
-      const wk = this.model.wakeups;
-      const wakes = wk?.storyWakes ? await wk.storyWakes("5m").catch(() => new Map()) : new Map();
-      await runSliced(this.#storyGen(await this.snap(), "5m", wakes, { background: true }));
-    } finally { this.gateBusy = false; }
-  }
-  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, storyGate: this.storyGate ? { mode: this.storyGate.mode, ...this.gateStats } : null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, postPush: { ...this.pushStats }, kindNews: { ...this.kindNewsStats }, ...(this.h1 ? { headerOne: this.#h1Snapshot() } : null), ...(this.waveStats ? { waveCards: this.#waveHealth() } : null) }; }
+  /** Clears the early build's timer and counts (shutdown, tests). */
+  stopTimers() { if (this.earlyTimer != null) { clearTimeout(this.earlyTimer); this.earlyTimer = null; } this.early.clear(); }
+  snapshot() { return { held: this.a.length - this.h, ...this.stats, early: { counting: this.early.size, ...this.earlyStats }, holders: this.holders?.snapshot?.() ?? null, ...(this.eventStats ? { eventHeaders: structuredClone(this.eventStats) } : null), ...(this.cueStats ? { storyCues: structuredClone(this.cueStats) } : null), oldHeads: { ...this.oldHeadStats }, ...(this.headStats ? { storyHeads: structuredClone(this.headStats) } : null), ...(this.sameStats ? { sameName: structuredClone(this.sameStats) } : null), lineFallback: { ...this.fallbackStats }, postPush: { ...this.pushStats }, kindNews: { ...this.kindNewsStats }, ...(this.h1 ? { headerOne: this.#h1Snapshot() } : null), ...(this.waveStats ? { waveCards: this.#waveHealth() } : null) }; }
   /**
    * Health of the story links (GET /api/health `storyLinks`): `{ mode, entities, aliases, refs, df, labels, members,
    * shadow, headers, ids }`; `{ mode: "off" }` when off.
@@ -823,14 +789,13 @@ export class CoinRows {
     const keepPost = !upd && l0?.by === "model" && l0.kind !== "mismatch" && !(l0.chips ?? []).some((c) => c === "coin_line" || c === "ai_group" || c === "story")
       && sharesWord(l0.subject, [...(card.coins ?? []).flatMap((r) => [r.name, r.symbol]), card.narrative?.title, card.narrative?.about, ...(input.data?.things ?? []).map((t) => t?.name ?? t)].join(" "));
     const h = H?.on ? H.headerOf(card, input, { offer: offer && !keepPost }) : null;
-    // STORY_HEADERS_THIN=on: a story of only same-named coins gets the server's own header (counted facts, no model):
-    // drawn as a server line (light, no "AI" badge: the page's lineOf / subjectLine) in place of the coins' name-only
-    // header; a model's line, a burst's or a same-name card's counts (TWIN_LINES) or a post's own words in quote marks stay;
-    // `story` says it is the server's
-    // `n`: the coins its claim counts (copies in, guests out), so the page says its own count when it counts otherwise
+    // STORY_HEADERS_THIN=on: a story of only same-named coins gets the server's own header (its title and the neutral
+    // placeholder, never a count: owner, Dec 18; no model): drawn as a server line (light, no "AI" badge: the page's
+    // lineOf / subjectLine) in place of the coins' name-only header; a model's line or a post's own words in quote marks
+    // stay; `story` says it is the server's
     if (h?.by === "server") {
       const l = card.line;
-      if (!l || (l.by === "server" && l.quote !== true && !l.chips?.includes("burst") && !TWIN_LINES.has(l))) card.line = { subject: h.title, happened: h.claim, kind: "thin", by: "server", quote: false, chips: [], ...(Number.isInteger(h.n) && h.n > 0 ? { n: h.n } : null) };
+      if (!l || (l.by === "server" && l.quote !== true)) card.line = { subject: h.title, happened: h.claim, kind: "thin", by: "server", quote: false, chips: [] };
       card.story = { id: card.sid, title: h.title, claim: h.claim, by: "server" };
       this.linkStats.headers.server = (this.linkStats.headers.server ?? 0) + 1;
       return;
@@ -920,7 +885,7 @@ export class CoinRows {
   }
   /**
    * One early build of the view last asked for, once the snapshot may be rebuilt (SNAP_TTL_MS); one timer at a time.
-   * Tags only (#storyGen `tagsOnly`): a background build, apart from the served cache like the gate's, that offers the
+   * Tags only (#storyGen `tagsOnly`): a background build, apart from the served cache, that offers the
    * head of the list and its cards to the tagger and nothing else: no post fetch or post line, no story header, no
    * holder read, no reline, no update; so with nobody looking it costs no paid call and changes no served body.
    */
@@ -930,7 +895,7 @@ export class CoinRows {
     const wait = Math.max(EARLY_BUILD_MIN_MS, Number.isFinite(age) ? SNAP_TTL_MS - age : 0);
     this.earlyTimer = this.later(wait, () => {
       this.earlyTimer = null;
-      if (!(this.narr?.earlyBuyers?.() > 0)) return; // Claude reads again: visitors' requests only, as before
+      if (!(this.narr?.earlyBuyers?.() > 0)) return; // no local route (tests): visitors' requests only
       this.earlyStats.builds++;
       this.#earlyRun(this.lastStoryTf).catch((e) => { this.earlyStats.errors = (this.earlyStats.errors ?? 0) + 1; this.log.warn?.(`coinrows: early build: ${e?.message ?? e}`); });
     });
@@ -1111,6 +1076,7 @@ export class CoinRows {
     if (p0 == null) p0 = T?.fp ?? null;
     const chg = p0 > 0 && priceUsd != null ? r1((priceUsd / p0 - 1) * 100) : null;
     const T5 = A?.tf[1], liqUsd = this.liqUsdOf(c, px);
+    const fl = CoinRows.#flagsOf(c, model);
     return {
       mint: m, name: r.name, symbol: r.symbol, image: r.image, createdAt: c.createdAt ?? null,
       existing: c.createdAt == null || c.createdAt < at - EXISTING_S, mcapUsd, priceUsd, sinceStart,
@@ -1127,7 +1093,31 @@ export class CoinRows {
       // pool). Only from $1M: a curve coin sold back to its starting price has near-zero real reserves at a $3K cap,
       // and that is an ordinary child, not this. Unknown cap or liquidity: not flagged.
       thin: mcapUsd != null && liqUsd != null && mcapUsd >= THIN_MCAP_USD && mcapUsd > THIN_RATIO * liqUsd,
+      ...(fl ? { fl } : null),
     };
+  }
+
+  /**
+   * The row's small `fl` flags for the page's list filters (data only, no switch; {} when none is set, so the page can tell
+   * a plain coin from a row of an older server without the field; null only if reading them threw): `m` Mayhem
+   * mode (create event / curve), `h` holder rewards (create event), `x` "post" (a linked X post) or "acct" (an X account
+   * link), `w` a real website, `t` a Telegram link. From the coin and its stored details file only (a Map lookup); never throws.
+   */
+  static #flagsOf(c, model) {
+    try {
+      const f = {};
+      if (c.mayhem) f.m = 1;
+      if (c.holderReward) f.h = 1;
+      let meta = null;
+      try { meta = model.metaFor?.(c) ?? null; } catch { meta = null; }
+      if (meta) {
+        if (postOf(meta)) f.x = "post";
+        else if (xAccountOf(meta.twitter)) f.x = "acct";
+        if (siteUrlOf(meta.website)?.kind === "site") f.w = 1;
+        if (typeof meta.telegram === "string" && meta.telegram.trim()) f.t = 1;
+      }
+      return f;
+    } catch { return null; }
   }
 
   /**
@@ -1323,6 +1313,8 @@ export class CoinRows {
    */
   *#trendGen(snap, tf) {
     const p = yield* this.#pickGen(snap, tf, { max: TREND_MAX, scan: TREND_SCAN, safety: true });
+    // TREND_REJUDGE (trendFloor): per timeframe, how full its last list was and the fewest buyers a listed coin had
+    (this.lastTrend ??= new Map()).set(tf, { at: p.at, tf, n: p.rows.length, max: TREND_MAX, minBuyers: p.minBuyers });
     // `floor`: the buyers a coin needs over this timeframe to be listed (0: none); `floor5m`: 0 (no 5-minute rule any
     // more; kept for older pages); `candidates`: the tracked coins that met the floor, before creator facts, dust and the cap.
     return { at: p.at, snap, body: { asOf: snap.nowS, tf, floor: p.floor, floor5m: p.floor5m, candidates: p.candidates, rows: p.rows } };
@@ -1350,13 +1342,13 @@ export class CoinRows {
     // least-bought coins, never a coin with many buyers who have since sold
     cands.sort(byBuyers ? (x, y) => y.b - x.b || y.h - x.h || y.v - x.v || byMint(x.m, y.m) : (x, y) => y.h - x.h || y.v - x.v || byMint(x.m, y.m));
     const rows = [], px = new Map();
-    let seen = 0;
+    let seen = 0, minBuyers = Infinity;
     for (const x of cands) {
       if (rows.length >= max || seen >= scan) break;
       seen++;
       yield;
       const c = model.coins.get(x.m);
-      if (!inTrending(model, c) || wk?.deadWhy(c, at)) continue;
+      if (!inTrending(model, c)) continue;
       const row = this.row(c, snap, tf, { sinceStart: wk?.sinceStartOf?.(c) ?? null, px, safety: false });
       if (isDust(row)) continue;
       if (safety) row.safety = this.safetyOf(c);
@@ -1364,8 +1356,18 @@ export class CoinRows {
       row.parent = q && q !== SOL_MINT ? this.#parentRef(q) : null;
       row.family = q && q !== SOL_MINT ? wk?.familyState?.(q) ?? null : null;
       rows.push(row);
+      if (x.b < minBuyers) minBuyers = x.b;
     }
-    return { at, floor, floor5m: 0, candidates: cands.length, past: cands.length - seen, rows };
+    return { at, floor, floor5m: 0, candidates: cands.length, past: cands.length - seen, rows, minBuyers: rows.length ? minBuyers : 0 };
+  }
+  /**
+   * TREND_REJUDGE (lib/indexer.mjs #rejudgePass): the last Trending list built for `tf` (the default timeframe unless
+   * given), `{ at, tf, n, max, minBuyers }` (n rows of at most max; minBuyers: the fewest buyers over its timeframe a
+   * listed coin had), or null before its first build or when that build is older than `maxAgeMs`.
+   */
+  trendFloor(tf = TF_DEFAULT, maxAgeMs = 5 * 60_000) {
+    const f = this.lastTrend?.get(tf);
+    return f && this.now() - f.at <= maxAgeMs ? f : null;
   }
   // Not the cards' parent ref (lib/wakeups.mjs: name and isCoin too): a trending row only draws the parent's ticker and logo.
   #parentRef(mint) { return { mint, symbol: this.model.nameOf(mint).symbol, image: imageProxyUrl(this.model.imageOfMint(mint)) }; }
@@ -1553,57 +1555,6 @@ export class CoinRows {
   }
 
   /**
-   * The story gate over every card of the grouping (not only the listed ones: a passing story must be able to rise into
-   * the list): one pass over the held trades of the last hour (lib/story-gate.mjs). Each pass is recorded once an hour per
-   * story (table story_gate). With mode "on" each card carries `gate` and the one list (#rankOne) puts passing stories
-   * first by their score; in shadow mode the body is unchanged.
-   */
-  *#storyGateGen(snap, tf, g) {
-    const t0 = performance.now(), model = this.model, att = model.attention, wb = model.wordBursts ?? null, cards = g.all ?? g.cards;
-    // one source of verdicts: the 5-minute build (the timer's, or a visitor's) computes and records them; the other
-    // timeframes reuse the last one (2 min at most) by story key, so a story passes or fails the same on every tab
-    if (tf !== "5m") {
-      const c = this.gateVals;
-      if (this.storyGate.mode === "on" && c && snap.nowS - c.at <= 120) this.#gateMark(cards, c.vals);
-      return;
-    }
-    // the verdicts of this very snapshot were made already (the timer's build and a visitor's on one snapshot): reused
-    // when they cover every card, so the held hour is scanned and recorded once
-    const prev = this.gateVals;
-    if (prev && prev.at === snap.nowS && cards.every((card) => prev.vals.has(card.key))) {
-      if (this.storyGate.mode === "on") this.#gateMark(cards, prev.vals);
-      return;
-    }
-    let vals;
-    try {
-      vals = yield* storyGateGen({
-        cards, trades: this.a, from: this.h, end: this.a.length, nowS: snap.nowS, solUsd: model.solUsd, cfg: this.storyGate.cfg,
-        creatorOf: (m) => model.coins.get(m)?.creator ?? null,
-        // a card of two or more stories (a family beside its chosen post): its keys summed, as its attention is (cardAttention:
-        // a subject card is not summed, its coins are filed under the subject key too)
-        liftOf: (k, card) => (!card?.subject && Array.isArray(card?.keys) && card.keys.length > 1 && att?.liftOfKeys ? att.liftOfKeys(card.keys, snap.nowS) : att?.liftOf?.(k, snap.nowS)) ?? null,
-        wordsOf: (card) => { const w = new Set(); for (const r of card.coins ?? []) for (const x of launchWords(r.name, r.symbol)) w.add(x); return [...w]; },
-        creatorsOf: (w) => wb?.creators(w, snap.nowS) ?? 0,
-      });
-    } catch (e) { this.log.warn?.(`coinrows: story gate: ${e?.message ?? e}`); return; }
-    this.gateVals = { at: snap.nowS, vals };
-    const hour = Math.floor(snap.nowS / 3600) * 3600;
-    let passing = 0;
-    for (const card of cards) {
-      const v = vals.get(card.key);
-      if (!v?.pass) continue;
-      passing++;
-      // the title by the card's kind: a post or family card may carry its coins' shared narrative too
-      const title = card.kind === "narrative" ? card.subject?.title ?? card.narrative?.title ?? null
-        : card.kind === "post" ? (card.post?.handle ? `@${card.post.handle}: ${String(card.post.text ?? "").slice(0, 120)}` : card.narrative?.title ?? (card.post?.unread ? `unread post ${card.post.id}` : null))
-        : card.family ? `$${card.family.symbol ?? "?"} family` : card.narrative?.title ?? null;
-      try { if (model.db?.storyGatePut?.({ key: card.key, hour, at: snap.nowS, mode: this.storyGate.mode, title, v })) this.gateStats.recorded++; }
-      catch (e) { this.log.warn?.(`coinrows: story gate record: ${e?.code ?? e?.message ?? e}`); }
-    }
-    if (this.storyGate.mode === "on") this.#gateMark(cards, vals);
-    this.gateStats.built++; this.gateStats.passing = passing; this.gateStats.lastMs = r2(performance.now() - t0);
-  }
-  /**
    * One wave pass (#storyGen): lib/wave-cards.mjs over `g`'s cards and loose rows, the stability memory, the history of
    * this hour of the day (#topicHistory). Health coinRows.waveCards takes its counts; the first build of an hour whose
    * page has tagged coins writes the hour to topic_hours (and trims past 30 days). `apply` (WAVE_CARDS=on, a served
@@ -1690,24 +1641,18 @@ export class CoinRows {
     this.waveHist = { hour, slots };
     return slots;
   }
-  /** Mode "on": each card the gate scored carries `gate` (the one list, #rankOne, puts passing stories first by their score). */
-  #gateMark(cards, vals) {
-    for (const card of cards) { const v = vals.get(card.key); if (v) card.gate = { pass: v.pass, buyers30m: v.buyers, lift: v.lift, inflowSol: v.inflowSol, coins5: v.coins5, word: v.word, score: v.score }; }
-  }
-
   /**
    * The one list (GET /api/stories): every card and every loose row ranked together by one measure, the buyers over the
    * timeframe: a card's distinct $1+ wallets over all its coins (`buyers`, #cardBuyersGen; the sum of its rows' when
-   * unknown), a loose row's own with its copies'. Passing stories of the story gate in mode "on" first, by their score;
-   * ties: more coins (copies counted), then the key (a loose row's mint). Each card and loose row gets `rank` (0 first),
+   * unknown), a loose row's own with its copies'. Ties: more coins (copies counted), then the key (a loose row's mint). Each card and loose row gets `rank` (0 first),
    * and `g.cards` / `g.loose` are put in that order. The cards' and rows' own order is otherwise unchanged.
    */
   static rankOne(g) {
     const rowBuyers = (r) => (Number(r.tf?.buyers) || 0) + (r.copies ?? []).reduce((s, c) => s + (c.dust ? 0 : Number(c.buyers) || 0), 0);
     const e = [];
-    for (const c of g.cards) e.push({ c, r: null, key: c.key, b: Number.isFinite(c.buyers) ? c.buyers : (c.coins ?? []).reduce((s, r) => s + rowBuyers(r), 0), n: c.coinsN ?? 0, g: c.gate?.pass && Number.isFinite(c.gate.score) ? c.gate.score : null });
-    for (const r of g.loose) e.push({ c: null, r, key: r.mint, b: rowBuyers(r), n: 1 + (r.copies ?? []).filter((c) => !c.dust).length, g: null });
-    e.sort((x, y) => (y.g != null) - (x.g != null) || (x.g != null && y.g != null ? y.g - x.g : 0) || y.b - x.b || y.n - x.n || byMint(x.key, y.key));
+    for (const c of g.cards) e.push({ c, r: null, key: c.key, b: Number.isFinite(c.buyers) ? c.buyers : (c.coins ?? []).reduce((s, r) => s + rowBuyers(r), 0), n: c.coinsN ?? 0 });
+    for (const r of g.loose) e.push({ c: null, r, key: r.mint, b: rowBuyers(r), n: 1 + (r.copies ?? []).filter((c) => !c.dust).length });
+    e.sort((x, y) => y.b - x.b || y.n - x.n || byMint(x.key, y.key));
     e.forEach((x, i) => { (x.c ?? x.r).rank = i; });
     g.cards = e.filter((x) => x.c).map((x) => x.c);
     g.loose = e.filter((x) => x.r).map((x) => x.r);
@@ -2660,10 +2605,12 @@ export class CoinRows {
     }
     const args = { rows: p.rows, postIdOf: (r) => ids.get(r.mint) ?? null, postOf: (id) => this.#storyPost(id, { queue: !background && hotPosts.has(id), first: firstPosts.has(id) }), wakes, nowMs: p.at,
       tagOf: nt ? (r) => tags.get(r.mint) ?? null : null, newCoins1hOf,
-      // keepAll: every card and loose row, not only the listed ones, when something reads the whole grouping (the gate)
-      // or compares it with a shadow grouping (STORY_LINKS, BURST_LINKS shadow: both sides must be whole, else every
+      // GUEST_WHEN_DOWN (LOCAL_FAST=on, lib/narrtags.mjs guestsOff): the local model has not answered for 2 minutes, so no
+      // coin joins a story by name alone in this build (lib/stories.mjs step 2d); absent otherwise
+      ...(nt?.guestsOff?.() === true ? { noGuests: true } : null),
+      // keepAll: every card and loose row, not only the listed ones, when something compares it with a shadow grouping (STORY_LINKS, BURST_LINKS shadow: both sides must be whole, else every
       // unlisted coin would count as moved)
-      subjectOf, keepAll: !!this.storyGate || linkMode !== "off" || this.bursts?.mode === "shadow",
+      subjectOf, keepAll: linkMode !== "off" || this.bursts?.mode === "shadow",
       answeredOf: nt ? (r) => answered.has(r.mint) : undefined,
       // a wide parent (lib/wakeups.mjs wideParent: WBTC, USDC, a stock token): its family and children glue no story
       ...(typeof this.model.wakeups?.wideParent === "function" ? { wideOf: (m) => this.model.wakeups.wideParent(m) } : null),
@@ -2694,6 +2641,7 @@ export class CoinRows {
     }
     // in steps itself (lib/stories.mjs groupStoriesGen: a yield every few ms, each labelled "group:<phase>")
     const g = yield* groupStoriesGen({ ...args, sticky: mem.view(snap.nowS), ...(linkMode === "on" ? { links: lf } : null), ...(BM === "on" && bf ? { bursts: bf } : null), ...(SN === "shadow" ? { sameName: "shadow" } : null) });
+    if (args.noGuests && g.stats?.guestsSkipped && tf === TF_DEFAULT && !tagsOnly) nt.noteGuestsSkipped?.(g.stats.guestsSkipped); // LOCAL_FAST health (narrTags.localFast): the 5m build only
     yield "group";
     // SAME_NAME: the counters of this build (shadow: what "on" would change; on: the labels made and cut)
     const sn = g.stats?.sameName;
@@ -2702,9 +2650,14 @@ export class CoinRows {
       s.builds++; s.at = snap.nowS; s.groups = sn.groups; s.guardCut = sn.guardCut; s.nameOnly = sn.nameOnly;
       if (sn.mode === "shadow") { s.coinsWouldMove = sn.coinsWouldMove; s.cardsWouldMerge = sn.cardsWouldMerge; s.last = sn.last; if (sn.error) s.errors++; }
     }
-    // Sticky groups (lib/stories.mjs head 6): what this build placed where is kept for the next one (the gate's
-    // background build of 5m too: it groups the same rows, and keeps the memory going while nobody looks).
+    // Sticky groups (lib/stories.mjs head 6): what this build placed where is kept for the next one (a background
+    // build of 5m too: it groups the same rows, and keeps the memory going while nobody looks).
     mem.record(g, snap.nowS);
+    // STORY_CARDS (lib/story-cards.mjs trendingPass): on, a story index story's cards and loose coins on one card (a hard
+    // link wins over a model's split); shadow, counted in the 5m build only. After the memory took this build, so the sticky
+    // groups go on as without it. off, or no index: nothing runs.
+    const SCx = model.storyCards;
+    if (SCx?.active && (SCx.on || (tf === TF_DEFAULT && !tagsOnly))) SCx.trendingPass(g, { nowS: snap.nowS, count: tf === TF_DEFAULT && !tagsOnly });
     if (this.headStats && !background) {
       const h = this.headStats, u = g.stats?.unread ?? null;
       h.builds++; h.headSwaps += g.stats?.headFresh ?? 0;
@@ -2752,8 +2705,6 @@ export class CoinRows {
       if (BM === "shadow" && tf === TF_DEFAULT) this.#burstShadowRun(linkMode === "on" ? { ...args, links: lf } : args, g, bf, snap.nowS);
       yield "bursts";
     }
-    // the gate keeps its own pace (its timer, visitors): an early build (tagsOnly) neither records nor marks verdicts
-    if (this.storyGate && !tagsOnly) yield* this.#storyGateGen(snap, tf, g);
     // Each card's buyers counted once: the distinct wallets with a $1+ buy in the timeframe (the snapshot's window) over
     // all its coins, copies included. A wallet in three Jensen coins is one buyer of the Jensen block, not three. One
     // pass over the held trades (a yield every 1024); the summed per-coin figures stay on the rows.
@@ -2763,7 +2714,7 @@ export class CoinRows {
     CoinRows.rankOne(g);
     // Live stories (NARRATIVE_LIVE=on, the tagger's `live`): the narratives of the listed rows (cards in rank order first,
     // then the single coins; at most LIVE_IDS) go to the tagger, which marks them live so it offers them first. The 5m
-    // build only (the gate's background build too: it lists the same stories), at most once every LIVE_EVERY_MS. Read
+    // build only (a background build too: it lists the same stories), at most once every LIVE_EVERY_MS. Read
     // from this build's tags: no scan beyond it. Off: not even collected.
     if (nt?.live?.on && tf === TF_DEFAULT && typeof nt.seenOnPage === "function") {
       const t = this.now();
@@ -2773,7 +2724,7 @@ export class CoinRows {
       }
     }
     // The timing log (NARRATIVE_TIMING): the coins this served 5m build lists grouped (shownMints); each one's first such
-    // build is its shown_at (lib/tag-timing.mjs). Not the gate's background build, which nobody is served. Off: nothing.
+    // build is its shown_at (lib/tag-timing.mjs). Not a background build, which nobody is served. Off: nothing.
     if (nt?.timing && !background && tf === TF_DEFAULT && typeof nt.timingShown === "function") {
       try { nt.timingShown(shownMints(g.cards, (m) => tags.get(m) ?? null)); } catch (e) { this.log.warn?.(`coinrows: timing shown: ${e?.code ?? e?.name ?? "error"}`); }
     }
@@ -2783,7 +2734,7 @@ export class CoinRows {
     // Story lines (lib/coin-lines.mjs): every row the body lists carries `storyLine`, one "Subject: what happened" line
     // that is never blank (the model's line for the coin when it wrote one, else the server's own from its facts). A
     // listed coin (a card's or a loose one) whose tagger answer predates the lines is put in line to be read once more
-    // for its line alone (lib/narrtags.mjs reline; most buyers of the last 5 minutes first). Not in the gate's
+    // for its line alone (lib/narrtags.mjs reline; most buyers of the last 5 minutes first). Not in a
     // background build, which nobody is served.
     // Each row also carries `deployer` (#deployerOf: its launching wallet, short, and its launches in 24 h), so a card
     // shows who launched each of its coins. Only the head of the list (SPEND_CARDS, SPEND_LOOSE) is put in line to be read again.
@@ -2903,14 +2854,8 @@ export class CoinRows {
             if (gl) card.line = { subject: gl.subject, happened: gl.happened, kind: "event", by: "model", quote: false, chips: ["ai", "ai_group"], ...(gl.keys?.length ? { keys: gl.keys } : null) };
           } catch (e) { this.log.warn?.(`coinrows: group line ${card.key}: ${e?.code ?? e?.name ?? "error"}`); }
         }
-        // A card led by a burst (BURST_LINKS=on) whose header is neither a model's nor words quoted from a post or a coin's
-        // text (only a shared name, or none): the burst's counts (lib/coin-lines.mjs burstHeader). A model's line or the
-        // post's text beats a count; a model's line replaces it once stored.
-        if (card.burst && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = burstHeader(card.burst); if (h) { card.line = h; this.burstStats.headers++; } } catch (e) { this.burstStats.errors++; this.log.warn?.(`coinrows: burst header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
-        // A card led by the same name and ticker (SAME_NAME=on) the same way: the best line of its coins (a model's, a
-        // quote) stays, else its counts (lib/coin-lines.mjs twinHeader), which a story's server header (STORY_LINKS=on,
-        // #storyHeader) does not replace either; a model's story header does, as it does a burst's counts
-        if (card.twin && card.line?.by !== "model" && card.line?.quote !== true) { try { const h = twinHeader(card.twin); if (h) { card.line = h; TWIN_LINES.add(h); } } catch (e) { this.log.warn?.(`coinrows: same-name header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
+        // No counted header on a burst or a same-name card (owner, Dec 18: "6 new coins named for this word" and "3 coins
+        // with this name and ticker" are gone): such a card keeps its coins' own words or the neutral placeholder.
         if (linkMode === "on") { try { this.#storyHeader(card, ids, lf, { offer: tf === TF_DEFAULT && sp, upd: updOf.get(card) ?? null }); } catch (e) { this.linkStats.errors++; this.log.warn?.(`coinrows: story header ${card.key}: ${e?.code ?? e?.name ?? "error"}`); } }
         // Event headers: every tied card is noted (shadow and on); on, a curated source's header leads (cardEvent) and the
         // origin line names the same post. Shadow changes no card field.
@@ -3008,7 +2953,7 @@ export class CoinRows {
     // Wave cards (WAVE_CARDS shadow / on, lib/wave-cards.mjs): the 5m build's cards and single coins as grouped, ranked and
     // headed above (the story memory recorded the grouping before: it never sees a "v:" key, and the members' paid
     // work, lines and headers ran as for any card), put on wave cards by their coins' topic tags. Every 5m build but an
-    // early one counts (the gate's background build too, so the stability memory and topic_hours run while nobody
+    // early one counts (a background build too, so the stability memory and topic_hours run while nobody
     // looks); only a served build with "on" changes the page, ranked again. After this nothing rewrites a card's line.
     if (this.waveStats && tf === TF_DEFAULT && !tagsOnly && typeof nt?.topicsOf === "function") {
       try { this.#waves(g, nt, snap.nowS, { apply: this.waveCards === "on" && !background, ids }); }

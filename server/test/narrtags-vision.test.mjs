@@ -61,18 +61,6 @@ for (const vis of ["yes", "unknown"]) {
   });
 }
 
-test("vision no but Claude answers (fallback, routing claude): pictures go as always", async () => {
-  const calls = [];
-  const claude = async () => ({ messages: { create: async (req) => { calls.push(req); return { stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify({ coins: sentCoins(req).map((c) => fresh(c.n, "giant golden duck")) }) }], usage: { input_tokens: 1000, output_tokens: 200 } }; } } });
-  const local = async () => ({ vision: () => "no", messages: { create: async () => { throw new Error("not asked"); } } });
-  const r = new LocalRoute({ mode: "fallback", model: "qwen4-35b-a3b", url: "http://127.0.0.1:8090", claudeFactory: claude, localFactory: local, api: "openai", log: quiet });
-  const e = new TagEngine({ store: new MemoryTagStore(), clientFactory: r.factory, now: fakeClock().now, log: quiet, pictures: true, dailyUsd: 5, price: { inUsdPerM: 1, outUsdPerM: 5 } });
-  const res = await e.tag([bare("pic", { picture: png() })]);
-  assert.ok(res.ok);
-  assert.equal(images(calls[0]), 1);
-  assert.equal(e.stats.imagesNoVision, 0);
-});
-
 test("LocalRoute.vision(): the local client's answer, unknown without one (Ollama) or before it is made; health shows api, vision and p95Ms only with an api", async () => {
   const r = new LocalRoute({ mode: "on", model: "m", url: "http://127.0.0.1:8090", localFactory: async () => ({ vision: () => "no", messages: { create: async () => reply([]) } }), api: "openai", log: quiet });
   assert.equal(r.vision(), "unknown", "not made yet");

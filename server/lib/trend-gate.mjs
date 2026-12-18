@@ -41,12 +41,19 @@ const LAMPORTS = 1e9;
 export const inTrending = (model, c) => !!c?.tracked && !(model.provisional?.size > 0 && model.provisional.has(c.mint) && !model.hasTrackedChild(c.mint));
 
 export class TrendGate {
-  /** `cfg`: GATE_DEFAULTS overrides; `onPass(cand, why)`: a launch passed; `now()`: ms. */
-  constructor({ cfg = {}, onPass = () => {}, now = Date.now } = {}) {
+  /**
+   * `cfg`: GATE_DEFAULTS overrides; `onPass(cand, why)`: a launch passed; `onExpire(cand, why)` (optional; STORY_INDEX's
+   * outcomes): a watch ended without a pass, why "dropped" (pushed out past maxWatched) or "never" (its window passed;
+   * `cand.counted`, `inflow`, `nTrades`, `nBuys` as measured); a listener that throws is ignored. `now()`: ms.
+   */
+  constructor({ cfg = {}, onPass = () => {}, onExpire = null, now = Date.now } = {}) {
     this.cfg = { ...GATE_DEFAULTS, ...cfg };
-    this.onPass = onPass; this.now = now;
+    this.onPass = onPass; this.onExpire = typeof onExpire === "function" ? onExpire : null; this.now = now;
     this.watched = new Map(); // mint → candidate, in create order
     this.firstBuys = new Map(); // wallet → first-buy times (s) of watched coins, oldest first (the spray rule)
+    // the spray rule of a second gate (TREND_REJUDGE): `(user, t, mint) => spray?` in place of the memory above, which
+    // that gate then reads without writing (lib/trend-rejudge.mjs); null: the rule as above
+    this.sprayHook = null;
     this.stats = { watched: 0, passed: 0, expired: 0, dropped: 0, full: 0, trades: 0, lastPass: null };
   }
 
@@ -55,7 +62,7 @@ export class TrendGate {
     if (!e?.mint || this.watched.has(e.mint)) return;
     this.watched.set(e.mint, { mint: e.mint, create: e, slot: slot ?? null, t: Number(e.timestamp) || Math.floor(this.now() / 1000), trades: [], last: null, full: false, w: new Map(), nTrades: 0, nBuys: 0, two: 0, sizes: new Map(), topSize: 0, counted: 0, inflow: 0, late: 0, early: false, done: false });
     this.stats.watched++;
-    while (this.watched.size > this.cfg.maxWatched) { const k = this.watched.keys().next().value; this.watched.delete(k); this.stats.dropped++; }
+    while (this.watched.size > this.cfg.maxWatched) { const [k, old] = this.watched.entries().next().value; this.watched.delete(k); this.stats.dropped++; this.#expired(old, "dropped"); }
   }
 
   /** Whether `mint` is being watched (the indexer decodes a TradeEvent only for these and tracked coins). */
@@ -81,7 +88,7 @@ export class TrendGate {
     if (e.isBuy) {
       x.buy += q; x.b = true;
       if (x.first == null) {
-        x.first = t; x.spray = this.#spray(e.user, t);
+        x.first = t; x.spray = this.sprayHook ? !!this.sprayHook(e.user, t, c.mint) : this.#spray(e.user, t);
         if ((c.slot != null && slot != null && slot <= c.slot + cfg.earlySlots) || (cfg.earlyAfterS > 0 && t - c.t < cfg.earlyAfterS)) x.early = true;
         else if (e.user !== c.create.creator) c.late++; // buyers past the launch's own slots, whatever they did since (TREND_EARLY)
       }
@@ -121,6 +128,8 @@ export class TrendGate {
     this.onPass(c, why);
   }
 
+  #expired(c, why) { if (this.onExpire) try { this.onExpire(c, why); } catch { /* a listener's own failure */ } }
+
   /** First-buy times of watched coins by `user` in the spray window before `t`, then this one recorded. */
   #spray(user, t) {
     let a = this.firstBuys.get(user);
@@ -136,7 +145,7 @@ export class TrendGate {
   sweep(nowS = Math.floor(this.now() / 1000)) {
     for (const [m, c] of this.watched) {
       if (nowS - c.t <= this.cfg.windowS + 30) break; // create order: the rest are younger
-      this.watched.delete(m); this.stats.expired++;
+      this.watched.delete(m); this.stats.expired++; this.#expired(c, "never");
     }
     const from = nowS - this.cfg.sprayS;
     for (const [u, a] of this.firstBuys) { while (a.length && a[0] < from) a.shift(); if (!a.length) this.firstBuys.delete(u); }

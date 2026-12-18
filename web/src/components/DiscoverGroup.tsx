@@ -8,7 +8,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
-import { GROUP_TAG, OPENED_TEXT, TICK_OPENED_TEXT, tagLabel, type DetailLine, type FeeIcon, type GroupFoot, type GroupLine, type OpenedTick, type PairSlot, type SlimView, type TickView } from "../lib/discover-group";
+import { GROUP_TAG, OLD_OPENED_TEXT, OPENED_TEXT, STORY_OPENED_TEXT, TICK_OPENED_TEXT, tagLabel, tagText, type DetailLine, type FeeIcon, type GroupFoot, type GroupLine, type OpenedTick, type PairSlot, type SlimView, type TickView } from "../lib/discover-group";
 import { logoSrc } from "../lib/discover-new";
 import { useDialog } from "../lib/dialog";
 import { Logo } from "./Bits";
@@ -118,11 +118,11 @@ function Detail({ className, label, name, body, children }: { className: string;
 }
 
 /// The panel's words: whose they are, what its tag means, then one fact a line.
-function Facts({ name, what, tag, most, lines }: { name: string; what: string; tag?: SlimView["tag"]; most?: boolean; lines: readonly DetailLine[] }) {
+function Facts({ name, what, tag, most, old, lines }: { name: string; what: string; tag?: SlimView["tag"]; most?: boolean; old?: SlimView["old"]; lines: readonly DetailLine[] }) {
   return (
     <>
       <p className="dsc-g-h"><b>{name}</b> <span>{what}</span></p>
-      {tag && <p className="dsc-g-p"><em className={`dsc-g-tag t-${tag}`}>{tagLabel(tag, most)}</em> {GROUP_TAG[tag].text}</p>}
+      {tag && <p className="dsc-g-p"><em className={`dsc-g-tag t-${tag}${old ? ` ${old.state}` : ""}`}>{tagLabel(tag, most, old)}</em> {tagText(tag, old)}</p>}
       <dl>
         {lines.map((x, i) => (
           <div key={i} className={x.k === null ? "one" : undefined}>
@@ -137,9 +137,9 @@ function Facts({ name, what, tag, most, lines }: { name: string; what: string; t
 
 /// A row's second line: the fee target, then the pair (or how much of the volume is from three wallets). `line.say` is the
 /// same in words for a screen reader, with how it compares with the new coin, so colour is never the only cue.
-export function GroupLineButton({ line, name, what, tag, detail }: { line: GroupLine; name: string; what: string; tag?: SlimView["tag"]; detail: readonly DetailLine[] }) {
+export function GroupLineButton({ line, name, what, tag, old, detail }: { line: GroupLine; name: string; what: string; tag?: SlimView["tag"]; old?: SlimView["old"]; detail: readonly DetailLine[] }) {
   return (
-    <Detail className="dsc-g-line" label={line.say} name={name} body={<Facts name={name} what={what} tag={tag} lines={detail} />}>
+    <Detail className="dsc-g-line" label={line.say} name={name} body={<Facts name={name} what={what} tag={tag} old={old} lines={detail} />}>
       {(open) => (
         <>
           <span className={`dsc-g-sl s-${line.fee.state}`}><FeeMark icon={line.fee.icon} title={open ? undefined : `Fee ${line.fee.icon === "unread" ? "target" : "goes to"} ${line.fee.words}`} /><span className="dsc-g-tx">{line.fee.text}</span></span>
@@ -168,11 +168,11 @@ export function TickLineButton({ t, name, what, tag, most, detail }: { t: TickVi
 
 /// The second row's tag, drawn twice: after the age, or on a phone at the start of the second line (dsc.css shows one). OG
 /// is a button that says what it means.
-function Tag({ tag, most, at }: { tag: NonNullable<SlimView["tag"]>; most?: boolean; at: "l1" | "l2" }) {
-  const t = GROUP_TAG[tag], cls = `dsc-g-tag t-${tag} ${at}`;
+function Tag({ tag, most, old, at }: { tag: NonNullable<SlimView["tag"]>; most?: boolean; old?: SlimView["old"]; at: "l1" | "l2" }) {
+  const t = GROUP_TAG[tag], cls = `dsc-g-tag t-${tag}${old ? ` ${old.state}` : ""} ${at}`;
   return tag === "og"
     ? <Detail className={cls} label="OG: what it means" name="the OG tag" body={<p className="dsc-g-p">{t.text}</p>}>{() => t.label}</Detail>
-    : <em className={cls} title={t.text}>{tagLabel(tag, most)}</em>;
+    : <em className={cls} title={tagText(tag, old)}>{tagLabel(tag, most, old)}</em>;
 }
 
 /// One slim row: the second coin of the name, or a coin of the opened list. `chart`: the list has a sparkline column to leave empty.
@@ -181,12 +181,13 @@ export function SlimRow({ v, chart }: { v: SlimView; chart: boolean }) {
     <li className={`dsc-g-row${v.tag ? ` t-${v.tag}` : ""}${v.tick ? " tk" : ""}${v.quiet ? " quiet" : ""}`}>
       <span className="dsc-g-lg"><Logo src={logoSrc(v.image, 26)} label={v.symbol} size={26} style={{ borderRadius: 7 }} /><PairBadge p={v.line.badge} size={12} /></span>
       <span className="dsc-g-id">
-        {v.tag && <span className="dsc-vh">{v.tag === "tick" ? "Other name, same ticker: " : "Other coin of this name: "}</span>}
+        {v.tag && <span className="dsc-vh">{v.tag === "tick" ? "Other name, same ticker: " : v.tag === "old" ? "Older coin, same ticker or name: " : "Other coin of this name: "}</span>}
         {/* the link's hit area is the whole row (dsc.css); the two buttons stand over it */}
         <Link to={`/c/${encodeURIComponent(v.mint)}`} className="dsc-g-a"><b>{v.symbol}</b></Link>
         {v.name && <span className="dsc-coin-nm">{v.name}</span>}
         <span className="dsc-g-age" title={v.ageTitle}>{v.age}</span>
-        {v.tag && <Tag tag={v.tag} most={v.most} at="l1" />}
+        {v.tag && <Tag tag={v.tag} most={v.most} old={v.old} at="l1" />}
+        {v.why && <em className="dsc-g-tag t-story" title="How the story index links it to this card">{v.why}</em>}
       </span>
       {chart && <span className="dsc-chart" />}
       <span className="dsc-g-n b"><span className="dsc-vh">Buyers in 24 hours </span>{v.buyers}</span>
@@ -194,10 +195,10 @@ export function SlimRow({ v, chart }: { v: SlimView; chart: boolean }) {
       <span className="dsc-g-n v"><span className="dsc-vh">Volume in 24 hours </span><small aria-hidden="true">24h</small>{v.vol}</span>
       <span className="dsc-g-go" aria-hidden="true"><small>{v.tag ? "24h" : ""}</small><i>›</i></span>
       <div className="dsc-g-l2">
-        {v.tag && <Tag tag={v.tag} most={v.most} at="l2" />}
+        {v.tag && <Tag tag={v.tag} most={v.most} old={v.old} at="l2" />}
         {v.tick
           ? <TickLineButton t={v.tick} name={v.symbol} what={v.age && v.age !== "—" ? `${v.age} old` : "age not known"} tag={v.tag ?? undefined} most={v.most} detail={v.detail} />
-          : <GroupLineButton line={v.line} name={v.symbol} what={v.age && v.age !== "—" ? `${v.age} old` : "age not known"} tag={v.tag} detail={v.detail} />}
+          : <GroupLineButton line={v.line} name={v.symbol} what={v.age && v.age !== "—" ? `${v.age} old` : "age not known"} tag={v.tag} old={v.old} detail={v.detail} />}
       </div>
     </li>
   );
@@ -205,7 +206,7 @@ export function SlimRow({ v, chart }: { v: SlimView; chart: boolean }) {
 
 /// The footer of a grouped card and the list it opens. `list`: the opened rows (null while they are read the first time);
 /// `error`: that read failed.
-export function GroupFooter({ foot, open, onToggle, list, error, onRetry, chart, label }: { foot: GroupFoot; open: boolean; onToggle: () => void; list: { rows: SlimView[]; head: string; end: string | null; tick?: OpenedTick | null } | null; error: string | null; onRetry: () => void; chart: boolean; label: string }) {
+export function GroupFooter({ foot, open, onToggle, list, error, onRetry, chart, label }: { foot: GroupFoot; open: boolean; onToggle: () => void; list: { rows: SlimView[]; head: string; end: string | null; tick?: OpenedTick | null; old?: OpenedTick | null; story?: OpenedTick | null } | null; error: string | null; onRetry: () => void; chart: boolean; label: string }) {
   const id = useId();
   return (
     <>
@@ -221,11 +222,24 @@ export function GroupFooter({ foot, open, onToggle, list, error, onRetry, chart,
             {list.head && <li className="dsc-g-ord"><Detail className="dsc-g-ordb" name="the order of this list" body={<p className="dsc-g-p">{OPENED_TEXT}</p>}>{() => list.head}</Detail><small>24h</small></li>}
             {list.rows.map((v) => <SlimRow key={v.mint} v={v} chart={chart} />)}
             {list.end && <li className="dsc-g-note">{list.end}</li>}
+            {list.old && (
+              <>
+                <li className="dsc-g-ord old-div"><Detail className="dsc-g-ordb" name="older coins with the same ticker or name" body={<p className="dsc-g-p">{OLD_OPENED_TEXT}</p>}>{() => list.old!.head}</Detail><small>24h</small></li>
+                {list.old.rows.map((v) => <SlimRow key={v.mint} v={v} chart={chart} />)}
+              </>
+            )}
             {list.tick && (
               <>
                 <li className="dsc-g-ord tk-div"><Detail className="dsc-g-ordb" name="coins with the same ticker" body={<p className="dsc-g-p">{TICK_OPENED_TEXT}</p>}>{() => list.tick!.head}</Detail><small>24h</small></li>
                 {list.tick.rows.map((v) => <SlimRow key={v.mint} v={v} chart={chart} />)}
                 {list.tick.end && <li className="dsc-g-note">{list.tick.end}</li>}
+              </>
+            )}
+            {list.story && (
+              <>
+                <li className="dsc-g-ord story-div"><Detail className="dsc-g-ordb" name="earlier coins of the same story" body={<p className="dsc-g-p">{STORY_OPENED_TEXT}</p>}>{() => list.story!.head}</Detail><small>24h</small></li>
+                {list.story.rows.map((v) => <SlimRow key={v.mint} v={v} chart={chart} />)}
+                {list.story.end && <li className="dsc-g-note">{list.story.end}</li>}
               </>
             )}
           </>

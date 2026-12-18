@@ -21,19 +21,18 @@
 // - STORY_HEADERS_THIN=on (default off): a story none of whose coins has a line and none of whose posts has more than
 //   THIN_WORDS words, every coin read by the tagger (thinInput over all its coins and posts: only same-named coins; a
 //   "Not read yet" coin is never thin) is never sent to a model: the server writes its header (thinHeader: fallbackTitle
-//   and counted facts as the page counts, "Three coins share the name Dolly; no texts or posts say more"), stored by 'server'.
+//   and "No story yet", never a count since Dec 18), stored by 'server'.
 // - STORY_HEADERS_CHECKS=on (default off): checkHeader also refuses wording about the material ("the data", "entries",
 //   DATA_META: "data_meta") and a "nothing is said" claim over a story with coin lines or worded posts (NOTHING_SAID:
 //   "nothing_said"); any refused answer is asked once more, alone, with the reason (HEADER_FIX_HINTS), then refused as before.
-// - Variant 'local' (LOCAL_SYSTEM_TEXT, few-shot examples) only for a model on this machine (scripts/local-text-probe.mjs).
-// - Spend: the tagger's model, key file and THE SAME day's spend (store.spendGet / spendAdd, NARRATIVE_DAILY_USD): the
-//   worst case is reserved before a request and corrected after, as lib/post-lines.mjs does. Never throws.
+// - Variant 'local' (LOCAL_SYSTEM_TEXT, few-shot examples): every request on the local route (lib/local-model.mjs
+//   LocalRoute, NARRATIVE_LOCAL: the only model path since Dec 18, when the Claude API paths were deleted). Never throws.
 // Facts only: no rating words, no prediction, no price; they/them.
 import { createHash } from "node:crypto";
-import { accessSync, constants as FS } from "node:fs";
-import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, cleanText, postSays, priceOf, costOf, newCacheUse, addCacheUse, cacheUseView, classifyError, estimateInputTokens, anthropicClientFactory } from "./narrtags.mjs";
+import { DEFAULT_MODEL, PAUSE_MS, PAUSE_MAX_MS, PAUSE_CONFIG_MS, cleanText, postSays, classifyError } from "./narrtags.mjs";
 import { checkLine, cleanField, keepKeys, sharedWord, wordCount, SUBJECT_MAX, HAPPENED_MAX, WORDS_MAX, WORDS_TARGET, THIN_WORDS, KEYS_MAX, KEY_WORDS_MAX } from "./post-lines.mjs";
-import { linePromises, lineVisual, NOT_READ } from "./coin-lines.mjs";
+import { linePromises, lineVisual, NOT_READ, NO_STORY } from "./coin-lines.mjs";
+import { LOCAL_FAST_YIELD_MAX_MS } from "./local-model.mjs";
 
 export const MEMBERS_MAX = 8, POSTS_MAX = 3, POST_CHARS = 280, NAME_WORDS = 4;
 /** A rewrite needs this long since the last write (s); at most PER_HOUR requests an hour. */
@@ -53,7 +52,7 @@ export const STALE_PER_HOUR = 5, STALE_WAITING = 40;
  * 2 (Dec 4, the one-card Discover): the claim is about 10 words, at most 14, never opens with the name again, and comes
  * with its key phrases (`keys`, kept in the stored basis too: lib/story-ids.mjs keeps the basis as JSON). A header of an
  * older version keeps showing and counts as a material change (headerOf), so it is written again under the usual
- * MIN_GAP_S and PER_HOUR limits and the day's cap, card by card as the page lists them: no header is wiped.
+ * MIN_GAP_S and PER_HOUR limits, card by card as the page lists them: no header is wiped.
  */
 export const HEADER_RULES_VERSION = 2;
 
@@ -123,7 +122,7 @@ export const SYSTEM_TEXT_UPDATES = [
  * only the opinion. Dec 3: none opens with a count of the coins any more ("Two coins are named Mog; one says ..." was
  * copied onto 38% of the local headers of a day, "Three coins are named GROKAMI; ..."): each says what the thing is
  * and what happened, and the last shows a story told by a post's line and quoted text (headerInput posts). scripts/local-text-probe.mjs drops a sampled header that matches one (leaks).
- * Our copy: never sent to Claude (the standard instructions have no examples).
+ * Our copy (the standard instructions have no examples).
  */
 export const LOCAL_HEADER_EXAMPLES = Object.freeze([
   { had: "two coins whose lines say a jaguar arrived at a zoo, and a linked zoo post", name: "Mary Pat the jaguar", claim: "Eight-month-old jaguar arrives at the zoo", keys: ["jaguar", "zoo"] },
@@ -135,7 +134,7 @@ export const LOCAL_HEADER_EXAMPLES = Object.freeze([
 ]);
 
 /**
- * The instructions for a local model (variant 'local': the request goes to a model on this machine, never to Claude):
+ * The instructions for the local model (variant 'local', what the server sends):
  * shorter and more explicit than SYSTEM_TEXT, which a small model follows loosely (the Dec 1 blind test: its headers
  * often described the data, "The data contains no claims regarding X", or said nothing is said when coin lines
  * existed), with the reply's shape in words and few-shot examples (LOCAL_HEADER_EXAMPLES). Same data, same schema.
@@ -176,7 +175,7 @@ export const LOCAL_SYSTEM_TEXT_UPDATES = [
   ["- things: the named things the coins share.", "- things: the named things the coins share.\n- earlier: what was already known about this story before its latest development, or null.\n- latest: true on the coins and posts of the story's latest development."],
   ["An opinion or accusation says whose word it is with its verb (\"Posts claim ...\").", "An opinion or accusation says whose word it is with its verb (\"Posts claim ...\").\n- The story has developed: claim states the latest development, what the coins and posts marked latest show. Never state earlier as new."],
 ].reduce((s, [from, to]) => insertOnce(s, from, to), LOCAL_SYSTEM_TEXT);
-/** The variants of the instructions: 'standard' (SYSTEM_TEXT, what Claude reads) and 'local' (a model on this machine). */
+/** The variants of the instructions: 'standard' (SYSTEM_TEXT, written for Claude before Dec 18; scripts and tests) and 'local' (the local model: the server's). */
 export const VARIANTS = Object.freeze(["standard", "local"]);
 
 export const REPLY_SCHEMA = Object.freeze({
@@ -360,9 +359,6 @@ export function buildRequest({ model = DEFAULT_MODEL, input, variant = "standard
     messages: [{ role: "user", content: `<story>\n${JSON.stringify(input.data)}\n</story>\nName this story and say what is claimed.${why}` }],
     output_config: { format: { type: "json_schema", schema: REPLY_SCHEMA } },
   };
-  if (model === "claude-haiku-5-5") { req.thinking = { type: "disabled" }; req.output_config.effort = "low"; }
-  // Claude Sonnet 5.5 rejects "disabled"; "between_tools" is its way to switch thinking off (lib/narrtags.mjs buildRequest)
-  else if (model === "claude-sonnet-5-5") { req.thinking = { type: "between_tools" }; req.output_config.effort = "medium"; }
   return req;
 }
 
@@ -478,26 +474,17 @@ export function thinInput(input) {
 }
 
 /**
- * The header the server writes for a thin story (thinInput), no model: `{ title, claim }` or null when no title is left.
- * `title`: fallbackTitle. `claim`: the coins counted as the page counts them (each coin with its non-dust copies,
- * lib/stories.mjs totals; guests by name left out) and that nothing says more: "3 coins, no story yet" (Dec 4: short and
- * plain; it was "Three coins share the name Dolly; no texts or posts say more").
- * `n`: the count the claim states (coinrows puts it on the card's line, so the page, which also counts guests, says
- * its own count when the two differ: web lib/discover.ts lineBase).
+ * The header the server writes for a thin story (thinInput), no model: `{ title, claim }` or null when no title is left
+ * or no coin is counted. `title`: fallbackTitle. `claim`: the neutral placeholder "No story yet" (NO_STORY), never a
+ * count (owner, Dec 18: counted headers such as "3 coins, no story yet" are gone; the page shows the coins themselves).
  */
 export function thinHeader(card, input) {
   const handles = input?.handles ?? [], things = input?.data?.things ?? [];
   const title = fallbackTitle(card, { handles, things });
   if (!title) return null;
   const rows = (card?.coins ?? []).filter((r) => !r.byName && r.why?.how !== "name");
-  // a copy (same ticker and picture, lib/stories.mjs foldCopies) counts as a coin, under its lead's name and ticker
-  const each = rows.flatMap((r) => Array.from({ length: 1 + (r.copies ?? []).filter((c) => !c?.dust).length }, () => ({ name: r.name, symbol: r.symbol })));
-  const n = each.length;
-  if (n < 1) return null;
-  // Dec 4 (the one-card Discover): short and plain, "3 coins, no story yet"; the title says what they share, the page
-  // shows the coins and their posts
-  const claim = n === 1 ? "No story yet" : `${n} coins, no story yet`;
-  return { title, claim, n };
+  if (rows.length < 1) return null;
+  return { title, claim: NO_STORY };
 }
 
 /**
@@ -524,50 +511,43 @@ export function fallbackTitle(card, { handles = [], things = [] } = {}) {
 
 export class StoryHeaders {
   /**
-   * `db`: the spend ledger (lib/db.mjs spendGet / spendAdd, shared with the tagger); `ids`: lib/story-ids.mjs StoryIds
-   * (where headers are kept); `cfg`: the tagger's settings (lib/config.mjs `narrTags`); `on`: STORY_LINKS=on.
-   * `clientFactory` (tests pass a fake), `now`, `perHour` injectable. `on` only with both, a readable key file (or a
-   * given clientFactory) and a known price; otherwise every method is a no-op and no client is made.
+   * `db`: sqlite (lib/db.mjs); `ids`: lib/story-ids.mjs StoryIds (where headers are kept); `cfg`: the tagger's settings
+   * (lib/config.mjs `narrTags`); `on`: STORY_LINKS=on; `route`: the tagger's local route (lib/local-model.mjs
+   * LocalRoute). `clientFactory` (tests pass a fake), `now`, `perHour` injectable. `on` only with both and the route (or
+   * a given clientFactory); otherwise every method is a no-op and no client is made.
    * `thin` (STORY_HEADERS_THIN=on): a thin story's header is the server's own (thinHeader), no model call. `checks`
    * (STORY_HEADERS_CHECKS=on): checkHeader's extra checks, and a refused answer is asked once more alone with the
-   * reason. `variant` 'local' only when the client is a model on this machine (scripts/local-text-probe.mjs). All three
-   * off / 'standard': every request, stored row and health field is the one without them.
+   * reason. `variant`: the instructions of a client without the route (tests, scripts/local-text-probe.mjs); a request
+   * on the route always takes 'local'.
    */
   constructor({ db, ids, cfg = {}, on = false, clientFactory = null, now = Date.now, perHour = PER_HOUR, updates = null, thin = false, checks = false, variant = "standard", route = null, log = console } = {}) {
     this.db = db; this.ids = ids; this.now = now; this.log = log; this.perHour = Math.max(1, perHour);
     this.thin = thin === true; this.checks = checks === true; this.variant = VARIANTS.includes(variant) ? variant : "standard";
-    // STORY_HEADERS_LOCAL=on: the tagger's local route (lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL fallback or on).
-    // Its client is this engine's; a request it sends to the local model is built with the local instructions, paid
-    // nothing, and its header stored by "local" (served as a model header; asked again once Claude answers)
+    // The tagger's local route (lib/local-model.mjs LocalRoute, NARRATIVE_LOCAL). Its client is this engine's; a request
+    // it sends is built with the local instructions and its header stored by "local" (served as a model header)
     this.route = route && typeof route.routesLocal === "function" && typeof route.factory === "function" ? route : null;
-    // stories whose local header was asked of Claude in this process (headerOf: once each, whatever came of it)
-    this.upgradeTried = new Set();
+    // LOCAL_FAST=on on that route: while the local model answers, no hourly limit (the route's serial queue sends one
+    // request at a time) and a pause for an unreachable local server is capped and ends when it
+    // answers again (lib/local-model.mjs LocalRoute.fastPauseCap / upAfter). False: as without it.
+    this.fast = this.route?.fast === true; this.localPausedAt = null;
     // story updates (NARRATIVE_UPDATES=on: lib/story-updates.mjs StoryUpdates): a header written for an update writes its claim onto it
     this.updates = updates;
-    this.modelId = cfg.model || DEFAULT_MODEL; this.dailyUsd = cfg.dailyUsd ?? 1;
+    this.modelId = this.route?.model || cfg.model || DEFAULT_MODEL;
     this.queue = new Map(); // story id → { sid, input, hash }
     this.staleQueue = new Map(); // style-only rewrites (STALE_PER_HOUR): story id → { sid, input, hash, stale: true }
     this.staleSent = [];
-    this.sent = []; this.client = null; this.pausedUntil = 0; this.backoffMs = 0; this.cappedDay = null;
+    this.sent = []; this.client = null; this.pausedUntil = 0; this.backoffMs = 0;
     this.running = false; this.stopped = false; this.timer = null; this.idleWaiters = [];
-    this.stats = { offered: 0, requests: 0, written: 0, kept: 0, unsupported: 0, dropped: 0, lastDrop: null, failed: 0, malformed: 0, refusedCap: 0, usd: 0, cacheUse: newCacheUse(), lastError: null, stale: { offered: 0, sent: 0 } };
+    this.stats = { offered: 0, requests: 0, written: 0, kept: 0, unsupported: 0, dropped: 0, lastDrop: null, failed: 0, malformed: 0, lastError: null, stale: { offered: 0, sent: 0 } };
     // health of the new settings, only while they are on (off: the snapshot is the one without them)
     if (this.thin) this.stats.thin = { served: 0, written: 0 };
     if (this.checks) this.stats.checks = { reasked: 0, reaskOk: 0, reaskRefused: 0, lastReask: null };
-    // STORY_HEADERS_LOCAL=on: requests the local model answered, headers it wrote, its failures
+    // the local route: requests the local model answered, headers it wrote, its failures
     if (this.route) this.stats.local = { answered: 0, written: 0, failed: 0 };
-    this.on = false; this.price = null; this.clientFactory = null;
+    this.on = false; this.clientFactory = null;
     if (!on || !cfg.on || !ids) return;
-    let why = null;
-    // the route in "on" never asks Claude, so it needs no key file (as the tagger's coin reads)
-    if (!clientFactory && this.route?.mode !== "on") {
-      if (!cfg.keyFile) why = "NARRATIVE_KEY_FILE is not set";
-      else { try { accessSync(cfg.keyFile, FS.R_OK); } catch (e) { why = `the key file is not readable (${e?.code ?? "error"})`; } }
-    }
-    this.price = priceOf(this.modelId, cfg);
-    if (!why && !this.price) why = `no price is known for model ${cleanText(this.modelId, 60)}`;
-    if (why) { log.warn?.(`story-headers: STORY_LINKS=on but ${why}; story headers stay off`); return; }
-    this.clientFactory = clientFactory ?? this.route?.factory ?? anthropicClientFactory(cfg.keyFile);
+    if (!clientFactory && !this.route) { log.warn?.("story-headers: STORY_LINKS=on but the local model's route is missing (NARRATIVE_LOCAL); story headers stay off"); return; }
+    this.clientFactory = clientFactory ?? this.route.factory;
     this.on = true;
   }
   /**
@@ -591,27 +571,24 @@ export class StoryHeaders {
     this.ids.setHeader(job.sid, { title: cur.title, claim: cur.claim, hash: job.hash, by: cur.headerBy, basis: { ...job.input.basis, v: HEADER_RULES_VERSION, ...(keys?.length ? { keys } : null) }, at: Number.isFinite(cur.headerAt) ? cur.headerAt : at });
     return true;
   }
-  /** STORY_HEADERS_LOCAL=on: whether the next request goes to the local model (lib/local-model.mjs LocalRoute.routesLocal). */
+  /** Whether the next request goes to the local model (lib/local-model.mjs LocalRoute.routesLocal; false: a test's fake client). */
   routesLocal() { return this.route?.routesLocal() === true; }
-  /** The day's cap limits what Anthropic is paid: never while the local model answers. */
-  capped() { return this.cappedDay === this.day() && !this.routesLocal(); }
   start() {
     if (!this.on || this.timer || this.stopped) return this;
     this.timer = setInterval(() => { this.pump(); }, TICK_MS); this.timer.unref?.();
-    this.log.info?.(`story-headers: on (model ${this.modelId}, sharing the tagger's $${this.dailyUsd} a UTC day; at most ${this.perHour} requests an hour)`);
+    this.log.info?.(`story-headers: on (model ${this.modelId}; at most ${this.perHour} requests an hour)`);
     return this;
   }
   stop() { this.stopped = true; clearInterval(this.timer); this.timer = null; }
   idle() { return !this.running ? Promise.resolve() : new Promise((r) => this.idleWaiters.push(r)); }
   day() { return dayOf(this.now()); }
-  spent() { try { return this.db.spendGet(this.day()); } catch { return { usd: Infinity, requests: 0 }; } }
 
   /**
    * The checked header of `card` (a card with `sid`): `{ title, claim, keys? }` when one is stored (kept until a rewrite is
    * stored), else null. With `offer`, a card without one, or whose basis changed materially and whose last write is
    * MIN_GAP_S old, is put in line. STORY_HEADERS_THIN=on: a thin story (thinInput) gets the server's own header,
-   * `{ title, claim, by: "server", n }` (thinHeader, stored when `offer` and it changed; `n` the coins the claim
-   * counts); a model header has no `by`.
+   * `{ title, claim, by: "server" }` (thinHeader: its title and "No story yet", stored when `offer` and it changed); a
+   * model header has no `by`.
    */
   headerOf(card, input, { offer = true } = {}) {
     if (!this.on || !card?.sid || !input) return null;
@@ -629,7 +606,7 @@ export class StoryHeaders {
           this.stats.thin.written++;
         }
         this.queue.delete(s.id); this.staleQueue.delete(s.id);
-        return { title: t.title, claim: t.claim, by: "server", n: t.n };
+        return { title: t.title, claim: t.claim, by: "server" };
       }
     }
     // a stored header is served only while a member of the card now still carries what it was written from (a coin of
@@ -642,48 +619,54 @@ export class StoryHeaders {
     if (have) this.stats.kept++;
     else if (s.title && s.claim && written) this.stats.unsupported++;
     // story updates (`basis.upd`, NARRATIVE_UPDATES): an update newer than the one the header was written for is a
-    // material change, so the header is rewritten once per wave (still MIN_GAP_S apart, PER_HOUR, the day's cap)
+    // material change, so the header is rewritten once per wave (still MIN_GAP_S apart, PER_HOUR)
     const upd = input.basis?.upd ?? null, newUpd = upd != null && (s.headerBasis?.upd ?? null) !== upd;
     // a server header (STORY_HEADERS_THIN) over a story that now has text, or with the setting off: the model is asked
     // at once, whatever the gap and the basis (it never wrote for this story); no server header exists without the setting
-    // A local header (STORY_HEADERS_LOCAL) once Claude answers again: asked at once as well, so the stopgap is replaced
-    // (still PER_HOUR and the day's cap)
-    // (only once Claude has really answered since start-up or its last refusal, LocalRoute.claudeAnswers: the routing
-    // "claude" at start-up is a default, and between the fallback's rechecks routesLocal() reads false for a moment;
-    // with no route (STORY_HEADERS_LOCAL off again) the header is Claude's to rewrite. Once per story per process
-    // (`upgradeTried`), so a refused or failed rewrite is never asked again and again.)
-    const fromLocal = s.headerBy === "local" && !this.upgradeTried.has(s.id) && (this.route == null || this.route.claudeAnswers?.() === true);
-    const fromServer = s.headerBy === "server" || fromLocal;
+    const fromServer = s.headerBy === "server";
     // a header stored before the basis counted its evidence (no `ev`) is the same basis when all else is
     const legacy = !!s.headerBasis && !Number.isInteger(s.headerBasis.ev);
     const sameHash = s.headerHash === hash || (legacy && s.headerHash === headerHash({ ...input.basis, ev: undefined }));
     // a written header made under older header rules (HEADER_RULES_VERSION, `basis.v`; none = 1) is a material change:
-    // written again under the usual gap, the hour's limit and the day's cap; shown until then. Style alone (no other
+    // written again under the usual gap and the hour's limit; shown until then. Style alone (no other
     // reason to rewrite) waits in its own line behind every other job (staleQueue, STALE_PER_HOUR)
     const stale = written && !!s.title && (Number(s.headerBasis?.v) || 1) < HEADER_RULES_VERSION;
     const gapOk = s.headerAt == null || nowS - s.headerAt >= MIN_GAP_S;
     const real = fromServer || ((!sameHash || newUpd) && gapOk && (!s.headerHash || newUpd || materialChange(s.headerBasis, input.basis)));
     const styleOnly = !real && stale && gapOk;
     if (offer && real) {
-      const base = upd != null ? { sid: s.id, input, hash, key: card.key ?? null } : { sid: s.id, input, hash };
-      // `upgrade`: a local header asked of Claude; a refused or unusable answer then keeps the local header (pump)
-      const job = fromLocal ? { ...base, upgrade: true } : base;
+      const job = upd != null ? { sid: s.id, input, hash, key: card.key ?? null } : { sid: s.id, input, hash };
       // a style-only job waiting for the story becomes this one (it moves up, keeping a re-ask's reason)
       const was = this.staleQueue.get(s.id);
       if (was) this.staleQueue.delete(s.id);
-      if (!this.queue.has(s.id) && this.queue.size < MAX_WAITING) { this.queue.set(s.id, was?.fix != null ? { ...job, fix: was.fix } : job); if (!was) this.stats.offered++; if (fromLocal) this.upgradeTried.add(s.id); }
-      else if (this.queue.has(s.id)) { const prev = this.queue.get(s.id), next = prev.upgrade && !job.upgrade ? { ...job, upgrade: true } : job; this.queue.set(s.id, prev.fix != null ? { ...next, fix: prev.fix } : next); } // a re-ask (STORY_HEADERS_CHECKS) keeps its reason
+      if (!this.queue.has(s.id) && this.queue.size < MAX_WAITING) { this.queue.set(s.id, was?.fix != null ? { ...job, fix: was.fix } : job); if (!was) this.stats.offered++; }
+      else if (this.queue.has(s.id)) { const prev = this.queue.get(s.id); this.queue.set(s.id, prev.fix != null ? { ...job, fix: prev.fix } : job); } // a re-ask (STORY_HEADERS_CHECKS) keeps its reason
       else if (was) this.staleQueue.set(s.id, was); // no room in the main line: the style job keeps its place
     } else if (offer && styleOnly) {
       const base = upd != null ? { sid: s.id, input, hash, key: card.key ?? null } : { sid: s.id, input, hash };
-      if (this.queue.has(s.id)) { const prev = this.queue.get(s.id); this.queue.set(s.id, { ...base, ...(prev.upgrade ? { upgrade: true } : null), ...(prev.fix != null ? { fix: prev.fix } : null), ...(prev.stale ? { stale: true } : null) }); } // already in the main line (a re-ask): updated there
+      if (this.queue.has(s.id)) { const prev = this.queue.get(s.id); this.queue.set(s.id, { ...base, ...(prev.fix != null ? { fix: prev.fix } : null), ...(prev.stale ? { stale: true } : null) }); } // already in the main line (a re-ask): updated there
       else if (this.staleQueue.has(s.id)) { const prev = this.staleQueue.get(s.id); this.staleQueue.set(s.id, prev.fix != null ? { ...base, stale: true, fix: prev.fix } : { ...base, stale: true }); }
       else if (this.staleQueue.size < STALE_WAITING) { this.staleQueue.set(s.id, { ...base, stale: true }); this.stats.offered++; this.stats.stale.offered++; }
     }
     return have;
   }
+  /** LOCAL_FAST=on and the next request goes to the local model (LocalRoute.fastNow). */
+  fastNow() { return this.fast && this.route?.fastNow?.() === true; }
+  pausedMs() {
+    // LOCAL_FAST=on: a pause a local server failure set ends as soon as the local model answers again
+    if (this.localPausedAt != null && this.pausedUntil > this.now() && this.route?.upAfter?.(this.localPausedAt) === true) { this.pausedUntil = 0; this.localPausedAt = null; } // backoffMs kept (a request's OK resets it)
+    return Math.max(0, this.pausedUntil - this.now());
+  }
+  // LOCAL_FAST: ms to wait while another request is with (or waiting for) the local model; 0 when it is idle or this
+  // engine has given way for LOCAL_FAST_YIELD_MAX_MS. yieldSince: when it began giving way (null: not now).
+  #fastYieldMs(t) {
+    if ((this.route?.inFlight ?? 0) > 0) { this.yieldSince ??= t; if (t - this.yieldSince < LOCAL_FAST_YIELD_MAX_MS) return Math.max(1, LOCAL_FAST_YIELD_MAX_MS - (t - this.yieldSince)); }
+    this.yieldSince = null; return 0;
+  }
   rateWaitMs() {
     const t = this.now();
+    // LOCAL_FAST while local: no limit, but it gives way to the coin reads (LOCAL_FAST_YIELD_MAX_MS at most)
+    if (this.fastNow()) return this.#fastYieldMs(t);
     while (this.sent.length && t - this.sent[0] >= 3_600_000) this.sent.shift();
     return this.sent.length < this.perHour ? 0 : 3_600_000 - (t - this.sent[0]);
   }
@@ -693,58 +676,38 @@ export class StoryHeaders {
     while (this.staleSent.length && t - this.staleSent[0] >= 3_600_000) this.staleSent.shift();
     return this.staleSent.length < STALE_PER_HOUR ? 0 : 3_600_000 - (t - this.staleSent[0]);
   }
-  #pause(ms = null) {
+  #pause(ms = null, capMs = null) {
     if (ms == null) { this.backoffMs = this.backoffMs ? Math.min(this.backoffMs * 2, PAUSE_MAX_MS) : PAUSE_MS; ms = this.backoffMs; }
+    // LOCAL_FAST=on, a local server failure (`capMs`): at most that long, ended early by pausedMs
+    if (capMs != null) { ms = Math.min(ms, capMs); this.backoffMs = Math.min(this.backoffMs, capMs); this.localPausedAt = this.now(); }
+    else this.localPausedAt = null;
     this.pausedUntil = Math.max(this.pausedUntil, this.now() + ms);
   }
 
-  /** One request: `{ ok: true, ans }` or `{ ok: false, why }`; the spend reserved before and corrected after. Never throws. */
+  /** One request: `{ ok: true, ans }` or `{ ok: false, why }`. Never throws. */
   async #ask(job) {
     if (!this.client) {
       try { this.client = await this.clientFactory(); }
       catch (e) { this.stats.lastError = "no_client"; this.#pause(PAUSE_CONFIG_MS); return { ok: false, why: "no_client" }; }
     }
-    // STORY_HEADERS_LOCAL=on: a request the local model will answer is paid nothing and built with the local instructions
+    // a request the local model answers is built with the local instructions
     const free = this.routesLocal(), variant = free ? "local" : this.variant;
     const req = variant === "standard" && job.fix == null ? buildRequest({ model: this.modelId, input: job.input }) : buildRequest({ model: this.modelId, input: job.input, variant, fix: job.fix ?? null });
-    const worst = free ? 0 : costOf({ cache_creation_input_tokens: estimateInputTokens(req), output_tokens: req.max_tokens }, this.price);
-    const day = this.day(), before = free ? null : this.spent();
-    if (!free && !(before.usd + worst <= this.dailyUsd)) {
-      if (this.cappedDay !== day) this.log.info?.(`story-headers: the day's $${this.dailyUsd} is spent (the tagger's included); story headers pause until tomorrow (UTC)`);
-      this.cappedDay = day; this.stats.refusedCap++;
-      return { ok: false, why: "capped" };
-    }
-    if (!free) { try { this.db.spendAdd(day, { usd: worst, requests: 1 }); } catch { return { ok: false, why: "store" }; } }
-    this.sent.push(this.now()); this.stats.requests++;
+    if (!(free && this.fastNow())) this.sent.push(this.now()); // LOCAL_FAST: a local request counts against no hourly limit
+    this.stats.requests++;
     let res;
-    // a request built for Claude that the route re-sends to the local model (Claude refused the account) goes there
-    // built with the local instructions (`localReq`, read by lib/local-model.mjs LocalRoute)
-    try { res = this.route && !free ? await this.client.messages.create(req, { localReq: () => buildRequest({ model: this.modelId, input: job.input, variant: "local", fix: job.fix ?? null }) }) : await this.client.messages.create(req); }
+    try { res = await this.client.messages.create(req); }
     catch (e) {
-      // too large for the local model's context (LocalRoute): never sent, nothing paid; the story is let go (pump)
-      if (e?.tooLarge === true) {
-        if (!free) { try { this.db.spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } }
-        return { ok: false, why: "too_large" };
-      }
+      // too large for the local model's context (LocalRoute): never sent; the story is let go (pump)
+      if (e?.tooLarge === true) return { ok: false, why: "too_large" };
       const c = classifyError(e);
       this.stats.failed++; this.stats.lastError = c.cls;
       if (e?.local === true && this.stats.local) this.stats.local.failed++;
-      // a failure of the local model was billed by nobody (Claude refused the request before the route re-sent it)
-      if ((!c.billed || e?.local === true) && !free) { try { this.db.spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } }
-      if (c.config) { this.client = null; this.#pause(PAUSE_CONFIG_MS); } else this.#pause();
+      if (c.config) { this.client = null; this.#pause(PAUSE_CONFIG_MS); } else this.#pause(null, free && e?.local === true ? this.route?.fastPauseCap?.(c.cls) ?? null : null);
       return { ok: false, why: c.cls };
     }
-    // an answer of the local model is paid nothing: a Claude reserve made for it goes back whole, no tokens or dollars
     const local = res?.local === true;
-    if (local) {
-      if (!free) { try { this.db.spendAdd(day, { usd: -worst }); } catch { /* the reserve stays */ } }
-      if (this.stats.local) this.stats.local.answered++;
-    } else {
-      const u = res?.usage ?? {}, real = costOf(u, this.price);
-      try { this.db.spendAdd(day, res?.usage ? { usd: real - worst, inTokens: (Number(u.input_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) + (Number(u.cache_read_input_tokens) || 0), outTokens: Number(u.output_tokens) || 0 } : {}); } catch { /* the reserve stays */ }
-      this.stats.usd += res?.usage ? real : worst;
-      addCacheUse(this.stats.cacheUse, res?.usage, this.price);
-    }
+    if (local && this.stats.local) this.stats.local.answered++;
     const text = res?.stop_reason === "end_turn" && Array.isArray(res.content) ? res.content.find((b) => b?.type === "text")?.text : null;
     const ans = typeof text === "string" ? readReply(text) : null;
     if (!ans) { this.stats.malformed++; this.stats.lastError = "malformed"; return { ok: false, why: "malformed" }; }
@@ -752,13 +715,13 @@ export class StoryHeaders {
     return { ok: true, ans, local };
   }
 
-  /** Sends what waits, one story a request, while the day, the hour and no pause allow. Never throws. */
+  /** Sends what waits, one story a request, while the hour and no pause allow. Never throws. */
   async pump() {
     if (!this.on || this.running || this.stopped) return;
     this.running = true;
     try {
       while (!this.stopped && (this.queue.size || this.staleQueue.size)) {
-        if (this.capped() || this.now() < this.pausedUntil || this.rateWaitMs() > 0) break;
+        if (this.pausedMs() > 0 || this.rateWaitMs() > 0) break;
         // the style-only line is read only when nothing else waits, and within its own hour's limit
         const fromStale = !this.queue.size;
         if (fromStale && this.staleRateWaitMs() > 0) break;
@@ -777,14 +740,12 @@ export class StoryHeaders {
             // reason), so the count is of re-asks that really go out and the reason is never lost
             const waiting = this.queue.get(job.sid) ?? this.staleQueue.get(job.sid);
             if (waiting) { this.queue.delete(job.sid); this.staleQueue.delete(job.sid); }
-            this.queue = new Map([[job.sid, { ...(waiting ?? job), ...(job.upgrade ? { upgrade: true } : null), fix: why }], ...this.queue]);
+            this.queue = new Map([[job.sid, { ...(waiting ?? job), fix: why }], ...this.queue]);
             continue;
           }
           if (this.checks && job.fix != null) { if (why) this.stats.checks.reaskRefused++; else this.stats.checks.reaskOk++; }
           if (why) {
             this.stats.dropped++; this.stats.lastDrop = why;
-            // a local header asked of Claude (`upgrade`) and refused: the local header stays, nothing is wiped
-            if (job.upgrade && this.ids.story(job.sid)?.headerBy === "local") { this.stats.upgradeKept = (this.stats.upgradeKept ?? 0) + 1; continue; }
             if (this.#keepShown(job, at)) continue;
             this.ids.setHeader(job.sid, { title: null, claim: null, hash: job.hash, by: `refused:${why}`, basis: job.input.basis, at });
           } else {
@@ -797,7 +758,6 @@ export class StoryHeaders {
           }
           continue;
         }
-        if ((r.why === "malformed" || r.why === "too_large") && job.upgrade && this.ids.story(job.sid)?.headerBy === "local") { this.stats.upgradeKept = (this.stats.upgradeKept ?? 0) + 1; continue; } // the local header stays
         if (r.why === "malformed" || r.why === "too_large") { if (!this.#keepShown(job, at)) this.ids.setHeader(job.sid, { title: null, claim: null, hash: job.hash, by: `refused:${r.why}`, basis: job.input.basis, at }); continue; }
         // nothing usable went out: it waits (a style-only job in its own line, unless a newer offer took its place)
         if (!this.queue.has(job.sid) && !this.staleQueue.has(job.sid)) (job.stale && job.fix == null ? this.staleQueue : this.queue).set(job.sid, job);
@@ -808,5 +768,5 @@ export class StoryHeaders {
   }
 
   /** Health: `{ on, written, kept, dropped, lastDrop, waiting, ... }`. */
-  snapshot() { return { on: this.on, waiting: this.queue.size + this.staleQueue.size, capped: this.capped(), ...this.stats, stale: { ...this.stats.stale, waiting: this.staleQueue.size }, cacheUse: cacheUseView(this.stats.cacheUse) }; }
+  snapshot() { return { on: this.on, waiting: this.queue.size + this.staleQueue.size, ...this.stats, stale: { ...this.stats.stale, waiting: this.staleQueue.size } }; }
 }

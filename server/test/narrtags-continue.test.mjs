@@ -13,6 +13,9 @@ import { Q } from "../lib/quorum.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
+import { splitModels } from "./helpers/roles.mjs";
+/** A tagger whose first reads name DEFAULT_MODEL and careful reads cfg.model, so the fake client can tell them apart. */
+const NT = (o) => splitModels(new NarrTags(o));
 
 const H = 3_600, NO_LINE = { subject: "", happened: "", keys: [] };
 const sentCoins = (req) => JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
@@ -161,7 +164,7 @@ function fakeModel() {
   m.add = (mint, name, description) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: null, tracked: true }); m.mints.set(mint, { name, symbol: mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description, twitter: null, website: null }); return mint; };
   return m;
 }
-const BATCH_ON = { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 };
+const BATCH_ON = { on: true, size: 16, carefulBuyers: 25, carefulAfterS: 1800 };
 function scene({ cont = true, kind = true, live = cont === true, newer = NARR_ACTIVE, answer, extra = null, before = null } = {}) {
   const model = fakeModel(), db = new Db(":memory:"), clock = fakeClock(T0 * 1000), client = fakeClient(answer);
   applyTagRules(db, quiet); // what the tagger does at start, done first: the rules version stored, nothing left to clear
@@ -169,7 +172,7 @@ function scene({ cont = true, kind = true, live = cont === true, newer = NARR_AC
   before?.(db);
   model.add("w1", "RIP Winston", "farewell to the reddit cat");
   const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true }, kind, ...(live ? { live: true } : null), ...(cont == null ? null : { continue: cont }), ...extra };
-  const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t = NT({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   const run = async () => { t.offer("w1", 30, { hot: true, group: null }); clock.t += 1_000; await t.pump(); clock.t += QUORUM_STALE_MS; await t.pump(); for (let i = 0; i < 4; i++) { clock.t += QUORUM_FILL_MS; await t.pump(); } };
   return { t, db, clock, client, model, run };
 }
@@ -258,7 +261,7 @@ test("seenOnPage (NARRATIVE_LIVE) makes a story live for the guard: not OLD whil
   const db = new MemoryTagStore();
   seed(db, { newer: 2 });
   const clock = fakeClock(T0 * 1000);
-  const nt = new NarrTags({ model: { coins: new Map() }, db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, kind: true, live: true, continue: true }, clientFactory: fakeClient(() => null), now: clock.now, log: quiet });
+  const nt = NT({ model: { coins: new Map() }, db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, kind: true, live: true, continue: true }, clientFactory: fakeClient(() => null), now: clock.now, log: quiet });
   assert.equal(nt.recall.isOld(1, T0), true);
   nt.seenOnPage([1]);
   assert.equal(nt.recall.isOld(1, T0), false);

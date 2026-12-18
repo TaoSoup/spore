@@ -36,7 +36,8 @@ import { openaiClientFactory, parseSampling, DEFAULT_OPENAI_URL } from "../lib/l
 //   against these labels (blind judges; "split" labels left out).
 // --qwen-text on|off, --order answer|evidence, --keep-none-line on|off, --qwen-pictures on|off: lib/local-openai.mjs toOpenAI's Qwen-only
 //   options, passed through. With --tune on, --compact/--lean/--trim/--same-new override TUNE only when given.
-const FLAGS = { "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim", "--ids": "ids", "--same-new": "sameNew", "--tune": "tune", "--shape": "shape", "--freeze": "freeze", "--freeze-strict": "freezeStrict", "--replies-from": "repliesFrom", "--coins": "coins", "--labels": "labels", "--qwen-text": "qwenText", "--order": "order", "--keep-none-line": "keepNoneLine", "--qwen-pictures": "qwenPictures" };
+// --thinking <tokens>: let Qwen think first, with that many extra max_tokens (toOpenAI thinking; 0 = off, the default).
+const FLAGS = { "--thinking": "thinking", "--db": "db", "--ref": "ref", "--out": "out", "--model": "model", "--img-dir": "imgDir", "--host": "host", "--num-ctx": "numCtx", "--api": "api", "--sampling": "sampling", "--dump": "dump", "--compact": "compact", "--lean": "lean", "--trim": "trim", "--ids": "ids", "--same-new": "sameNew", "--tune": "tune", "--shape": "shape", "--freeze": "freeze", "--freeze-strict": "freezeStrict", "--replies-from": "repliesFrom", "--coins": "coins", "--labels": "labels", "--qwen-text": "qwenText", "--order": "order", "--keep-none-line": "keepNoneLine", "--qwen-pictures": "qwenPictures" };
 
 /** The text of a request's first user message (image blocks add nothing). */
 export function reqUserText(req) {
@@ -203,7 +204,9 @@ export function openaiOptions(o) {
   if (given.has("order")) opt.order = o.order;
   if (given.has("keepNoneLine")) opt.keepNoneLine = o.keepNoneLine === "on";
   if (given.has("qwenPictures")) opt.qwenPictures = o.qwenPictures === "on";
-  return { host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), tune: tuned, ...opt, ids: o.ids === "on" };
+  const thinking = Number(o.thinking ?? 0);
+  if (!Number.isInteger(thinking) || thinking < 0) throw new Error("--thinking must be a whole number of tokens");
+  return { host: o.host, model: o.model, numCtx: o.numCtx, timeoutMs: 15 * 60_000, sampling: parseSampling(o.sampling), tune: tuned, ...opt, ids: o.ids === "on", ...(thinking > 0 ? { thinking } : {}) };
 }
 export function clientFor(o) {
   const replies = o.repliesFrom ? new RecordedRequests(loadDump(o.repliesFrom)) : null;

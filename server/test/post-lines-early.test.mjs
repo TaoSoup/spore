@@ -125,13 +125,13 @@ test("a full line makes room for an early post by letting its newest ordinary po
   assert.equal(full.offer(id(30_000), post("one more")), "dropped");
 });
 
-test("early posts stay under the day's cap: a spent ledger sends nothing", async () => {
+test("early posts: no day's cap (the local model costs no money): an old spent ledger row holds nothing back", async () => {
   const clock = fakeClock(T0 * 1000), db = new Db(":memory:"), day = new Date(clock.now()).toISOString().slice(0, 10);
   db.spendAdd(day, { usd: 1, requests: 10 });
   const { l, client } = lines({ clock, db, known: { isNews: () => true } });
   assert.equal(l.offer(id(1), post("news", "Reuters")), "queued");
   await l.pump();
-  assert.deepEqual([client.calls.length, l.pending(), l.capped()], [0, 1, true]);
+  assert.deepEqual([client.calls.length, l.pending(), typeof l.capped], [1, 0, "undefined"]);
 });
 
 test("kind teaching: a public figure's or famous animal's death told by others is an event in both instructions; personal is the poster's own life", () => {

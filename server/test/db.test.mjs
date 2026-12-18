@@ -366,3 +366,24 @@ test("topic_hours (WAVE_CARDS): one hour's page tags, the first write of an hour
   assert.equal(db.topicHoursAt(H).length, 3);
   db.close();
 });
+
+test("story index (STORY_INDEX): post_links.url kept; the sx_ tables only after ensureStoryIndex; buffered writes in one transaction; trim by age, then by cap", () => {
+  const db = new Db(":memory:");
+  db.linkSet({ postId: "1", kind: "website", host: "a.example", url: "a.example/x", tries: 1, at: 1 });
+  assert.equal(db.linkGet("1").url, "a.example/x");
+  assert.equal(db.db.prepare("SELECT count(*) n FROM sqlite_master WHERE name LIKE 'sx_%'").get().n, 0);
+  db.ensureStoryIndex(); db.ensureStoryIndex(); // idempotent
+  const ops = [];
+  for (let i = 1; i <= 6; i++) ops.push(["storyPut", { id: i, first_at: i * 10, last_at: i * 10, members: 1, chapters: 0, merged_into: null, start_mint: `m${i}`, start_rule: "post" }], ["keyPut", { key: `p:${i}`, story_id: i, at: i * 10 }]);
+  ops.push(["keyDel", ["p:6", 6]], ["memberPut", { mint: "m1", story_id: 1, rule: "start", at: 10 }], ["memberDel", "m1"]);
+  assert.equal(db.sxPutMany(ops), 15);
+  assert.deepEqual([db.sxStory(3).start_mint, db.sxKey("p:2").story_id, db.sxKey("p:6"), db.sxMember("m1"), db.sxStoryMax()], ["m3", 2, null, null, 6]);
+  assert.throws(() => db.sxPutMany([["storyPut", { id: 9, first_at: 1, last_at: 1, members: 1, chapters: 0, merged_into: null, start_mint: null, start_rule: null }], ["nope", {}]]), /no statement nope/);
+  assert.equal(db.sxStory(9), null, "rolled back whole");
+  assert.deepEqual(db.sxKeysWith("p:").map((r) => r.key), ["p:1", "p:2", "p:3", "p:4", "p:5"]);
+  assert.equal(db.sxTrim("sx_stories", 25, 500), 2, "older than the cut first");
+  assert.equal(db.sxTrim("sx_stories", 25, 1, 2), 1, "none that old: one over the cap of 2");
+  assert.deepEqual(db.sxCounts().sx_stories, 3);
+  db.sxPutMany([["outTracked", { mint: "t1", seen_at: 1_000 }], ["outWatch", { mint: "w1", seen_at: 1_000 }], ["outCheck1", { mint: "t1", mcap: 5, holders: 2 }]]);
+  assert.deepEqual(db.sxDue(0).map((r) => [r.mint, r.checked]), [["t1", 1]]);
+});

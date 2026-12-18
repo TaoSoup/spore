@@ -370,6 +370,12 @@
 .tk-more { color: var(--faint); }
 .dsc-g-ord.tk-div { border-top: 1px dashed color-mix(in srgb, var(--teal) 45%, transparent); }
 .dsc-g-ord.tk-div > button { color: var(--teal-2); }
+/* an older coin of the card's ticker or name (OG_WOKE): neutral; one that woke now a quiet accent edge */
+.dsc-g-tag.t-old.woke { border-color: color-mix(in srgb, var(--accent) 60%, transparent); color: var(--ink); }
+.dsc-g-ord.old-div { border-top: 1px dashed var(--line-2); }
+/* STORY_CARDS: the story rows of "Show all" (their join as a quiet chip) */
+.dsc-g-ord.story-div { border-top: 1px dashed var(--line-2); }
+.dsc-g-tag.t-story { font-weight: 500; color: var(--muted); }
 .dsc-g-tag.l2 { display: none; }
 .dsc-g-id .dsc-g-d:focus-visible { outline-offset: -2px; outline-color: var(--accent-ink); }
 /* the footer, and the list it opens */

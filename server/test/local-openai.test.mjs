@@ -28,9 +28,9 @@ const chat = (content, extra = {}) => ({ choices: [{ message: { content }, finis
 // TUNE before Dec 9 (window 7 added the Qwen text and the evidence order, window 8 the Qwen picture rules): the tests of the older behaviour pin it
 const PRE_DEC9 = Object.freeze({ qwenText: false, order: "answer", qwenPictures: false });
 
-test("toOpenAI: one system text (cache marks dropped), pictures as data-URL parts after their line, the schema as strict json_schema, thinking off, Claude-only fields left out", () => {
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [{ ...coin("a"), picture: png }, coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true });
-  assert.ok(req.thinking && req.system[0].cache_control);
+test("toOpenAI: one system text (cache marks dropped), pictures as data-URL parts after their line, the schema as strict json_schema, thinking off, the internal-only fields left out", () => {
+  const req = buildRequest({ model: "asked-as", coins: [{ ...coin("a"), picture: png }, coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: true });
+  assert.ok(req.system[0].cache_control, "the internal request keeps its cache marks; toOpenAI drops them");
   const o = toOpenAI(req, { model: "qwen4" });
   assert.equal(o.model, "qwen4");
   assert.deepEqual([o.stream, o.max_tokens, o.temperature], [false, req.max_tokens, 0]);
@@ -152,7 +152,7 @@ test("exactCoins: a k-tuple only for coins numbered 1..k in the <coins> block; a
 
 test("compact mode: short keys in the schema (required too) with a legend in the system text; the reply comes back with the long keys", async () => {
   const { shortKeys, longKeys } = await import("../lib/local-openai.mjs");
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b")], narratives: [{ id: 1, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
   const o = toOpenAI(req, { model: "q", compact: true });
   const c = o.response_format.json_schema.schema.properties.c;
   assert.ok(c && !o.response_format.json_schema.schema.properties.coins);
@@ -177,7 +177,7 @@ test("compact mode: short keys in the schema (required too) with a legend in the
 test("lean answers: one shape per kind without the fields that kind never uses; the line and n kept; readReply reads them", async () => {
   const { leanSchema } = await import("../lib/local-openai.mjs");
   const { readReply } = await import("../lib/narrtags.mjs");
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
   const o = toOpenAI(req, { model: "q", lean: true });
   const e = o.response_format.json_schema.schema.properties.coins.prefixItems[1];
   const shape = Object.fromEntries(e.anyOf.map((b) => [b.properties.kind.const, Object.keys(b.properties)]));
@@ -204,7 +204,7 @@ test("lean answers: one shape per kind without the fields that kind never uses; 
 test("trimmed answers: no n (put back by position), none's line and existing's retitle optional; readReply reads them", async () => {
   const { trimSchema, numberCoins, openaiClientFactory } = await import("../lib/local-openai.mjs");
   const { readReply } = await import("../lib/narrtags.mjs");
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b"), coin("c")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
   const o = toOpenAI(req, { model: "q", lean: true, trim: true });
   assert.match(o.messages[0].content, /Leave out "n"/);
   const e = o.response_format.json_schema.schema.properties.coins.prefixItems[0];
@@ -235,7 +235,7 @@ test("trimmed answers: no n (put back by position), none's line and existing's r
 
 test("trim 'fields' keeps n and the reply as written; only the empty-field parts become optional", async () => {
   const { isTrimmed } = await import("../lib/local-openai.mjs");
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
   const o = toOpenAI(req, { model: "q", lean: true, trim: "fields" });
   assert.doesNotMatch(o.messages[0].content, /Leave out "n"/);
   assert.match(o.messages[0].content, /Leave out "retitle"/);
@@ -251,14 +251,14 @@ test("trim 'fields' keeps n and the reply as written; only the empty-field parts
 test("lean: an existing entry may only name an offered story id; no stories offered = no existing shape", async () => {
   const { offeredIds, leanSchema } = await import("../lib/local-openai.mjs");
   const narratives = [{ id: 7, title: "ai bubble", theme: "ai" }, { id: 3, title: "dog meme", theme: "animals" }];
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives, fresh: [{ id: 12, title: "new one", theme: "other" }], pictures: false });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b")], narratives, fresh: [{ id: 12, title: "new one", theme: "other" }], pictures: false });
   const text = (c) => (typeof c === "string" ? c : c.map((p) => p.text ?? "").join(""));
   assert.deepEqual(offeredIds(text(req.messages[0].content)), [3, 7, 12]);
   const o = toOpenAI(req, { model: "q", lean: true, compact: true, ids: true });
   const ex = o.response_format.json_schema.schema.properties.c.prefixItems[0].anyOf.find((b) => b.properties.k.const === "existing");
   assert.deepEqual(ex.properties.i, { type: "integer", enum: [3, 7, 12] });
   // none offered
-  const empty = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a")], narratives: [], fresh: [], pictures: false });
+  const empty = buildRequest({ model: "asked-as", coins: [coin("a")], narratives: [], fresh: [], pictures: false });
   assert.deepEqual(offeredIds(text(empty.messages[0].content)), []);
   const kinds = toOpenAI(empty, { model: "q", lean: true, ids: true }).response_format.json_schema.schema.properties.coins.prefixItems[0].anyOf.map((b) => b.properties.kind.const);
   assert.deepEqual(kinds, ["new", "none"]);
@@ -272,7 +272,7 @@ test("lean: an existing entry may only name an offered story id; no stories offe
 
 test("ids off: lean keeps the schema's id; sameNew adds its note only when asked", async () => {
   const { SAME_NEW_NOTE } = await import("../lib/local-openai.mjs");
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], pictures: false });
   const o = toOpenAI(req, { model: "q", lean: true });
   const ex = o.response_format.json_schema.schema.properties.coins.prefixItems[0].anyOf.find((b) => b.properties.kind.const === "existing");
   assert.equal(ex.properties.id.enum, undefined);
@@ -304,7 +304,7 @@ test("tune: only the tagger's coin reads change shape (and post lines take the v
   }
   // the tagger's request with topics, refs and kind: tuned (tuple, one shape per kind, short keys, notes) and read back
   assert.deepEqual(TUNE, { exact: true, lean: true, compact: true, trim: "fields", sameNew: true, qwenText: true, order: "evidence", qwenPictures: true });
-  const req = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
+  const req = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b")], narratives: [{ id: 7, title: "ai bubble", theme: "ai" }], fresh: [], refs: true, kind: true, topics: true });
   assert.equal(isTaggerSchema(req.output_config.format.schema), true);
   assert.equal(isTaggerSchema(REPLY_SCHEMA_REFS_KIND), true);
   const o = toOpenAI(req, { model: "q", tune: true });
@@ -425,8 +425,8 @@ test("stage 2 fixes (tune only): topics note on tagger reads with topics, topics
   const { TOPICS_NOTE, TOPICS_ONLY_BASE, TOPICS_ONLY_OUT, trimFieldsNote } = await import("../lib/local-openai.mjs");
   const { buildTopicsRequest, readReply } = await import("../lib/narrtags.mjs");
   // the tagger's read with topics: the note; without topics: none
-  const withT = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true, topics: true });
-  const noT = buildRequest({ model: "claude-haiku-5-5", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true });
+  const withT = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true, topics: true });
+  const noT = buildRequest({ model: "asked-as", coins: [coin("a"), coin("b")], narratives: [], fresh: [], refs: true, kind: true });
   assert.ok(toOpenAI(withT, { model: "q", tune: true, ...PRE_DEC9 }).messages[0].content.includes(TOPICS_NOTE));
   assert.ok(!toOpenAI(noT, { model: "q", tune: true, ...PRE_DEC9 }).messages[0].content.includes(TOPICS_NOTE));
   assert.ok(!toOpenAI(withT, { model: "q" }).messages[0].content.includes(TOPICS_NOTE), "untuned: no note");

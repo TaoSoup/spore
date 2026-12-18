@@ -123,16 +123,14 @@ export const TAG_TITLE = { existing: "Launched more than 30 min before this fami
 /// The same tag on a family that is not waking up (the map panel's quiet answer measures against now).
 export const TAG_TITLE_QUIET = { existing: "Launched more than 30 min ago", new: "Launched in the last 30 min" } as const;
 
-/// The card's foot: "8 more trading · 23 hidden: creator sold out or repeat launch · 4 dust", each part only when it is
-/// not 0; null when all are. `footParts` gives each part with its own tooltip.
-export const HIDDEN_WHY = "creator sold out or repeat launch";
-export const HIDDEN_TITLE = "Left out: the creator sold 90% or more of its own buy within 10 minutes, launched 10 or more coins in the hour before, or launched the same ticker under this parent again.";
+/// The card's foot: "8 more trading · 4 dust", each part only when it is not 0; null when all are. `footParts` gives
+/// each part with its own tooltip. `hidden` is no longer shown (owner, Dec 18: a creator who sold, launched many coins
+/// or relaunched keeps no coin off the list and gets no label; the server sends 0); the argument stays for old bodies.
 export const DUST_TITLE = "Left out: coins trading now with a market cap under $1,000.";
 /// `map`: the part is a link to the parent on the map, the only place those other coins can be seen.
-export function footParts(more: number | null | undefined, hidden: number | null | undefined, dust?: number | null): { text: string; title?: string; map?: true }[] {
+export function footParts(more: number | null | undefined, _hidden: number | null | undefined, dust?: number | null): { text: string; title?: string; map?: true }[] {
   const parts: { text: string; title?: string; map?: true }[] = [];
   if (whole(more) > 0) parts.push({ text: `${count(whole(more))} more trading`, map: true });
-  if (whole(hidden) > 0) parts.push({ text: `${count(whole(hidden))} hidden: ${HIDDEN_WHY}`, title: HIDDEN_TITLE });
   if (whole(dust) > 0) parts.push({ text: `${count(whole(dust))} dust`, title: DUST_TITLE });
   return parts;
 }
@@ -337,11 +335,10 @@ export const tfWords = (tf: Tf): string => `the last ${TF_WORDS[tf] ?? TF_WORDS[
 export const TF_TITLE: Record<Tf, string> = { "1m": "Numbers over the last minute", "5m": "Numbers over the last 5 minutes", "30m": "Numbers over the last 30 minutes", "1h": "Numbers over the last hour" };
 /// The 1m list only holds coins with `floor` or more buyers in the last 60 s (one or two buyers there is noise), so it
 /// can be short or empty, and the page says how many met it.
-/// `candidates` is counted before the creator checks, the $1,000 floor and the cap of 50, so it can be above the rows
-/// listed (relaunches and dust are the coins that get 5 buyers in a minute): both numbers are said when they differ,
-/// and an empty list says the coins were left out, not that there were none. Every other timeframe lists the coins
-/// bought in it.
-export const LEFT_OUT_WHY = "left out by the creator checks or under a $1,000 market cap";
+/// `candidates` is counted before the $1,000 floor and the cap of 50, so it can be above the rows listed: both numbers
+/// are said when they differ, and an empty list says the coins were left out, not that there were none. Every other
+/// timeframe lists the coins bought in it.
+export const LEFT_OUT_WHY = "under a $1,000 market cap";
 export function emptyTrending(tf: Tf, floor?: number | null, candidates?: number | null): string {
   const n = whole(candidates), f = whole(floor);
   if (tf === "1m" && f > 1) return n > 0 ? `${plural(n, "coin")} had ${f} or more buyers in the last minute; none is listed (${LEFT_OUT_WHY}).` : `No coin had ${f} or more buyers in the last minute.`;
@@ -1018,9 +1015,21 @@ const markMoved = (rows: StoryShown[], listed: ReadonlySet<string>): StoryShown[
   rows.map((r) => (r.left && (r.moved === true) !== listed.has(r.mint) ? { ...r, moved: listed.has(r.mint) } : r));
 /// A card's identity over reads: its story id when the server keeps one (STORY_LINKS=on), else its kind and key.
 export const cardKey = (c: Pick<StoryCard, "kind" | "key"> & { sid?: unknown }): string => (typeof c.sid === "string" && /^s:\d{1,12}$/.test(c.sid) ? c.sid : `${c.kind}:${c.key}`);
+/// STORY_CARDS (a newer server): a story index join as a plain fact, by its rule ("same post", "quotes that post", ...).
+export const STORY_RULE: Record<string, string> = {
+  post: "same post", quote: "quotes that post", url: "same link", mint: "same mint", ticker: "names the same ticker",
+  logo_url: "same logo", logo_hash: "same logo", logo_start: "same logo", start: "first coin of this story",
+};
+/// The fact of a join's rule ("same post"; `cap`: "Same post"); "same story" for a rule this page does not know.
+export function storyRuleText(rule: unknown, cap = false): string {
+  const t = typeof rule === "string" && Object.prototype.hasOwnProperty.call(STORY_RULE, rule) ? STORY_RULE[rule] : "same story";
+  return cap ? t[0].toUpperCase() + t.slice(1) : t;
+}
 /// One plain sentence saying why a coin is in its story (StoryRow.why), for its row's hover text; "" without one.
 export function whyText(why: StoryWhy | null | undefined): string {
   if (!why || typeof why !== "object") return "";
+  // STORY_CARDS: a coin moved onto a Trending card keeps its own why; the story join's rule goes beside it
+  if (why.how !== "story" && typeof why.story === "string") { const own = whyText({ how: why.how, ref: why.ref }); return [own, storyRuleText(why.story, true)].filter(Boolean).join(" · "); }
   const ref = typeof why.ref === "string" ? plainText(why.ref).slice(0, 60) : "";
   const tick = ref ? `$${ref.replace(/^\$+/, "")}` : "";
   switch (why.how) {
@@ -1034,6 +1043,7 @@ export function whyText(why: StoryWhy | null | undefined): string {
     case "child": return tick ? `Priced in ${tick}, launched during this story` : "Launched during this story";
     case "name": return "Placed by name, not read yet";
     case "held": return ref ? `Placed earlier: ${ref}` : "Placed earlier";
+    case "story": return storyRuleText(why.ref, true);
     default: return "";
   }
 }
@@ -1551,8 +1561,8 @@ function quotedView(card: Pick<StoryCard, "quoted"> | null | undefined, nowS: nu
 ///    "AI group" chip (none for a subject block: its title is from the server's own table). A story's header over
 ///    several coins with no title has no one coin to name: its subject is "Linked post".
 /// 5. a story of two or more coins with no post and no server line (an older server, or the lines are off): the title
-///    in sentence case (chip "AI group" for a model's), else the parent's ticker, and how many coins it has ("3 coins",
-///    "3 coins launched under $FAM" for a family); chip "no post".
+///    in sentence case (chip "AI group" for a model's), else the parent's ticker, with the neutral NO_STORY_TEXT (never a
+///    count: owner, Dec 18); chip "no post".
 /// `who` "@handle", `when` "1 h ago" ("" for an old post, which has `old` "18 d old" instead), `href` the post on x.com
 /// (rebuilt from the id), `words` the poster's own words in full (the hover title and the opened body), `quoted` the
 /// same of the post it quotes. Every text is a stranger's or a model's: drawn as text, never as markup, and none of it
@@ -1805,8 +1815,9 @@ function lineBase(card: StoryCard | null | undefined, nowS: number, nar: boolean
     if (l.quote) return { ...own, happened: l.happened, quote: true };
     // its other sentences are a story's header: an entry drawn as one row is a single coin and keeps its plain row
     if (o.row) return null;
-    // counted over another number of coins than the entry shows: the page counts what it shows, under the same subject
-    if (l.n != null && l.n !== coins) return { ...own, happened: card?.kind === "family" && f ? `${plural(coins, "coin")} launched under ${famLabel(f)}` : plural(coins, "coin"), tone: "light" };
+    // an older server's counted sentence over another number of coins than the entry shows: the neutral placeholder
+    // under the same subject (no count of the page's own: owner, Dec 18, no counted headers)
+    if (l.n != null && l.n !== coins) return { ...own, happened: NO_STORY_TEXT, tone: "light" };
     return { ...own, happened: l.happened, tone: "light" };
   }
   if (card?.post) {
@@ -1817,10 +1828,11 @@ function lineBase(card: StoryCard | null | undefined, nowS: number, nar: boolean
     const subject = title || (row && !many ? plainText(String(row.name ?? "")) || (row.symbol ? `$${plainText(String(row.symbol))}` : "") : "") || "Linked post";
     return { ...base, ...meta, subject, happened: say ?? NO_POST_TEXT, quote: !!say, tone: say ? "normal" : "light", chips: title && !card.subject ? [aiGroup] : [] };
   }
-  // no post: a single coin (one row, with or without copies under it) has no line; a story is named and counted
+  // no post: a single coin (one row, with or without copies under it) has no line; a story is named, never counted
+  // (owner, Dec 18: no counted headers): the neutral placeholder
   if (!card || !many) return null;
-  if (title) return { ...base, subject: title, happened: card.kind === "family" && f ? `${plural(coins, "coin")} launched under ${famLabel(f)}` : plural(coins, "coin"), tone: "light", chips: [...(card.subject ? [] : [aiGroup]), noPost] };
-  if (f) return { ...base, subject: f.symbol ? plainText(String(f.symbol)) || short(f.mint) : short(f.mint), happened: `${plural(coins, "coin")} launched under ${famLabel(f)}`, tone: "light", chips: [noPost] };
+  if (title) return { ...base, subject: title, happened: NO_STORY_TEXT, tone: "light", chips: [...(card.subject ? [] : [aiGroup]), noPost] };
+  if (f) return { ...base, subject: f.symbol ? plainText(String(f.symbol)) || short(f.mint) : short(f.mint), happened: NO_STORY_TEXT, tone: "light", chips: [noPost] };
   return null;
 }
 

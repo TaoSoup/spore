@@ -1,8 +1,9 @@
 // scripts/quorum-probe.mjs: the owner's read-only probe of whether two independent cheap reads agreeing predicts the
 // careful read agreeing. The sample, the three reads (models, prompts, batch make-up, pictures), the sameness rules,
-// the report's arithmetic, the hard --max-usd stop and the dry run. A fake client: no model provider is ever asked.
+// the report's arithmetic, the stops and the dry run. A fake client: no model is ever asked.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { DEFAULT_OPENAI_URL, DEFAULT_OPENAI_MODEL } from "../lib/local-openai.mjs";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -42,7 +43,7 @@ function fixture(dir) {
     mint.run(m, i >= 10 && i <= 13 ? "Zorblax" : `Coin ${i}`, `T${i}`, `uri:${m}`);
     meta.run(`uri:${m}`, i === 4 ? IMG_URL : null, i % 2 ? "a dog in a hat" : "about the ai bubble", i === 20 || i === 21 ? "https://x.com/who/status/1700000000000000009" : null);
     for (let b = 0; b < (i < 2 ? 2 : 6); b++) trade.run(`S${i}_${b}`, m, at + b, `w${b}`);
-    tag.run(m, i % 2 ? null : i === 12 ? 3 : 1, i === 39 ? NOW - 2 * 86_400 : NOW - 100 + i, i === 3 ? "gave-up" : "claude-haiku-5-5");
+    tag.run(m, i % 2 ? null : i === 12 ? 3 : 1, i === 39 ? NOW - 2 * 86_400 : NOW - 100 + i, i === 3 ? "gave-up" : "quick-m");
   }
   for (const i of [40, 41]) { coin.run(`M0${i}`, `C${i}`, `dep${i}`, NOW - (66 - i) * 60); mint.run(`M0${i}`, "Zorblax", `T${i}`, `uri:M0${i}`); }
   db.xpostSet({ id: "1700000000000000009", state: "ok", handle: "who", text: "the post behind coins 20 and 21", flagged: false, fetchedAt: NOW, askedAt: NOW, recheckAt: NOW + 1 });
@@ -56,7 +57,7 @@ const isBatch = (req) => !!req.output_config.format.schema.properties.group;
 /** The scripted reads: A (batched) files ai coins under 1, else none; B the same but coins 0, 5, 10 ... get a new "Moon Fish"; C the same but coins 0, 3, 6 ... */
 function answer(req, c) {
   const i = idx(c), ai = (c.description ?? "").includes("ai");
-  const moon = req.model === "claude-sonnet-5-5" ? i % 3 === 0 : !isBatch(req) && i % 5 === 0;
+  const moon = req.model === "careful-m" ? i % 3 === 0 : !isBatch(req) && i % 5 === 0;
   const line = { subject: "", happened: "", keys: [] };
   if (moon) return { n: c.n, kind: "new", id: 0, title: "Moon Fish", theme: "other", retitle: "", line };
   return ai ? { n: c.n, kind: "existing", id: 1, title: "", theme: "other", retitle: "", line } : { n: c.n, kind: "none", id: 0, title: "", theme: "other", retitle: "", line };
@@ -74,11 +75,15 @@ function fakeClient(reqs, { usage = { input_tokens: 2000, output_tokens: 300 } }
   } } });
 }
 
-test("arguments: the documented options and defaults; a missing database, output or key is said plainly, a value never echoed", () => {
-  const o = parseArgs(["--db", "d", "--key-file", "k", "--out", "o"]);
-  assert.deepEqual([o.sample, o.sinceHours, o.maxUsd, o.seed, o.minBuyers, o.bAngle, o.quickModel, o.carefulModel, o.carefulInUsdPerM, o.carefulOutUsdPerM, o.dryRun], [150, 24, 1, 1, 5, "both", "claude-haiku-5-5", "claude-sonnet-5-5", null, null, false]);
+/** The two reads' models, named apart so the fake client can tell C from A and B (the defaults are the one local model). */
+const MODELS = { quickModel: "quick-m", carefulModel: "careful-m" };
+
+test("arguments: the documented options and defaults (the local model for every read); a missing database or output is said plainly, a value never echoed", () => {
+  const o = parseArgs(["--db", "d", "--out", "o"]);
+  assert.deepEqual([o.sample, o.sinceHours, o.seed, o.minBuyers, o.bAngle, o.localUrl, o.quickModel, o.carefulModel, o.dryRun], [150, 24, 1, 5, "both", DEFAULT_OPENAI_URL, DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_MODEL, false]);
   assert.equal(parseArgs(["--db=d", "--out=o", "--dry-run", "--b-angle", "no-post", "--sample", "40"]).sample, 40);
-  assert.throws(() => parseArgs(["--db", "d", "--out", "o"]), /--key-file <path> is required \(or --dry-run\)/);
+  assert.equal(parseArgs(["--db", "d", "--out", "o", "--local-url", "http://127.0.0.1:9000"]).localUrl, "http://127.0.0.1:9000");
+  for (const gone of ["--key-file", "--max-usd", "--careful-in-usd-per-m"]) assert.throws(() => parseArgs(["--db", "d", "--out", "o", gone, "1"]), new RegExp(`unknown option ${gone}`));
   assert.throws(() => parseArgs(["--out", "o", "--dry-run"]), /--db/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--dry-run", "--b-angle", "x"]), /--b-angle must be/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--dry-run", "--key", KEY]), (e) => /unknown option --key/.test(e.message) && !e.message.includes(KEY));
@@ -194,7 +199,7 @@ test("a run reads each sampled coin three times, through the production path, wi
     const imgDir = join(dir, "img");
     mkdirSync(imgDir);
     writeFileSync(join(imgDir, `${createHash("sha256").update(IMG_URL).digest("hex")}.w256.png`), PNG);
-    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), sample: 20, sinceHours: 24, maxUsd: 1, imgDir, perMin: 1e6, until: NOW }, { clientFactory: fakeClient(reqs), print: (l) => lines.push(l) });
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "out"), sample: 20, sinceHours: 24, imgDir, perMin: 1e6, until: NOW }, { clientFactory: fakeClient(reqs), print: (l) => lines.push(l) });
     // 40 read in the window minus coin 39 (older) and coin 3 (given up) = 38; minus coins 0 and 1 (2 buyers) = 36
     assert.deepEqual([r.coinsReadInWindow, r.poolActive, r.sampled, r.sampledTagged, r.narrativesOffered, r.stopped], [38, 36, 20, 10, 2, null]);
     const sampled = new Set(r.rows.map((x) => x.mint));
@@ -212,12 +217,12 @@ test("a run reads each sampled coin three times, through the production path, wi
     assert.deepEqual([r.poolTagged, r.poolActive], [19, 36]);
     assert.deepEqual(r.overallPool, agreement(r.rows, poolWeights(r.rows, { tagged: 19 / 36, none: 17 / 36 })));
     assert.ok(r.overallPool.weighted && r.overallPool.pAcGivenAb.ci95 === null && Math.abs(r.economics.escalatedShare - r.overallPool.escalation.share) < 1e-12);
-    const A = reqs.filter((q) => q.model === "claude-haiku-5-5" && isBatch(q)), B = reqs.filter((q) => q.model === "claude-haiku-5-5" && !isBatch(q)), C = reqs.filter((q) => q.model === "claude-sonnet-5-5");
+    const A = reqs.filter((q) => q.model === "quick-m" && isBatch(q)), B = reqs.filter((q) => q.model === "quick-m" && !isBatch(q)), C = reqs.filter((q) => q.model === "careful-m");
     assert.equal(A.length + B.length + C.length, reqs.length);
-    // A: the batch prompt with its group blocks, Haiku settings, at most 16 coins
+    // A: the batch prompt with its group blocks, no thinking or effort setting (those were Claude's), at most 16 coins
     for (const q of A) {
       assert.ok(q.system[0].text === systemTextOf({ batch: true }) && userText(q.messages[0]).includes("<group>") && userText(q.messages[0]).includes("<page_stories>"));
-      assert.deepEqual([q.thinking, q.output_config.effort], [{ type: "disabled" }, "low"]);
+      assert.deepEqual([q.thinking, q.output_config.effort], [undefined, undefined]);
       assert.ok(sentCoins(q).length <= QUICK_SIZE);
     }
     // B and B2: the plain first-read prompt, no group blocks; every sampled coin once each; no request the same coins as an
@@ -230,10 +235,10 @@ test("a run reads each sampled coin three times, through the production path, wi
     assert.ok(B.every((q) => sentCoins(q).filter((c) => c.name === "Zorblax").length <= 1));
     assert.deepEqual([r.bRequestSharing.B.cardMates.shared, r.bRequestSharing.B2.cardMates.shared], [0, 0]);
     if (sampled.has("M020")) { const t = B.flatMap(sentCoins).filter((c) => c.symbol === "T20"); assert.deepEqual([t.length, t.filter((c) => c.post).length], [2, 1]); }
-    // C: Sonnet with its thinking setting, the picture prompt, at most 8 coins, coin 4's picture when sampled
-    for (const q of C) { assert.ok(q.system[0].text === systemTextOf({ pictures: true }) && q.thinking.type === "between_tools" && sentCoins(q).length <= CAREFUL_FILL); }
-    // cost a coin read: each read's spend over the coins in its requests (companions included)
-    for (const k of ["A", "B", "B2", "C"]) assert.ok(Math.abs(r.economics.usdPerCoin[k] - r.reads[k].usd / r.reads[k].coinsSent) < 1e-12);
+    // C: the careful model, the picture prompt (no thinking setting: that was Claude's), at most 8 coins, coin 4's picture when sampled
+    for (const q of C) { assert.ok(q.system[0].text === systemTextOf({ pictures: true }) && !("thinking" in q) && sentCoins(q).length <= CAREFUL_FILL); }
+    // input tokens a coin read: each read's tokens over the coins in its requests (companions included)
+    for (const k of ["A", "B", "B2", "C"]) assert.ok(Math.abs(r.economics.inTokensPerCoin[k] - r.reads[k].inTokens / r.reads[k].coinsSent) < 1e-12);
     assert.ok(r.reads.A.coinsSent > r.reads.A.scoredSent && r.reads.A.scoredSent === 20);
     assert.equal(C.flatMap((q) => sentCoins(q)).length, 20);
     const imgs = C.flatMap((q) => (Array.isArray(q.messages[0].content) ? q.messages[0].content : []).filter((b) => b.type === "image"));
@@ -247,36 +252,33 @@ test("a run reads each sampled coin three times, through the production path, wi
     // the posted coins carry their post in A and B
     const t20 = A.flatMap(sentCoins).find((c) => c.symbol === "T20");
     if (sampled.has("M020")) assert.deepEqual(t20.post, { by: "who", text: "the post behind coins 20 and 21" });
-    // spend: usage at the published Haiku price and the given Sonnet price
-    const haiku = (2000 * 0.10 + 300 * 0.50) / 1e6, sonnet = (2000 * 2 + 300 * 10) / 1e6; // lib/narrtags.mjs PRICES
-    assert.ok(Math.abs(r.spentUsd - ((A.length + B.length) * haiku + C.length * sonnet)) < 1e-9);
-    assert.ok(Math.abs(r.reads.C.usd - C.length * sonnet) < 1e-9);
+    // tokens: the usage reported, no price or spend (the local model costs no money)
+    assert.equal(r.reads.C.inTokens, C.length * 2000);
+    for (const k of ["spentUsd", "maxUsd"]) assert.equal(k in r, false, k);
+    assert.equal("usd" in r.reads.A, false);
     assert.equal(sha(file), before, "the database file is byte for byte what it was");
     assert.ok(existsSync(join(dir, "out", "quorum.json")) && readFileSync(join(dir, "out", "quorum.md"), "utf8").includes("P(A~C | A~B)"));
     // a second run with the same seed reads the same coins
-    const again = await runProbe({ db: file, keyFile: "k", out: join(dir, "out2"), sample: 20, maxUsd: 1, perMin: 1e6, until: NOW }, { clientFactory: fakeClient([]), print() {} });
+    const again = await runProbe({ ...MODELS, db: file, out: join(dir, "out2"), sample: 20, perMin: 1e6, until: NOW }, { clientFactory: fakeClient([]), print() {} });
     assert.deepEqual(again.rows.map((x) => x.mint), r.rows.map((x) => x.mint));
     // --b-angle no-post: B leaves the post out, A keeps it
     const np = [];
-    await runProbe({ db: file, keyFile: "k", out: join(dir, "out3"), sample: 36, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "no-post" }, { clientFactory: fakeClient(np), print() {} });
+    await runProbe({ ...MODELS, db: file, out: join(dir, "out3"), sample: 36, perMin: 1e6, until: NOW, bAngle: "no-post" }, { clientFactory: fakeClient(np), print() {} });
     const pick = (f) => np.filter(f).flatMap(sentCoins).find((c) => c.symbol === "T20");
-    assert.ok(pick((q) => isBatch(q)).post && !pick((q) => q.model === "claude-haiku-5-5" && !isBatch(q)).post);
+    assert.ok(pick((q) => isBatch(q)).post && !pick((q) => q.model === "quick-m" && !isBatch(q)).post);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("--max-usd is a hard stop for the three reads together; a failing provider stops by class and the key is never printed", async () => {
+test("no spend stop any more (the local model costs no money); a failing server stops by class and a secret in its error is never printed", async () => {
   const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
   try {
     const file = fixture(dir), reqs = [];
-    const r = await runProbe({ db: file, keyFile: "k", out: join(dir, "o1"), sample: 36, maxUsd: 0.02, perMin: 1e6, until: NOW, round: 16 }, { clientFactory: fakeClient(reqs, { usage: { input_tokens: 4000, output_tokens: 600 } }), print() {} });
-    assert.equal(r.stopped, "max_usd");
-    assert.ok(r.spentUsd <= 0.02 && r.spentUsd > 0);
-    assert.ok(r.roundsDone < r.rounds);
-    assert.ok(r.overall.coins <= r.roundsDone * 16 + 16, "complete triples only from the rounds that ran");
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "o1"), sample: 36, perMin: 1e6, until: NOW, round: 16 }, { clientFactory: fakeClient(reqs, { usage: { input_tokens: 4000, output_tokens: 600 } }), print() {} });
+    assert.deepEqual([r.stopped, r.roundsDone], [null, r.rounds], "large replies never stop the run");
     const lines = [];
     const refused = async () => ({ messages: { create: async () => { throw Object.assign(new Error(`invalid x-api-key ${KEY}`), { status: 401 }); } } });
-    const auth = await runProbe({ db: file, keyFile: "k", out: join(dir, "o2"), sample: 10, maxUsd: 1, perMin: 1e6, until: NOW }, { clientFactory: refused, print: (l) => lines.push(l) });
-    assert.deepEqual([auth.stopped, auth.spentUsd, auth.overall.coins], ["A:auth", 0, 0]);
+    const auth = await runProbe({ ...MODELS, db: file, out: join(dir, "o2"), sample: 10, perMin: 1e6, until: NOW }, { clientFactory: refused, print: (l) => lines.push(l) });
+    assert.deepEqual([auth.stopped, auth.overall.coins], ["A:auth", 0]);
     assert.ok(!lines.join("\n").includes(KEY) && !JSON.stringify(auth).includes(KEY) && !readFileSync(join(dir, "o2", "quorum.md"), "utf8").includes(KEY));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -292,7 +294,7 @@ test("a refused picture: C reads those coins again without it (counted, no pictu
     const reqs = [], inner = fakeClient(reqs);
     const hasImg = (q) => Array.isArray(q.messages[0].content) && q.messages[0].content.some((b) => b.type === "image");
     const refusing = async () => { const c = await inner(); return { messages: { create: async (q) => { if (hasImg(q)) { reqs.push(q); throw Object.assign(new Error("image refused"), { status: 400 }); } return c.messages.create(q); } } }; };
-    const r = await runProbe({ db: file, keyFile: "k", out: join(dir, "o1"), sample: 36, maxUsd: 1, imgDir, perMin: 1e6, until: NOW }, { clientFactory: refusing, print() {}, ...clock });
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "o1"), sample: 36, imgDir, perMin: 1e6, until: NOW }, { clientFactory: refusing, print() {}, ...clock });
     const m4 = r.rows.find((x) => x.mint === "M004");
     assert.equal(r.stopped, null);
     assert.equal(r.picturesRefused, 1);
@@ -301,26 +303,26 @@ test("a refused picture: C reads those coins again without it (counted, no pictu
     // overloaded every other request: 30+ failures in all, never 9 in a row: the run finishes
     let k = 0;
     const flaky = async () => { const c = await fakeClient([])(); return { messages: { create: async (q) => { if (k++ % 2 === 0) throw Object.assign(new Error("overloaded"), { status: 529 }); return c.messages.create(q); } } }; };
-    const f = await runProbe({ db: file, keyFile: "k", out: join(dir, "o2"), sample: 36, maxUsd: 1, perMin: 1e6, until: NOW }, { clientFactory: flaky, print() {}, ...clock });
+    const f = await runProbe({ ...MODELS, db: file, out: join(dir, "o2"), sample: 36, perMin: 1e6, until: NOW }, { clientFactory: flaky, print() {}, ...clock });
     assert.ok(f.stopped === null && f.answered.all === 36 && f.reads.A.failed + f.reads.B.failed + f.reads.C.failed > BAD_RUN);
     // always overloaded: the first read stops after its run of failures
     const down = async () => ({ messages: { create: async () => { throw Object.assign(new Error("overloaded"), { status: 529 }); } } });
-    const g = await runProbe({ db: file, keyFile: "k", out: join(dir, "o3"), sample: 10, maxUsd: 1, perMin: 1e6, until: NOW }, { clientFactory: down, print() {}, ...clock });
+    const g = await runProbe({ ...MODELS, db: file, out: join(dir, "o3"), sample: 10, perMin: 1e6, until: NOW }, { clientFactory: down, print() {}, ...clock });
     assert.deepEqual([g.stopped, g.reads.A.failed], ["A:overloaded", BAD_RUN + 1]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("a dry run builds every request, estimates their cost and asks nobody", async () => {
+test("a dry run builds every request, estimates their tokens and asks nobody", async () => {
   const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
   try {
     const file = fixture(dir), before = sha(file);
     let called = 0;
     const never = async () => { called++; throw new Error("no client in a dry run"); };
-    const r = await runProbe({ db: file, out: join(dir, "out"), sample: 30, maxUsd: 0.0001, dryRun: true, until: NOW }, { clientFactory: never, print() {} });
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "out"), sample: 30, dryRun: true, until: NOW }, { clientFactory: never, print() {} });
     assert.equal(called, 0);
     assert.deepEqual([r.dryRun, r.stopped, r.sampled], [true, null, 30]);
-    const h = r.dryEstimate["claude-haiku-5-5"], s = r.dryEstimate["claude-sonnet-5-5"];
-    assert.ok(h.coins >= 60 && s.coins === 30 && h.estInputTokens > 0 && s.likelyUsd > 0 && s.worstUsd >= s.likelyUsd);
+    const h = r.dryEstimate["quick-m"], s = r.dryEstimate["careful-m"];
+    assert.ok(h.coins >= 60 && s.coins === 30 && h.estInputTokens > 0 && s.maxOutTokens > 0 && !("worstUsd" in s));
     assert.ok(readFileSync(join(dir, "out", "quorum.md"), "utf8").includes("dry run"));
     assert.equal(sha(file), before);
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -333,19 +335,19 @@ test("--live / --continue: every read runs with the setting (A and C with the ki
   const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
   try {
     const file = fixture(dir), before = sha(file), reqs = [];
-    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), sample: 12, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", live: true, cont: true }, { clientFactory: fakeClient(reqs), print() {} });
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "out"), sample: 12, sinceHours: 24, perMin: 1e6, until: NOW, bAngle: "isolated", live: true, cont: true }, { clientFactory: fakeClient(reqs), print() {} });
     assert.equal(sha(file), before);
     const kindOf = (q) => q.system[0].text.includes("STORY KIND");
     for (const q of reqs) {
       assert.ok(q.system[0].text.includes("STORIES CONTINUE"), "the rule in every read");
-      assert.equal(kindOf(q), isBatch(q) || q.model === "claude-sonnet-5-5", "the kind for A and C, not B");
+      assert.equal(kindOf(q), isBatch(q) || q.model === "careful-m", "the kind for A and C, not B");
       assert.ok(!userText(q.messages[0]).split("</narratives>")[0].includes("\n3 | "), "narrative 3 was made inside the window: never offered nor recalled");
     }
     assert.deepEqual([r.settings.live, r.settings.cont, r.settings.recall.A.index.narratives], [true, true, 2], "the two narratives of the window start (A makes none here)");
     assert.equal(r.settings.recall.C.index.narratives, 3, "C's own index follows the story C made (Moon Fish)");
     // the ai coins still join narrative 1 (old as of the window start, but their text carries its words)
     assert.ok(r.rows.filter((x) => x.A?.kind === "existing").length > 0 && r.settings.recall.A.contRefused === 0);
-    const off = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out2"), sample: 12, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated" }, { clientFactory: fakeClient([]), print() {} });
+    const off = await runProbe({ ...MODELS, db: file, out: join(dir, "out2"), sample: 12, sinceHours: 24, perMin: 1e6, until: NOW, bAngle: "isolated" }, { clientFactory: fakeClient([]), print() {} });
     assert.equal("settings" in off, false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -360,14 +362,14 @@ test("--continue judges a story OLD at each request's time, not at the window st
     const coin = raw.prepare("INSERT INTO coins (mint, curve, depth, quote_mint, creator, tracked, created_at) VALUES (?, ?, 0, NULL, ?, 1, ?)");
     const mint = raw.prepare("INSERT INTO mints (mint, name, symbol, uri) VALUES (?, ?, ?, ?)");
     const meta = raw.prepare("INSERT INTO meta (uri, image, description, twitter, website, ok) VALUES (?, NULL, ?, NULL, NULL, 1)");
-    const tag = raw.prepare("INSERT INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post) VALUES (?, ?, ?, 'claude-haiku-5-5', 1, 0)");
+    const tag = raw.prepare("INSERT INTO coin_tags (mint, narrative_id, tagged_at, model, asks, had_post) VALUES (?, ?, ?, 'quick-m', 1, 0)");
     // the story's last filing: 2 h before the window start
     coin.run("OLD1", "C1", "cr1", from - 3 * 3_600); mint.run("OLD1", "Glorp", "T1", "uri:OLD1"); meta.run("uri:OLD1", "glorp rally"); tag.run("OLD1", 1, from - 2 * 3_600);
     // a coin launched 10 h into the window, with none of the story's words (the scripted reads answer it "existing 1")
     coin.run("M007", "C7", "cr7", from + 10 * 3_600); mint.run("M007", "Coin 7", "T7", "uri:M007"); meta.run("uri:M007", "about the ai craze"); tag.run("M007", null, from + 10 * 3_600 + 60);
     raw.exec("COMMIT");
     db.close();
-    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), mints: ["M007"], sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", cont: true }, { clientFactory: fakeClient([]), print() {} });
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "out"), mints: ["M007"], sinceHours: 24, perMin: 1e6, until: NOW, bAngle: "isolated", cont: true }, { clientFactory: fakeClient([]), print() {} });
     assert.deepEqual([r.settings.recall.A.contRefused, r.settings.recall.A.lastRefused, r.rows[0].A], [1, "no_anchor", { kind: "none" }], "old at the read's time: the join needs an anchor");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -393,14 +395,14 @@ test("--quorum-fast: B dealt per A request into requests of at most --fast-size,
   const dir = mkdtempSync(join(tmpdir(), "spore-quorum-"));
   try {
     const file = fixture(dir), reqs = [];
-    const r = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out"), sample: 20, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated", quorumFast: true, fastSize: 4 }, { clientFactory: fakeClient(reqs), print() {} });
-    const B = reqs.filter((q) => q.model === "claude-haiku-5-5" && !isBatch(q));
+    const r = await runProbe({ ...MODELS, db: file, out: join(dir, "out"), sample: 20, sinceHours: 24, perMin: 1e6, until: NOW, bAngle: "isolated", quorumFast: true, fastSize: 4 }, { clientFactory: fakeClient(reqs), print() {} });
+    const B = reqs.filter((q) => q.model === "quick-m" && !isBatch(q));
     assert.ok(B.length >= 5 && B.every((q) => sentCoins(q).length <= 4), `${B.length} B requests of at most 4`);
     assert.ok(B.every((q) => sentCoins(q).filter((c) => c.name === "Zorblax").length <= 1), "never two of a card");
     assert.equal(B.flatMap(sentCoins).length, r.sampled, "every sampled coin read by B once");
     assert.match(r.design.bFast, /at most 4/);
     assert.match(readFileSync(join(dir, "out", "quorum.md"), "utf8"), /- B dealt as fast second reads .*A~B \d/);
-    const off = await runProbe({ db: file, keyFile: join(dir, "never-read.key"), out: join(dir, "out2"), sample: 20, sinceHours: 24, maxUsd: 1, perMin: 1e6, until: NOW, bAngle: "isolated" }, { clientFactory: fakeClient([]), print() {} });
+    const off = await runProbe({ ...MODELS, db: file, out: join(dir, "out2"), sample: 20, sinceHours: 24, perMin: 1e6, until: NOW, bAngle: "isolated" }, { clientFactory: fakeClient([]), print() {} });
     assert.equal(off.design.bFast, undefined);
     assert.ok(!readFileSync(join(dir, "out2", "quorum.md"), "utf8").includes("B dealt as"));
   } finally { rmSync(dir, { recursive: true, force: true }); }

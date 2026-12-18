@@ -1,32 +1,43 @@
-// A local model for the narrative tagger (NARRATIVE_LOCAL, README "Narrative tags on a local model"): a client in the
-// Anthropic SDK's shape (messages.create) that asks an Ollama server on this machine (/api/chat), and the routing
-// client the tagger's engines are handed, which sends every request there ("on"), or to Claude and there only while
-// Claude refuses the account for billing or auth ("fallback"). The tagger's engines (lib/narrtags.mjs TagEngine) stay
-// as they are: they see answers in the SDK's shape, marked `local: true` with `model` the local model's name, which
-// they charge $0 and keep out of the spend ledger and the day's cap. Coin text sent this way never leaves the machine:
-// lib/config.mjs refuses a NARRATIVE_LOCAL_URL that is not a loopback host. Post lines and story headers
-// (lib/post-lines.mjs, lib/story-headers.mjs) come here only with POST_LINES_LOCAL=on / STORY_HEADERS_LOCAL=on: they
-// are handed the same LocalRoute (so all switch together) and read routesLocal() to build the local instructions.
-// Measured on the same 150 coins (scripts/local-model-probe.mjs): gemma4:12b's quick read matched the Sonnet careful
-// read 61.5% of the time vs Haiku's 52.7%, 3-13 s a request on a 12 GB GPU.
+// The local model: the only model the server asks (owner, Dec 18: every Claude API path was deleted). A client in the
+// one request shape the engines build (the "messages.create" shape: system, messages, max_tokens, an output schema)
+// that asks an Ollama server (/api/chat), or an OpenAI-compatible server (lib/local-openai.mjs, llama-server), and the
+// route every engine is handed (LocalRoute): the tagger's coin reads (first, second and careful reads), post lines and
+// story headers all go through one route, one request at a time with the openai API (serial). Nothing is priced: no
+// request is paid per token. lib/config.mjs takes NARRATIVE_LOCAL_URL on a loopback host only: a server on this machine,
+// or the local end of a tunnel to a GPU elsewhere (then coin text does leave the machine, through that tunnel).
 import { classifyError, estimateInputTokens } from "./narrtags.mjs";
 
+/** NARRATIVE_LOCAL: "on" (the local model is the only model path); "fallback" is read as "on" (lib/config.mjs warns). */
 export const LOCAL_MODES = Object.freeze(["off", "fallback", "on"]);
 /** NARRATIVE_LOCAL_API: Ollama's own API (ollamaClientFactory) or an OpenAI-compatible server (lib/local-openai.mjs). */
 export const LOCAL_APIS = Object.freeze(["ollama", "openai"]);
 export const DEFAULT_LOCAL_URL = "http://127.0.0.1:11434", DEFAULT_LOCAL_MODEL = "gemma4:12b", DEFAULT_LOCAL_CTX = 16_384;
-/**
- * Requests queue on one GPU (the quorum's fast lane sends three at once, each 3-13 s), so a local request gets its own
- * timeout, far longer than Claude's REQUEST_TIMEOUT_MS.
- */
+/** Requests queue on one GPU (the quorum's fast lane sends three at once, each 3-13 s): a request's own timeout. */
 export const DEFAULT_LOCAL_TIMEOUT_MS = 120_000;
-/** Fallback: after Claude refused the account (billing, auth), this long every request goes to the local model; then one tries Claude again. */
-export const LOCAL_RECHECK_MS = 600_000;
-/** The Claude faults that send a request to the local model in fallback: the account's, not the request's. */
-const FALLBACK_CLASSES = new Set(["billing", "auth"]);
 /** How many local request times the health's median is over. */
 const LOCAL_TIMES = 200;
-/** The hosts NARRATIVE_LOCAL_URL may name (WHATWG URL hostnames): this machine only. */
+/**
+ * LOCAL_FAST=on (docs: local/qwen-usage-review-2026-12-18.md changes 1-3): while requests go to the local model, a
+ * failure of class LOCAL_DOWN_CLASSES (the server or its tunnel unreachable, or a 5xx) pauses an engine at most
+ * LOCAL_FAST_PAUSE_MAX_MS (other failures keep the 30 s .. 15 min backoff), and the route asks GET
+ * <url>/props (llama-server; Ollama: /api/version) every LOCAL_PROBE_MS until it answers: the paused engines resume
+ * at once then (upAfter). After LOCAL_GUESTS_DOWN_MS with no OK answer, guestsOff() says no story may take a coin by
+ * name alone (lib/stories.mjs step 2d). LOCAL_WAITS: serial queue waits kept for the health percentiles.
+ */
+export const LOCAL_DOWN_CLASSES = Object.freeze(new Set(["network", "server_error"]));
+/**
+ * LOCAL_FAST=on: post lines and story headers (no minute / hour limit while local) send only while nothing else is with
+ * the local model or waiting for it (LocalRoute.inFlight 0), so a coin read waits behind at most one of them; after
+ * LOCAL_FAST_YIELD_MAX_MS of waiting so they send anyway (never starved).
+ */
+export const LOCAL_FAST_YIELD_MAX_MS = 30_000;
+export const LOCAL_FAST_PAUSE_MAX_MS = 60_000, LOCAL_PROBE_MS = 15_000, LOCAL_PROBE_TIMEOUT_MS = 5_000, LOCAL_GUESTS_DOWN_MS = 120_000, LOCAL_WAITS = 200;
+/** p50 / p90 of the numbers `xs` (nearest rank), `n` how many; nulls when empty. */
+export function pcts(xs) {
+  const s = [...xs].sort((a, b) => a - b), q = (p) => (s.length ? s[Math.min(s.length - 1, Math.ceil(p * s.length) - 1)] : null);
+  return { p50: q(0.5), p90: q(0.9), n: s.length };
+}
+/** The hosts NARRATIVE_LOCAL_URL may name (WHATWG URL hostnames): this machine (or the local end of a tunnel). */
 export const LOOPBACK_HOSTS = Object.freeze(["127.0.0.1", "localhost", "[::1]"]);
 
 /** `raw` as the origin of an http(s) URL on a loopback host (no credentials, path, query or fragment), or null. */
@@ -39,11 +50,11 @@ export function loopbackOrigin(raw) {
 }
 
 /**
- * The Anthropic request as Ollama /api/chat messages: the system text, the coins' text, each picture in its own turn
+ * The engines' request as Ollama /api/chat messages: the system text, the coins' text, each picture in its own turn
  * after its "Picture of coin n=" line, the closing line; the reply forced into the request's JSON schema
- * (output_config.format.schema, else plain JSON). What only Claude reads is left out: cache_control marks (the text
- * is kept, the mark dropped), `thinking` and output_config.effort (`think: false` instead), the model id (the local
- * model's name instead). `keepAlive`: how long Ollama keeps the model loaded after it; -1 (the server's default) keeps
+ * (output_config.format.schema, else plain JSON). Fields Ollama does not read are left out: cache_control marks (the
+ * text is kept, the mark dropped), `thinking` and output_config.effort (`think: false` instead), the model id (the
+ * local model's name instead). `keepAlive`: how long Ollama keeps the model loaded after it; -1 (the server's default) keeps
  * it until Ollama stops, so it is never read again from a slow drive between requests.
  */
 export function toOllama(req, { model, numCtx, keepAlive = -1 }) {
@@ -68,7 +79,7 @@ export function toOllama(req, { model, numCtx, keepAlive = -1 }) {
 }
 
 /**
- * A client in the Anthropic SDK's shape (messages.create) that asks the Ollama server at `host`. Failures are thrown in
+ * A client in the engines' request shape (messages.create) that asks the Ollama server at `host`. Failures are thrown in
  * the shape lib/narrtags.mjs classifyError reads, never with Ollama's own words: unreachable or aborted -> no status
  * ("network"; "timeout" past `timeoutMs`), 404 (the model is not pulled) -> "model_not_found", 5xx -> "server_error",
  * any other refusal -> "bad_request". A body that is not Ollama's JSON comes back as an empty answer, which the tagger
@@ -99,25 +110,24 @@ export const ollamaClientFactory = ({ host = DEFAULT_LOCAL_URL, model = DEFAULT_
 });
 
 /**
- * The client the tagger's engines are handed with NARRATIVE_LOCAL fallback or on (one LocalRoute for all of them, so
- * they switch together: a billing fault is the account's, not one engine's). `factory()` is their clientFactory.
- *
- * on: every request goes to the local model; `claudeFactory` is never called (no key file needed).
- * fallback: requests go to Claude. When Claude answers a request with a billing or auth fault (classifyError), that
- * request goes to the local model at once and the engine sees the local answer (it is not paused), and for the next
- * `recheckMs` every request goes to the local model; then one request tries Claude again (the others meanwhile stay
- * local): an answer switches back to Claude, a billing or auth fault starts another `recheckMs`. Claude's client is
- * made again after such a fault, so a corrected key file is read. Any other Claude failure (rate limit, overload,
- * timeout, a refused request) is thrown to the engine as without the local model.
- * `routesLocal()`: whether the next request will go to the local model (the engine then reserves nothing for it).
- * Every failure of the local model is thrown marked `local: true`: nobody billed it (TagEngine gives back a Claude
- * reserve made for it). A request whose input (estimateInputTokens, a deliberately high guess) plus max_tokens does not
- * fit `numCtx` (NARRATIVE_LOCAL_CTX) is never sent: Ollama would silently drop the start of the prompt and answer from
- * what is left. It is thrown marked `tooLarge`, and the engine answers "too_large" (the caller splits the batch).
+ * The client every engine is handed (one LocalRoute for all of them: the tagger's engines, post lines, story headers).
+ * `factory()` is their clientFactory. Every request goes to the local model; `routesLocal()` is always true (kept for
+ * the engines that read it). Every failure of the local model is thrown marked `local: true`. A request whose input
+ * (estimateInputTokens, a deliberately high guess) plus max_tokens does not fit `numCtx` (NARRATIVE_LOCAL_CTX) is never
+ * sent: the server would silently drop the start of the prompt and answer from what is left. It is thrown marked
+ * `tooLarge`, and the engine answers "too_large" (the caller splits the batch).
  */
 export class LocalRoute {
-  constructor({ mode, model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, claudeFactory = null, localFactory, recheckMs = LOCAL_RECHECK_MS, api = null, serial = api === "openai", clientStats = null, now = Date.now, log = console }) {
-    this.mode = mode === "on" ? "on" : "fallback"; this.model = model; this.numCtx = numCtx; this.recheckMs = recheckMs; this.now = now; this.log = log;
+  constructor({ model = DEFAULT_LOCAL_MODEL, url = DEFAULT_LOCAL_URL, numCtx = DEFAULT_LOCAL_CTX, localFactory, api = null, serial = api === "openai", clientStats = null, fast = false, fetchFn = null, probeMs = LOCAL_PROBE_MS, now = Date.now, log = console }) {
+    this.mode = "on"; this.model = model; this.numCtx = numCtx; this.now = now; this.log = log;
+    // LOCAL_FAST=on (LOCAL_DOWN_CLASSES above): the local server's up/down clock, its /props probe and the serial queue's
+    // last LOCAL_WAITS waits. Off: null, nothing is kept or probed and every method below answers as without it.
+    this.fast = fast === true;
+    this.up = this.fast ? { okAt: null, downSince: null, lastCls: null, suspectAt: null, probes: 0, probeOk: 0, probeFailed: 0, timer: null, inFlight: false, waits: [] } : null;
+    this.probeMs = probeMs; this.fetchFn = typeof fetchFn === "function" ? fetchFn : (...a) => fetch(...a);
+    let base = null;
+    try { base = new URL(url).origin; } catch { /* no probe */ }
+    this.probeUrl = base ? `${base}${api === "openai" ? "/props" : "/api/version"}` : null;
     // serial (Dec 8, Qwen4 load): llama-server runs one slot (-np 1) and its own queue counted against each request's
     // timeout: a request behind a burst could time out (and pause its engine) without being slow itself. With serial
     // the local model gets one request at a time, in arrival order, from here; the client's timeout starts when the
@@ -133,49 +143,97 @@ export class LocalRoute {
     let hp = null;
     try { hp = new URL(url).host; } catch { /* shown as null */ }
     this.hostPort = hp;
-    this.claudeFactory = claudeFactory; this.localFactory = localFactory;
-    this.claude = null; this.local = null;
-    // fallback: "claude" or "local"; `until` (ms) the local spell's end; `probing` while the one request trying Claude
-    // again is out; `since` (ms) when the current local spell began (null while on Claude)
-    this.routing = this.mode === "on" ? "local" : "claude"; this.until = 0; this.probing = false; this.since = null;
-    // fallback: Claude has answered a request since start-up or since its last billing/auth refusal (claudeAnswers)
-    this.claudeOk = false;
+    this.localFactory = localFactory; this.local = null;
     // failedBy: failures by class (classifyError's, and "too_large"), shown in health with `api` (Dec 9, trial counters)
     this.stats = { requests: 0, ok: 0, failed: 0, failedBy: {}, lastError: null, lastMs: null };
     // requests to the local model under way now (any caller; TOPIC_TAGS' tags-only ask waits for 0). Not in health.
     this.inFlight = 0;
     this.times = [];
-    this.client = { messages: { create: (req, opts) => this.#create(req, opts) }, routesLocal: () => this.routesLocal(), vision: () => this.vision() };
+    this.client = { messages: { create: (req, opts) => this.#create(req, opts) }, routesLocal: () => this.routesLocal(), vision: () => this.vision(),
+      // LOCAL_FAST=on only (the engines read them with ?.(): absent, they behave as without the setting)
+      ...(this.fast ? { localFast: () => this.fastNow(), fastPauseCap: (cls) => this.fastPauseCap(cls), upAfter: (t) => this.upAfter(t) } : null) };
     this.factory = () => this.#make();
   }
+  /** LOCAL_FAST=on and the next request goes to the local model. */
+  fastNow() { return this.fast && this.routesLocal(); }
+  /** LOCAL_FAST=on: the longest pause a local failure of class `cls` may cause (LOCAL_FAST_PAUSE_MAX_MS), or null (as without it). */
+  // A local "timeout" (a black-holed tunnel ends so) is capped too once the /props probe has also failed (downSince set).
+  fastPauseCap(cls) { return this.fastNow() && (LOCAL_DOWN_CLASSES.has(cls) || (cls === "timeout" && this.up.downSince != null)) ? LOCAL_FAST_PAUSE_MAX_MS : null; }
+  /**
+   * LOCAL_FAST=on: whether the local server answered after `t` (ms): a request, or the /props probe when the server was
+   * unreachable. A probe answer never ends a pause after a 5xx or a timeout alone (the server is up there; a request
+   * that fails again must not be retried every LOCAL_PROBE_MS): only a request's OK does.
+   */
+  upAfter(t) { return !!this.up && this.up.okAt != null && this.up.okAt > t; }
+  /** LOCAL_FAST=on: ms the local route has gone without an OK answer since its first failure (0: up, or no failure seen). */
+  downMs() { return this.up?.downSince == null ? 0 : Math.max(0, this.now() - this.up.downSince); }
+  /**
+   * LOCAL_FAST=on (GUEST_WHEN_DOWN): the coin reads go to the local model and it has not answered OK for
+   * LOCAL_GUESTS_DOWN_MS: unread coins are unread because of that, so no story takes one by name alone.
+   */
+  guestsOff() { return this.fastNow() && this.up.downSince != null && this.downMs() >= LOCAL_GUESTS_DOWN_MS; }
+  #upNow() {
+    const u = this.up;
+    u.okAt = this.now(); u.lastCls = null; u.suspectAt = null;
+    if (u.downSince != null) { this.log.info?.(`narrtags: the local model answers again (down ${Math.round((u.okAt - u.downSince) / 1000)} s)`); u.downSince = null; }
+    this.#probeStop();
+  }
+  // network / 5xx: the down clock starts (lastCls the class). A timeout only makes the server suspect (suspectAt): the
+  // probe asks, and if it fails too the clock starts from the timeout (probeNow).
+  #downNow(cls) {
+    const u = this.up;
+    if (LOCAL_DOWN_CLASSES.has(cls)) { u.downSince ??= this.now(); if (u.lastCls !== "network") u.lastCls = cls; }
+    else if (cls === "timeout") { u.suspectAt ??= this.now(); u.lastCls ??= "timeout"; }
+    else return;
+    this.#probeStart();
+  }
+  #probeStart() {
+    const u = this.up;
+    if (u.timer != null || !this.probeUrl) return;
+    u.timer = setInterval(() => { this.probeNow().catch(() => {}); }, this.probeMs); u.timer.unref?.();
+  }
+  #probeStop() { const u = this.up; if (u?.timer != null) { clearInterval(u.timer); u.timer = null; } }
+  /**
+   * LOCAL_FAST=on: one GET of the local server's /props (Ollama: /api/version), LOCAL_PROBE_TIMEOUT_MS at most. An
+   * answer with a 2xx status counts as up (paused engines resume, the probe stops). Resolves whether it answered. Never throws.
+   */
+  async probeNow() {
+    const u = this.up;
+    if (!u || !this.probeUrl || u.inFlight) return false;
+    u.inFlight = true; u.probes++;
+    try {
+      const res = await this.fetchFn(this.probeUrl, { method: "GET", signal: AbortSignal.timeout(LOCAL_PROBE_TIMEOUT_MS) });
+      if (res?.ok) { u.probeOk++; this.#probeUp(); return true; }
+      this.#probeDown(); return false;
+    } catch { this.#probeDown(); return false; }
+    finally { u.inFlight = false; }
+  }
+  // The probe answered: after "network" (unreachable) the server is back (#upNow, paused engines resume). After a 5xx or
+  // a timeout alone it is reachable: the probe stops, a suspect timeout is cleared, but okAt waits for a request's OK
+  // (a 5xx's down clock too: its reads still fail).
+  #probeUp() {
+    const u = this.up;
+    if (u.lastCls === "network") { this.#upNow(); return; }
+    u.suspectAt = null; if (u.lastCls === "timeout" && u.downSince == null) u.lastCls = null;
+    this.#probeStop();
+  }
+  // The probe failed: the server is unreachable ("network"); the down clock runs from the first failure seen.
+  #probeDown() { const u = this.up; u.probeFailed++; u.downSince ??= u.suspectAt ?? this.now(); u.suspectAt = null; u.lastCls = "network"; }
+  /** Stops the probe timer (LOCAL_FAST=on). */
+  stop() { this.#probeStop(); }
   async #make() {
-    if (this.mode === "fallback" && this.routing === "claude" && !this.claude) this.claude = await this.claudeFactory();
     if (!this.local) this.local = await this.localFactory();
     return this.client;
   }
-  /**
-   * Fallback only: whether Claude has really answered a request since start-up or its last billing/auth refusal. The
-   * routing "claude" at start-up is a default, not proof (story headers ask a local header again only on this).
-   */
-  claudeAnswers() { return this.mode === "fallback" && this.routing === "claude" && this.claudeOk; }
   /**
    * Whether the local model reads pictures: "yes", "no" or "unknown" (its client's vision(); Ollama's client has none:
    * "unknown", pictures go as always). lib/narrtags.mjs TagEngine leaves pictures out while routesLocal() and "no".
    */
   vision() { const v = this.local?.vision?.(); return v === "yes" || v === "no" ? v : "unknown"; }
-  routesLocal() {
-    if (this.mode === "on") return true;
-    return this.routing === "local" && (this.probing || this.now() < this.until);
-  }
-  /**
-   * A request for the local model only (TOPIC_TAGS: the topics-only re-ask, lib/narrtags.mjs NarrTags topicsPump): sent
-   * there while routesLocal(), never to Claude whatever the routing; otherwise nothing is sent and it throws marked
-   * `notLocal`. Failures as #toLocal (marked `local`, `tooLarge` before sending). It never changes the routing.
-   */
-  async askLocal(req, opts) {
-    if (!this.routesLocal()) throw Object.assign(new Error("the local model is not answering now"), { local: true, notLocal: true });
-    return this.#toLocal(req, opts);
-  }
+  /** Always true: every request goes to the local model (kept for the engines that ask). */
+  routesLocal() { return true; }
+  /** A request for the local model (TOPIC_TAGS: the topics-only re-ask, lib/narrtags.mjs NarrTags topicsPump). Failures as #toLocal (marked `local`, `tooLarge` before sending). */
+  async askLocal(req, opts) { return this.#toLocal(req, opts); }
   async #toLocal(req, opts) {
     if (estimateInputTokens(req) + (Number(req.max_tokens) || 0) > this.numCtx) {
       this.stats.requests++; this.#fail("too_large");
@@ -188,9 +246,13 @@ export class LocalRoute {
       if (!this.local) this.local = await this.localFactory();
       const res = await this.local.messages.create(req, opts);
       this.stats.ok++; this.#took(this.now() - t0);
+      if (this.up) this.#upNow(); // LOCAL_FAST: it answers
       return res;
     } catch (e) {
-      this.#fail(classifyError(e).cls); this.#took(this.now() - t0);
+      const cls = classifyError(e).cls;
+      this.#fail(cls); this.#took(this.now() - t0);
+      // LOCAL_FAST: unreachable or a 5xx starts the down clock and the /props probe (never a request aborted by our own stop)
+      if (this.up && !(e?.aborted === true || opts?.signal?.aborted)) this.#downNow(cls);
       throw Object.assign(e instanceof Error ? e : new Error("local model failed"), { local: true });
     } finally { this.inFlight--; if (held) this.#release(); }
   }
@@ -200,7 +262,7 @@ export class LocalRoute {
    */
   #turn(signal) {
     const t0 = this.now();
-    const took = () => { const ms = this.now() - t0; this.wait.lastMs = ms; if (ms > this.wait.maxMs) this.wait.maxMs = ms; };
+    const took = () => { const ms = this.now() - t0; this.wait.lastMs = ms; if (ms > this.wait.maxMs) this.wait.maxMs = ms; if (this.up) { this.up.waits.push(ms); if (this.up.waits.length > LOCAL_WAITS) this.up.waits.shift(); } };
     if (!this.busy) { this.busy = true; took(); return Promise.resolve(); }
     if (signal?.aborted) return Promise.reject(Object.assign(new Error("aborted while waiting for the local model"), { name: "AbortError", aborted: true }));
     return new Promise((resolve, reject) => {
@@ -222,45 +284,22 @@ export class LocalRoute {
   }
   #fail(cls) { this.stats.failed++; this.stats.lastError = cls; this.stats.failedBy[cls] = (this.stats.failedBy[cls] ?? 0) + 1; }
   #took(ms) { this.stats.lastMs = ms; this.times.push(ms); if (this.times.length > LOCAL_TIMES) this.times.shift(); }
-  /** Claude refused the account (`cls`): the next `recheckMs` go to the local model. */
-  #spell(cls) {
-    const t = this.now(), was = this.routing;
-    this.routing = "local"; this.until = t + this.recheckMs; this.claude = null; this.claudeOk = false;
-    if (was !== "local") { this.since = t; this.log.warn?.(`narrtags: Claude refused the tagger's request (${cls}); coins are read by the local model ${this.model} for ${Math.round(this.recheckMs / 60_000)} min, then Claude is tried again`); }
-  }
   async #create(req, opts) {
-    // `localReq` is ours, never the SDK's: Claude and Ollama get the request options without it
-    const { localReq, ...o } = opts ?? {};
-    const sendOpts = opts == null ? opts : o;
-    if (this.routesLocal()) return this.#toLocal(req, sendOpts);
-    const probe = this.routing === "local";
-    if (probe) this.probing = true;
-    let res;
-    try {
-      if (!this.claude) this.claude = await this.claudeFactory();
-      res = await this.claude.messages.create(req, sendOpts);
-    } catch (e) {
-      if (probe) this.probing = false;
-      // a Claude client that cannot be made again (the key file) is the account's fault too while on the local model
-      const cls = probe && !this.claude ? "auth" : classifyError(e).cls;
-      if (!FALLBACK_CLASSES.has(cls)) throw e;
-      this.#spell(cls);
-      // `opts.localReq()` (post lines, story headers): the same request built with the local instructions, since the
-      // caller built this one for Claude; the tagger's requests have one form for both
-      return this.#toLocal(typeof localReq === "function" ? localReq() : req, sendOpts);
-    }
-    this.claudeOk = true;
-    if (probe) { this.probing = false; this.routing = "claude"; this.since = null; this.log.info?.("narrtags: Claude answers the tagger again; coins are read by Claude"); }
-    return res;
+    // `localReq` is an older caller's option (a request built again with the local instructions): never sent
+    const { localReq, ...o } = opts ?? {}; // eslint-disable-line no-unused-vars
+    return this.#toLocal(req, opts == null ? opts : o);
   }
   /** Health (`/api/health` narrTags.local): class names only, never a provider's words; `url` host:port only. */
   snapshot() {
     const s = [...this.times].sort((a, b) => a - b);
-    return { mode: this.mode, model: this.model, url: this.hostPort, ...(this.api ? { api: this.api, vision: this.vision() } : null), ...(this.mode === "fallback" ? { routing: this.routing } : null),
+    return { mode: this.mode, model: this.model, url: this.hostPort, ...(this.api ? { api: this.api, vision: this.vision() } : null),
       requests: this.stats.requests, ok: this.stats.ok, failed: this.stats.failed, lastError: this.stats.lastError, lastMs: this.stats.lastMs,
       p50Ms: s.length ? s[Math.floor((s.length - 1) / 2)] : null, ...(this.api ? { p95Ms: s.length ? s[Math.ceil(0.95 * s.length) - 1] : null, failedBy: { ...this.stats.failedBy } } : null),
       ...(this.clientStats ? { textMisses: this.clientStats.qwenTextMisses ?? 0, picturesMisses: this.clientStats.qwenPicturesMisses ?? 0, thinkingLeaks: this.clientStats.thinkingLeaks ?? 0 } : null),
       ...(this.serial ? { queue: { waiting: this.wait.queued, lastWaitMs: this.wait.lastMs, maxWaitMs: this.wait.maxMs } } : null),
-      sinceFallbackAt: this.since == null ? null : Math.floor(this.since / 1000) };
+      // LOCAL_FAST=on only: when the local route last went without an OK answer (unix ms; null: up), the probe, the serial
+      // queue's waits over the last LOCAL_WAITS requests, requests refused as too large for the context
+      ...(this.up ? { downSinceMs: this.up.downSince, fast: { on: true, downMs: this.downMs(), guestsOff: this.guestsOff(), probes: this.up.probes, probeOk: this.up.probeOk, probeFailed: this.up.probeFailed, probing: this.up.timer != null,
+        queueWaitMs: pcts(this.up.waits), tooLarge: this.stats.failedBy.too_large ?? 0 } } : null) };
   }
 }

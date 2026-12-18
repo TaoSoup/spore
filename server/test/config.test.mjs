@@ -4,12 +4,13 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, DEFAULT_PLATFORM_WALLET, DEFAULT_RATES } from "../lib/config.mjs";
+import { loadConfig, DEFAULT_PLATFORM_WALLET, DEFAULT_RATES, RETIRED_SETTINGS } from "../lib/config.mjs";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "spore-cfg-"));
 /** The batched first reads' settings by default (NARRATIVE_BATCH off). */
-const BATCH_OFF = Object.freeze({ on: false, model: "claude-haiku-5-5", size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 });
+const BATCH_OFF = Object.freeze({ on: false, size: 16, carefulBuyers: 25, carefulAfterS: 1800 });
 const LOCAL_OFF = Object.freeze({ mode: "off", api: "ollama", tune: false, url: "http://127.0.0.1:11434", model: "gemma4:12b", numCtx: 16384, timeoutMs: 120000 });
+const LOCAL_ON = Object.freeze({ ...LOCAL_OFF, mode: "on" });
 
 test("defaults: public RPC at 4 rps, ours mode, no launch fee, loopback trust, rate table", () => {
   const dir = tmp();
@@ -143,45 +144,67 @@ test("RPC_USER_URL: a metered RPC for the request-driven lanes only, paced for H
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("narrative tags config: off by default with its own names; the key only from a readable file, never from the environment and never echoed", () => {
+test("narrative tags config: off by default; on runs on the local model; no key file, model name, price or spend cap is read any more", () => {
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, { on: false, keyFile: null, model: "claude-haiku-5-5", dailyUsd: 1, minBuyers: 10, inUsdPerM: null, outUsdPerM: null, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off", joinOverride: "off", joinOverrideLog: join(dir, "data", "join-override.jsonl"), topics: false });
-    // the agents' LLM_* settings are another feature: they neither switch this on nor give it a key
+    const OFF = { on: false, minBuyers: 10, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off", joinOverride: "off", joinOverrideLog: join(dir, "data", "join-override.jsonl"), topics: false };
+    assert.deepEqual(loadConfig(base, { here: dir }).narrTags, OFF);
+    assert.deepEqual(loadConfig(base, { here: dir }).warnings, []);
+    // the agents' LLM_* settings are another feature: they do not switch this on
     writeFileSync(join(dir, "llm.key"), "agents-key-value");
     assert.equal(loadConfig({ ...base, LLM_URL: "https://llm.example/v1/chat/completions", LLM_KEY_FILE: join(dir, "llm.key"), LLM_MODEL: "m" }, { here: dir }).narrTags.on, false);
-    writeFileSync(join(dir, "narr.key"), "sk-ant-narr-secret-value");
-    const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_KEY_FILE: join(dir, "narr.key"), NARRATIVE_MODEL: "some-model", NARRATIVE_DAILY_USD: "0.25", NARRATIVE_MIN_BUYERS: "25", NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "5" }, { here: dir });
-    assert.deepEqual(c.narrTags, { on: true, keyFile: join(dir, "narr.key"), model: "some-model", dailyUsd: 0.25, minBuyers: 25, inUsdPerM: 1, outUsdPerM: 5, images: false, imagePx: 256, local: LOCAL_OFF, refs: false, batch: BATCH_OFF, quorum: { on: false, fast: false }, timing: false, kind: false, live: false, continue: false, updates: false, subjectUpdates: false, aliasStrict: "off", subjectJoin: "off", answerChecks: "off", joinOverride: "off", joinOverrideLog: join(dir, "data", "join-override.jsonl"), topics: false });
-    assert.ok(!JSON.stringify(c).includes("sk-ant-narr-secret-value"), "the config holds the path, never the key");
+    const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_MIN_BUYERS: "25" }, { here: dir });
+    assert.deepEqual(c.narrTags, { ...OFF, on: true, minBuyers: 25, local: LOCAL_ON }, "NARRATIVES=on: the local model, no key file needed");
     // pictures: off by default; on with 128 or 256 px; any other value fails the boot like other bad settings
     const pic = (o) => loadConfig({ ...base, ...o }, { here: dir }).narrTags;
     assert.deepEqual([pic({ NARRATIVE_IMAGES: "on" }), pic({ NARRATIVE_IMAGES: "on", NARRATIVE_IMAGE_PX: "128" })].map((n) => [n.images, n.imagePx]), [[true, 256], [true, 128]]);
     assert.throws(() => pic({ NARRATIVE_IMAGES: "yes" }), /NARRATIVE_IMAGES="yes" must be one of off, on/);
     assert.throws(() => pic({ NARRATIVE_IMAGE_PX: "64" }), /NARRATIVE_IMAGE_PX="64" must be one of 128, 256/);
-    // on without a key file is not an error: the tagger then stays off and says so (lib/narrtags.mjs)
-    assert.deepEqual([loadConfig({ ...base, NARRATIVES: "on" }, { here: dir }).narrTags.on, loadConfig({ ...base, NARRATIVES: "on" }, { here: dir }).narrTags.keyFile], [true, null]);
-    // extra request headers from the environment: refused with the tagger on (the value is not echoed), ignored with it off
-    assert.throws(() => loadConfig({ ...base, NARRATIVES: "on", ANTHROPIC_CUSTOM_HEADERS: "x-secret-hdr: v-123" }, { here: dir }), (e) => /ANTHROPIC_CUSTOM_HEADERS is set in the environment/.test(e.message) && !e.message.includes("v-123"));
-    assert.equal(loadConfig({ ...base, ANTHROPIC_CUSTOM_HEADERS: "x-secret-hdr: v-123" }, { here: dir }).narrTags.on, false);
-    assert.equal(loadConfig({ ...base, NARRATIVES: "on", ANTHROPIC_BASE_URL: "http://127.0.0.1:9", ANTHROPIC_LOG: "debug" }, { here: dir }).narrTags.on, true, "the host and the logging are fixed in code");
-    assert.throws(() => loadConfig({ ...base, NARRATIVES: "yes", NARRATIVE_KEY_FILE: join(dir, "missing.key"), NARRATIVE_KEY: "sk-ant-in-env-9876", NARRATIVE_DAILY_USD: "-1", NARRATIVE_MIN_BUYERS: "0", NARRATIVE_IN_USD_PER_M: "1" }, { here: dir }), (e) => {
-      for (const needle of ['NARRATIVES="yes" must be one of off, on', "NARRATIVE_KEY_FILE", "is not a readable file (ENOENT)", "NARRATIVE_KEY is not read from the environment", 'NARRATIVE_DAILY_USD="-1" must be a number ≥ 0', 'NARRATIVE_MIN_BUYERS="0" must be an integer ≥ 1', "NARRATIVE_IN_USD_PER_M and NARRATIVE_OUT_USD_PER_M must be set together"]) assert.ok(e.message.includes(needle), `${needle} in:\n${e.message}`);
-      assert.ok(!e.message.includes("sk-ant-in-env-9876"), "a key in the environment is never echoed");
-      return true;
-    });
+    assert.throws(() => loadConfig({ ...base, NARRATIVES: "yes", NARRATIVE_MIN_BUYERS: "0" }, { here: dir }), (e) => ['NARRATIVES="yes" must be one of off, on', 'NARRATIVE_MIN_BUYERS="0" must be an integer ≥ 1'].every((k) => e.message.includes(k)));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("name waves config: off by default; shadow accepted; on refused with the reason; keep days within 7-90; the bootstrap a switch", () => {
+test("retired settings (owner, Dec 18): an env file that still sets the Claude, story gate or wave settings starts the server, one warning line each", () => {
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
-    assert.deepEqual(loadConfig(base, { here: dir }).waves, { mode: "off", keepDays: 30, bootstrap: true });
-    assert.deepEqual(loadConfig({ ...base, WAVES: "shadow", WAVES_KEEP_DAYS: "45", WAVES_BOOTSTRAP: "0" }, { here: dir }).waves, { mode: "shadow", keepDays: 45, bootstrap: false });
-    assert.throws(() => loadConfig({ ...base, WAVES: "on" }, { here: dir }), /WAVES="on" is not available yet/);
-    assert.throws(() => loadConfig({ ...base, WAVES: "yes", WAVES_KEEP_DAYS: "6" }, { here: dir }), (e) => e.message.includes('WAVES="yes" must be one of off, shadow') && e.message.includes('WAVES_KEEP_DAYS="6" must be an integer ≥ 7 ≤ 90'));
+    // the live env of Dec 18: NARRATIVES=on and NARRATIVE_LOCAL=on beside the old Claude settings (even bad values and a
+    // missing key file no longer fail the boot: nothing reads them), the story gate and the wave recording
+    const old = { NARRATIVES: "on", NARRATIVE_LOCAL: "on", NARRATIVE_KEY_FILE: join(dir, "missing.key"), NARRATIVE_KEY: "sk-ant-in-env-9876", NARRATIVE_MODEL: "claude-sonnet-5-5", NARRATIVE_DAILY_USD: "-1",
+      NARRATIVE_IN_USD_PER_M: "1", NARRATIVE_OUT_USD_PER_M: "x", NARRATIVE_BATCH_MODEL: "claude-haiku-5-5", NARRATIVE_BATCH_IN_USD_PER_M: "1", NARRATIVE_BATCH_OUT_USD_PER_M: "5", NARRATIVE_CAREFUL_SHARE: "2",
+      ANTHROPIC_CUSTOM_HEADERS: "x-secret-hdr: v-123", POST_LINES: "on", POST_LINES_LOCAL: "on", STORY_LINKS: "on", STORY_HEADERS_LOCAL: "on",
+      STORY_GATE: "shadow", STORY_GATE_BUYERS: "0", STORY_GATE_LIFT: "3", STORY_GATE_SOL: "10", STORY_GATE_WORD_CREATORS: "5", WAVES: "on" };
+    const c = loadConfig({ ...base, ...old }, { here: dir });
+    assert.equal(c.narrTags.on, true);
+    assert.equal(c.narrTags.local.mode, "on");
+    for (const k of Object.keys(RETIRED_SETTINGS)) assert.ok(c.warnings.some((w) => w.startsWith(`${k} is no longer read and is ignored: `)), k);
+    assert.equal(c.warnings.length, Object.keys(RETIRED_SETTINGS).length, "one line each, nothing else");
+    for (const k of ["keyFile", "model", "dailyUsd", "inUsdPerM", "outUsdPerM"]) assert.equal(k in c.narrTags, false, k);
+    for (const k of ["model", "inUsdPerM", "outUsdPerM", "carefulShare"]) assert.equal(k in c.narrTags.batch, false, `batch.${k}`);
+    for (const k of ["storyGate", "waves"]) assert.equal(k in c, false, k);
+    assert.equal("local" in c.postLines, false); assert.equal("local" in c.storyHeaders, false);
+    const text = JSON.stringify(c);
+    for (const secret of ["sk-ant-in-env-9876", "v-123"]) assert.ok(!text.includes(secret), "a retired value is never echoed");
+    // NARRATIVE_LOCAL=fallback (Claude first) and off are read as on, with a warning, while NARRATIVES=on
+    for (const v of ["fallback", "off"]) {
+      const f = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_LOCAL: v }, { here: dir });
+      assert.equal(f.narrTags.local.mode, "on", v);
+      assert.deepEqual(f.warnings, [`NARRATIVE_LOCAL=${v} is read as on (the local model is the only model path since the Claude API paths were deleted)`]);
+    }
+    // an empty value is no setting: no warning
+    assert.deepEqual(loadConfig({ ...base, NARRATIVE_MODEL: "", WAVES: "" }, { here: dir }).warnings, []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("name counts config: the launch ring and the name counts always run (WAVES retired); keep days within 7-90; the bootstrap a switch", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).names, { keepDays: 30, bootstrap: true });
+    assert.deepEqual(loadConfig({ ...base, WAVES: "shadow", WAVES_KEEP_DAYS: "45", WAVES_BOOTSTRAP: "0" }, { here: dir }).names, { keepDays: 45, bootstrap: false });
+    for (const v of ["on", "shadow", "yes"]) assert.match(loadConfig({ ...base, WAVES: v }, { here: dir }).warnings.join("\n"), /^WAVES is no longer read and is ignored/);
+    assert.throws(() => loadConfig({ ...base, WAVES_KEEP_DAYS: "6" }, { here: dir }), /WAVES_KEEP_DAYS="6" must be an integer ≥ 7 ≤ 90/);
     assert.throws(() => loadConfig({ ...base, WAVES_KEEP_DAYS: "91" }, { here: dir }), /WAVES_KEEP_DAYS/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -286,17 +309,16 @@ test("alias clean-up and subject joins config (ALIAS_STRICT, SUBJECT_JOIN): off 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("burst links config: off by default; shadow and on need WAVES=shadow; window, creators, share, hold and life parsed with bounds", () => {
+test("burst links config: off by default; shadow and on need no other setting (the name counts always run); window, creators, share, hold and life parsed with bounds", () => {
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
     assert.deepEqual(loadConfig(base, { here: dir }).burstLinks, { mode: "off", cfg: { windowS: 600, minCreators: 4, maxShare: 0.001, holdS: 1800, maxLifeS: 21_600 } });
-    for (const mode of ["shadow", "on"]) assert.equal(loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: mode }, { here: dir }).burstLinks.mode, mode);
-    const c = loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: "shadow", BURST_WINDOW_S: "300", BURST_MIN_CREATORS: "6", BURST_MAX_SHARE: "0.0005", BURST_HOLD_S: "900", BURST_MAX_LIFE_S: "7200" }, { here: dir });
+    for (const mode of ["shadow", "on"]) assert.equal(loadConfig({ ...base, BURST_LINKS: mode }, { here: dir }).burstLinks.mode, mode);
+    const c = loadConfig({ ...base, BURST_LINKS: "shadow", BURST_WINDOW_S: "300", BURST_MIN_CREATORS: "6", BURST_MAX_SHARE: "0.0005", BURST_HOLD_S: "900", BURST_MAX_LIFE_S: "7200" }, { here: dir });
     assert.deepEqual(c.burstLinks.cfg, { windowS: 300, minCreators: 6, maxShare: 0.0005, holdS: 900, maxLifeS: 7200 });
-    assert.throws(() => loadConfig({ ...base, BURST_LINKS: "shadow" }, { here: dir }), /BURST_LINKS=shadow needs WAVES=shadow/);
-    assert.throws(() => loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: "yes" }, { here: dir }), /BURST_LINKS="yes" must be one of off, shadow, on/);
-    assert.throws(() => loadConfig({ ...base, WAVES: "shadow", BURST_LINKS: "on", BURST_MIN_CREATORS: "1", BURST_WINDOW_S: "30" }, { here: dir }), (e) => e.message.includes("BURST_MIN_CREATORS") && e.message.includes("BURST_WINDOW_S"));
+    assert.throws(() => loadConfig({ ...base, BURST_LINKS: "yes" }, { here: dir }), /BURST_LINKS="yes" must be one of off, shadow, on/);
+    assert.throws(() => loadConfig({ ...base, BURST_LINKS: "on", BURST_MIN_CREATORS: "1", BURST_WINDOW_S: "30" }, { here: dir }), (e) => e.message.includes("BURST_MIN_CREATORS") && e.message.includes("BURST_WINDOW_S"));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -315,16 +337,30 @@ test("trend gate config: off by default; TREND_GATE_PER_HOUR defaults to 60 and 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("batched first reads config: off by default; the batch model, size, its own price (both or neither) and the careful-read limits parsed with bounds", () => {
+test("trend rejudge config (TREND_REJUDGE): off by default; mode, launches remembered, episodes and idle time parsed with bounds", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    const d = loadConfig(base, { here: dir }).trendGate.rejudge;
+    assert.deepEqual([d.mode, d.mints, d.episodes, d.idleS, d.maxTrades], ["off", 50_000, 2_000, 120, 500]);
+    const s = loadConfig({ ...base, TREND_REJUDGE: "shadow", TREND_REJUDGE_MINTS: "20000", TREND_REJUDGE_EPISODES: "500", TREND_REJUDGE_IDLE_S: "90" }, { here: dir }).trendGate.rejudge;
+    assert.deepEqual([s.mode, s.mints, s.episodes, s.idleS], ["shadow", 20_000, 500, 90]);
+    assert.equal(loadConfig({ ...base, TREND_REJUDGE: "on" }, { here: dir }).trendGate.rejudge.mode, "on");
+    assert.throws(() => loadConfig({ ...base, TREND_REJUDGE: "maybe" }, { here: dir }), (e) => e.message.includes("TREND_REJUDGE"));
+    assert.throws(() => loadConfig({ ...base, TREND_REJUDGE_MINTS: "999", TREND_REJUDGE_IDLE_S: "5" }, { here: dir }), (e) => e.message.includes("TREND_REJUDGE_MINTS") && e.message.includes("TREND_REJUDGE_IDLE_S"));
+    assert.throws(() => loadConfig({ ...base, TREND_REJUDGE_MINTS: "200001" }, { here: dir }), (e) => e.message.includes("TREND_REJUDGE_MINTS"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("batched first reads config: off by default; the size and the careful-read limits parsed with bounds (no model or price of their own)", () => {
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
     assert.deepEqual(loadConfig(base, { here: dir }).narrTags.batch, BATCH_OFF);
-    const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_BATCH_MODEL: "claude-sonnet-5-5", NARRATIVE_BATCH_SIZE: "12", NARRATIVE_BATCH_IN_USD_PER_M: "2", NARRATIVE_BATCH_OUT_USD_PER_M: "10", NARRATIVE_CAREFUL_BUYERS: "40", NARRATIVE_CAREFUL_AFTER_S: "300", NARRATIVE_CAREFUL_SHARE: "0.25", NARRATIVE_IN_USD_PER_M: "3", NARRATIVE_OUT_USD_PER_M: "15" }, { here: dir });
-    assert.deepEqual(c.narrTags.batch, { on: true, model: "claude-sonnet-5-5", size: 12, inUsdPerM: 2, outUsdPerM: 10, carefulBuyers: 40, carefulAfterS: 300, carefulShare: 0.25 });
-    assert.deepEqual([c.narrTags.inUsdPerM, c.narrTags.outUsdPerM], [3, 15], "the careful model's price stays its own");
+    const c = loadConfig({ ...base, NARRATIVES: "on", NARRATIVE_BATCH: "on", NARRATIVE_BATCH_SIZE: "12", NARRATIVE_CAREFUL_BUYERS: "40", NARRATIVE_CAREFUL_AFTER_S: "300" }, { here: dir });
+    assert.deepEqual(c.narrTags.batch, { on: true, size: 12, carefulBuyers: 40, carefulAfterS: 300 });
     assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH: "yes" }, { here: dir }), /NARRATIVE_BATCH="yes" must be one of off, on/);
-    assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH_SIZE: "21", NARRATIVE_CAREFUL_SHARE: "2", NARRATIVE_BATCH_IN_USD_PER_M: "1" }, { here: dir }), (e) => ["NARRATIVE_BATCH_SIZE", "NARRATIVE_CAREFUL_SHARE", "NARRATIVE_BATCH_IN_USD_PER_M and NARRATIVE_BATCH_OUT_USD_PER_M must be set together"].every((k) => e.message.includes(k)));
+    assert.throws(() => loadConfig({ ...base, NARRATIVE_BATCH_SIZE: "21", NARRATIVE_CAREFUL_BUYERS: "0" }, { here: dir }), (e) => ["NARRATIVE_BATCH_SIZE", "NARRATIVE_CAREFUL_BUYERS"].every((k) => e.message.includes(k)));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -348,15 +384,13 @@ test("quorum config: NARRATIVE_QUORUM off by default, on only beside NARRATIVE_B
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("local model config: NARRATIVE_LOCAL off by default; fallback or on beside NARRATIVES=on; a loopback URL only, the context in range", () => {
+test("local model config: on with NARRATIVES=on (the only model path); fallback and off read as on; a loopback URL only, the context in range", () => {
   const dir = tmp();
   try {
     const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") }, on = { ...base, NARRATIVES: "on" };
     assert.deepEqual(loadConfig(base, { here: dir }).narrTags.local, LOCAL_OFF);
-    assert.deepEqual(loadConfig(on, { here: dir }).narrTags.local, LOCAL_OFF);
-    for (const mode of ["fallback", "on"]) assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: mode }, { here: dir }).narrTags.local.mode, mode);
-    // on needs no key file: the tagger may run with no Anthropic key at all (lib/narrtags.mjs checks the rest)
-    assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: "on" }, { here: dir }).narrTags.keyFile, null);
+    assert.deepEqual(loadConfig(on, { here: dir }).narrTags.local, LOCAL_ON);
+    for (const mode of ["fallback", "on", "off"]) assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL: mode }, { here: dir }).narrTags.local.mode, "on");
     const c = loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_URL: "http://localhost:11500/", NARRATIVE_LOCAL_MODEL: "qwen3.5:9b", NARRATIVE_LOCAL_CTX: "8192", NARRATIVE_LOCAL_TIMEOUT_MS: "60000" }, { here: dir }).narrTags.local;
     assert.deepEqual(c, { mode: "on", api: "ollama", tune: false, url: "http://localhost:11500", model: "qwen3.5:9b", numCtx: 8192, timeoutMs: 60000 });
     // NARRATIVE_LOCAL_API=openai: llama-server's default URL, tuning on unless NARRATIVE_LOCAL_TUNE=off; ollama never tunes
@@ -370,13 +404,13 @@ test("local model config: NARRATIVE_LOCAL off by default; fallback or on beside 
     assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_URL: "http://127.0.0.1:9000" }, { here: dir }).narrTags.local.url, "http://127.0.0.1:9000");
     assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_API: "vllm" }, { here: dir }), /NARRATIVE_LOCAL_API="vllm" must be one of ollama, openai/);
     assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_TUNE: "yes" }, { here: dir }), /NARRATIVE_LOCAL_TUNE="yes" must be one of on, off/);
-    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_URL: "http://192.168.1.5:8090" }, { here: dir }), /NARRATIVE_LOCAL_URL must be an http\(s\) URL on this machine/);
+    assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_API: "openai", NARRATIVE_LOCAL_URL: "http://192.168.1.5:8090" }, { here: dir }), /NARRATIVE_LOCAL_URL must be an http\(s\) URL on a loopback host/);
     assert.equal(loadConfig({ ...on, NARRATIVE_LOCAL_URL: "http://[::1]:11434" }, { here: dir }).narrTags.local.url, "http://[::1]:11434");
     assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL: "yes" }, { here: dir }), /NARRATIVE_LOCAL="yes" must be one of off, fallback, on/);
     assert.throws(() => loadConfig({ ...base, NARRATIVE_LOCAL: "fallback" }, { here: dir }), /NARRATIVE_LOCAL=fallback needs NARRATIVES=on/);
-    // coin text never leaves the machine this way: any other host, a path, credentials or another scheme are refused
+    // a loopback host only (a server on this machine, or a tunnel's local end): any other host, a path, credentials or another scheme are refused
     for (const u of ["http://192.168.1.5:11434", "https://ollama.example.com", "http://127.0.0.2:11434", "http://localhost.example.com", "ftp://127.0.0.1", "http://127.0.0.1:11434/api", "http://user:pw@127.0.0.1:11434", "not a url"]) {
-      assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_URL: u }, { here: dir }), /NARRATIVE_LOCAL_URL must be an http\(s\) URL on this machine/, u);
+      assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL: "on", NARRATIVE_LOCAL_URL: u }, { here: dir }), /NARRATIVE_LOCAL_URL must be an http\(s\) URL on a loopback host/, u);
     }
     for (const n of ["2047", "131073", "16384.5", "x"]) assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_CTX: n }, { here: dir }), /NARRATIVE_LOCAL_CTX/, n);
     assert.throws(() => loadConfig({ ...on, NARRATIVE_LOCAL_TIMEOUT_MS: "10" }, { here: dir }), /NARRATIVE_LOCAL_TIMEOUT_MS/);
@@ -515,5 +549,31 @@ test("WAVE_THEMES: off by default, shadow and on, anything else refused; WAVE_BA
     // WAVE_BASES: comma-separated symbols, blanks dropped, spelling kept (compared in upper case by lib/themes.mjs)
     assert.deepEqual(loadConfig({ ...base, WAVE_THEMES: "shadow", WAVE_BASES: " jup, ,Bonk " }, { here: dir }).waveThemes, { mode: "shadow", bases: ["jup", "Bonk"] });
     assert.throws(() => loadConfig({ ...base, WAVE_THEMES: "yes" }, { here: dir }), /WAVE_THEMES="yes" must be one of off, shadow, on/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("STORY_INDEX: off by default; shadow and on accepted (on runs as shadow in index.mjs), anything else refused; its limits", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).storyIndex, { mode: "off", keepDays: 7, maxRows: 500_000, recentH: 6, chapterH: 6, borrowedPost: "on" });
+    for (const mode of ["shadow", "on", "off"]) assert.equal(loadConfig({ ...base, STORY_INDEX: mode }, { here: dir }).storyIndex.mode, mode);
+    assert.deepEqual(loadConfig({ ...base, STORY_INDEX: "shadow", STORY_INDEX_KEEP_DAYS: "3", STORY_INDEX_MAX_ROWS: "100000", STORY_INDEX_RECENT_H: "12", STORY_INDEX_CHAPTER_H: "4" }, { here: dir }).storyIndex, { mode: "shadow", keepDays: 3, maxRows: 100_000, recentH: 12, chapterH: 4, borrowedPost: "on" });
+    assert.throws(() => loadConfig({ ...base, STORY_INDEX: "yes" }, { here: dir }), /STORY_INDEX="yes" must be one of off, shadow, on/);
+    assert.throws(() => loadConfig({ ...base, STORY_INDEX_KEEP_DAYS: "0" }, { here: dir }), /STORY_INDEX_KEEP_DAYS/);
+    assert.throws(() => loadConfig({ ...base, STORY_INDEX_MAX_ROWS: "10" }, { here: dir }), /STORY_INDEX_MAX_ROWS/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("OUTCOME_LOG: off by default; shadow accepted, on refused; close at 24 or 72 h; provisional dead thresholds", () => {
+  const dir = tmp();
+  try {
+    const base = { DATA_DIR: join(dir, "data"), META_DIR: join(dir, "meta") };
+    assert.deepEqual(loadConfig(base, { here: dir }).outcomeLog, { mode: "off", keepDays: 90, closeH: 24, maxOpen: 30_000, maxRows: 1_000_000, deadHeldPct: 7, deadQuietMin: 30, deadHolders: 5, selfView: "off", wide: "off" });
+    assert.deepEqual(loadConfig({ ...base, OUTCOME_LOG: "shadow", OUTCOME_LOG_KEEP_DAYS: "30", OUTCOME_LOG_CLOSE_H: "72", OUTCOME_LOG_MAX_OPEN: "5000", OUTCOME_LOG_MAX_ROWS: "200000", OUTCOME_LOG_DEAD_HELD_PCT: "5", OUTCOME_LOG_DEAD_QUIET_MIN: "60", OUTCOME_LOG_DEAD_HOLDERS: "3", OUTCOME_LOG_SELF_VIEW: "on", OUTCOME_LOG_WIDE: "on" }, { here: dir }).outcomeLog,
+      { mode: "shadow", keepDays: 30, closeH: 72, maxOpen: 5_000, maxRows: 200_000, deadHeldPct: 5, deadQuietMin: 60, deadHolders: 3, selfView: "on", wide: "on" });
+    assert.throws(() => loadConfig({ ...base, OUTCOME_LOG: "on" }, { here: dir }), /OUTCOME_LOG="on" must be one of off, shadow/);
+    assert.throws(() => loadConfig({ ...base, OUTCOME_LOG_CLOSE_H: "48" }, { here: dir }), /OUTCOME_LOG_CLOSE_H/);
+    assert.throws(() => loadConfig({ ...base, OUTCOME_LOG_MAX_OPEN: "10" }, { here: dir }), /OUTCOME_LOG_MAX_OPEN/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

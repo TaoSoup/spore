@@ -198,7 +198,7 @@ function world(mints) {
 function reaskRig({ mode = "on", n = 30, claude = null, topics = true } = {}) {
   const clock = fakeClock(T0 * 1000), db = new Db(":memory:"), mints = Array.from({ length: n }, (_, i) => `m${String(i).padStart(2, "0")}`);
   const local = fake((req) => reply({ coins: sentCoins(req).map((c) => ({ n: c.n, topics: [`topic ${c.n}`, "Jewish"] })) }, true));
-  const nt = new NarrTags({ model: world(mints), db, cfg: { on: true, model: "claude-haiku-5-5", dailyUsd: 1, keyFile: null, local: LOCAL_CFG(mode), topics }, clientFactory: claude ?? fake(() => assert.fail("Claude is never asked")), localFactory: local, now: clock.now, later: null, log: quiet });
+  const nt = new NarrTags({ model: world(mints), db, cfg: { on: true, local: LOCAL_CFG(mode), topics }, clientFactory: claude ?? fake(() => assert.fail("only the local model is asked")), localFactory: local, now: clock.now, later: null, log: quiet });
   // stored after the tagger's start (a new database's rows go once with the rules version check)
   for (const m of mints) db.tagSet({ mint: m, narrativeId: null, at: T0 - 600, model: "old", asks: 1, hadPost: true, lineV: 4, line: null });
   for (const m of mints) nt.tagOf(m); // the page build reads every listed coin's answer first
@@ -265,21 +265,16 @@ test("re-ask: at most TOPICS_REASK_PER_HOUR requests in any rolling hour; one at
   assert.equal(nt2.snapshot().topics.empty, TOPICS_REASK_BATCH, "[] stored as an answer");
 });
 
-test("re-ask: only while the local route answers, never Claude: fallback on Claude sends nothing; NARRATIVE_LOCAL off or TOPIC_TAGS off queues nothing; a failed local request puts its coins back", async () => {
-  const claude = fake((req) => reply({ coins: sentCoins(req).map((c) => entry(c.n)) }));
-  const fb = reaskRig({ mode: "fallback", n: 5, claude });
+test("re-ask: only on the local route: fallback (read as on) asks the local model; no route or TOPIC_TAGS off queues nothing; a failed local request puts its coins back", async () => {
+  const other = fake((req) => reply({ coins: sentCoins(req).map((c) => entry(c.n)) }));
+  const fb = reaskRig({ mode: "fallback", n: 5, claude: other });
   for (const m of fb.mints) fb.nt.topicsAsk(m, 1);
-  assert.equal(fb.nt.tp.q.size, 5, "queued: the local route may answer later");
-  assert.equal(await fb.nt.topicsPump(), false);
-  assert.equal(claude.made() + claude.calls.length + fb.local.calls.length, 0, "nothing sent anywhere");
-  await assert.rejects(fb.nt.localRoute.askLocal({ max_tokens: 1, messages: [{ role: "user", content: "x" }] }), (e) => e.notLocal === true);
-  // a local spell (Claude refused the account): now it goes, to the local model
-  fb.nt.localRoute.routing = "local"; fb.nt.localRoute.until = fb.clock.now() + 600_000;
+  assert.equal(fb.nt.tp.q.size, 5);
   assert.equal(await fb.nt.topicsPump(), true);
-  assert.equal(fb.local.calls.length, 1);
-  assert.equal(claude.calls.length, 0, "Claude never");
+  assert.equal(fb.local.calls.length, 1, "the local model, at once");
+  assert.equal(other.calls.length, 0, "a given client factory is not used beside the local route");
   // no local route: nothing queued, nothing sent
-  const off = reaskRig({ mode: "off", n: 3, claude });
+  const off = reaskRig({ mode: "off", n: 3, claude: other });
   for (const m of off.mints) off.nt.topicsAsk(m, 1);
   assert.equal(off.nt.tp.q.size, 0);
   assert.equal(await off.nt.topicsPump(), false);

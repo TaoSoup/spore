@@ -31,7 +31,7 @@ test("siteUrlOf: plain sites are read (http as https); X posts go to the post re
   assert.deepEqual(siteUrlOf("nobodyinc.app/about#team"), { kind: "site", url: "https://nobodyinc.app/about", host: "nobodyinc.app" });
   assert.deepEqual(siteUrlOf("http://www.Ordynals.xyz/"), { kind: "site", url: "https://www.ordynals.xyz/", host: "ordynals.xyz" });
   assert.deepEqual(siteUrlOf("https://x.com/nobodycompany/status/1990000000000000001"), { kind: "xpost" });
-  for (const u of ["https://x.com/nobodycompany", "https://t.me/zoo", "https://www.tiktok.com/@a/video/1", "https://github.com/a/b", "https://pump.fun/coin/abc", "https://dexscreener.com/solana/x"]) assert.equal(siteUrlOf(u).kind, "social", u);
+  for (const u of ["https://x.com/nobodycompany", "https://t.me/zoo", "https://www.tiktok.com/@a/video/1", "https://github.com/a/b", "https://pump.fun/coin/abc", "https://dexscreener.com/solana/x", "https://trade.padre.gg/trade/solana/x", "https://axiom.trade/meme/x", "https://explorer.solana.com/address/x", "https://orb.helius.dev/address/x", "https://solana.fm/address/x", "https://trojan.app/x", "https://bloombot.app/x", "https://www.defined.fi/sol/x", "https://app.meteora.ag/pools/x", "https://photon-sol.tinyastro.io/en/lp/x", "https://info.dextools.io/x"]) assert.equal(siteUrlOf(u).kind, "social", u);
   for (const u of ["https://user:pw@nobodyinc.app/", "https://nobodyinc.app:8443/", "https://127.0.0.1/", "https://[::1]/", "https://2130706433/", "https://0x7f000001/", "https://router.local/", "https://intranet.corp/"]) assert.equal(siteUrlOf(u)?.kind, "refused", u);
   for (const u of [null, "", "soon", "ftp://a.com/", "javascript:alert(1)"]) assert.equal(siteUrlOf(u), null, String(u));
   assert.equal(siteUrlAllowed("http://nobodyinc.app/"), false);

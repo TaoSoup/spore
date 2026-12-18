@@ -37,7 +37,7 @@ function fakeClient(answer = (req) => reply(sentPosts(req).map((p) => good(p.n))
 function lines(o = {}) {
   const clock = o.clock ?? fakeClock(T0 * 1000), db = o.db ?? new Db(":memory:"), log = o.log ?? keeper();
   const client = o.client === undefined ? fakeClient() : o.client;
-  const l = new PostLines({ db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, keyFile: null, ...o.cfg }, on: o.on ?? true, clientFactory: client, now: clock.now, perMin: o.perMin ?? 600, fillMs: o.fillMs ?? 0, log, onResult: o.onResult });
+  const l = new PostLines({ db, cfg: { on: true, ...o.cfg }, on: o.on ?? true, clientFactory: client, now: clock.now, perMin: o.perMin ?? 600, fillMs: o.fillMs ?? 0, log, onResult: o.onResult });
   return { l, clock, db, client, log };
 }
 /** An offer: the default text has more than THIN_WORDS words, so the model is asked. */
@@ -398,12 +398,10 @@ test("off by default: POST_LINES defaults to off; without both switches nothing 
     l.stop();
   }
   assert.equal(new PostLines({ db }).on, false, "no cfg at all is off");
-  // both switches on but no key file, or no price: off, and it says why (never a key)
-  const why = (cfg) => { const log = keeper(); const l = new PostLines({ db, cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, ...cfg }, on: true, log }); return [l.on, log.lines[0]]; };
-  assert.deepEqual(why({ keyFile: null }), [false, "post-lines: POST_LINES=on but NARRATIVE_KEY_FILE is not set; post lines stay off"]);
-  const l = keeper();
-  assert.equal(new PostLines({ db, cfg: { on: true, model: "some-other-model", dailyUsd: 1 }, on: true, clientFactory: fakeClient(), log: l }).on, false);
-  assert.match(l.lines[0], /no price is known for model some-other-model/);
+  // both switches on but no local route (and no test client): off, and it says why; any model name runs (no price list)
+  const log = keeper(), off = new PostLines({ db, cfg: { on: true, keyFile: "ignored.key", dailyUsd: 0 }, on: true, log });
+  assert.deepEqual([off.on, log.lines[0]], [false, "post-lines: POST_LINES=on but the local model's route is missing (NARRATIVE_LOCAL); post lines stay off"]);
+  assert.equal(new PostLines({ db, cfg: { on: true, model: "some-other-model" }, on: true, clientFactory: fakeClient(), log: keeper() }).on, true);
 });
 
 test("announce (Dec 3): stored and told to listeners as the model said, shown on a card exactly as an event; checked like an event", async () => {
@@ -461,8 +459,8 @@ test("a line: offered, asked once, stored by post id and read back from sqlite b
   assert.deepEqual(again.l.lineOf(id(1)), MODEL_LINE);
   assert.equal(again.l.snapshot().lines, 1);
   const s = l.snapshot();
-  assert.deepEqual([s.on, s.rules, s.lines, s.rejected, s.gaveUp, s.thin, s.pending, s.requests, s.requestsToday, s.lastError], [true, 4, 1, 0, 0, 0, 0, 1, 1, null]);
-  assert.ok(s.usdToday > 0 && s.usd > 0);
+  assert.deepEqual([s.on, s.rules, s.lines, s.rejected, s.gaveUp, s.thin, s.pending, s.requests, s.lastError], [true, 4, 1, 0, 0, 0, 0, 1, null]);
+  for (const k of ["usd", "usdToday", "requestsToday", "dailyUsd", "capped", "refusedCap", "cacheUse"]) assert.equal(k in s, false, k);
 });
 
 test("no model call: a post without words, or of 8 words or fewer with no readable quoted post, is the server's; with a quoted post it is asked", async () => {
@@ -702,31 +700,14 @@ test("the line is bounded: at most 500 posts wait; one over that is dropped and 
   assert.deepEqual([MAX_WAITING, l.pending(), l.snapshot().dropped, got.at(-1)], [500, 500, 5, "dropped"]);
 });
 
-test("cap sharing: the tagger's spend counts; a spent ledger blocks every request, and a request's own cost lands in the same ledger", async () => {
+test("no day's cap (the local model costs no money): an old spent ledger row blocks nothing and nothing is booked", async () => {
   const clock = fakeClock(T0 * 1000), db = new Db(":memory:"), day = new Date(clock.now()).toISOString().slice(0, 10);
-  // the tagger (or anyone writing narrative_spend) has used the whole day
-  db.spendAdd(day, { usd: 1, requests: 40 });
-  const { l, client, log } = lines({ clock, db });
+  db.spendAdd(day, { usd: 1, requests: 40 }); // a row from the Claude days
+  const { l, client } = lines({ clock, db, cfg: { dailyUsd: 0 } });
   l.offer(id(1), post());
   await l.pump();
-  assert.deepEqual([client.calls.length, l.lineOf(id(1)), l.pending(), l.capped(), l.snapshot().refusedCap], [0, null, 1, true, 1]);
-  assert.match(log.lines.at(-1), /the day's \$1 is spent/);
-  assert.equal(db.spendGet(day).usd, 1, "a refused request reserves nothing");
-  await l.pump();
-  assert.equal(client.calls.length, 0, "capped: nothing more today");
-  // the next UTC day the post goes out, and its cost is written to the same table the tagger reads
-  clock.t += 86_400_000;
-  await l.pump();
-  const next = new Date(clock.now()).toISOString().slice(0, 10);
-  assert.equal(client.calls.length, 1);
-  const s = db.spendGet(next);
-  assert.equal(s.requests, 1);
-  assert.ok(Math.abs(s.usd - (1000 * 0.10 + 200 * 0.50) / 1e6) < 1e-12, "corrected to the reported usage");
-  // a ledger a hair under the cap: the worst case of one request does not fit
-  const tight = lines({ cfg: { dailyUsd: 0.00001 } });
-  tight.l.offer(id(2), post());
-  await tight.l.pump();
-  assert.equal(tight.client.calls.length, 0);
+  assert.deepEqual([client.calls.length, l.lineOf(id(1)), typeof l.capped], [1, MODEL_LINE, "undefined"]);
+  assert.deepEqual([db.spendGet(day).usd, db.spendGet(day).requests], [1, 40], "nothing booked");
 });
 
 test("a line that fails the checks is asked once more, alone; a second failure stores it as rejected and it is never shown or asked again", async () => {

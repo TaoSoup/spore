@@ -1,7 +1,7 @@
 // Early stories builds (lib/coinrows.mjs #early / #earlyBuild, lib/narrtags.mjs earlyBuyers): while the tagger's reads go
 // to the local model, a coin's 5th distinct wallet with a $1+ buy schedules one rebuild of the stories view a visitor
 // last asked for, as soon as the snapshot may be rebuilt; the page then offers its coins as a visitor's request does.
-// Sells, small buys, repeat wallets, the boot seed and untracked coins never count; on Claude (earlyBuyers 0) nothing is
+// Sells, small buys, repeat wallets, the boot seed and untracked coins never count; with earlyBuyers 0 (no local route) nothing is
 // counted or built; one timer at a time. Fakes only: no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -39,7 +39,7 @@ test("the 5th distinct $1+ buyer schedules one early build of the view last aske
   assert.equal(rows.snapshot().early.triggers, 2);
 });
 
-test("untracked coins never trigger; on Claude (earlyBuyers 0) nothing is counted, and a build due when Claude is back is skipped", () => {
+test("untracked coins never trigger; with earlyBuyers 0 (no local route) nothing is counted, and a build due once it drops to 0 is skipped", () => {
   const a = rowsWith();
   for (const u of ["a", "b", "c", "d", "e"]) a.buy("untracked", u);
   assert.equal(a.timers.length, 0);
@@ -51,31 +51,31 @@ test("untracked coins never trigger; on Claude (earlyBuyers 0) nothing is counte
   const c = rowsWith();
   for (const u of ["a", "b", "c", "d", "e"]) c.buy("m1", u);
   let need = 0;
-  c.narr.earlyBuyers = () => need; // Claude answers again before the timer fires
+  c.narr.earlyBuyers = () => need; // the tagger stops (or loses its route) before the timer fires
   c.fire();
-  assert.equal(c.rows.snapshot().early.builds, 0, "no build once Claude reads again");
+  assert.equal(c.rows.snapshot().early.builds, 0, "no build once early offers are off");
 });
 
-test("past the hour a coin counts afresh; stopStoryGate clears the timer and the counts", () => {
+test("past the hour a coin counts afresh; stopTimers clears the timer and the counts", () => {
   const { rows, timers, buy, fire } = rowsWith();
   for (const u of ["a", "b", "c", "d", "e"]) buy("m1", u);
   fire();
   for (const u of ["a", "b", "c", "d", "e"]) buy("m1", u, { time: T0 - 10 + HOLD_S });
   assert.equal(timers.length, 1, "a new hour, a new trigger");
-  rows.stopStoryGate();
+  rows.stopTimers();
   assert.equal(rows.earlyTimer, null);
   assert.equal(rows.snapshot().early.counting, 0);
   assert.ok(EARLY_MAX >= 1000);
 });
 
-test("NarrTags: earlyBuyers is PAGE_MIN_BUYERS only while reads go to the local model", async () => {
+test("NarrTags: earlyBuyers is PAGE_MIN_BUYERS while reads go to the local model (on, or fallback read as on); a test client without a route never", async () => {
   const LOCAL_CFG = (mode) => ({ mode, url: "http://127.0.0.1:11434", model: "gemma4:12b", numCtx: 16384, timeoutMs: 120000 });
   const model = { coins: new Map(), mints: new Map(), meta: new Map(), nameOf: () => ({ name: null, symbol: null }), metaFor: () => null };
-  const mk = (mode) => new NarrTags({ model, db: new Db(":memory:"), cfg: { on: true, model: DEFAULT_MODEL, dailyUsd: 1, keyFile: null, local: LOCAL_CFG(mode) }, clientFactory: async () => ({ messages: { create: async () => null } }), localFactory: async () => ({ messages: { create: async () => null } }), now: fakeClock(T0 * 1000).now, later: null, log: quiet });
+  const mk = (mode) => new NarrTags({ model, db: new Db(":memory:"), cfg: { on: true, local: LOCAL_CFG(mode) }, clientFactory: async () => ({ messages: { create: async () => null } }), localFactory: async () => ({ messages: { create: async () => null } }), now: fakeClock(T0 * 1000).now, later: null, log: quiet });
   const on = mk("on"), off = mk("off"), fb = mk("fallback");
   assert.equal(on.earlyBuyers(), PAGE_MIN_BUYERS);
-  assert.equal(off.earlyBuyers(), 0, "Claude only: never");
-  assert.equal(fb.earlyBuyers(), 0, "fallback while Claude has not refused: never");
+  assert.equal(off.earlyBuyers(), 0, "no local route (a test's own client): never");
+  assert.equal(fb.earlyBuyers(), PAGE_MIN_BUYERS, "fallback is the local route too");
   on.stop();
   assert.equal(on.earlyBuyers(), 0, "stopped: never");
   for (const t of [off, fb]) t.stop();

@@ -7,7 +7,6 @@ import assert from "node:assert/strict";
 import { burstStems, textStems, stemOf, stemOk, shortStemOk, affixCarrier, stemShare, stemForms, shownWord, nameWords, BurstBook, burstLabels, BURST_LINK_DEFAULTS } from "../lib/burst-links.mjs";
 import { WordBursts } from "../lib/word-bursts.mjs";
 import { Baseline } from "../lib/name-counts.mjs";
-import { burstHeader } from "../lib/coin-lines.mjs";
 
 const NOW_S = 1_770_000_000;
 const stems = (name, symbol, vocab = null) => burstStems(name, symbol, vocab).map((x) => x.stem);
@@ -194,13 +193,11 @@ test("burstLabels: two name carriers of two deployers make a label, text carrier
   assert.equal(burstLabels(args(live, { bursts: [] })).labels.length, 0);
 });
 
-test("a burst card's header before any read: counts only, the word as written as subject (else the stem); a crude word is shown like any other", () => {
-  assert.equal(burstHeader({ stem: "trend", word: "trending", named: 4, deployers: 4, spanS: 60 }).subject, "trending");
-  assert.equal(burstHeader({ stem: "shit", word: "shitty", named: 4, deployers: 4 }, { flag: () => true }).subject, "shitty", "no word check, a `flag` option is ignored");
-  assert.deepEqual(burstHeader({ stem: "stock", named: 8, deployers: 8, spanS: 540 }), { subject: "stock", happened: "8 new coins named for this word within 9 min, from 8 deployers", kind: "thin", by: "server", quote: false, chips: ["burst"] });
-  assert.equal(burstHeader({ stem: "stock", named: 3, deployers: 1, spanS: null }).happened, "3 new coins named for this word");
-  assert.equal(burstHeader({ stem: "stock", named: 1, deployers: 1 }), null);
-  assert.equal(burstHeader({ stem: "retard", named: 5, deployers: 5 }).subject, "retard");
+test("no counted header for a burst card (owner, Dec 18): burstHeader is gone", async () => {
+  const m = await import("../lib/coin-lines.mjs");
+  assert.equal(m.burstHeader, undefined);
+  assert.equal(m.twinHeader, undefined);
+  assert.equal(m.noStoryMany, undefined);
 });
 
 // ---------------------------------------------------------------- live fixes of Nov 29 (before BURST_LINKS=on)

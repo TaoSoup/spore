@@ -135,23 +135,6 @@ export function baselineOf(rows, nowS) {
   return { ratio: median(ratios), n: ratios.length, firstAt, peak30 };
 }
 
-/**
- * A story's 30-minute normal for the story gate (lib/story-gate.mjs lift): the median of its buyers summed over the 48
- * whole 30-minute windows of the 24 h before the last 30 minutes (window j: buckets K-6j-5 .. K-6j for j = 1..48, a
- * missing row a 0), counting only windows whose 6 buckets the site row shows were seen (a restart's hole is no quiet).
- * `{ median, windows }`; median null under 12 windows (6 h). Same units as the last 30 minutes' sum (S.att.last30).
- */
-export function baseline30Of(rows, K, seen) {
-  const byK = new Map();
-  for (const r of rows) byK.set(Math.floor(r.t / BUCKET_S), fin(r.buyers) ? r.buyers : 0);
-  const sums = [];
-  for (let j = 1; j <= 48; j++) {
-    let sum = 0, ok = true;
-    for (let k = K - 6 * j - 5; k <= K - 6 * j; k++) { if (!seen.has(k)) { ok = false; break; } sum += byK.get(k) ?? 0; }
-    if (ok) sums.push(sum);
-  }
-  return { median: sums.length >= 12 ? median(sums) : null, windows: sums.length };
-}
 
 /** Buckets in a story header's sparkline (3 h of 5 minutes). */
 export const SPARK_N = 36;
@@ -673,21 +656,11 @@ export class Attention {
       if (S.fill || (h >= MIN_HOUR_BUYERS && fin(first) && nowS - first >= MIN_HISTORY_S && nowMs - S.baseAt >= BASE_REFRESH_MS)) due.push([S, h]);
     }
     due.sort((x, y) => y[1] - x[1]);
-    // the buckets the site row shows seen in the last 25 h, read once a close that has baselines due (the 30-min normal)
-    let seen24 = null;
-    const seenDay = () => {
-      if (seen24) return seen24;
-      seen24 = new Set();
-      try { for (const r of db.storyRows(SITE_KEY, T - 25 * 3600, 320)) if (!(r.flags & PARTIAL)) seen24.add(Math.floor(r.t / BUCKET_S)); } catch { /* none seen: no normal */ }
-      for (const k of this.seen) seen24.add(k);
-      return seen24;
-    };
     for (const [S] of due.slice(0, BASE_PER_CLOSE)) {
       yield st;
       let rs = [];
       try { rs = db.storyBaseRows(S.key, nowS - KEEP_S, SERIES_ROWS + 16); } catch { rs = []; }
       S.base = baselineOf(rs, nowS); S.baseAt = nowMs; this.stats.baselines++;
-      if (this.gate30) S.base30 = baseline30Of(rs, K, seenDay()); // only while the story gate runs (index.mjs sets it)
       if (S.base.peak30 > S.peak30) S.peak30 = S.base.peak30;
       if (S.fill) {
         const have = new Set(S.hist.map((x) => x.k));
@@ -940,41 +913,6 @@ export class Attention {
       spark = sparkOf([...sum].map(([k, b]) => ({ k, b })), lastK >= nowK - 2 ? lastK : nowK - 1);
     }
     return { att, start, spark };
-  }
-
-  /**
-   * The story gate's lift inputs for `key` (lib/story-gate.mjs), from memory: `{ last30, base30, old }` (the buyers of its
-   * last 6 closed buckets summed, its 30-min normal or null, whether it is 6 h old or more), or null for a story this
-   * close has no fresh state for.
-   */
-  liftOf(key, nowS = this.#nowS()) {
-    const S = this.stories.get(key), att = S?.att;
-    if (!att || att.k < Math.floor(nowS / BUCKET_S) - 2) return null;
-    // `old`: first buyers 6 h ago or more, so a missing normal is unknown (not computed yet, or too few seen windows),
-    // never "no history"; a younger story is set against the floor
-    const first = S.start?.firstBuyersAt;
-    return { last30: att.last30, base30: S.base30?.median ?? null, old: !fin(first) || nowS - first >= MIN_HISTORY_S };
-  }
-
-  /**
-   * The story gate's lift inputs for a card of two or more stories (lib/stories.mjs `keys`, as cardAttention sums
-   * them, and like it: only keys with a series of their own, parseStoryKey; a "t:" subject key is no series, and its
-   * coins are also filed under their own keys, so a subject card is the caller's to leave to liftOf): its members' liftOf summed. `last30` the fresh members' sum; `base30` their normals summed, a member under
-   * 6 h old with none counting 0, null when an older member's normal is not known; `old` when any member is. null when
-   * no member has fresh state. One key: liftOf.
-   */
-  liftOfKeys(keys, nowS = this.#nowS()) {
-    const ks = [...new Set((keys ?? []).filter((k) => typeof k === "string" && parseStoryKey(k) != null))];
-    if (ks.length <= 1) return ks.length ? this.liftOf(ks[0], nowS) : null;
-    const ms = ks.map((k) => this.liftOf(k, nowS)).filter(Boolean);
-    if (!ms.length) return null;
-    let last30 = 0, base30 = 0, known = true, old = false;
-    for (const L of ms) {
-      if (fin(L.last30)) last30 += L.last30;
-      if (L.old) old = true;
-      if (fin(L.base30)) base30 += L.base30; else if (L.old) known = false;
-    }
-    return { last30, base30: known ? base30 : null, old };
   }
 
   /**

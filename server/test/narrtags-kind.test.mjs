@@ -21,6 +21,9 @@ import { groupStories } from "../lib/stories.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
+import { splitModels } from "./helpers/roles.mjs";
+/** A tagger whose first reads name DEFAULT_MODEL and careful reads cfg.model, so the fake client can tell them apart. */
+const NT = (o) => splitModels(new NarrTags(o));
 
 const NO_LINE = { subject: "", happened: "", keys: [] };
 const sentCoins = (req) => JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
@@ -239,7 +242,7 @@ function quorumScene({ kind = true, answer }) {
     if (role === "A") body.group = { same_story: [], line: NO_LINE };
     return { stop_reason: "end_turn", content: [{ type: "text", text: JSON.stringify(body) }], usage: { input_tokens: 1000, output_tokens: 200 } };
   } } });
-  const t = new NarrTags({ model: m, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, kind, batch: { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 }, quorum: { on: true } }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t = NT({ model: m, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, kind, batch: { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 }, quorum: { on: true } }, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   db.narrAdd({ title: "moo deng the hippo", theme: "animals", key: titleKey("moo deng the hippo"), at: T0 - 100 });
   const of = (role) => calls.filter((c) => c.role === role).map((c) => c.req);
   return { t, db, clock, of };

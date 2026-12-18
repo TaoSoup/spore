@@ -663,21 +663,24 @@ test("21. links, pure: the last t.co code of a text; only an https x.com / twitt
   const own = "2125166956370186626", q = "2125000000000000001";
   for (const url of [`https://x.com/someone/status/${q}`, `https://twitter.com/someone/status/${q}`, `https://www.twitter.com/someone/statuses/${q}`, `https://mobile.x.com/i/status/${q}`, `https://x.com/i/web/status/${q}?s=20`, `https://twitter.com/someone/status/${q}/`]) assert.deepEqual(classifyTarget(url, own), { kind: "post", id: q }, url);
   // not a post: http, another host, a look-alike host, userinfo, a port, an id that is no id, the post's own pictures
-  assert.deepEqual(classifyTarget(`http://x.com/someone/status/${q}`, own), { kind: "website", host: "x.com" }, "only https is a post");
-  assert.deepEqual(classifyTarget(`https://x.com.evil.example/someone/status/${q}`, own), { kind: "website", host: "x.com.evil.example" });
-  assert.deepEqual(classifyTarget(`https://evil.example/x.com/someone/status/${q}`, own), { kind: "website", host: "evil.example" });
-  assert.deepEqual(classifyTarget(`https://user:pw@x.com/someone/status/${q}`, own), { kind: "website", host: "x.com" });
-  assert.deepEqual(classifyTarget(`https://x.com:8443/someone/status/${q}`, own), { kind: "website", host: "x.com" });
-  assert.deepEqual(classifyTarget("https://x.com/someone/status/12abc", own), { kind: "website", host: "x.com" });
-  assert.deepEqual(classifyTarget("https://x.com/someone", own), { kind: "website", host: "x.com" });
+  assert.deepEqual(classifyTarget(`http://x.com/someone/status/${q}`, own), { kind: "website", host: "x.com", url: `x.com/someone/status/${q}` }, "only https is a post");
+  assert.deepEqual(classifyTarget(`https://x.com.evil.example/someone/status/${q}`, own), { kind: "website", host: "x.com.evil.example", url: `x.com.evil.example/someone/status/${q}` });
+  assert.deepEqual(classifyTarget(`https://evil.example/x.com/someone/status/${q}`, own), { kind: "website", host: "evil.example", url: `evil.example/x.com/someone/status/${q}` });
+  assert.deepEqual(classifyTarget(`https://user:pw@x.com/someone/status/${q}`, own), { kind: "website", host: "x.com", url: `x.com/someone/status/${q}` }, "no user or password in the label");
+  assert.deepEqual(classifyTarget(`https://x.com:8443/someone/status/${q}`, own), { kind: "website", host: "x.com", url: `x.com/someone/status/${q}` });
+  assert.deepEqual(classifyTarget("https://x.com/someone/status/12abc", own), { kind: "website", host: "x.com", url: "x.com/someone/status/12abc" });
+  assert.deepEqual(classifyTarget("https://x.com/someone", own), { kind: "website", host: "x.com", url: "x.com/someone" });
   assert.deepEqual(classifyTarget(`https://twitter.com/someone/status/${own}/photo/1`, own), { kind: "picture", host: "twitter.com" });
   assert.deepEqual(classifyTarget(`https://x.com/other/status/${q}/video/1`, own), { kind: "picture", host: "x.com" });
   assert.deepEqual(classifyTarget(`https://x.com/someone/status/${own}`, own), { kind: "picture", host: "x.com" }, "the post's own address is no quoted post");
   assert.deepEqual(classifyTarget("https://pic.twitter.com/NOfAoq90Wx", own), { kind: "picture", host: "pic.twitter.com" });
-  assert.deepEqual(classifyTarget("https://x.com/i/article/2125674407465246720", own), { kind: "article", host: "x.com" });
-  assert.deepEqual(classifyTarget("https://x.com/someone/article/2125674407465246720", own), { kind: "article", host: "x.com" });
-  assert.deepEqual(classifyTarget("https://liquidponzi.fun/", own), { kind: "website", host: "liquidponzi.fun" });
-  assert.deepEqual(classifyTarget("https://WWW.Reddit.com./r/dogelore/comments/x", own), { kind: "website", host: "www.reddit.com" });
+  assert.deepEqual(classifyTarget("https://x.com/i/article/2125674407465246720", own), { kind: "article", host: "x.com", url: "x.com/i/article/2125674407465246720" });
+  assert.deepEqual(classifyTarget("https://x.com/someone/article/2125674407465246720", own), { kind: "article", host: "x.com", url: "x.com/someone/article/2125674407465246720" });
+  assert.deepEqual(classifyTarget("https://liquidponzi.fun/", own), { kind: "website", host: "liquidponzi.fun", url: "liquidponzi.fun/" });
+  assert.deepEqual(classifyTarget("https://WWW.Reddit.com./r/dogelore/comments/x", own), { kind: "website", host: "www.reddit.com", url: "reddit.com/r/dogelore/comments/x" });
+  // STORY_INDEX: the url label drops utm_* parameters and the fragment, keeps the rest of the query, and is capped
+  assert.equal(classifyTarget("https://news.example/a/b/?utm_source=x&id=3&UTM_medium=y#top", own).url, "news.example/a/b?id=3");
+  assert.equal(classifyTarget(`https://news.example/${"p".repeat(400)}`, own).url.length, 300);
   assert.equal(classifyTarget(`https://${"a".repeat(60)}.${"b".repeat(60)}.example/`, own).host.length, 80);
   for (const bad of ["/someone/status/1", "javascript:alert(1)", "file:///etc/passwd", "ftp://x.com/a", "data:text/html,x", "", null, undefined, 7, `https://x.com/${"a".repeat(3000)}`]) assert.equal(classifyTarget(bad, own), null, String(bad).slice(0, 30));
 });
@@ -895,7 +898,9 @@ test("28. a restart keeps what the links led to; the prune drops a link row with
   a.x.want(P); a.x.want(S); await a.x.idle();
   a.x.quoteOf(P); a.x.quoteOf(S); await a.x.idle();
   assert.equal(a.calls.length, 5);
-  assert.deepEqual(db.linkGet(P), { postId: P, kind: "post", toId: Q, host: null, tries: 1, nextTryAt: 0, at: db.linkGet(P).at });
+  assert.deepEqual(db.linkGet(P), { postId: P, kind: "post", toId: Q, host: null, url: null, tries: 1, nextTryAt: 0, at: db.linkGet(P).at });
+  assert.equal(db.linkGet(S).url, "example.org/a", "an article's or website's address is kept as a label (STORY_INDEX)");
+  assert.equal(a.x.linkOf(S).url, "example.org/a");
   assert.deepEqual([db.linkGet(S).kind, db.linkGet(S).host, db.linkCount()], ["website", "example.org", 2]);
   a.x.stop();
   const b = world();
@@ -1071,7 +1076,7 @@ test("34. X_LINE off behaves as before: the same requests at the same times and 
   assert.ok(line.longestSliceMs < 50);
 });
 
-test("35. addLinked (HEADER_NOW): told (postId, kind, toId) once a link is read and stored, before the quoted post is asked for; a failed read tells nothing; a listener that throws is logged", async () => {
+test("35. addLinked (HEADER_NOW, STORY_INDEX): told (postId, kind, toId, url) once a link is read and stored, before the quoted post is asked for; a failed read tells nothing; a listener that throws is logged", async () => {
   const P = idAt(3600, 1), Q = idAt(86_400, 2), R = idAt(7200, 3);
   const w = linkWorld({ posts: { [P]: { handle: "poster", text: `Sending 10%${tco("Ig0v1Mdtkc")}` }, [Q]: { handle: "quoted", text: "A perp whale outdid Rasmr" }, [R]: { handle: "r", text: `look${tco("Bad0000000")}` } }, links: { Ig0v1Mdtkc: `https://twitter.com/quoted/status/${Q}` } });
   const { x } = w, told = [];
@@ -1079,7 +1084,7 @@ test("35. addLinked (HEADER_NOW): told (postId, kind, toId) once a link is read 
   const off = x.addLinked((...a) => told.push([...a, x.peek(Q)?.state ?? null]));
   x.want(P); x.want(R); await x.idle();
   x.wantLink(P); x.wantLink(R); await x.idle();
-  assert.deepEqual(told, [[P, "post", Q, null]], "told before the quoted post is stored; the failed link of R tells nothing");
+  assert.deepEqual(told, [[P, "post", Q, null, null]], "told before the quoted post is stored; the failed link of R tells nothing");
   assert.equal(x.peek(Q).state, "ok");
   off();
   assert.equal(x.linkedListeners.length, 1);

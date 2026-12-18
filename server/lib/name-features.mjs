@@ -1,4 +1,4 @@
-// Name features for the name waves (lib/waves.mjs, WAVES=shadow): what a launch's name and symbol are made of, in one
+// Name features of every launch (the launch ring, lib/launch-ring.mjs, and the name counts): what a launch's name and symbol are made of, in one
 // namespace. A feature is a lower-case run of letters and digits; how it was carried is a label, not another feature:
 //  - "w": a whole word of the name;
 //  - "p": a camelCase part of a name word ("HarryMas" → harry, mas), taken before lower-casing, which words() loses;
@@ -7,7 +7,7 @@
 //    ("jensen") are counted by the same test. A word with its own history is a word, not a formation: "Christmas" never
 //    splits into christ + mas (critique fix B), and "Thomas" never does either ("tho" is not a known token);
 //  - "y" (rules v2): a whole word that comes only from the symbol, not from any word or camelCase part of the name. It is
-//    the weakest carriage, so a feature the name carries keeps "w"/"p"/"s"; lib/waves.mjs offers a "y" carrier as a
+//    the weakest carriage, so a feature the name carries keeps "w"/"p"/"s"; the retired name waves offered a "y" carrier as a
 //    candidate but never counts it toward a formation and never lets it join by name alone (a ticker such as "URCOIN"
 //    on a coin named something else is another story). Symbol words are not split (v2): a cut of a ticker would be a
 //    symbol-only carriage too.
@@ -183,7 +183,7 @@ export function parseFeats(text) {
 }
 
 /**
- * Launch features stored under rules v1 (wave_launches), read as v2 (lib/waves.mjs #restore): v1 labelled symbol words
+ * Launch features stored under rules v1 (wave_launches), read as v2 (lib/launch-ring.mjs #restore): v1 labelled symbol words
  * "w" and split them, so a "w" feature that is not a lower-cased word or camelCase part of `name` becomes "y", and an
  * "s" feature whose word (the feature and its other side, in either order) is not a word of `name` goes; so do both
  * halves of a v1 grammar-suffix cut (the word is stem + ending with the ending in SUFFIXES), which v2's bestCut refuses.

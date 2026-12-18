@@ -159,6 +159,27 @@ export function linkCodeOf(text) {
 /** Whether a post's text shows attached media ("pic.twitter.com/…" is what the embed writes for a picture or a video). */
 export const hasPicture = (text) => typeof text === "string" && PIC_RE.test(text);
 
+/** Longest url label kept (post_links.url, STORY_INDEX's u: keys). */
+export const URL_LABEL_MAX = 300;
+/**
+ * An address as a label (STORY_INDEX: "same article"): host (lower case, no "www.", no trailing dot) + path (one trailing
+ * "/" dropped, "/" alone kept) + query without utm_* parameters; no scheme, user, port or fragment; at most URL_LABEL_MAX
+ * characters. Never fetched. `u` a URL or a string; null for anything that is no http(s) address.
+ */
+export function urlLabelOf(u) {
+  if (typeof u === "string") { if (!u || u.length > 2048) return null; try { u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(u) ? u : `https://${u}`); } catch { return null; } }
+  if (!(u instanceof URL) || (u.protocol !== "https:" && u.protocol !== "http:")) return null;
+  let host = u.hostname.toLowerCase();
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  if (host.startsWith("www.")) host = host.slice(4);
+  if (!host) return null;
+  let path = u.pathname || "/";
+  if (path.length > 1 && path.endsWith("/")) path = path.slice(0, -1);
+  const kept = [...u.searchParams].filter(([k]) => !/^utm_/i.test(k));
+  const query = kept.length ? `?${new URLSearchParams(kept).toString()}` : "";
+  return `${host}${path}${query}`.slice(0, URL_LABEL_MAX);
+}
+
 /**
  * What a redirect's Location leads to, read from the URL alone (nothing is fetched): `{ kind: "post", id }` for an
  * https x.com / twitter.com link to a post (`<handle>/status/<digits>`, `i/status/<digits>`, `i/web/status/<digits>`)
@@ -166,6 +187,7 @@ export const hasPicture = (text) => typeof text === "string" && PIC_RE.test(text
  * post's own link; `{ kind: "article", host }` for an article on X; `{ kind: "website", host }` for any other http(s)
  * address (an http link to a post included: only https is accepted as a post); null for anything that is no absolute
  * http(s) URL. `host` is the address's host name, lower case, at most 80 characters: a label, never a place we go.
+ * Articles and websites also carry `url` (urlLabelOf: host + path + query, the label STORY_INDEX matches on).
  */
 export function classifyTarget(location, ownId = null) {
   if (typeof location !== "string" || !location || location.length > 2048) return null;
@@ -185,9 +207,9 @@ export function classifyTarget(location, ownId = null) {
       const media = i >= 0 && (seg[i + 1] === "photo" || seg[i + 1] === "video");
       return media || post.id === ownId ? { kind: "picture", host } : { kind: "post", id: post.id };
     }
-    if (seg.length >= 3 && seg[seg.length - 2] === "article" && /^\d{1,20}$/.test(seg[seg.length - 1])) return { kind: "article", host };
+    if (seg.length >= 3 && seg[seg.length - 2] === "article" && /^\d{1,20}$/.test(seg[seg.length - 1])) return { kind: "article", host, url: urlLabelOf(u) };
   }
-  return { kind: "website", host };
+  return { kind: "website", host, url: urlLabelOf(u) };
 }
 
 /**
@@ -289,7 +311,7 @@ export class XPosts {
     this.storedListeners.push(fn);
     return () => { const i = this.storedListeners.indexOf(fn); if (i >= 0) this.storedListeners.splice(i, 1); };
   }
-  /** Adds `fn(postId, kind, toId)`, told after a post's link was read and stored (kind "post" | "article" | "website" | "picture"; `toId` the quoted post or null); returns its remover. A listener that throws is logged. */
+  /** Adds `fn(postId, kind, toId, url)`, told after a post's link was read and stored (kind "post" | "article" | "website" | "picture"; `toId` the quoted post or null; `url` an article's or website's label or null); returns its remover. A listener that throws is logged. */
   addLinked(fn) {
     if (typeof fn !== "function") return () => {};
     this.linkedListeners.push(fn);
@@ -841,7 +863,8 @@ export class XPosts {
     try { this.db?.linkSet?.(row); } catch (e) { this.log.warn?.(`posts: link of ${row.postId} not stored (${e?.code ?? "error"})`); }
   }
   /**
-   * What the stored text of post `id` links, from what is stored (never a request): `{ state, kind, toId, host }`.
+   * What the stored text of post `id` links, from what is stored (never a request): `{ state, kind, toId, host }`, and
+   * `url` (the address as a label, lib/xposts.mjs urlLabelOf) for an article or website read since the column came.
    * state "none": no stored post, or its text has no link; "ok" with `kind` "post" (`toId`: the quoted post),
    * "article", "website" or "picture" (`host`: where it points; a text with attached media and no link is a "picture"
    * without any request); "wait": it has a t.co link that was never read; "unread": the link could not be read (it is
@@ -855,7 +878,7 @@ export class XPosts {
     if (!linkCodeOf(rec.text)) return hasPicture(rec.text) ? { state: "ok", kind: "picture", toId: null, host: null } : none;
     const l = this.#linkRec(id);
     if (!l) return { ...none, state: "wait" };
-    if (l.kind) return { state: "ok", kind: l.kind, toId: l.toId ?? null, host: l.host ?? null };
+    if (l.kind) return l.url ? { state: "ok", kind: l.kind, toId: l.toId ?? null, host: l.host ?? null, url: l.url } : { state: "ok", kind: l.kind, toId: l.toId ?? null, host: l.host ?? null };
     return { ...none, state: "unread", retry: l.nextTryAt > 0 };
   }
   /**
@@ -940,8 +963,9 @@ export class XPosts {
     if (!to) return this.#linkFailed(id, `HTTP ${Number.isInteger(status) ? status : "?"} without a usable redirect`);
     this.linkBad = 0; this.linkBackoffMs = 0;
     const prev = this.#linkRec(id);
-    this.#linkPut({ postId: id, kind: to.kind, toId: to.kind === "post" ? to.id : null, host: to.kind === "post" ? null : to.host, tries: (prev?.tries ?? 0) + 1, nextTryAt: 0, at: this.#nowS() });
-    for (const fn of this.linkedListeners) { try { fn(id, to.kind, to.kind === "post" ? to.id : null); } catch (e) { this.log.warn?.(`posts: onLinked: ${String(e?.message ?? e).slice(0, 160)}`); } }
+    const url = to.url ?? null;
+    this.#linkPut({ postId: id, kind: to.kind, toId: to.kind === "post" ? to.id : null, host: to.kind === "post" ? null : to.host, url, tries: (prev?.tries ?? 0) + 1, nextTryAt: 0, at: this.#nowS() });
+    for (const fn of this.linkedListeners) { try { fn(id, to.kind, to.kind === "post" ? to.id : null, url); } catch (e) { this.log.warn?.(`posts: onLinked: ${String(e?.message ?? e).slice(0, 160)}`); } }
     this.linkStats[to.kind === "post" ? "posts" : to.kind === "article" ? "articles" : to.kind === "picture" ? "pictures" : "websites"]++;
     if (to.kind === "post") this.want(to.id, { low: "link", parent: id }); // the quoted post's text; nothing is sent when it is stored already (X_LINE: it inherits this post's class)
   }

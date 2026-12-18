@@ -6,7 +6,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { groupStories, twinKey, storyKey, parseStoryKey, KIND_RANK } from "../lib/stories.mjs";
-import { twinHeader } from "../lib/coin-lines.mjs";
 import { StoryMemory } from "../lib/story-memory.mjs";
 
 const NOW_S = 1_796_049_653;
@@ -59,7 +58,7 @@ test("2. two single-coin post cards with the same name and ticker join: head is 
   assert.deepEqual([rowIn(g, "s1").why, rowIn(g, "s2").why], [{ how: "post", ref: "first" }, { how: "post", ref: "second" }]);
 });
 
-test("3. two loose twins the tagger answered none for: one w: card headed by the server's counted line", () => {
+test("3. two loose twins the tagger answered none for: one w: card (no counted header since Dec 18)", () => {
   const rows = [row("m1", { name: "MicroDuck", symbol: "MDUCK", buyers5m: 7 }), row("m2", { name: "Microduck", symbol: "mduck", buyers5m: 2 })];
   assert.deepEqual(build(rows, { sameName: "off" }).cards, []);
   const g = build(rows, { creators: { m1: "dep1", m2: "dep2" } });
@@ -67,10 +66,6 @@ test("3. two loose twins the tagger answered none for: one w: card headed by the
   const [card] = g.cards;
   assert.deepEqual([card.kind, card.key, card.narrative, card.twin, card.keys], ["narrative", "w:microduck|mduck", { id: 0, title: "MicroDuck", theme: "other", newCoins1h: 0 }, { name: "MicroDuck", symbol: "MDUCK", coinsN: 2, deployers: 2 }, undefined]);
   assert.deepEqual(rowIn(g, "m2").why, { how: "twin", ref: "MicroDuck" }, "the name as the most-bought coin wrote it");
-  assert.deepEqual(twinHeader(card.twin), { subject: "MicroDuck", happened: "2 coins with this name and ticker, from 2 deployers", kind: "thin", by: "server", quote: false, chips: [] });
-  assert.equal(twinHeader({ ...card.twin, deployers: 1 }).happened, "2 coins with this name and ticker, from 1 deployer");
-  assert.equal(twinHeader({ ...card.twin, deployers: 0 }).happened, "2 coins with this name and ticker");
-  assert.equal(twinHeader({ ...card.twin, coinsN: 1 }), null);
   // a tagged namesake gives the card its narrative id and theme, the name stays the title
   const t = build(rows, { tags: { m2: N2 } }).cards[0];
   assert.deepEqual([t.key, t.narrative], ["w:microduck|mduck", { id: 2, title: "MicroDuck", theme: "animals", newCoins1h: 0 }]);

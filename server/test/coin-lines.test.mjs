@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  COIN_LINE_VERSION, COIN_LINE_SHOWN, noStoryMany, NAME_ONLY, NAME_ONLY_MANY, NAME_ONLY_UNREAD, NAME_ONLY_SOME, NO_STORY, NO_STORY_MANY, NO_STORY_UNREAD, readCoinLine, checkCoinLine, lineSource, storedLine, coinServerLine, coinStoryLine, headerLine, nameOnly, lineOpener, lineVisual,
+  COIN_LINE_VERSION, COIN_LINE_SHOWN, NAME_ONLY, NAME_ONLY_UNREAD, NO_STORY, NO_STORY_UNREAD, readCoinLine, checkCoinLine, lineSource, storedLine, coinServerLine, coinStoryLine, headerLine, nameOnly, lineOpener, lineVisual,
 } from "../lib/coin-lines.mjs";
 import {
   NarrTags, TagEngine, MemoryTagStore, DEFAULT_MODEL, REPLY_SCHEMA, SYSTEM_TEXT, SYSTEM_TEXT_PICTURES, OUT_BASE, OUT_PER_COIN, buildRequest, readReply, userText, RELINE_MAX, applyTagRules,
@@ -107,7 +107,7 @@ test("the server's own line: never blank; a quote of the coin's own text while t
   const f = (o) => coinServerLine({ name: "Bonk Cat", symbol: "BCAT", ...o }, { flag });
   assert.deepEqual(f({}), { subject: "Bonk Cat", happened: NO_STORY, keys: [], by: "server", source: "name" });
   assert.equal(NO_STORY, "No story yet");
-  assert.deepEqual([NAME_ONLY, NAME_ONLY_MANY, NAME_ONLY_UNREAD, NAME_ONLY_SOME], [NO_STORY, NO_STORY_MANY, NO_STORY_UNREAD, NO_STORY_MANY], "the old names are the new lines");
+  assert.deepEqual([NAME_ONLY, NAME_ONLY_UNREAD], [NO_STORY, NO_STORY_UNREAD], "the old names are the new lines");
   assert.deepEqual(f({ description: "a cat that bonks people on the head" }), { subject: "Bonk Cat", happened: "a cat that bonks people on the head", keys: [], by: "server", source: "description", quote: true });
   assert.deepEqual(f({ post: "the cat bonked a dog on stream https://t.co/x" }), { subject: "Bonk Cat", happened: "the cat bonked a dog on stream", keys: [], by: "server", source: "post", quote: true });
   // a description that may not be quoted: hype, a call to buy, noise, launcher text
@@ -153,18 +153,16 @@ test("the card header: the most-bought coin whose line says more than its name, 
   // nothing but names: one row keeps its own line; several their shared name and what they lack
   assert.deepEqual(headerLine([row("a", 1, nameOnlyL("Whited"))]).line, { subject: "Whited", happened: NO_STORY, kind: "thin", by: "server", quote: false, chips: [] });
   const many = (lines) => headerLine(lines.map((l, i) => row(`w${i}`, 1, l, { name: `Whited ${i}`, symbol: `W${i}` })), { familySymbol: "PAR" }).line;
-  assert.deepEqual(many([nameOnlyL("x"), nameOnlyL("y")]), { subject: "Whited", happened: noStoryMany(2), kind: "thin", by: "server", quote: false, chips: [] });
-  assert.equal(noStoryMany(2), "2 coins, no story yet");
-  assert.equal(noStoryMany(1), "Several coins, no story yet", "never a count of one for a group");
+  assert.deepEqual(many([nameOnlyL("x"), nameOnlyL("y")]), { subject: "Whited", happened: NO_STORY, kind: "thin", by: "server", quote: false, chips: [] }, "never a count (owner, Dec 18)");
   assert.equal(many([nameOnlyL("x"), nameOnlyL("y", "Not read yet: its picture")]).happened, NO_STORY_UNREAD);
   assert.equal(NO_STORY_UNREAD, "Not read yet: what these coins say");
   assert.equal(many([nameOnlyL("x", "Not read yet: its picture"), nameOnlyL("y", "Not read yet: its description")]).happened, NO_STORY_UNREAD);
   assert.equal(headerLine([row("a", 1, nameOnlyL("a")), row("b", 1, nameOnlyL("b"))], { familySymbol: "PAR" }).line.subject, "$PAR", "no shared word: the family's ticker");
   assert.equal(headerLine([row("a", 1, nameOnlyL("a")), row("b", 1, nameOnlyL("b"))], { title: "turkey pardon" }).line.subject, "Turkey pardon");
   assert.deepEqual(headerLine([]), { mint: null, line: null });
-  for (const l of [h.line, many([nameOnlyL("x"), nameOnlyL("y")])]) assert.doesNotMatch(l.happened, /are named|launched under/);
-  // Dec 4: the one count left is the short "N coins, no story yet" the owner chose
-  assert.match(many([nameOnlyL("x"), nameOnlyL("y")]).happened, /^\d+ coins, no story yet$/);
+  for (const l of [h.line, many([nameOnlyL("x"), nameOnlyL("y")])]) assert.doesNotMatch(l.happened, /are named|launched under|\d+ coins/);
+  // Dec 18 (owner): no count left in a header
+  assert.equal(many([nameOnlyL("x"), nameOnlyL("y")]).happened, NO_STORY);
 });
 
 // ---------------------------------------------------------------- storage and the tagger
@@ -623,7 +621,7 @@ test("fallback: a card of several coins with only filed lines keeps the header i
     assert.deepEqual(on, off, `rows: ${2 + extra.length}`);
     assert.equal(on.mint, null);
   }
-  assert.deepEqual(header([row("a", 9, line(facts({ name: "Whited a", symbol: "A" }), { flag, fallback: true })), row("b", 5, line(facts({ name: "Whited b", symbol: "B" }), { flag, fallback: true }))], { grouped: true }).line, { subject: "Whited", happened: noStoryMany(2), kind: "thin", by: "server", quote: false, chips: ["ai_group"] });
+  assert.deepEqual(header([row("a", 9, line(facts({ name: "Whited a", symbol: "A" }), { flag, fallback: true })), row("b", 5, line(facts({ name: "Whited b", symbol: "B" }), { flag, fallback: true }))], { grouped: true }).line, { subject: "Whited", happened: NO_STORY, kind: "thin", by: "server", quote: false, chips: ["ai_group"] });
   // a quote of a read coin (on) heads a card like any quote; its filed neighbour never does
   const q = line({ name: "Whited q", symbol: "Q", read: true, description: "a cat that bonks people on the head" }, { flag, fallback: true });
   assert.equal(header([row("a", 9, line(facts({ name: "Whited a", symbol: "A" }), { flag, fallback: true })), row("q", 1, q)]).mint, "q");

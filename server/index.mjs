@@ -6,7 +6,7 @@ import { LaunchLog } from "./lib/launch-log.mjs";
 import { WordBursts } from "./lib/word-bursts.mjs";
 import { BurstBook } from "./lib/burst-links.mjs";
 import { NameCounts } from "./lib/name-counts.mjs";
-import { NameWaves } from "./lib/waves.mjs";
+import { LaunchRing } from "./lib/launch-ring.mjs";
 import { StoryEvents, dbPosterReader, lineOfResult } from "./lib/story-events.mjs";
 import { dbTimesRefs } from "./lib/event-times.mjs";
 import { dirname, join } from "node:path";
@@ -56,12 +56,18 @@ import { loadSubjects, TABLE_URL } from "./lib/subjects.mjs";
 import { HolderBook } from "./lib/holder-book.mjs";
 import { Rewards, rewardsRpc } from "./lib/rewards.mjs";
 import { GroupRows } from "./lib/group-rows.mjs";
+import { OgWoke } from "./lib/og-woke.mjs";
 import { SpreadBook, SpreadWorker } from "./lib/wallet-spread.mjs";
 import { RewardNames } from "./lib/reward-names.mjs";
 import { NewCoins, warmLines } from "./lib/new-coins.mjs";
 import { OlderNames } from "./lib/older-names.mjs";
-import { SameTicker } from "./lib/same-ticker.mjs";
+import { SameTicker, fold as sameTickerFold } from "./lib/same-ticker.mjs";
 import { HeaderNow, warmHeaderNow } from "./lib/header-now.mjs";
+import { StoryIndex } from "./lib/story-index.mjs";
+import { StoryCards } from "./lib/story-cards.mjs";
+import { readFile as readLogoFile } from "node:fs/promises";
+import { isPng } from "./lib/thumbs.mjs";
+import { makeOutcomeLog } from "./lib/outcome-log.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const log = {
@@ -73,6 +79,8 @@ const log = {
 let cfg;
 try { cfg = loadConfig(process.env, { here, argv: process.argv.slice(2) }); }
 catch (e) { console.error(`spore: ${e.message}`); process.exit(1); }
+// settings no longer read (lib/config.mjs RETIRED_SETTINGS) or read differently now: one line each, never a stop
+for (const w of cfg.warnings ?? []) log.warn(`config: ${w}`);
 
 const db = new Db(join(cfg.dataDir, "spore.sqlite"));
 // The WAL checkpoint runs in a worker thread (lib/checkpointer.mjs): in a commit on the main thread it held the loop 45-81 ms.
@@ -104,34 +112,35 @@ model.metaTired = (uri) => meta.tired(uri); // a New card says "could not be rea
 const readAll = cfg.readAll.mode !== "off" ? new ReadAll({ db, model, meta, pacer: meta.pacer, cfg: cfg.readAll, log }) : null;
 model.readAll = readAll;
 if (readAll) log.info(`read all: ${cfg.readAll.mode} (every launch's words read at sight, ${cfg.readAll.workers} at a time through the meta pacer, queue ${cfg.readAll.queue}, kept ${cfg.readAll.keepDays} days / ${cfg.readAll.maxRows} rows${cfg.readAll.mode === "on" ? "; a coin joining the tree takes its stored words" : "; nothing shown"})`);
-// The story gate (lib/story-gate.mjs) and the word counts it reads (every launch, lib/word-bursts.mjs): off unless
-// STORY_GATE or BURST_LINKS is set. With BURST_LINKS it also counts every launch's name stems (with the waves' vocabulary,
-// once their baseline is read) and the launches per minute, for the burst links (lib/burst-links.mjs).
+// The word counts of every launch (lib/word-bursts.mjs): only with BURST_LINKS, which reads every launch's name stems
+// (with the name counts' vocabulary, once their baseline is read) and the launches per minute (lib/burst-links.mjs).
+// Only the stems are counted (words:false): the per-word list and its minCreators had one reader, the story gate retired
+// on Dec 18. Burst links set their own creator floor (BURST_MIN_CREATORS) when they ask for stem candidates.
+const WORD_MIN_CREATORS = 5; // unread with words:false
 const burstOn = cfg.burstLinks.mode !== "off";
-let nameVocab = () => null; // the waves' vocabulary, set once the name counts exist below
-const wordBursts = cfg.storyGate.mode !== "off" || burstOn
-  ? new WordBursts({ cfg: { minCreators: cfg.storyGate.cfg.minWordCreators, words: cfg.storyGate.mode !== "off", stems: burstOn ? { windowS: cfg.burstLinks.cfg.windowS, vocab: () => nameVocab() } : null } })
+let nameVocab = () => null; // the name counts' vocabulary, set once they exist below
+const wordBursts = burstOn
+  ? new WordBursts({ cfg: { minCreators: WORD_MIN_CREATORS, words: false, stems: { windowS: cfg.burstLinks.cfg.windowS, vocab: () => nameVocab() } } })
   : null;
 model.wordBursts = wordBursts;
-model.coinRows?.attachStoryGate?.(cfg.storyGate.mode !== "off" ? cfg.storyGate : null);
-if (model.attention) model.attention.gate30 = cfg.storyGate.mode !== "off";
-if (cfg.storyGate.mode !== "off") log.info(`story gate: ${cfg.storyGate.mode} (${cfg.storyGate.cfg.minBuyers} counted buyers, ${cfg.storyGate.cfg.minLift}x normal, ${cfg.storyGate.cfg.minInflowSol} SOL in 30 min; 2+ coins or ${cfg.storyGate.cfg.minWordCreators} same-word creators)`);
 const launchLog = cfg.launchLog ? new LaunchLog({ ...cfg.launchLog, log }) : null;
 if (cfg.trendGate.mode !== "off") log.info(`trend gate: ${cfg.trendGate.mode} (${cfg.trendGate.cfg.minCounted} counted buyers + ${cfg.trendGate.cfg.minInflowSol} SOL in ${cfg.trendGate.cfg.windowS} s, first ${cfg.trendGate.cfg.earlyAfterS} s not counted${cfg.trendGate.mode === "on" ? `, at most ${cfg.trendGate.perHour} promoted an hour (${cfg.trendGate.holdS ? `passes over it wait up to ${cfg.trendGate.holdS} s, most counted buyers first` : "first come"}), Discover-only` : ""})`);
+if (cfg.trendGate.rejudge.mode !== "off") { const r = cfg.trendGate.rejudge; if (cfg.trendGate.mode !== "on") log.warn("trend rejudge: off, TREND_REJUDGE needs TREND_GATE=on"); else log.info(`trend rejudge: ${r.mode} (provisional and dropped launches judged again on the gate's bar over ${cfg.trendGate.cfg.windowS} s episodes, idle ${r.idleS} s; ${r.mints} launches remembered, ${r.episodes} episodes${r.mode === "on" ? "; passes enter Trending under the gate's hourly cap" : "; counted in health trendRejudge, nothing shown"})`); }
 if (launchLog) log.info(`launch log: every curve launch and trade → ${cfg.launchLog.file} (kept ${cfg.launchLog.keepHours} h)`);
-// Name waves (lib/waves.mjs, WAVES=shadow): every launch's name features counted per hour (lib/name-counts.mjs, its
-// baseline read in a worker) and the waves they form recorded in their own tables. Nothing reaches a card, the page or a
-// model. With WAVES=off nothing is constructed and no timer runs.
-const nameCounts = cfg.waves.mode !== "off" ? new NameCounts({ db, file: join(cfg.dataDir, "spore.sqlite"), launchLogFile: cfg.waves.bootstrap ? cfg.launchLog?.file ?? null : null, keepDays: cfg.waves.keepDays, log }) : null;
-const waves = nameCounts ? new NameWaves({ db, model, counts: nameCounts, log }) : null;
-model.waves = waves; // health
+// The launch ring (lib/launch-ring.mjs, always on): every launch of the last 24 h (the New view, Discover's deployer
+// line, the profiles) and every launch's name features counted per hour (lib/name-counts.mjs, its baseline read in a
+// worker) for BURST_LINKS, STORY_EVENTS, ALIAS_STRICT and the vocabulary. The name waves it was part of were retired on
+// Dec 18 (WAVES is ignored with a warning; the wave_* tables are kept, no longer written).
+const nameCounts = new NameCounts({ db, file: join(cfg.dataDir, "spore.sqlite"), launchLogFile: cfg.names.bootstrap ? cfg.launchLog?.file ?? null : null, keepDays: cfg.names.keepDays, log });
+const waves = new LaunchRing({ db, model, counts: nameCounts, log });
+model.waves = waves; // the ring (read as model.waves by the New view, the rows and the profiles) and health
 nameVocab = () => nameCounts?.vocab?.() ?? null;
-// Burst links (lib/burst-links.mjs, BURST_LINKS=shadow|on, needs WAVES=shadow): the open bursts, memory only, re-tested
+// Burst links (lib/burst-links.mjs, BURST_LINKS=shadow|on): the open bursts, memory only, re-tested
 // by the stories build (at most every 15 s) against the name baseline. off: nothing is constructed.
 const burstBook = burstOn && wordBursts ? new BurstBook({ words: wordBursts, baseline: () => nameCounts?.base ?? null, cfg: cfg.burstLinks.cfg }) : null;
 const burstLinks = burstBook ? { mode: cfg.burstLinks.mode, book: burstBook, vocab: () => nameCounts?.vocab?.() ?? null } : null;
 if (burstLinks) log.info(`burst links: ${burstLinks.mode} (${cfg.burstLinks.cfg.minCreators}+ creators in ${cfg.burstLinks.cfg.windowS} s, share at most ${cfg.burstLinks.cfg.maxShare})`);
-// Story events (lib/story-events.mjs, STORY_EVENTS=shadow, needs WAVES=shadow): every launch's subject words against the
+// Story events (lib/story-events.mjs, STORY_EVENTS=shadow): every launch's subject words against the
 // name baseline (bursts), event words beside a name, and settled post lines of an event kind (sources), recorded in
 // story_events only; nothing is shown. off: nothing is constructed and no timer runs.
 const storyEvents = cfg.storyEvents.mode !== "off" && nameCounts
@@ -184,7 +193,7 @@ if (cfg.waveHeader.mode === "on") { model.coinRows?.attach({ waveHeader: "on" })
 // also counts for it ("quantum") when 2+ page coins store that one; counting only, rows keep their stored tags; off: as before
 if (cfg.waveWords.mode === "on") { model.coinRows?.attach({ waveWords: "on" }); log.info(`wave words: on${cfg.waveCards.mode === "off" ? " (WAVE_CARDS is off: nothing is counted)" : ""}`); }
 // WAVE_THEMES=shadow|on (docs/THEME-CARDS-SPEC.md Stage 5, lib/themes.mjs): the local model is asked which page tags name
-// the same subject (tags only; the tagger's local route only, never Claude), links stored in tag_links and joined into
+// the same subject (tags only; the tagger's local route only), links stored in tag_links and joined into
 // themes, reported in health coinRows.waveCards.themes and theme-links.log in the data dir. The page is unchanged in both
 // modes: "on" behaves as shadow until the wave pass counts themes.
 if (cfg.waveThemes.mode !== "off") {
@@ -192,7 +201,7 @@ if (cfg.waveThemes.mode !== "off") {
   const why = [cfg.waveCards.mode === "off" ? "WAVE_CARDS is off: no page is counted, nothing is asked" : null, cfg.narrTags.local?.mode === "off" ? "NARRATIVE_LOCAL is off: no local model, nothing is asked" : null].filter(Boolean);
   log.info(`wave themes: ${cfg.waveThemes.mode}${cfg.waveThemes.mode === "on" ? " (behaves as shadow for now: themes are not counted by the wave pass)" : ""}, links asked of the local model only, page unchanged (WAVE_BASES +${cfg.waveThemes.bases.length}; log ${join(cfg.dataDir, "theme-links.log")})${why.length ? ` (${why.join("; ")})` : ""}`);
 }
-if (waves) log.info(`name waves: shadow (counts kept ${cfg.waves.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
+log.info(`launch ring: on (24 h of launches; name counts kept ${cfg.names.keepDays} days${nameCounts.launchLogFile ? `, bootstrap from ${cfg.launchLog.file} once` : ""})`);
 const indexer = new Indexer({ rpc, model, meta, hub, log, opts: { backfill: cfg.backfill, backfillLimit: cfg.backfillLimit, refreshMs: cfg.refreshMs, fullRefreshMs: cfg.fullRefreshMs, wsUrl: cfg.wsUrl, wsHelius: cfg.wsHelius, createdAtProbe: cfg.createdAtProbe, ageProbe: cfg.ageProbe, livePools: cfg.livePools, launchLog, trendGate: cfg.trendGate, missedCoins: cfg.missedCoins, missedProbePages: cfg.missedCoins.probePages, missedPagesDaily: cfg.missedCoins.pagesDaily, wordBursts, waves, storyEvents, readAll } });
 // MISSED_COINS (lib/missed-coins.mjs): live trades of coins the index never learned (launched in a stream gap) are queued; "on"
 // adds them on the indexer's own free RPC lane under its caps. Its timer is the indexer's (indexer.stop() clears it).
@@ -278,7 +287,7 @@ model.posters = posters; // the stories build and health
 // Off unless HOLDERS=1 (lib/config.mjs): without it the rows carry the sniper share only.
 const holders = cfg.holders ? new Holders({ model, rpc: rpc.lane("holders"), log }) : null;
 // Narrative tags (lib/narrtags.mjs): only with NARRATIVES=on. A language model files coins with enough buyers under
-// short story titles for the Discover story cards; its own key file, a hard daily spend cap kept in sqlite. Without
+// short story titles for the Discover story cards, on the local model (its route, lib/local-model.mjs). Without
 // the switch nothing is constructed: no client, no timer, and /api/stories answers as before.
 // Answers made under older tagging rules are deleted once (a few thousand rows at most), with the tagger on or off.
 applyTagRules(db, log);
@@ -288,18 +297,18 @@ const narrTags = cfg.narrTags.on ? new NarrTags({ model, db, cfg: cfg.narrTags.a
 // coins read before it are asked for them alone on the local model only (health narrTags.topics); no page change
 if (narrTags?.on && cfg.narrTags.topics) log.info(`topic tags: on (asked with every read, stored per coin; older page coins re-asked ${narrTags.localRoute ? `on the local model ${narrTags.localRoute.model} only, while it answers` : "never: no local model (NARRATIVE_LOCAL off)"}; no page change)`);
 // Post lines (lib/post-lines.mjs): only with POST_LINES=on beside a running tagger. One model-written "subject: what
-// happened" line per starting post on Discover, on the tagger's model, key file and day's spend (one cap for both).
-const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, keep: cfg.postLines.keep === true, route: cfg.postLines.local === true ? narrTags.localRoute : null, log,
+// happened" line per starting post on Discover, on the tagger's local model (its route).
+const postLines = narrTags?.on && cfg.postLines.on ? new PostLines({ db, cfg: cfg.narrTags, on: true, keep: cfg.postLines.keep === true, route: narrTags.localRoute, log,
   // story events (shadow): every settled line is offered; only event kinds and rumour lines naming a subject are kept
   onResult: storyEvents ? (r) => { const x = lineOfResult(r); if (x) storyEvents.line(x); } : null }) : null;
 // Story links (docs/STORY-LINKS-SPEC.md; STORY_LINKS=off|shadow|on, needs NARRATIVES=on): the tagger also reads each
 // coin's named things (lib/entities.mjs). shadow: Discover groups as before and a second grouping with links is
 // compared once a minute (table story_link_diffs). on: the page groups with links, each story keeps an id in sqlite
 // (lib/story-ids.mjs) and a story of 2+ coins gets a checked model header (lib/story-headers.mjs) on the tagger's
-// model, key file and day's spend. off: nothing is constructed.
+// local model (its route). off: nothing is constructed.
 const linksMode = narrTags?.on ? cfg.storyLinks.mode : "off";
 const storyIds = linksMode === "on" ? new StoryIds({ db, log }) : null;
-const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, updates: narrTags?.updates ?? null, thin: cfg.storyHeaders.thin, checks: cfg.storyHeaders.checks, route: cfg.storyHeaders.local === true ? narrTags?.localRoute ?? null : null, log }) : null;
+const storyHeaders = storyIds ? new StoryHeaders({ db, ids: storyIds, cfg: cfg.narrTags, on: true, updates: narrTags?.updates ?? null, thin: cfg.storyHeaders.thin, checks: cfg.storyHeaders.checks, route: narrTags?.localRoute ?? null, log }) : null;
 const storyLinks = linksMode !== "off" ? { mode: linksMode, ids: storyIds, headers: storyHeaders } : null;
 if (storyLinks) log.info(`story links: ${linksMode}${storyHeaders?.on ? " (story headers on)" : ""}`);
 // Narrative records (lib/profiles.mjs, PROFILES, default on): what the 5m stories build showed per narrative and per
@@ -307,10 +316,8 @@ if (storyLinks) log.info(`story links: ${linksMode}${storyHeaders?.on ? " (story
 // no model), written once a minute; GET /api/narrative/:id/profile serves them.
 const profiles = cfg.profiles.on ? new Profiles({ db, model, posters, ids: storyIds, waves, log }).start() : null;
 model.profiles = profiles; // the stories build, the profile endpoint and health
-// The waves' evidence reads stored data only: the quoted post (XPosts.linkOf), the tag (NarrTags.tagOf), the trend gate's
-// wallets of launches it watches. Started before the indexer, so the restored launches are in place for the first create.
-waves?.attach({ posts: narrative?.posts ?? null, narr: narrTags ?? null, gate: indexer.gate ?? null });
-waves?.start();
+// Started before the indexer, so the restored launches are in place for the first create.
+waves.start();
 // NEW_VIEW / REWARDS (docs/NEW-VIEW-SPEC.md 3; both off by default: nothing is constructed). The holder book counts the
 // holders of the last day's listed coins from the stored trades (the model feeds it); the rewards read where a listed
 // coin's creator fee goes, on their own public RPC client, never RPC_URL or RPC_USER_URL; the new coins are GET /api/new.
@@ -349,6 +356,49 @@ if (headerNow) {
   model.coinRows?.setHeaderNow(headerNow);
   log.info(`header now: ${cfg.headerNow.mode} (each launch's header worked out as its reads land, at most ${cfg.headerNow.max} kept${cfg.headerNow.mode === "on" ? "; the rows take it, the New list is told at once" : "; measured and compared in health headerNow, nothing changes"})`);
 }
+// STORY_INDEX (lib/story-index.mjs; slice 4, shadow only: "on" runs as shadow): stories grown launch by launch from hard
+// links, every join kept with its reason, word links logged as candidates, an outcome row per launch; tables sx_* only,
+// nothing shown (health storyIndex). Reads stored things only: the coin file, stored posts and their links.
+if (cfg.storyIndex.mode !== "off" && !readAll) log.warn("story index: off, STORY_INDEX needs READ_ALL shadow or on");
+if (cfg.storyIndex.mode === "on") log.warn("story index: STORY_INDEX=on is slice 5's; it runs as shadow (nothing shown)");
+if (cfg.storyLogo.mode !== "off" && cfg.storyIndex.mode === "off") log.warn("story logo: off, STORY_LOGO needs STORY_INDEX shadow");
+const storyIndex = cfg.storyIndex.mode !== "off" && readAll
+  ? new StoryIndex({ db, fileOf: (mint) => readAll.fileOf(mint), posts: narrative?.posts ?? null, model, holders: () => model.holderBook ?? null, cfg: { ...cfg.storyIndex, logo: cfg.storyLogo }, log,
+    // STORY_LOGO: the 64 px logo thumbnail already on disk (never fetched for this; the image cache makes them at first sight)
+    thumbOf: (url) => { const hit = images.thumbOnDisk(url, 64); return hit ? readLogoFile(hit.file).then((b) => (isPng(b) ? b : null), () => null) : null; },
+    // the ticker rule's "no other coin of it trades" check: SAME_TICKER's 24 h traded index when it runs (null: not known)
+    tickerTraded: (t) => { const st = model.newCoins?.groups?.ticks; return st?.tradedOf ? st.tradedOf(sameTickerFold(t)) : null; } })
+  : null;
+model.storyIndex = storyIndex; // the indexer's launch / gate / tree hooks and health storyIndex
+if (storyIndex) {
+  onWordsHooks.push((row) => storyIndex.onWords(row));
+  narrative?.posts?.addStored((id) => storyIndex.postStored(id));
+  narrative?.posts?.addLinked((postId, kind, toId, url) => storyIndex.linked(postId, kind, toId, url));
+  if (storyIndex.logo) { images.addThumbHook((url, w) => storyIndex.onThumb(url, w)); log.info(`story logo: ${cfg.storyLogo.mode} (logo links: the logo address naming or wrapping another coin's, and pHash within ${cfg.storyLogo.maxDist} bits of an earlier coin's with junk, same-creator, default-picture and no-chain guards; ${cfg.storyLogo.mode === "on" ? "joins inside the shadow index" : "candidate rows only"}; health storyIndex.logo)`); }
+  log.info(`story index: shadow (hard links join, word links logged; kept ${cfg.storyIndex.keepDays} days, at most ${cfg.storyIndex.maxRows} rows a table; nothing shown)`);
+}
+// STORY_CARDS (lib/story-cards.mjs; default off: nothing constructed): the story index on Discover's cards (New: the x: key,
+// "Also" / "Earlier", the story rows of "Show all"; Trending: a story's cards joined). shadow counts (health storyCards),
+// the page unchanged. Without the index (STORY_INDEX off, READ_ALL missing) it does nothing and health says why.
+const storyCards = cfg.storyCards.mode !== "off"
+  ? new StoryCards({ mode: cfg.storyCards.mode, index: storyIndex, log,
+    // an earlier coin's name and ticker: the model's, else the coin file's (a launch the index saw but the model does not follow)
+    nameOf: (mint) => { const m = model.mints.get(mint); if (m?.name || m?.symbol) return { name: m.name ?? null, symbol: m.symbol ?? null }; const f = readAll?.fileOf?.(mint); return f ? { name: f.name ?? null, symbol: f.symbol ?? null } : null; } })
+  : null;
+model.storyCards = storyCards; // lib/coinrows.mjs (Trending) and health storyCards
+if (newCoins && storyCards) newCoins.storyCards = storyCards;
+if (storyCards) {
+  if (!storyIndex) log.warn("story cards: nothing runs, STORY_CARDS needs STORY_INDEX shadow and READ_ALL");
+  else log.info(`story cards: ${cfg.storyCards.mode} (New: x: key, Also / Earlier lines, story rows in Show all; Trending: a story's cards joined${cfg.storyCards.mode === "on" ? "" : "; counted in health storyCards, the page unchanged"})`);
+}
+// OUTCOME_LOG (lib/outcome-log.mjs; smart-filter S2 + S3, shadow only): what became of the coins the lists show, from
+// the hub's trade events; table outcome_rows only, nothing shown (health outcomeLog). off: nothing constructed.
+const outcomeLog = makeOutcomeLog({ cfg: cfg.outcomeLog, db, model, livePools: cfg.livePools, log });
+model.outcomeLog = outcomeLog;
+if (outcomeLog) {
+  hub.subscribe((ev, d) => { if (ev === "trade") outcomeLog.trade(d); });
+  log.info(`outcome log: shadow (shown coins per surface, closed at ${cfg.outcomeLog.closeH} h, kept ${cfg.outcomeLog.keepDays} days${cfg.outcomeLog.selfView === "on" ? "; SELF_VIEW builds the lists every 30 s" : ""}; nothing shown)`);
+}
 if (readAll && onWordsHooks.length) readAll.onWords = (row) => { for (const fn of onWordsHooks) { try { fn(row); } catch (e) { log.warn(`read all: words hook: ${String(e?.message ?? e).slice(0, 160)}`); } } };
 // X_LINE: the line is memory only and READ_ALL tells a launch's words once: at boot the last 30 min of launches with a
 // post are asked again (a stored post is not: cachedAtAsk), each at its own seen time so it still expires on time; at
@@ -368,7 +418,7 @@ if (newCoins && siteMeta) { newCoins.sites = siteMeta; siteMeta.addStored((url, 
 if (postPush || cfg.postRetry.mode !== "off") log.info(`post push: ${cfg.postPush.mode}${cfg.postPush.mode === "on" ? " (SSE `post` on every stored post; New built when details, sites or posts come)" : cfg.postPush.mode === "shadow" ? " (counted in health narrative.push / newView.push; nothing sent)" : ""}; post retry: ${cfg.postRetry.mode}${cfg.postRetry.mode === "on" ? " (30 s, 2 min, 10 min after a timeout, network error or 5xx)" : cfg.postRetry.mode === "shadow" ? " (flat 10 min; savings counted in health narrative.posts.retry)" : ""}`);
 if (newCoins && narrTags) narrTags.onLine = (mint) => newCoins.lineCame(mint);
 if (rewards) log.info(`rewards: on, ${cfg.rewards.refused ? `chain reads off: REWARDS_RPC_URL refused, ${cfg.rewards.refused}` : `chain reads on ${new URL(cfg.rewards.rpcUrl).host}`}, names ${cfg.rewards.names ? "on" : "off"}`);
-if (newCoins) log.info(`new view: on (GET /api/new${waves ? "" : "; WAVES is off: launches are not counted"})`);
+if (newCoins) log.info("new view: on (GET /api/new)");
 const app = createApp({
   model, indexer, rpc, hub, images, meta, metahost, treasury, metaDir: cfg.metaDir, platformWallet: cfg.platformWallet, splitBps: cfg.splitBps, launchFeeSol: cfg.launchFeeSol,
   distDir: cfg.distDir, origins: cfg.origins, log, rates: cfg.rates, trustProxy: cfg.trustProxy, hsts: cfg.hsts, logSample: cfg.logSample, pagesDomain: cfg.pagesDomain, cspConnect: cfg.cspConnect,
@@ -390,6 +440,18 @@ if (cfg.newView.groupRows) {
 if (cfg.newView.sameTicker) {
   if (!newCoins?.groups) log.warn("same ticker: off, SAME_TICKER needs GROUP_ROWS on");
   else { newCoins.groups.ticks = new SameTicker({ model, log }); log.info("same ticker: on (rule D, fills the second row only when no coin of the name trades)"); }
+}
+// OG_WOKE=shadow|on (lib/og-woke.mjs; off by default: nothing is constructed): older coins of a launch's ticker or name that trade
+// from the launch on, whatever their volume, go on its New card ("Older · woke now" / "Older · trading"). Memory only on the
+// trade and launch paths; shadow counts and logs (og_woke_links), /api/new unchanged.
+if (cfg.newView.ogWoke.mode !== "off") {
+  if (!newCoins?.groups) log.warn("og woke: off, OG_WOKE needs GROUP_ROWS on");
+  else {
+    const w = cfg.newView.ogWoke, woke = new OgWoke({ model, rows: model.coinRows, newCoins, db, mode: w.mode, match: w.match, common: w.common, tickCommon: w.tickCommon, tickWord: w.tickWord, log });
+    newCoins.groups.woke = woke; newCoins.woke = woke; indexer.ogWoke = woke;
+    woke.start();
+    log.info(`og woke: ${w.mode} (pairings ${w.match.join(",") || "none"}, common over ${w.common}${w.tickCommon ? `, tickers over ${w.tickCommon}` : ""}${w.tickWord ? `, a shared name word for tickers over ${w.tickWord}` : ""}${w.mode === "on" ? "; a listed launch's older coin builds the list at once" : "; counted in health newView.groups.woke, /api/new unchanged"})`);
+  }
 }
 
 const server = app.listen(cfg.port, () => log.info(`spore api on :${cfg.port} → ${redact(cfg.rpcUrl)} (ws ${cfg.wsHelius ? `helius curve stream (budget ${Math.round(cfg.wsHelius.budgetBytes / 1e6)} MB), else ` : ""}${redact(cfg.wsUrl)}) data ${cfg.dataDir}${cfg.backfill ? (Number.isFinite(cfg.backfillLimit) ? ` backfill limit ${cfg.backfillLimit}` : "") : " backfill off"} mode ${cfg.show} agents ${cfg.agents.mode} fee ${cfg.launchFeeSol} SOL meta ${cfg.pagesDomain} trust-proxy ${JSON.stringify(cfg.trustProxy)}`));
@@ -423,6 +485,8 @@ try { await indexer.start(); } catch (e) { log.error(`indexer failed to start: $
 // in slices: the server is answering requests by now.
 meta.start({ slicedBoot: true });
 readAll?.start();
+storyIndex?.start();
+outcomeLog?.start().catch((e) => log.warn(`outcome log: start: ${e?.message ?? e}`));
 (await import("./lib/asset-icons.mjs")).startAssetIcons({ model, log }); // listed-asset logos (token list icons) at boot and every 6 h, unref'd
 agentRunner.start();
 pnl.start();
@@ -464,7 +528,7 @@ function shutdown(signal) {
   stopping = true;
   log.info(`shutting down (${signal})`);
   clearInterval(imageSweep); clearInterval(imageWarm); clearTimeout(imageWarmFirst); clearInterval(checkpoint); if (metaGc) clearInterval(metaGc); images.close();
-  indexer.stop(); newCoins?.stop(); siteMeta?.stop(); launchLog?.close(); model.coinRows?.stopStoryGate?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = waves?.stop()?.catch?.(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); readAll?.stop(); headerNow?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
+  indexer.stop(); newCoins?.stop(); siteMeta?.stop(); launchLog?.close(); model.coinRows?.stopTimers?.(); pnl.stop(); tradeFill.stop(); chartHistory?.stop(); narrative?.stop(); narrTags?.stop(); posters?.stop(); profiles?.stop(); postLines?.stop(); storyHeaders?.stop(); try { storyIds?.flush(undefined, { force: true }); } catch { /* written next time */ } storyGroups?.stop(); const wavesDone = Promise.resolve(waves.stop()).catch(() => {}); storyEvents?.stop(); rewards?.stop(); holderBook?.stop(); model.wakeups.stop(); model.attention.stop(); holders?.stop(); readAll?.stop(); headerNow?.stop(); storyIndex?.stop(); outcomeLog?.stop(); meta.stop(); agentRunner.stop(); clearInterval(liveTimer); liveAgents?.stop(); stopReconciler(); hub.close(); app.locals.v1?.close(); apiKeys.stop(); imgWork.close();
   // the name-baseline worker (its read snapshot held through a baseline query) and the checkpoint worker end first, so
   // the closing TRUNCATE runs alone
   server.close(async () => { try { rpc.close(); apiKeys.flush(); await wavesDone; await checkpointer.stop(); db.close(); } catch { /* already closed */ } log.info("bye"); process.exit(process.exitCode ?? 0); });

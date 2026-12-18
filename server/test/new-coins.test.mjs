@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NewCoins, CardMemory, groupNew, CARD_KEEP_MS, FLOOR_MCAP, HOLDERS_WAIT_MS, NUDGE_SETTLE_MS, NUDGE_GAP_MS, NUDGE_COIN_MS, WATCH_MS, POST_ASK_MS, LOW_POST_KEEP } from "../lib/new-coins.mjs";
 import { HolderBook, CURVE_TOKENS } from "../lib/holder-book.mjs";
-import { NameWaves } from "../lib/waves.mjs";
+import { LaunchRing } from "../lib/launch-ring.mjs";
 import { Db } from "../lib/db.mjs";
 import { Model } from "../lib/model.mjs";
 import { createApp } from "../lib/api.mjs";
@@ -154,8 +154,8 @@ test("CardMemory: a split keeps the key with its coin, a merge keeps the older c
   assert.deepEqual(groupNew([r("a", 1, "X"), r("b", 1, "Y"), r("c", 1, "x"), r("d", 1, "y")], (x) => (x.mint === "c" || x.mint === "d" ? "p" : null)).map((g) => g.length), [4]);
 });
 
-test("launched and `launch`: every launch of the hour from the name waves' ring, the dropped SOL ones too; a holder-reward launch counts its signer", async () => {
-  const w = world(), waves = new NameWaves({ db: w.db, model: w.model, now: w.clock.now, log: quiet }), A = w.coin(mintN(1), "Moo Deng", { age: 400 });
+test("launched and `launch`: every launch of the hour from the launch ring, the dropped SOL ones too; a holder-reward launch counts its signer", async () => {
+  const w = world(), waves = new LaunchRing({ db: w.db, model: w.model, now: w.clock.now, log: quiet }), A = w.coin(mintN(1), "Moo Deng", { age: 400 });
   w.model.waves = waves;
   assert.equal(waves.launchesSince(0), null, "not started");
   waves.start();
@@ -330,7 +330,7 @@ test("config: NEW_VIEW, REWARDS, REWARD_NAMES, REWARDS_RPC_URL; metered endpoint
   const dir = mkdtempSync(join(tmpdir(), "spore-new-cfg-"));
   try {
     const c = (env) => loadConfig({ DATA_DIR: join(dir, "d"), ...env }, { here: dir });
-    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, groupRows: false, sameTicker: false, gapMs: 2000, settleMs: 150, announcePromoted: false, postMcap: 4000 }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
+    assert.deepEqual([c({}).newView, c({}).rewards], [{ mode: "off", ogTag: false, groupRows: false, sameTicker: false, gapMs: 2000, settleMs: 150, announcePromoted: false, postMcap: 4000, ogWoke: { mode: "off", match: ["tt", "nn", "nt", "tn"], common: 100, tickCommon: 0, tickWord: 300 } }, { mode: "off", rpcUrl: "https://api.mainnet-beta.solana.com", names: true, refused: null }]);
     assert.deepEqual([c({ NEW_VIEW: "on", OG_TAG: "on" }).newView.ogTag, c({ REWARDS: "on", REWARD_NAMES: "off" }).rewards.names], [true, false]);
     assert.throws(() => c({ NEW_VIEW: "shadow" }), /NEW_VIEW="shadow" must be one of off, on/);
     assert.throws(() => c({ REWARDS_RPC_URL: "ftp://x" }), /REWARDS_RPC_URL must be a http\/https URL/);

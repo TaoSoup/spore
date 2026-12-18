@@ -1,4 +1,4 @@
-// Name counts for the name waves (lib/waves.mjs, WAVES=shadow): per hour, every name feature (lib/name-features.mjs)
+// Name counts (fed by the launch ring, lib/launch-ring.mjs; once for the name waves, retired Dec 18): per hour, every name feature (lib/name-features.mjs)
 // with the distinct creators and launches that carried it, so a feature can be tested against its own normal share of
 // all launches (critique fix L: shares, not counts, so a stream that delivers half of everything changes neither side).
 //
@@ -252,7 +252,7 @@ export class NameCounts {
     this.bootWait = false;      // the bootstrap's next message is not asked for until the queue is under bootQueueMax rows
     this.minH = null;           // launches of earlier hours are late (their hour closed, or began before the process)
     this.base = null; this.building = null; this.worker = null; this.busy = null; this.jobId = 0; this.want = false;
-    this.firstDone = false;     // the first baseline pass answered (or could not run): lib/waves.mjs holds launches until then
+    this.firstDone = false;     // the first baseline pass answered (or could not run): lib/launch-ring.mjs holds launches until then
     this.timers = []; this.pumpTimer = null; this.trimTimers = new Set(); this.started = false; this.stopped = false;
     this.stats = { launches: 0, late: 0, hoursClean: 0, hoursPartial: 0, rowsWritten: 0, writeErrors: 0, lastError: null, lastHour: null,
       passes: 0, fails: 0, restarts: 0, swaps: 0, trimmed: 0 };
@@ -385,7 +385,7 @@ export class NameCounts {
       if (s > 0) this.gapS.set(h, (this.gapS.get(h) ?? 0) + s);
     }
   }
-  /** Rows of hour `h` were dropped before they were written (lib/waves.mjs buffer cap): the hour is partial. */
+  /** Rows of hour `h` were dropped before they were written (lib/launch-ring.mjs buffer cap): the hour is partial. */
   markDropped(h) { this.dropped.add(h); }
 
   /** Closes hours 120 s past their end. */

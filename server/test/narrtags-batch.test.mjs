@@ -2,14 +2,14 @@
 // requests; on, a card's coins (the stock-pairing burst) go out together to the batch model without pictures, with the
 // page's story titles and the group's counts, and the reply's group line is checked against those coins' own texts; a
 // bad entry drops only its coin, a bad group line only the line; nine "new" answers with one title make one narrative;
-// both engines spend from one day row under one cap, the careful reads stop at their share; the spend per coin comes
-// from the usage; a cut-off reply steps the batch down; a careful read keeps a quick tag (and clears `quick`) and may tag
-// a quick "none". A fake client and a fake clock: no network, no paid call.
+// both engines ask the one local model (no spend, cap or careful share since the Claude API paths were deleted); a
+// cut-off reply steps the batch down; a careful read keeps a quick tag (and clears `quick`) and may tag a quick "none".
+// A fake client and a fake clock: no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  NarrTags, TagEngine, MemoryTagStore, DEFAULT_MODEL, OUT_BASE, OUT_PER_COIN, OUT_PER_COIN_REFS, OUT_BASE_BATCH, OUT_PER_COIN_BATCH, OUT_PER_COIN_BATCH_REFS, SYSTEM_TEXT, SYSTEM_TEXT_BATCH, REPLY_SCHEMA, REPLY_SCHEMA_BATCH, REPLY_SCHEMA_BATCH_REFS, BATCH_FILL_MS, CAREFUL_BATCH, CAREFUL_FILL, CAREFUL_FILL_MS, CAREFUL_WAIT_MS, CAREFUL_WINDOW_S, CAREFUL_LEAD_S, CAREFUL_LEAD_BUYERS, PRICES,
-  buildRequest, readReply, userText, groupHint, shareDayKey, priceOf, costOf,
+  NarrTags, TagEngine, MemoryTagStore, DEFAULT_MODEL, OUT_BASE, OUT_PER_COIN, OUT_PER_COIN_REFS, OUT_BASE_BATCH, OUT_PER_COIN_BATCH, OUT_PER_COIN_BATCH_REFS, SYSTEM_TEXT, SYSTEM_TEXT_BATCH, REPLY_SCHEMA, REPLY_SCHEMA_BATCH, REPLY_SCHEMA_BATCH_REFS, BATCH_FILL_MS, CAREFUL_BATCH, CAREFUL_FILL, CAREFUL_FILL_MS, CAREFUL_WAIT_MS, CAREFUL_WINDOW_S, CAREFUL_LEAD_S, CAREFUL_LEAD_BUYERS,
+  buildRequest, readReply, userText, groupHint,
 } from "../lib/narrtags.mjs";
 import { checkGroupLine } from "../lib/coin-lines.mjs";
 import { Db } from "../lib/db.mjs";
@@ -34,11 +34,14 @@ function fakeModel() {
   m.add = (mint, o = {}) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: o.createdAt ?? null, tracked: true }); m.mints.set(mint, { name: o.name ?? `${mint} coin`, symbol: o.symbol ?? mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description: "description" in o ? o.description : "says what it is about", twitter: o.twitter ?? null, website: null }); return mint; };
   return m;
 }
-const CAREFUL = "careful-model"; // priced by NARRATIVE_IN/OUT_USD_PER_M; the batch model is Claude Haiku 5.5 from PRICES
-const BATCH_ON = { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 };
-function tagger({ batch = BATCH_ON, client, model = fakeModel(), posts = null, dailyUsd = 1, db = new Db(":memory:") } = {}) {
+/** The one model both engines ask (the local model: the batch and the careful reads differ by request, not by model). */
+const CAREFUL = "local-model";
+/** A careful (or plain first) request: today's instructions without the batch block. */
+const isCareful = (req) => !req.system[0].text.endsWith(SYSTEM_TEXT_BATCH);
+const BATCH_ON = { on: true, size: 16, carefulBuyers: 25, carefulAfterS: 1800 };
+function tagger({ batch = BATCH_ON, client, model = fakeModel(), posts = null, db = new Db(":memory:") } = {}) {
   const clock = fakeClock(T0 * 1000);
-  const t = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd, minBuyers: 10, keyFile: null, ...(batch ? { batch } : null) }, posts, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, log: quiet });
+  const t = new NarrTags({ model, db, cfg: { on: true, model: CAREFUL, minBuyers: 10, ...(batch ? { batch } : null) }, posts, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, log: quiet });
   return { t, clock, db, model };
 }
 
@@ -106,7 +109,7 @@ test("the stock-pairing burst goes as one request to the batch model: its coins 
   await t.pump();
   assert.equal(client.calls.length, 1);
   const req = client.calls[0];
-  assert.equal(req.model, "claude-haiku-5-5");
+  assert.equal(req.model, CAREFUL);
   assert.ok(req.system[0].text.startsWith(SYSTEM_TEXT) && req.system[0].text.endsWith(SYSTEM_TEXT_BATCH), "the batch block is appended to the cached instructions");
   assert.ok(req.system[0].cache_control);
   const sent = sentCoins(req);
@@ -119,22 +122,20 @@ test("the stock-pairing burst goes as one request to the batch model: its coins 
   assert.equal(between(req, "page_stories"), "ai bubble popping\nmoo deng the hippo");
   assert.equal(req.max_tokens, OUT_BASE_BATCH + OUT_PER_COIN_BATCH * 11);
   assert.equal(req.output_config.format.schema, REPLY_SCHEMA_BATCH);
-  assert.deepEqual([req.thinking, req.output_config.effort], [{ type: "disabled" }, "low"]);
+  assert.deepEqual([req.thinking, req.output_config.effort], [undefined, undefined]);
   // nine "new" answers with one title: one narrative; quick reads stored as such
   assert.equal(db.narrCount(), 1);
   assert.deepEqual(stock.map((m) => t.tagOf(m)?.title), Array(9).fill("stock pairings removed"));
-  assert.deepEqual([db.tagGet("memeinu").quick, db.tagGet("memeinu").model, db.tagGet("other1").quick], [true, "claude-haiku-5-5", true]);
+  assert.deepEqual([db.tagGet("memeinu").quick, db.tagGet("memeinu").model, db.tagGet("other1").quick], [true, CAREFUL, true]);
   // the group line: kept under the burst's card, shown while half of its coins are on the card
   assert.deepEqual(t.groupLineOf("b:stock", stock), GROUP_LINE);
   assert.deepEqual(t.groupLineOf("b:stock", stock.slice(0, 5)), GROUP_LINE, "5 of 9 still on it");
   assert.equal(t.groupLineOf("b:stock", stock.slice(0, 4)), null, "fewer than half");
   assert.equal(t.groupLineOf("p:1", ["other1"]), null);
   const h = t.snapshot();
-  assert.deepEqual([h.batch.requests, h.batch.coins, h.batch.groups, h.batch.groupLines.kept, h.batch.groupLines.held, h.batch.model], [1, 11, 1, 1, 1, "claude-haiku-5-5"]);
-  // the spend a coin, from the usage at Haiku 5.5's own price (the careful model's override does not reach it)
-  const usd = costOf({ input_tokens: 4000, output_tokens: 1500 }, PRICES["claude-haiku-5-5"]);
-  assert.ok(Math.abs(h.batch.usd - usd) < 1e-9 && Math.abs(h.batch.usdPerCoin - Math.round((usd / 11) * 1e6) / 1e6) < 1e-9, JSON.stringify(h.batch));
-  assert.ok(Math.abs(h.usdToday - usd) < 1e-6, "one day row");
+  assert.deepEqual([h.batch.requests, h.batch.coins, h.batch.groups, h.batch.groupLines.kept, h.batch.groupLines.held, h.batch.model], [1, 11, 1, 1, 1, CAREFUL]);
+  for (const k of ["usd", "usdPerCoin", "cacheUse"]) assert.equal(k in h.batch, false, `batch.${k}: no spend`);
+  assert.equal("usdToday" in h, false);
   // the card's lead goes in line for its careful read once its quick read is stored and it has led the card
   // CAREFUL_LEAD_S with CAREFUL_LEAD_BUYERS+ buyers in 5 minutes (a later build's cards)
   assert.equal(h.careful.waiting, 0, "not read yet when the card was listed");
@@ -225,37 +226,17 @@ test("group line checks: 2+ coins of the request, grounded in their own texts on
   assert.equal(checkGroupLine(null, coins).why, "missing");
 });
 
-test("spend: both engines write one day row under one cap; the careful engine stops at its share and first reads go on", async () => {
-  const clock = fakeClock(T0 * 1000), store = new MemoryTagStore();
-  const client = fakeClient((req) => reply(sentCoins(req).map((c) => none(c.n)), { group: req.output_config.format.schema === REPLY_SCHEMA_BATCH ? { same_story: [], line: NO_LINE } : undefined, usage: { input_tokens: 2000, output_tokens: 300 } }));
-  const careful = new TagEngine({ store, model: CAREFUL, price: { inUsdPerM: 3, outUsdPerM: 15 }, clientFactory: client, dailyUsd: 1, perMin: 600, share: { usd: 0.5 }, now: clock.now, log: quiet });
-  const quick = new TagEngine({ store, model: DEFAULT_MODEL, clientFactory: client, dailyUsd: 1, perMin: 600, quick: true, now: clock.now, log: quiet });
+test("one model for both engines: no spend row, no day cap and no careful share; the careful engine never stops for money", async () => {
+  const client = fakeClient((req) => reply(sentCoins(req).map((c) => none(c.n)), { group: isCareful(req) ? undefined : { same_story: [], line: NO_LINE }, usage: { input_tokens: 2000, output_tokens: 300 } }));
+  const { t, db } = tagger({ client, batch: { ...BATCH_ON, carefulShare: 0.001, model: "claude-haiku-5-5" } });
+  assert.deepEqual([t.engine.model, t.quick.model, t.qb ?? null], [CAREFUL, CAREFUL, null], "the retired batch model setting is not read");
+  for (const e of [t.engine, t.quick]) { assert.equal(e.share, undefined); assert.equal(typeof e.capped, "undefined"); assert.equal(typeof e.shareStopped, "undefined"); }
   const coin = (m) => ({ mint: m, name: m, symbol: m.toUpperCase(), description: "says what it is about", asks: 0 });
-  const day = new Date(clock.t).toISOString().slice(0, 10);
-  assert.equal((await quick.tag([coin("q1"), coin("q2")])).ok, true);
-  clock.t += 1000;
-  assert.equal((await careful.tag([{ ...coin("c1"), careful: true, prevId: null }])).ok, true);
-  const real = costOf({ input_tokens: 2000, output_tokens: 300 }, { inUsdPerM: 3, outUsdPerM: 15 }) + costOf({ input_tokens: 2000, output_tokens: 300 }, PRICES[DEFAULT_MODEL]);
-  assert.ok(Math.abs(store.spendGet(day).usd - real) < 1e-9, "one row: both engines");
-  assert.equal(store.spendGet(day).requests, 2);
-  assert.ok(Math.abs(store.spendGet(shareDayKey(day)).usd - careful.stats.usd) < 1e-9, "the careful share's own row");
-  assert.equal(store.spendGet(shareDayKey(day)).requests, 1);
-  // a share that cannot hold the worst case of another request: refused, first reads go on
-  careful.share.usd = careful.shareSpent().usd + 0.001;
-  clock.t += 1000;
-  assert.deepEqual(await careful.tag([{ ...coin("c2"), careful: true, prevId: null }]), { ok: false, why: "share" });
-  assert.deepEqual([careful.shareStopped(), careful.stats.shareStopped, careful.capped()], [true, 1, false]);
-  assert.equal((await quick.tag([coin("q3")])).ok, true);
-  // the day's cap refuses either engine
-  const capped = new TagEngine({ store, model: DEFAULT_MODEL, clientFactory: client, dailyUsd: store.spendGet(day).usd, perMin: 600, quick: true, now: clock.now, log: quiet });
-  clock.t += 1000;
-  assert.deepEqual(await capped.tag([coin("q4")]), { ok: false, why: "capped" });
-  // the next UTC day starts both over (the share's own row too)
-  careful.share.usd = 0.5;
-  clock.t += 86_400_000;
-  assert.equal(careful.shareStopped(), false);
-  assert.equal((await careful.tag([{ ...coin("c2"), careful: true, prevId: null }])).ok, true);
-  assert.equal(priceOf(DEFAULT_MODEL), PRICES[DEFAULT_MODEL]);
+  assert.equal((await t.engine.tag([{ ...coin("c1"), careful: true, prevId: null }])).ok, true);
+  assert.equal(db.spendGet(new Date(T0 * 1000).toISOString().slice(0, 10)).requests, 0, "narrative_spend gets no rows (the table is kept)");
+  const h = t.snapshot();
+  for (const k of ["shareUsd", "shareSpentUsd", "capStopped", "stopped", "capped", "usdPerCoin"]) assert.equal(k in h.careful, false, `careful.${k}`);
+  t.stop(); db.close();
 });
 
 test("a cut-off batched reply steps the batch down: the coins go again five at a time", async () => {
@@ -280,7 +261,7 @@ test("careful reads: a lead keeps its quick tag (its line, refs and picture flag
   let carefulAnswer = null;
   const client = fakeClient((req) => {
     const cs = sentCoins(req);
-    if (req.model === CAREFUL) return reply(cs.map((c) => carefulAnswer(c)), { usage: { input_tokens: 3000, output_tokens: 400 } });
+    if (isCareful(req)) return reply(cs.map((c) => carefulAnswer(c)), { usage: { input_tokens: 3000, output_tokens: 400 } });
     return reply(cs.map((c) => (c.symbol === "A" || c.symbol === "B" ? fresh(c.n, "first story") : none(c.n))), { group: { same_story: [], line: NO_LINE } });
   });
   const { t, clock, db } = tagger({ client, model });
@@ -296,21 +277,21 @@ test("careful reads: a lead keeps its quick tag (its line, refs and picture flag
   assert.equal(t.snapshot().careful.waiting, 2);
   carefulAnswer = (c) => (c.symbol === "A" ? fresh(c.n, "another story", "other", { subject: "First story", happened: "Coin about what it is about", keys: [] }) : fresh(c.n, "third story"));
   clock.t += 1000; await t.pump();
-  assert.equal(client.calls.filter((r) => r.model === CAREFUL).length, 0, "two coins wait to fill");
+  assert.equal(client.calls.filter((r) => isCareful(r)).length, 0, "two coins wait to fill");
   clock.t += CAREFUL_WAIT_MS; await t.pump();
-  const careReqs = client.calls.filter((r) => r.model === CAREFUL);
+  const careReqs = client.calls.filter((r) => isCareful(r));
   assert.equal(careReqs.length, 1, "the two leads in one request");
   assert.deepEqual(sentCoins(careReqs[0]).map((c) => c.symbol).sort(), ["A", "C"]);
   assert.equal(careReqs[0].system[0].text, SYSTEM_TEXT, "the careful request is today's request");
   assert.equal(between(careReqs[0], "group"), null);
   const a = db.tagGet("a");
-  assert.deepEqual([a.narrativeId, a.quick, a.model], [nid, undefined, "claude-haiku-5-5"], "a re-read never moves a coin between stories; quick cleared");
+  assert.deepEqual([a.narrativeId, a.quick, a.model], [nid, undefined, CAREFUL], "a re-read never moves a coin between stories; quick cleared");
   assert.equal(t.tagOf("a").title, "first story");
   const c = db.tagGet("c");
   assert.deepEqual([c.quick, t.tagOf("c")?.title], [undefined, "third story"], "a quick none may be tagged by the careful read");
   let h = t.snapshot();
   assert.deepEqual([h.careful.requests, h.careful.coins, h.careful.changedOnCareful, h.careful.leads, h.careful.waiting, h.careful.coinsPerRequest], [1, 2, 2, 2, 0, 2]);
-  assert.ok(h.careful.usdPerCoin > 0 && h.careful.shareUsd === 0.5);
+  assert.ok(!("usdPerCoin" in h.careful) && !("shareUsd" in h.careful), "no spend in the careful health");
   // once each: a lead offered again is not read again (counted once as skipped)
   leads();
   assert.equal(t.snapshot().careful.skipped, 0, "off the page for over CAREFUL_LEAD_S: they lead anew");
@@ -337,25 +318,6 @@ test("careful reads: a lead keeps its quick tag (its line, refs and picture flag
   t.stop(); db.close();
 });
 
-test("careful reads stop at their share in the queue too, and first reads go on", async () => {
-  const model = fakeModel();
-  for (const m of ["a", "b", "c"]) model.add(m);
-  const client = fakeClient((req) => reply(sentCoins(req).map((c) => fresh(c.n, "a story")), req.model === CAREFUL ? {} : { group: { same_story: [], line: NO_LINE } }));
-  // a share too small for one careful request
-  const { t, clock, db } = tagger({ client, model, batch: { ...BATCH_ON, carefulShare: 0.001 } });
-  t.cards([{ key: "k", mints: ["a", "b"], lead: null }]);
-  t.offer("a", 30, { hot: true }); t.offer("b", 30, { hot: true });
-  clock.t += 1000; await t.pump();
-  t.cards([{ key: "k", mints: ["a", "b"], lead: "a", buyers: 20 }]); clock.t += CAREFUL_LEAD_S * 1000; t.cards([{ key: "k", mints: ["a", "b"], lead: "a", buyers: 20 }]);
-  t.offer("c", 30, { hot: true });
-  clock.t += CAREFUL_WAIT_MS; await t.pump();
-  assert.equal(client.calls.filter((r) => r.model === CAREFUL).length, 0);
-  assert.equal(db.tagGet("c").quick, true, "first reads went on");
-  const h = t.snapshot();
-  assert.deepEqual([h.careful.capStopped >= 1, h.careful.stopped, h.careful.waiting], [true, true, 1]);
-  t.stop(); db.close();
-});
-
 test("named things on: the batched request asks for refs with the larger allowance and the refs schema with the group", () => {
   const coins = [{ mint: "x", name: "X", symbol: "X", description: "about x" }, { mint: "y", name: "Y", symbol: "Y", description: "about y" }];
   const req = buildRequest({ coins, refs: true, batch: { hint: { word: "x", coins: 2 }, page: ["one", "two <b>"] } });
@@ -379,17 +341,17 @@ test("a careful request gets a batched read's allowance a coin (the old one was 
 });
 
 /** Two coins quick-read under "first story" with a checked line, then both in line for a careful read of one card. */
-async function carefulScene(carefulAnswer, { dailyUsd = 1 } = {}) {
+async function carefulScene(carefulAnswer) {
   const model = fakeModel();
   for (const m of ["a", "b"]) model.add(m, { description: "a pygmy hippo named Moo Deng went viral at the zoo" });
   // as stored: checked, with the text it stands on
   const QUICK_LINE = { subject: "Moo Deng", happened: "Pygmy hippo named Moo Deng went viral at the zoo", keys: [], source: "description" };
   const client = fakeClient((req, n) => {
     const cs = sentCoins(req);
-    if (req.model === CAREFUL) return carefulAnswer(cs, n);
+    if (isCareful(req)) return carefulAnswer(cs, n);
     return reply(cs.map((c) => fresh(c.n, "first story", "other", QUICK_LINE)), { group: { same_story: [], line: NO_LINE } });
   });
-  const w = tagger({ client, model, dailyUsd });
+  const w = tagger({ client, model });
   w.t.cards([{ key: "k", mints: ["a", "b"], lead: null }]);
   for (const m of ["a", "b"]) w.t.offer(m, 30, { hot: true });
   w.clock.t += 1000;
@@ -398,7 +360,7 @@ async function carefulScene(carefulAnswer, { dailyUsd = 1 } = {}) {
   for (const m of ["a", "b"]) assert.equal(w.t.careful(m, { lead: true, group: "k" }), true);
   return { ...w, client, QUICK_LINE };
 }
-const carefulReqs = (client) => client.calls.filter((r) => r.model === CAREFUL);
+const carefulReqs = (client) => client.calls.filter((r) => isCareful(r));
 
 test("careful reads: a cut-off reply for several coins sends each once more alone; one cut off alone keeps its quick answer for good; health counts both", async () => {
   const w = await carefulScene((cs, n) => {
@@ -466,23 +428,6 @@ test("careful reads: a quick line of an older version still shown (COIN_LINE_SHO
   w.t.stop(); w.db.close();
 });
 
-test("health `capped` is the first reads' engine: the day's cap refusing quick reads shows although the careful engine never tried", async () => {
-  const w = await carefulScene((cs) => reply(cs.map((c) => existing(c.n, 1))));
-  // the careful share spent (the careful engine stops without being refused by the cap), then the day's cap reached
-  w.t.engine.share.usd = 0;
-  assert.deepEqual(await w.t.engine.tag([{ mint: "z", name: "Z", symbol: "Z", description: "about z", asks: 0, careful: true, prevId: null }]), { ok: false, why: "share" });
-  assert.equal(w.t.engine.shareStopped(), true);
-  w.t.engine.dailyUsd = w.t.quick.dailyUsd = w.t.quick.spent().usd;
-  w.model.add("c");
-  w.t.offer("c", 30, { hot: true });
-  w.clock.t += BATCH_FILL_MS + 1000; await w.t.pump();
-  assert.equal(w.t.quick.capped(), true);
-  assert.equal(w.t.engine.capped(), false, "the careful engine was never refused for the cap");
-  const h = w.t.snapshot();
-  assert.deepEqual([h.capped, w.t.pageStats().capped, h.careful.capped], [true, true, false]);
-  w.t.stop(); w.db.close();
-});
-
 // ---------------------------------------------------------------- careful reads: grouping, fill wait, once, triggers
 /** `mints` quick-read under "first story" (one batched request), the careful model answering each with that narrative. */
 async function quickRead(mints, { batch = BATCH_ON } = {}) {
@@ -491,7 +436,7 @@ async function quickRead(mints, { batch = BATCH_ON } = {}) {
   let nid = null;
   const client = fakeClient((req) => {
     const cs = sentCoins(req);
-    if (req.model === CAREFUL) return reply(cs.map((c) => existing(c.n, nid)));
+    if (isCareful(req)) return reply(cs.map((c) => existing(c.n, nid)));
     return reply(cs.map((c) => fresh(c.n, "first story")), { group: { same_story: [], line: NO_LINE } });
   });
   const w = tagger({ client, model, batch });

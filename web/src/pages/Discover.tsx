@@ -64,9 +64,9 @@ import {
   type LiveTrade, type OneEntry, type OneOrder, type OriginPart, type RowSort, type StoriesView, type StoryShown, type SubjectLine,
 } from "../lib/discover";
 import {
-  BOTH_MEDIA, LAUNCH_AGE_TITLE, MIN_HOLDERS, MIN_HOLDERS_KEY, MIN_MCAPS, MIN_MCAP_KEY, NEW_OFF, NEW_OFF_TEXT, ROW_LOGO_PX, TOP10_TITLE, VIEW_KEY, VIEW_SUB,
-  HIDDEN_TITLE, OLDER_MORE_TITLE, WHY_TITLE, bsBar, copyWords, drawnRows, emptyNew, hiddenText, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, nameKey, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
-  type DscView, type NewEntry, type NewMin, type NewView, type OlderRow,
+  BOTH_MEDIA, LAUNCH_AGE_TITLE, MIN_HOLDERS_KEY, MIN_MCAP_KEY, NEW_OFF, NEW_OFF_TEXT, ROW_LOGO_PX, TOP10_TITLE, VIEW_KEY, VIEW_SUB,
+  HIDDEN_TITLE, OLDER_MORE_TITLE, WHY_TITLE, bsBar, hiddenByFilters, copyWords, drawnRows, emptyNew, hiddenText, holdersText, holdersTitle, liveNew, logoSrc, mergeNew, nameKey, newCount, newEntry, newMints, parseMinHolders, parseMinMcap, parseView, setMinNew, showNew, takeNew, top10Once, trendCount, urlView, viewFor, viewItems,
+  type DscView, type NewEntry, type NewMin, type NewView, type OlderRow, type StoryLines,
 } from "../lib/discover-new";
 import { GROUP_FAIL, OPENED_GAP_MS, groupFoot, leadView, mergeOpened, openedView, slimView, type LeadView, type Opened } from "../lib/discover-group";
 import { count, plural, short, usd } from "../lib/format";
@@ -87,6 +87,8 @@ import { useToast } from "../components/Toast";
 import { useInstantTrade, type Opening } from "../components/useInstantTrade";
 import { useWakeAlertSwitch } from "../components/WakeAlerts";
 import type { Side } from "../lib/pump";
+import { FiltersButton, FiltersPanel, useListFilters } from "../components/DiscoverFilters";
+import { activeCount, applySame, filterEntries, hiddenLine, rowWhy, rowsFiltered } from "../lib/discover-filters";
 import "../components/primitives.css";
 import "../components/dsc.css";
 
@@ -140,7 +142,7 @@ type Layout = "wide" | "new" | "two";
 /// `isNew`: an older coin of this name stands under it, so the row says it is the new one (both can be $TA).
 /// `lead`: the top coin of a grouped New card. Its second line is the card's whole width: the fee and the pair as icons (a
 /// button that says them in full, with what the reward chip, the pair and the top 10 say on another row), then the holders.
-function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew, lead }: { lead?: LeadView; isNew?: boolean; under?: boolean; c: StoryShown & { below?: string }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
+function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew, lead }: { lead?: LeadView; isNew?: boolean; under?: boolean; c: StoryShown & { below?: string; filtered?: boolean }; t: TradeCtl; tf: Tf; now: number; dup?: boolean; runner?: string; noDep?: boolean; lay: Layout }) {
   const ch = chgText(c.tf?.chg), x = txns(c.tf), by = buyersCell(c.tf, tf), ag = rowAge(c, now), nm = nameIfDiffers(c), pair = lead ? null : pairView(c);
   const held = holdersText(c.holders), bar = bsBar(c.tf, tfWords(tf));
   // the ten largest holders are said once; an amber chip always stays (top10Once)
@@ -150,7 +152,9 @@ function CoinRow({ c, t, tf, now, dup, runner, noDep, lay, under, isNew, lead }:
   // a holder-rewards coin's creator is a program account, not a person: never "by ..."
   const dep = noDep || c.reward?.kind === "holders";
   const href = coinLink(c.mint);
-  const belowPill = c.below && <span className="dsc-pill sm st-left" title={under ? "Under the minimum set above" : "It fell under the minimum set above; the row goes once the list is idle"}>{c.below}</span>;
+  // the list's minimums say "below ..."; any other reason is the reader's own filters (lib/discover-filters.ts rowWhy)
+  const byFilters = c.filtered || (!!c.below && !c.below.startsWith("below "));
+  const belowPill = c.below && <span className="dsc-pill sm st-left" title={byFilters ? (c.filtered ? "Left out by your filters; shown dimmed because other coins of this story pass them" : "Left out by your filters") : under ? "Under the list's minimum (Filters)" : "It fell under the list's minimum (Filters); the row goes once the list is idle"}>{c.below}</span>;
   return (
     <li className={`dsc-coin${lead ? " dsc-lead" : ""}${c.left || c.below ? " left" : ""}${runner ? " runner" : ""}${more ? " more" : ""}`} title={rowTitle(c) || undefined}>
       {/* the picture is the same link as the ticker beside it, so it is not a second tab stop */}
@@ -442,8 +446,9 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
         </div>
         <HeadAtt num={att.num} label={att.label} title={att.title} sp={sp} chart={chartCtl} />
       </div>
-      {(earlier || upd || also.length > 0) && (
+      {(earlier || upd || also.length > 0 || nw?.story) && (
         <div className="dsc-hx-more">
+          {nw?.story && <StoryLinesView s={nw.story} />}
           <EarlierLine e={earlier} />
           <UpdatesLine u={upd} />
           {goTo && <AlsoAbout items={also} has={alsoOn} go={goTo} />}
@@ -454,7 +459,7 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
       <ul id={id} className="dsc-st-rows" aria-label={one ? `The coin of ${label}` : `Coins of ${label}`}>
         {shown.map((r, i) => <Fragment key={r.mint}><RowAndCopies r={r} o={o} runner={!one && !nw && i === 0 && !r.left} noDep={one && (originHasDeployer(origin) || nw?.saysDeployer === true)} isNew={nw?.older.some((x) => x.key === nameKey(r.name))} lead={lead} /></Fragment>)}
       </ul>
-      {grp && lead && read && onOthers && <GroupBlock grp={grp} r0={r0} lead={lead} label={label} o={o} open={others === true} onToggle={onOthers} read={read} />}
+      {grp && lead && read && onOthers && <GroupBlock grp={grp} r0={r0} lead={lead} label={label} o={o} open={others === true} onToggle={onOthers} read={read} drawn={nw?.older} />}
       {!!nw?.older.length && <ul className="dsc-st-rows dsc-olds" aria-label={`Older coins named like ${label}`}>{nw.older.map((x) => <OlderCoinRow key={x.mint} x={x} lay={o.lay} />)}</ul>}
       {more > 0 && (
         <p className="dsc-st-more">
@@ -482,6 +487,16 @@ function Entry({ e, o, nar, open, onToggle, chart, onChart, others, onOthers, on
         </>
       )}
     </li>
+  );
+}
+
+/// STORY_CARDS=on (lib/discover-new.ts storyLines): "Also: ..." and "Earlier: ..." under a New card's header, quiet lines.
+function StoryLinesView({ s }: { s: StoryLines }) {
+  return (
+    <>
+      {s.also && <p className="dsc-earlier dsc-story-line" title={s.title}><span className="dsc-earlier-t">{s.also}</span></p>}
+      {s.earlier && <p className="dsc-earlier dsc-story-line" title={s.title}><span className="dsc-earlier-t">{s.earlier}</span></p>}
+    </>
   );
 }
 
@@ -518,15 +533,17 @@ function useGroupRows(key: string, open: boolean, { asOf, paused, inUse }: ListR
   const retry = useCallback(() => { setError(null); load(); }, [load]);
   return { list, error, retry };
 }
-/// Under a grouped card's lead: its second row, the footer and, opened, the other coins of the name.
-function GroupBlock({ grp, r0, lead, label, o, open, onToggle, read }: { grp: NonNullable<NewEntry["nw"]["group"]>; r0: StoryShown; lead: LeadView; label: string; o: RowOpts; open: boolean; onToggle: () => void; read: ListRead }) {
-  const { g, key, launch } = grp, two = g.second, foot = groupFoot(g, r0.mint, launch), chart = o.lay !== "two";
+/// Under a grouped card's lead: its second row, the footer and, opened, the other coins of the name. `drawn`: the card's older
+/// coins of the name drawn under it already (OG_TAG): an older coin of OG_WOKE that is one of them is not drawn twice.
+function GroupBlock({ grp, r0, lead, label, o, open, onToggle, read, drawn }: { grp: NonNullable<NewEntry["nw"]["group"]>; r0: StoryShown; lead: LeadView; label: string; o: RowOpts; open: boolean; onToggle: () => void; read: ListRead; drawn?: readonly { mint: string }[] }) {
+  const skip = useMemo(() => new Set((drawn ?? []).map((x) => x.mint)), [drawn]);
+  const { g, key, launch } = grp, two = g.second?.tag === "old" && skip.has(g.second.mint) ? null : g.second, foot = groupFoot(g, r0.mint, launch), chart = o.lay !== "two";
   const opened = open && foot !== null;
   const { list, error, retry } = useGroupRows(key, opened, read);
   return (
     <>
-      {two && <ul className="dsc-st-rows" aria-label={two.tag === "tick" ? `A coin of another name with the ticker of ${label}` : `Another coin named like ${label}`}><SlimRow v={slimView(two, lead.coin, r0.name, o.now)} chart={chart} /></ul>}
-      {foot && <GroupFooter foot={foot} open={opened} onToggle={onToggle} list={list ? openedView(list, g, r0, o.now) : null} error={error} onRetry={retry} chart={chart} label={label} />}
+      {two && <ul className="dsc-st-rows" aria-label={two.tag === "tick" ? `A coin of another name with the ticker of ${label}` : two.tag === "old" ? `An older coin with the ticker or name of ${label}` : `Another coin named like ${label}`}><SlimRow v={slimView(two, lead.coin, r0.name, o.now)} chart={chart} /></ul>}
+      {foot && <GroupFooter foot={foot} open={opened} onToggle={onToggle} list={list ? openedView(list, g, r0, o.now, skip) : null} error={error} onRetry={retry} chart={chart} label={label} />}
     </>
   );
 }
@@ -759,6 +776,15 @@ function TrendingList({ t, frozen, now, both, opened, charts, tf, setTf, rowSort
     orderRef.current = r.order;
     return r.entries;
   }, [shown, held.paused, rowSort]);
+  // the reader's own filters (kept in this browser) over the entries read: no read of its own
+  const [filters, setFilters] = useListFilters("trending");
+  const [fOpen, setFOpen] = useState(false), [reveal, setReveal] = useState(false);
+  const fBtn = useRef<HTMLButtonElement>(null);
+  // ages move on while the list is held (the same `list`): read again each minute of the page's clock
+  const nowMin = Math.floor(now / 60); // `now`: unix s
+  const filtered = useMemo(() => filterEntries(list ?? [], filters, { nowS: nowMin * 60 }), [list, filters, nowMin]);
+  const entries = reveal ? list : filtered.entries;
+  const hid = hiddenLine(filtered.hiddenN, reveal);
   // a story opened, then cut by a read to the rows always shown, is closed again: grown back later it shows three
   // rows and "+N more coins", not everything at once. A story off this list (another page, one read) stays open.
   const { change: changeOpened } = opened;
@@ -780,8 +806,8 @@ function TrendingList({ t, frozen, now, both, opened, charts, tf, setTf, rowSort
   const shownTf = held.stale ? parseTf(held.shownKey) : tf;
   const status = listStatus({ error: held.error, hasRows: view !== null, paused: held.paused, stale: held.stale });
   const m = meta && meta.tf === shownTf ? meta : null;
-  const page = pageEntries(list ?? [], limit);
-  const rest = useMemo(() => moreCounts((list ?? []).slice(page.shown.length)), [list, page.shown.length]);
+  const page = pageEntries(entries ?? [], limit);
+  const rest = useMemo(() => moreCounts((entries ?? []).slice(page.shown.length)), [entries, page.shown.length]);
   const ungrouped = view ? ungroupedLine(view.hiddenRows, shownTf) : null;
   const pause = pausedLine(view?.paused, now);
   const lay: Layout = both ? "two" : "wide";
@@ -807,7 +833,7 @@ function TrendingList({ t, frozen, now, both, opened, charts, tf, setTf, rowSort
     const still = typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     el.scrollIntoView({ block: "start", behavior: still ? "auto" : "smooth" });
   }, [storyAt]);
-  const n = trendCount(list?.length ?? 0, tfWords(shownTf));
+  const n = trendCount(entries?.length ?? 0, tfWords(shownTf));
   const entry = (e: OneEntry) => <Entry key={e.key} e={e} o={o} nar={nar} open={opened.set.has(e.key)} onToggle={() => opened.toggle(e.key)} chart={charts.set.has(e.key)} onChart={() => charts.toggle(e.key)} onPage={onPage} goTo={goTo} />;
   return (
     <section className="dsc-col" aria-label="Trending">
@@ -815,12 +841,15 @@ function TrendingList({ t, frozen, now, both, opened, charts, tf, setTf, rowSort
       <div className="dsc-tools">
         <span className="dsc-tool"><span className="dsc-sortk opt" aria-hidden="true">Coins by</span><Seg label="Order a story's coins by" items={ROW_SORTS} value={rowSort} onChange={setRowSort} /></span>
         <span className="dsc-tool"><span className="dsc-sortk opt" aria-hidden="true">Window</span><Seg label="Timeframe" items={tfItems} value={tf} onChange={setTf} /></span>
+        <FiltersButton n={activeCount(filters)} open={fOpen} onOpen={() => setFOpen(true)} btnRef={fBtn} />
         <BuyAmount t={t} />
       </div>
+      {fOpen && <FiltersPanel list="trending" f={filters} setF={(f) => { setFilters(f); setLimit(PAGE_ENTRIES); }} onClose={() => setFOpen(false)} returnFocus={fBtn} tfWords={tf} />}
       {/* one line of a fixed height in both lists, so the first cards of Both start level: the count, then one quiet word
           (the order is held while the list is in use, a read failed, the tagger is paused), cut, never wrapped */}
       <div className="dsc-cnt">
         <span className="dsc-cnt-n">{view ? <><b>{n.n}</b> {n.text}</> : "Reading the list"}</span>
+        {hid && <span className="dfl-hidden"><span className="t"><span className="wd">{hid.text}</span><span className="nr">{hid.short}</span> ·</span><button type="button" className="linkish dsc-link" title={hid.title} onClick={() => setReveal((v) => !v)}>{hid.act}</button></span>}
         {held.stale && held.error ? (
           <span className="dsc-status on" role="status" title={held.error}>Could not load the {tf} numbers; the dimmed rows show {shownTf}. <button type="button" className="linkish dsc-link" onClick={held.retry}>Retry</button></span>
         ) : <span className={`dsc-status${status ? "" : " idle"}`} role="status" title={status || undefined}>{status}</span>}
@@ -868,10 +897,21 @@ function TrendingList({ t, frozen, now, both, opened, charts, tf, setTf, rowSort
 const NAV_PX = 62;
 /// A server without the view is asked again only now and then: it is switched on by a restart, not by waiting.
 const OFF_POLL_MS = 120_000;
+/// The New list's two minimums in a few words ("$4K · 5+ holders"): the filters' own minimum when it is over the list's.
+function minWords(min: NewMin, f: { num: { mcap: { min?: number }; holders: { min?: number } } }): string {
+  const m = Math.max(min.mcap, f.num.mcap.min ?? 0), h = Math.max(min.holders, f.num.holders.min ?? 0);
+  return `${usd(m)} · ${h > 0 ? `${count(h)}+ holders` : "any holders"}`;
+}
 /// New: the coins of the last hour over the reader's two minimums, newest launch first (lib/discover-new.ts).
 function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { cache: HeldCache<NewCoins> }) {
   const [min, setMinState] = useState<NewMin>(() => ({ mcap: readPref(store, MIN_MCAP_KEY, parseMinMcap), holders: readPref(store, MIN_HOLDERS_KEY, parseMinHolders) }));
-  const minRef = useRef(min); minRef.current = min;
+  // the reader's own filters (kept in this browser) join the two minimums as `keep`; "show" sets them aside for now
+  const [filters, setFilters] = useListFilters("new");
+  const [fOpen, setFOpen] = useState(false), [reveal, setReveal] = useState(false);
+  const fBtn = useRef<HTMLButtonElement>(null);
+  const keep = useMemo(() => (rowsFiltered(filters) ? (r: Parameters<typeof rowWhy>[0]) => rowWhy(r, filters, { nowS: nowS() }) : undefined), [filters]);
+  const eff = useMemo<NewMin>(() => (keep && !reveal ? { ...min, keep } : { mcap: min.mcap, holders: min.holders }), [min, keep, reveal]);
+  const minRef = useRef(eff); minRef.current = eff;
   const top = useRef<HTMLDivElement>(null);
   // scrolled past the list's top: a card joining above would push what is being read, so it waits
   const merge = useCallback((d: NewCoins, was: NewView | null, hold: boolean, readAt: number) =>
@@ -887,14 +927,24 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
   useEvents({ newcoins: held.readNow }, view !== null && !view.off);
   offRef.current = view?.off === true;
   const setMin = (v: NewMin) => {
-    setMinState(v); writePref(store, MIN_MCAP_KEY, String(v.mcap)); writePref(store, MIN_HOLDERS_KEY, String(v.holders));
-    setView((s) => (s ? setMinNew(s, v) : s));
-    setLimit(PAGE_ENTRIES);
+    setMinState({ mcap: v.mcap, holders: v.holders }); writePref(store, MIN_MCAP_KEY, String(v.mcap)); writePref(store, MIN_HOLDERS_KEY, String(v.holders));
   };
   const [limit, setLimit] = useState(PAGE_ENTRIES);
+  // the minimums or the filters changed: the last read again under them, at once (setMinNew); the first page again
+  const effAt = useRef(eff);
+  useEffect(() => {
+    if (effAt.current === eff) return;
+    effAt.current = eff;
+    setView((s) => (s ? setMinNew(s, eff) : s));
+    setLimit(PAGE_ENTRIES);
+  }, [eff, setView]);
+  const same = useMemo(() => applySame(view?.cards ?? [], filters), [view, filters]);
+  const cards = reveal ? view?.cards ?? [] : same.cards;
+  const byKeep = useMemo(() => (view && keep ? hiddenByFilters(view, { ...min, keep }) : 0), [view, keep, min]);
+  const hid = hiddenLine(byKeep + same.hiddenN, reveal);
   const mints = useMemo(() => newMints(view), [view]);
   useLivePrices(mints, (by) => setView((v) => (v ? liveNew(v, by) : v)));
-  const entries = useMemo(() => (view ? view.cards.map((c) => newEntry(c, now, Date.now(), opened.set.has(`new:${c.uid}`), view.min)) : []), [view, now, opened.set]);
+  const entries = useMemo(() => (view ? cards.map((c) => newEntry(c, now, Date.now(), opened.set.has(`new:${c.uid}`), view.min)) : []), [view, cards, now, opened.set]);
   const page = pageEntries(entries, limit);
   const dups = useMemo(() => repeatedSyms(page.shown.flatMap((e) => e.rows)), [page.shown]);
   const lay: Layout = both ? "two" : "new";
@@ -911,12 +961,14 @@ function NewList({ t, frozen, now, both, opened, charts, cache }: ListProps & { 
     <section className="dsc-col" aria-label="New">
       {both && <ColTitle title="New" sub="launched in the last hour" />}
       <div className="dsc-tools">
-        <span className="dsc-tool"><span className="dsc-sortk" aria-hidden="true">Min mcap</span><Seg label="Smallest market cap shown" items={MIN_MCAPS} value={String(min.mcap)} onChange={(k) => setMin({ ...min, mcap: Number(k) })} /></span>
-        <span className="dsc-tool"><span className="dsc-sortk" aria-hidden="true">Min holders</span><Seg label="Fewest holders shown" items={MIN_HOLDERS} value={String(min.holders)} onChange={(k) => setMin({ ...min, holders: Number(k) })} /></span>
+        <span className="dsc-tool"><span className="dsc-sortk" title="The list's two minimums; change them under Filters">Min {minWords(min, filters)}</span></span>
+        <FiltersButton n={activeCount(filters)} open={fOpen} onOpen={() => setFOpen(true)} btnRef={fBtn} />
         {!both && <BuyAmount t={t} />}
       </div>
+      {fOpen && <FiltersPanel list="new" f={filters} setF={setFilters} onClose={() => setFOpen(false)} returnFocus={fBtn} tfWords="5 min" newMin={{ min, setMin }} />}
       <div className="dsc-cnt" ref={line} tabIndex={-1}>
         {n && view && !view.off ? <><span className="dsc-cnt-n"><b>{n.n}</b> {n.text}</span>{n.note && <span className="dsc-cnt-u" title={n.note.title}>{n.note.text}</span>}</> : <span className="dsc-cnt-n">{view ? "" : "Reading the list"}</span>}
+        {hid && <span className="dfl-hidden"><span className="t"><span className="wd">{hid.text}</span><span className="nr">{hid.short}</span> ·</span><button type="button" className="linkish dsc-link" title={hid.title} onClick={() => setReveal((v) => !v)}>{hid.act}</button></span>}
         <span className="dsc-status" role="status" title={status || undefined}>{status}</span>
         {view && view.waiting.length > 0 && <button type="button" className="dsc-shownew" title="New cards wait here while the list is in use" onClick={take}>{showNew(view.waiting.length)}</button>}
       </div>

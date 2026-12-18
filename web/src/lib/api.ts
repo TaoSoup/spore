@@ -288,6 +288,8 @@ export type WakeCoin = {
   /// (only when createdAt is null); `graduated`: trades on a pool, off the bonding curve; `thin`: a market cap of
   /// $1M or more that is over 100 times the liquidity.
   firstSeenAt?: number | null; graduated?: boolean; thin?: boolean;
+  /// The list filters' flags (server coinrows row(), absent when none): `m` Mayhem, `h` holder rewards, `x` an X post or account linked, `w` a website, `t` a Telegram.
+  fl?: { m?: 1; h?: 1; x?: "post" | "acct"; w?: 1; t?: 1 };
 };
 export type CoinRow = WakeCoin;
 export type WakeState = "live" | "cooling";
@@ -297,7 +299,7 @@ export type WakeState = "live" | "cooling";
 /// older server measured them all on the latest complete bucket. `state`: "live" while a complete bucket is at 3x or
 /// more (or it fired since), else "cooling", so a cooling family's `ratio` can be over 3. `spark`: distinct buyers per bucket for the last 2 h, OLDEST first (24 points, the last is the latest
 /// complete bucket); `coins`: at most 6, most buyers first; `more`: other children that traded in the last 5 min;
-/// `hidden`: children that traded since the start left out by the creator checks (sold out early, mass or repeat launch).
+/// `hidden`: always 0 since Dec 18 (no coin is left out for its creator's selling, launch count or relaunch); kept for old clients.
 export type WakeFamily = {
   parent: WakeParent; startedAt: number; state: WakeState; ratio: number; peakRatio: number;
   buyers5m: number; trades5m: number; spark: number[]; baseline: number; coinsTrading: number;
@@ -318,7 +320,7 @@ export type Discover = { asOf: number; bucketS: number; tf?: Tf; families: WakeF
 /// buyers who have not sold, `tf.holding`). `parent`: null for a root; `family`: whether that parent is listed on
 /// Discover now. `floor`: the buyers a coin needs over this timeframe to be listed (5 on 1m, else 0); `floor5m`: the
 /// buyers in the last 5 min it needs to enter (3 on 30m and 1h, else 0; not worded on the page); `candidates`: the
-/// coins that met them, before the creator checks, dust and the cap of 50, so it can be above `rows.length`.
+/// coins that met them, before dust and the cap of 50, so it can be above `rows.length`.
 export type TrendRow = CoinRow & { parent: { mint: string; symbol: string | null; image: string | null } | null; family: WakeState | null };
 export type Trending = { asOf: number; tf: Tf; rows: TrendRow[]; floor?: number; floor5m?: number; candidates?: number };
 /// `GET /api/stories`: the trending candidates grouped by what is behind the buying. A coin is in at most one place: a
@@ -397,8 +399,10 @@ export type StoryKind = { value: string; about: string | null };
 /// from that thing; `ref` its name), "child" (priced in `ref`, launched during the story), "name" (placed by name, not
 /// read yet; `ref` the story's title), "held" (placed earlier; `ref` the reason then), "twin" (a server with SAME_NAME=on:
 /// the same name and ticker as another coin of the card; `ref` the name as written).
-export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "twin" | "child" | "name" | "held";
-export type StoryWhy = { how: StoryWhyHow; ref: string | null };
+/// "story" (a server with STORY_CARDS=on): joined to the card by the story index, `ref` the join's rule (lib/discover.ts STORY_RULE).
+export type StoryWhyHow = "post" | "family" | "narrative" | "subject" | "entity" | "parody" | "burst" | "twin" | "child" | "name" | "held" | "story";
+/// `story` (STORY_CARDS=on, a coin moved onto a Trending card that already had a why): the story join's rule, beside its own why.
+export type StoryWhy = { how: StoryWhyHow; ref: string | null; story?: string | null };
 /// `deployer` (a newer server, every row): the coin's launching wallet (StoryDeployer), null when unknown. `rank` (a
 /// newer server, a loose row): its place on the one list of cards and single coins (0 first). `topics` (a server with
 /// WAVE_CARDS=on; absent otherwise and on a coin with none): the coin's topic tags as the tagger's model gave them.
@@ -608,21 +612,41 @@ export type OlderCoin = { mint: string; name: string | null; symbol: string | nu
 /// `top`: a coin that is neither `leads[0]` nor `second` and has more volume than it. A server with SAME_TICKER=on also says
 /// `tickN`, the coins of another name with the lead's ticker that its rule links to the card (once counted), and may make one of
 /// them `second` when no coin of the name trades: tag "tick", `reasons` the links in their order, `most` with more broad volume
-/// than every other coin of the card.
-export type GroupTag = "og" | "most" | "also" | "tick";
+/// than every other coin of the card. A server with OG_WOKE=on may make an older coin `second` (tag "old", when no coin of the
+/// name with $5K holds the row): one launched a day or more before the card's coin whose ticker or name equals its ticker or
+/// name and that traded since that launch (or in the half hour before), whatever its volume; `oldN` how many such coins the card
+/// has (the second row among them). `old.state` "woke": under $500 in the 24 h before the launch; "trading": more. `match`: which
+/// fields are equal (tt ticker = ticker, nn name = name, nt the new coin's name = its ticker, tn the new coin's ticker = its name).
+/// `knownSince` (unix s): only when its launch was not seen, the time Spore has known it from (its age is at least that).
+export type GroupTag = "og" | "most" | "also" | "tick" | "old";
+export type OldMatch = "tt" | "nn" | "nt" | "tn";
+export type OldFacts = { state: "woke" | "trading"; match: OldMatch; of: string; knownSince?: number };
 export type TickReason = "post" | "picture" | "launcher" | "rare" | "hour" | "name";
 export type GroupWhy = "young" | "small" | "close" | "lead" | "quiet" | "unknown";
 export type GroupPair = { mint: string; symbol: string | null; name: string | null; image: string | null };
 export type GroupFacts = { volume24hUsd: number; buyers24h: number | null; top3Pct: number | null; live: boolean; says?: string | null };
 export type GroupRow = GroupFacts & { mint: string; name: string | null; symbol: string | null; image: string | null; createdAt: number | null; firstSeenAt?: number | null; mcapUsd: number | null; trading: boolean; pair: GroupPair | null; fee: CoinReward | null; holders?: number | null; holdersApprox?: true; first?: true };
-export type GroupSecond = GroupRow & { tag: GroupTag; why?: GroupWhy; rivalUsd?: number; reasons?: TickReason[]; most?: true };
+export type GroupSecond = GroupRow & { tag: GroupTag; why?: GroupWhy; rivalUsd?: number; reasons?: TickReason[]; most?: true; old?: OldFacts };
+export type OldRow = GroupRow & { tag: "old"; old: OldFacts };
 export type TickRow = GroupRow & { reasons: TickReason[] };
-export type CardGroup = { v: 1; leads: string[]; leadWhy: "real" | "kept" | "buyers"; of: Record<string, GroupFacts & { pair: GroupPair | null }>; second: GroupSecond | null; n: number; hourN: number; olderN: number; feesDiffer: boolean; pairsDiffer: boolean; top: { mint: string; volume24hUsd: number; live: boolean; buyers24h: number | null; top3Pct: number | null } | null; tickN?: number };
+export type CardGroup = { v: 1; leads: string[]; leadWhy: "real" | "kept" | "buyers"; of: Record<string, GroupFacts & { pair: GroupPair | null }>; second: GroupSecond | null; n: number; hourN: number; olderN: number; feesDiffer: boolean; pairsDiffer: boolean; top: { mint: string; volume24hUsd: number; live: boolean; buyers24h: number | null; top3Pct: number | null } | null; tickN?: number; oldN?: number; storyN?: number };
 /// `GET /api/new/group/:key`: the other coins behind a card's "Show all N" (never `leads[0]` nor `second`), at most 20, in the
 /// order to show them; `also`: those two, as of now (the page may still draw the ones before them); `rest` the ones with no row, `cut` when some of those would have had one but for the 20.
 /// `tick` (SAME_TICKER=on): the linked coins of another name, the second row among them when it is one, at most 10 (`tickCut`: more).
-export type NewGroup = { key: string; asOf: number; rows: GroupRow[]; also?: GroupRow[]; rest: number; cut: boolean; tick?: TickRow[]; tickCut?: boolean };
-export type NewCard = { group?: CardGroup; older?: OlderCoin[]; olderN?: number; olderLive?: number; copies?: NewCopy[]; copiesN?: number; key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number };
+/// `old` (OG_WOKE=on): the card's older coins (see `GroupTag`), the second row among them when it is one, at most 3; none of them is in `rows` or `tick`.
+/// `story` (STORY_CARDS=on): the card's story's earlier coins that no other part shows, oldest first, each with its join `rule`
+/// and when it launched (`at`, ms); a coin the server does not follow has no figures (`mcapUsd` null, no volume).
+export type StoryJoin = { rule: string | null; at: number | null };
+export type StoryRowG = GroupRow & { tag: "story"; story: StoryJoin };
+export type NewGroup = { key: string; asOf: number; rows: GroupRow[]; also?: GroupRow[]; rest: number; cut: boolean; tick?: TickRow[]; tickCut?: boolean; old?: OldRow[]; story?: StoryRowG[] };
+/// A New card's story (a server with STORY_CARDS=on; absent otherwise): the story index's story most of its coins are in.
+/// `names`: the card's names, its lead's included (`n` of them); `earlier`: the story's coins on no line of the card, oldest
+/// first (`earlierN` of them in all, all of them read); `moreInStory`: the story's members past the ones read, not on the card
+/// (some may be newer than the card's coins: never counted as "earlier"); `header`: the post text of the story's earliest coin that has one, sent only when no coin of
+/// the card has a line.
+export type NewStoryEarlier = { mint: string; name: string | null; ticker: string | null; rule: string | null; at: number | null };
+export type NewStory = { id: number; names: (string | null)[]; n: number; earlier: NewStoryEarlier[]; earlierN: number; moreInStory?: number; header?: { mint: string; postId: string; text: string } };
+export type NewCard = { group?: CardGroup; older?: OlderCoin[]; olderN?: number; olderLive?: number; copies?: NewCopy[]; copiesN?: number; key: string; kind: "new"; coins: StoryRow[]; line?: StoryPostLine | null; post?: StoryPost | null; origin?: StoryOrigin | null; firstAt?: number | null; lastAt?: number | null; launch?: NewLaunch | null; buyers5m?: number; story?: NewStory };
 export type NewCoins = { asOf: number; tf?: Tf; windowS?: number; floorMcap?: number; launched?: number | null; coins?: number; cards: NewCard[] };
 /// `GET /api/discover/:mint`: the family when it is listed, else "quiet" with the top 3 children by buyers in the last
 /// 15 min (`sinceStart` null) and the other figures null or 0. 404 for a mint the server does not know.

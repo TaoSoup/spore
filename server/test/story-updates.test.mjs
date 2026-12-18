@@ -20,6 +20,9 @@ import { main as mergeMain, serverUp, refused } from "../scripts/narrative-merge
 import { alsoAboutTitle } from "../lib/coinrows.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
+import { splitModels } from "./helpers/roles.mjs";
+/** A tagger whose first reads name DEFAULT_MODEL and careful reads cfg.model, so the fake client can tell them apart. */
+const NT = (o) => splitModels(new NarrTags(o));
 
 const H = 3_600;
 const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
@@ -129,7 +132,7 @@ function scene({ updates = true, quorum = true, answer }) {
   applyTagRules(db, quiet);
   model.add("w1", "RIP Winston", "farewell to winston the reddit cat");
   const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, ...(quorum ? { quorum: { on: true } } : null), ...(updates == null ? null : { updates }) };
-  const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t = NT({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   const calls = [];
   if (t.updates) { const f = t.updates.noteFiling.bind(t.updates); t.updates.noteFiling = (...a) => { calls.push(a); return f(...a); }; }
   const run = async () => { t.offer("w1", 30, { hot: true, group: null }); clock.t += 1_000; await t.pump(); clock.t += QUORUM_STALE_MS; await t.pump(); for (let i = 0; i < 4; i++) { clock.t += QUORUM_FILL_MS; await t.pump(); } };
@@ -284,7 +287,7 @@ test("StoryHeaders: a newer update is a material change (the same basis otherwis
   const ids = new StoryIds({ db, now }), up = new StoryUpdates({ db, now, log: quiet });
   const sent = [], answers = [{ name: "Winston", claim: "Went viral on reddit" }, { name: "Winston", claim: "A memorial was posted for Winston" }, { name: "Winston", claim: "Has a new cat" }];
   const factory = async () => ({ messages: { create: async (req) => { sent.push(req); return { stop_reason: "end_turn", usage: { input_tokens: 400, output_tokens: 30 }, content: [{ type: "text", text: JSON.stringify(answers.shift()) }] }; } } });
-  const h = new StoryHeaders({ db, ids, cfg: { on: true, model: "claude-sonnet-5-5", dailyUsd: 1, inUsdPerM: 3, outUsdPerM: 15 }, on: true, clientFactory: factory, now, perHour: 1, updates: up, log: quiet });
+  const h = new StoryHeaders({ db, ids, cfg: { on: true }, on: true, clientFactory: factory, now, perHour: 1, updates: up, log: quiet });
   const card = { key: "n:1", kind: "narrative", coinsN: 2, narrative: { id: 1, title: WIN }, post: null, coins: [{ mint: "a", name: "Winston", symbol: "WIN", tf: { buyers: 9 }, narrative: { id: 1, title: WIN }, storyLine: { subject: "Winston", happened: "Winston went viral on reddit, a memorial was posted for Winston, Winston has a new cat", source: "post" } }, { mint: "b", name: "Winnie", symbol: "WNE", tf: { buyers: 3 }, narrative: { id: 1, title: WIN } }] };
   ids.assign([card], T0);
   const u1 = db.updateOpen({ story_key: "n:1", at: T0 - H, coins: 2, by: "code" });

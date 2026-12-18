@@ -62,9 +62,9 @@ test("4. ordinal, the copy line under a new coin, and the tag", () => {
 });
 
 test("5. footLine: each part only when not 0", () => {
-  assert.equal(D.footLine(8, 23), "8 more trading · 23 hidden: creator sold out or repeat launch");
+  assert.equal(D.footLine(8, 23), "8 more trading", "a hidden count is never shown (owner, Dec 18)");
   assert.equal(D.footLine(8, 0), "8 more trading");
-  assert.equal(D.footLine(0, 1), "1 hidden: creator sold out or repeat launch");
+  assert.equal(D.footLine(0, 1), null);
   assert.equal(D.footLine(0, 0), null);
   assert.equal(D.footLine(null, undefined), null);
   assert.equal(D.footLine(2.7, -1), "2 more trading");
@@ -205,7 +205,7 @@ test("13. the notification's words, and only a fresh wake-up is notified", () =>
 
 test("14. the wording stays neutral: what is measured, never why or what to do", () => {
   const f = fam(P1);
-  const lines = [D.ratioLine(f), D.ratioLine({ ...f, state: "cooling" }), D.startedText(f, NOW), D.sparkLabel(f), D.footLine(3, 4) ?? "", D.HIDDEN_TITLE, D.POST_NOTE,
+  const lines = [D.ratioLine(f), D.ratioLine({ ...f, state: "cooling" }), D.startedText(f, NOW), D.sparkLabel(f), D.footLine(3, 4) ?? "", D.POST_NOTE,
     D.movingCaption(f, NOW), D.movingCaption({ ...f, state: "cooling", ratio: 0 }), D.ratioLine({ ...f, ratio: 0 }), D.FOOT_NOTE, D.POST_LEAD, D.postLine(post({ text: null }), NOW).body,
     ...Object.values(D.ALERT_LABEL), ...Object.values(D.ALERT_TITLE), ...Object.values(D.TAG_TITLE), ...Object.values(D.TAG_TITLE_QUIET), D.movingBuyers({ state: "quiet" }, { buyers5m: 0, buyers15m: 1 }).title,
     D.alertText({ parent: f.parent, startedAt: NOW, ratio: 9, buyers5m: 60 }).title, D.LEFT_PILL];

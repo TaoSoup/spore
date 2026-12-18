@@ -290,14 +290,14 @@ test("the probe's own defaults: the local instructions, the keep re-ask, the ser
     const heads = Object.fromEntries(R.headers.map((h) => [h.id, h]));
     assert.deepEqual(Object.keys(heads).sort(), ["s:11", "s:12", "s:16"]);
     const h16 = heads["s:16"];
-    assert.deepEqual([h16.state, h16.requests, h16.local], ["server", 0, { title: "Dolly", claim: "2 coins, no story yet" }]);
+    assert.deepEqual([h16.state, h16.requests, h16.local], ["server", 0, { title: "Dolly", claim: "No story yet" }]);
     const headCalls = r.fetchFn.calls.filter((c) => c.body.messages.at(-1).content.includes("<story>"));
     assert.ok(headCalls.length >= 2 && !headCalls.some((c) => c.body.messages.at(-1).content.includes("Dolly")));
     for (const c of headCalls) assert.ok([HEAD_LOCAL, HEAD_LOCAL_UPDATES].includes(c.body.messages[0].content));
     const judge = JSON.parse(readFileSync(join(r.out, "judge-input.json"), "utf8")), key = JSON.parse(readFileSync(join(r.out, "judge-key.json"), "utf8"));
     const [pid, k] = Object.entries(key).find(([, v]) => v.id === "s:16");
     assert.deepEqual([k.by, k.reason], ["server", undefined]);
-    assert.equal(judge.find((p) => p.pairId === pid)[k.local], "Dolly: 2 coins, no story yet");
+    assert.equal(judge.find((p) => p.pairId === pid)[k.local], "Dolly: No story yet");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -130,21 +130,21 @@ test("estimate: each picture counts ceil(w * h / 750) + 20 tokens, a picture of 
   assert.equal(estimateInputTokens(req) - estimateInputTokens(textOnly), 108 + 42);
 });
 
-test("classifyError: a 400 saying the credit balance is too low is billing (a setting's doing); another 400 stays bad_request", () => {
+test("classifyError: no Claude billing class any more: a 400 (whatever its words) is bad_request, a setting's doing; 401/403 auth", () => {
   const err = (status, message, body) => Object.assign(new Error(message), { status, error: body });
   const credit = err(400, "400 {\"type\":\"error\"}", { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API." } });
-  assert.deepEqual(classifyError(credit), { cls: "billing", status: 400, config: true, billed: false });
-  assert.equal(classifyError(err(400, "400 Your credit balance is too low", undefined)).cls, "billing");
-  assert.deepEqual(classifyError(err(400, "400 invalid image", { type: "error", error: { type: "invalid_request_error", message: "Could not process image" } })), { cls: "bad_request", status: 400, config: true, billed: false });
-  assert.equal(classifyError(err(500, "credit balance", undefined)).cls, "server_error", "only a 400");
+  assert.deepEqual(classifyError(credit), { cls: "bad_request", status: 400, config: true });
+  assert.deepEqual(classifyError(err(400, "400 invalid image", undefined)), { cls: "bad_request", status: 400, config: true });
+  assert.equal(classifyError(err(401, "401", undefined)).cls, "auth");
+  assert.equal(classifyError(err(500, "credit balance", undefined)).cls, "server_error");
 });
 
-test("pauseInfo and tagging.paused: a billing refusal says so at once (reason and since); short failures only after PAUSE_SHOWN_MS of pauses in a row; a request that goes through clears it", async () => {
+test("pauseInfo and tagging.paused: a refused request (auth, a setting's doing) says so at once (reason and since); short failures only after PAUSE_SHOWN_MS of pauses in a row; a request that goes through clears it", async () => {
   const clock = fakeClock(T0 * 1000);
-  let mode = "billing";
+  let mode = "auth";
   const err = (status, message, body) => Object.assign(new Error(message), { status, error: body });
   const client = async () => ({ messages: { create: async (req) => {
-    if (mode === "billing") throw err(400, "400", { type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low" } });
+    if (mode === "auth") throw err(401, "401", undefined);
     if (mode === "busy") throw err(529, "529", undefined);
     if (mode === "junk") return { stop_reason: "end_turn", content: [{ type: "text", text: "not json" }], usage: { input_tokens: 1, output_tokens: 1 } };
     return reply(sentCoins(req).map((c) => none(c.n)));
@@ -152,7 +152,7 @@ test("pauseInfo and tagging.paused: a billing refusal says so at once (reason an
   const e = new TagEngine({ store: new MemoryTagStore(), clientFactory: client, now: clock.now, log: quiet });
   assert.equal(e.pauseInfo(), null);
   assert.equal((await e.tag([coin("a")])).ok, false);
-  assert.deepEqual(e.pauseInfo(), { reason: "billing", since: T0 });
+  assert.deepEqual(e.pauseInfo(), { reason: "auth", since: T0 });
   clock.t += 3_600_000; // the 30-minute pause is over: nothing is paused now (and nothing went through: the run goes on)
   assert.equal(e.pauseInfo(), null);
   mode = "ok";

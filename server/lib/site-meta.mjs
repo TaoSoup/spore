@@ -51,7 +51,7 @@ const DAY_MS = 86_400_000;
 
 // ---------------------------------------------------------------- addresses (pure)
 // Hosts that are never a coin's own site: social and media pages, launchpads, explorers and link pages (they stay chips).
-const NOT_SITE_RE = /(?:^|\.)(?:x\.com|twitter\.com|t\.co|t\.me|telegram\.(?:me|org|dog)|tiktok\.com|youtube\.com|youtu\.be|reddit\.com|instagram\.com|facebook\.com|fb\.com|discord\.(?:gg|com)|github\.com|github\.io|wikipedia\.org|linktr\.ee|medium\.com|pump\.fun|dexscreener\.com|birdeye\.so|solscan\.io|gmgn\.ai|jup\.ag|raydium\.io|letsbonk\.fun|bonk\.fun|threads\.net|bsky\.app|twitch\.tv|kick\.com|substack\.com|google\.com|apple\.com|amazon\.com)$/;
+const NOT_SITE_RE = /(?:^|\.)(?:x\.com|twitter\.com|t\.co|t\.me|telegram\.(?:me|org|dog)|tiktok\.com|youtube\.com|youtu\.be|reddit\.com|instagram\.com|facebook\.com|fb\.com|discord\.(?:gg|com)|github\.com|github\.io|wikipedia\.org|linktr\.ee|medium\.com|pump\.fun|dexscreener\.com|birdeye\.so|solscan\.io|gmgn\.ai|padre\.gg|axiom\.trade|tinyastro\.io|bullx\.(?:io|com)|explorer\.solana\.com|solanabeach\.io|orb\.helius\.dev|solana\.fm|trojan\.app|bloombot\.app|defined\.fi|meteora\.ag|geckoterminal\.com|dextools\.io|jup\.ag|raydium\.io|letsbonk\.fun|bonk\.fun|threads\.net|bsky\.app|twitch\.tv|kick\.com|substack\.com|google\.com|apple\.com|amazon\.com)$/;
 const X_HOST_RE = /(?:^|\.)(?:x|twitter)\.com$/;
 const NAME_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 const LOCAL_NAME_RE = /(?:^|\.)(?:localhost|local|internal|lan|home|arpa|corp|intranet|test|invalid|example)$/;

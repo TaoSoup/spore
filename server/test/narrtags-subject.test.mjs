@@ -14,6 +14,9 @@ import { Q } from "../lib/quorum.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
+import { splitModels } from "./helpers/roles.mjs";
+/** A tagger whose first reads name DEFAULT_MODEL and careful reads cfg.model, so the fake client can tell them apart. */
+const NT = (o) => splitModels(new NarrTags(o));
 
 const H = 3_600, NO_LINE = { subject: "", happened: "", keys: [] };
 const sentCoins = (req) => JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
@@ -166,14 +169,14 @@ function fakeModel() {
   m.add = (mint, name, description) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: null, creator: `c-${mint}`, tracked: true }); m.mints.set(mint, { name, symbol: mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description, twitter: null, website: null }); return mint; };
   return m;
 }
-const BATCH_ON = { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 };
+const BATCH_ON = { on: true, size: 16, carefulBuyers: 25, carefulAfterS: 1800 };
 function scene(mode, answer) {
   const model = fakeModel(), db = new Db(":memory:"), clock = fakeClock(T0 * 1000), client = fakeClient(answer);
   applyTagRules(db, quiet);
   seed(db);
   model.add("q1", "Trumpet Buffett", "Warren Buffett plays the trumpet");
   const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, quorum: { on: true }, kind: true, live: true, continue: true, subjectJoin: mode };
-  const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
+  const t = NT({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, log: quiet });
   const run = async () => { t.offer("q1", 30, { hot: true, group: null }); clock.t += 1_000; await t.pump(); clock.t += QUORUM_STALE_MS; await t.pump(); for (let i = 0; i < 12; i++) { clock.t += QUORUM_FILL_MS; await t.pump(); } };
   return { t, db, run };
 }

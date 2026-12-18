@@ -67,7 +67,7 @@ export class Profiles {
   /**
    * `db`: lib/db.mjs; `model`: the index (coins, mints, creatorKey, decimalsOf; `attention` read when a profile is
    * served); `posters`: lib/posters.mjs (labels, roles, cache) or null; `ids`: lib/story-ids.mjs or null (story titles);
-   * `waves`: lib/waves.mjs or null (launch times in its ring); `on`: false makes every call a no-op.
+   * `waves`: the launch ring (lib/launch-ring.mjs) or null (launch times); `on`: false makes every call a no-op.
    */
   constructor({ db, model, posters = null, ids = null, waves = null, on = true, now = Date.now, log = console } = {}) {
     this.db = db; this.model = model; this.posters = posters; this.ids = ids; this.waves = waves; this.on = !!on; this.now = now; this.log = log;

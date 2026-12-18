@@ -90,3 +90,26 @@ test("trend gate: a flip stays a flip after the wallet buys again; past maxTrade
   const c = f.g.watched.get("Q");
   assert.deepEqual([c.trades.length, c.full, c.last.user], [2, true, "C"]);
 });
+
+test("trend gate: onExpire (STORY_INDEX outcomes) hears a watch that ended without a pass: 'dropped' past maxWatched, 'never' at the sweep, with its counts; a pass is not told; a throwing listener is ignored", () => {
+  const ended = [];
+  const g = new TrendGate({ cfg: { minCounted: 3, minInflowSol: 1, uni: 1, conc: 1, maxWatched: 2 }, onExpire: (c, why) => ended.push([c.mint, why, c.counted, c.nTrades, c.nBuys]), now: () => (T0 + 60) * 1000 });
+  g.create(create("A"), 100); g.create(create("B"), 100);
+  feed(g, tr("W1", 0.5, { mint: "B" })); feed(g, tr("W1", 0.1, { mint: "B", buy: false }));
+  g.create(create("C"), 100);
+  assert.deepEqual(ended, [["A", "dropped", 0, 0, 0]]);
+  for (const u of ["X", "Y", "Z"]) feed(g, tr(u, 0.5, { mint: "C" })); // C passes: not told
+  g.sweep(T0 + 10_000);
+  assert.deepEqual(ended, [["A", "dropped", 0, 0, 0], ["B", "never", 1, 2, 1]]);
+  const g2 = new TrendGate({ cfg: { maxWatched: 1 }, onExpire: () => { throw new Error("boom"); } });
+  g2.create(create("A"), 1); g2.create(create("B"), 1);
+  assert.equal(g2.stats.dropped, 1);
+});
+
+test("trend gate: a candidate with no create slot (TREND_REJUDGE's episodes) counts buyers in any slot; earlyAfterS 0 counts them from the first second", () => {
+  const { g, passed } = gate();
+  g.create({ ...create(), timestamp: T0 + 3600 }, null);
+  for (const [i, u] of ["A", "B", "C"].entries()) g.trade(tr(u, 0.5 + i * 0.1, { t: T0 + 3600 }), `s${i}`, 1, 0);
+  assert.equal(passed.length, 1);
+  assert.deepEqual([passed[0].why.counted, passed[0].why.secs], [3, 0]);
+});

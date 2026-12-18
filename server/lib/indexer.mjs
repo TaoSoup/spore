@@ -9,6 +9,7 @@
 //             hour is full) as Discover-only coins: everything but the map has them until they are a parent (model.mapHidden)
 // All RPC traffic shares one budget (rpc.mjs), so the backfill never starves the live path.
 import { TrendGate } from "./trend-gate.mjs";
+import { TrendRejudge } from "./trend-rejudge.mjs";
 import { MissedCoins } from "./missed-coins.mjs";
 import { AgeProbe } from "./age-probe.mjs";
 import { USDC_MINT, PUMP_SDK, PUMP_PROGRAM_ID, PUMP_AMM_PROGRAM_ID, GLOBAL_PDA, QUOTE_CONTROL_PDA, PublicKey, TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, NATIVE_MINT,
@@ -109,12 +110,15 @@ export const JUP_MIN_LIQ_USD = 5_000;
 export const QUOTE_USD_MS = 120_000;
 const COINGECKO = `https://api.coingecko.com/api/v3/simple/price?ids=${["solana", ...Object.values(QUOTE_PRICE_IDS)].join(",")}&vs_currencies=usd&include_market_cap=true`;
 
+/** lib/wakeups.mjs DEAD_SOLD / DEAD_SOLD_S (the launch-flow window and its "sold" share, a recorded fact only; not imported: wakeups -> coinrows -> ... is a cycle; a test keeps them equal). */
+export const DEAD_SOLD = 0.9, DEAD_SOLD_S = 600;
 /** Held passes promoted by one gateRelease while TREND_GATE_PER_MIN is set. */
 const RELEASE_MAX = 3;
 
 export class Indexer {
   // #listedQuotes(): the Set, and the whitelist array and QuoteControl object it was built from.
   #listed = null; #listedFrom = [];
+  #rjTiming = false; // TREND_REJUDGE: inside a timed rejudge call (a nested promotion is not timed twice)
   constructor({ rpc, model, meta, hub, log = console, opts = {} }) {
     this.rpc = rpc; this.model = model; this.meta = meta; this.hub = hub; this.log = log;
     this.opts = { backfill: true, backfillLimit: Infinity, refreshMs: 30_000, fullRefreshMs: 20 * 60_000, wsUrl: null, wsHelius: null, createdAtProbe: true,
@@ -141,11 +145,19 @@ export class Indexer {
     // tree: a pass whose coin had already joined the tree another way (a child launched in it pulls it in): no slot used
     this.gateCounts = { promoted: 0, capped: 0, tree: 0, held: 0, released: 0, expired: 0 }; // since start (health)
     this.gateTotals = null; // all time per outcome, read once from trend_gate then counted on (health)
-    this.wordBursts = opts.wordBursts ?? null; // lib/word-bursts.mjs: every launch's words, for the story gate
-    this.waves = opts.waves ?? null; // lib/waves.mjs (WAVES=shadow): every launch's name features, recorded only
+    this.wordBursts = opts.wordBursts ?? null; // lib/word-bursts.mjs: every launch's name stems, for BURST_LINKS
+    this.waves = opts.waves ?? null; // lib/launch-ring.mjs: every launch of 24 h and its name features (the name counts)
     this.storyEvents = opts.storyEvents ?? null; // lib/story-events.mjs (STORY_EVENTS=shadow): every launch's subject words, recorded only
     this.readAll = opts.readAll ?? null; // lib/read-all.mjs (READ_ALL=shadow|on): every launch's metadata JSON read at once, kept in coin_file
-    this.gate = this.gateMode === "off" ? null : new TrendGate({ cfg: tg?.cfg ?? {}, onPass: (c, why) => this.#gatePass(c, why) }); this.stopped = false;
+    // onExpire: STORY_INDEX's outcome rows (a watch that ended without a pass); nothing when it is off
+    this.gate = this.gateMode === "off" ? null : new TrendGate({ cfg: tg?.cfg ?? {}, onPass: (c, why) => this.#gatePass(c, why), onExpire: (c, why) => this.#gateExpired(c, why) }); this.stopped = false;
+    // TREND_REJUDGE (lib/trend-rejudge.mjs; needs TREND_GATE=on): a provisional coin past the gate's window, and a launch the
+    // gate dropped (remembered, bounded), judged again on the gate's own bar over a rolling episode; shadow counts, on enters
+    const rj = tg?.rejudge ?? null;
+    this.rejudge = this.gateMode === "on" && (rj?.mode === "shadow" || rj?.mode === "on")
+      ? new TrendRejudge({ mode: rj.mode, cfg: this.gate.cfg, mints: rj.mints, episodes: rj.episodes, maxTrades: rj.maxTrades, idleS: rj.idleS, maxKept: rj.maxKept, liveSpray: this.gate.firstBuys, now: opts.rejudgeNow ?? Date.now,
+        onPass: (c, why, launch) => this.#rejudgePass(c, why, launch) })
+      : null;
     // MISSED_COINS (lib/missed-coins.mjs): trades of coins the model never learned (launched in a stream gap) are queued and,
     // with "on", added through fetchCoin on this indexer's own RPC (the free lane), one at a time on a timer of their own.
     const mc = opts.missedCoins ?? null;
@@ -208,7 +220,7 @@ export class Indexer {
     if (wh) this.timers.push(setInterval(() => { try { const m = this.model.db?.kvGet?.("wsMetered", null); this.model.db?.kvSet?.("wsMetered", { since: m?.since ?? Date.now(), bytes: this.live.meteredBytes, at: Date.now() }); } catch (e) { this.log.warn(`wsMetered: ${e.message}`); } }, 60_000));
     this.refreshSolUsd().catch(() => {});
     this.timers.push(setInterval(() => this.refreshSolUsd().catch(() => {}), 60_000));
-    if (this.gate) this.timers.push(setInterval(() => { this.gate.sweep(); this.confirmRetry(); }, 60_000));
+    if (this.gate) this.timers.push(setInterval(() => { this.gate.sweep(); this.confirmRetry(); this.rejudge?.sweep(); }, 60_000));
     if (this.gate && this.gateMode === "on" && this.gateHoldS > 0) this.timers.push(setInterval(() => { try { this.gateRelease(); } catch (e) { this.log.warn(`trend gate: release: ${e.message}`); } }, this.gateReleaseMs));
     if (this.wordBursts) this.timers.push(setInterval(() => this.wordBursts.sweep(), 60_000));
     if (this.missed) this.timers.push(setInterval(() => { try { this.missed.tick()?.catch?.(() => {}); } catch (e) { this.log.warn(`missed coins: ${e.message}`); } }, this.missed.cfg.drainMs));
@@ -229,7 +241,7 @@ export class Indexer {
   }
   stop() { this.stopped = true; this.live?.stop(); this.livePools?.stop(); for (const t of this.timers) clearInterval(t); try { this.missed?.flush(); } catch { /* kept verdicts are a saving only */ } this.#deepSave(); }
   /**
-   * The curve stream's gap report: the trade fill's (when the server runs one), the name waves' (lib/waves.mjs: an
+   * The curve stream's gap report: the trade fill's (when the server runs one), the launch ring's (lib/launch-ring.mjs: an
    * hour the stream was silent in is partial in their counts) and the story events' (lib/event-times.mjs: a first coin
    * right after a gap is only a lower bound). Launches come only from this stream, so the pool stream
    * keeps the fill's report alone. Without a fill `resumeAt` is 0 and a first socket reports nothing: the waves count the
@@ -241,7 +253,7 @@ export class Indexer {
     return { resumeAt: fill?.resumeAt ?? 0, onGap: (a, b) => { fill?.addGap(a, b); this.waves?.gap(a, b); this.storyEvents?.gap?.(a, b); this.missed?.gap(a, b); } };
   }
 
-  snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? this.#gateSnapshot() : null, missedCoins: this.missed?.snapshot() ?? null, ageProbe: this.ages?.snapshot() ?? null }; }
+  snapshot() { return { ...this.state, backfill: this.model.backfill, rpc: this.rpc.snapshot(), live: this.live?.snapshot() ?? null, livePools: this.livePools ? { ...this.livePools.snapshot(), ...this.poolStats } : null, meta: this.meta?.snapshot?.() ?? this.meta?.stats ?? null, launchLog: this.launchLog?.snapshot() ?? null, trendGate: this.gate ? this.#gateSnapshot() : null, missedCoins: this.missed?.snapshot() ?? null, ageProbe: this.ages?.snapshot() ?? null, trendRejudge: this.rejudge?.snapshot() ?? null }; }
   /** Health's trendGate: the gate's counters, the hourly cap and what waits for it, decisions since start and all time. */
   #gateSnapshot() {
     if (!this.gateTotals) { try { this.gateTotals = this.model.db?.trendGateCounts?.() ?? {}; } catch { this.gateTotals = {}; } }
@@ -1051,7 +1063,14 @@ export class Indexer {
    * One transaction's logs. `accept` is the set of programs whose events this call acts on (a stream's share, see
    * start()); `idx` counts every tracked event of the transaction whichever stream delivers it.
    */
-  onLogs({ slot, signature, err, logs }, accept = LIVE_EVENT_PROGRAMS) {
+  onLogs(n, accept = LIVE_EVENT_PROGRAMS) {
+    if (!this.rejudge) return this.#onLogs(n, accept);
+    // TREND_REJUDGE: its own work is timed inside (health trendRejudge longestSliceMs / slicesOver50); the whole call,
+    // the live gate's own promotions included, apart (callLongestMs)
+    const t0 = performance.now();
+    try { return this.#onLogs(n, accept); } finally { this.rejudge.call(performance.now() - t0); }
+  }
+  #onLogs({ slot, signature, err, logs }, accept) {
     if (err) return;
     // The node cut this log: a trade behind the cut is not in it. The tracker of wallet trades notes the signature and
     // reads the transaction itself when a tracked wallet turns out to have signed it (lib/pnl-tracker.mjs onCutLog).
@@ -1071,13 +1090,37 @@ export class Indexer {
           // MISSED_COINS: a mint nobody tracks (not in the model, or only cached untracked by a look-up such as a coin page
           // view or Portfolio; not watched or held by the gate) is handed over, decoded only if wanted
           const missed = !watched && !held && this.missed && !(known && this.model.get(mint)?.tracked) ? this.missed : null;
-          if (known || ll || watched || held) {
+          // TREND_REJUDGE (curve stream only): a provisional coin the gate no longer watches; a launch the gate dropped,
+          // decoded only for a buy or while an episode is open (a sell with no episode is read no further)
+          const rj = this.rejudge && accept === LIVE_EVENT_PROGRAMS ? this.rejudge : null;
+          const rjCoin = rj && known ? this.model.get(mint) : null;
+          const rjProv = !!rj && known && this.model.provisional.size > 0 && this.model.provisional.has(mint) && !this.gate.has(mint);
+          const rjDrop = !!rj && !watched && !held && !rjCoin?.tracked && rj.wants(mint) && (rj.open(mint) || peekIsBuy(data));
+          if (known || ll || watched || held || rjDrop) {
+            // the decode is the rejudge's own work when nothing else wanted the event
+            const rjOnly = rjDrop && !(known || ll || watched || held), rt0 = rjOnly ? performance.now() : 0;
             const e = decodeEvent(name, data);
+            const rjDecMs = rjOnly ? performance.now() - rt0 : 0;
+            if (rjOnly) rj.c.decoded++;
             ll?.trade(e, signature, slot, idx);
             if (known) this.#onTrade(e, signature, slot, idx);
             if (watched && accept === LIVE_EVENT_PROGRAMS) { this.gate.trade(e, signature, slot, idx); if (this.model.xLine?.cap) this.#lineCap(mint, e); if (this.earlyMode !== "off") this.#early(mint, e); }
-            if (held && accept === LIVE_EVENT_PROGRAMS) { held.c.last = e; if (held.c.trades.length < this.gate.cfg.maxTrades) held.c.trades.push({ e, sig: signature, slot: slot ?? null, idx }); }
+            if (held && accept === LIVE_EVENT_PROGRAMS) {
+              held.c.last = e;
+              // a TREND_REJUDGE pass keeps at most its own maxTrades, and none past a cut (no gap mid-replay: the reserves
+              // come from the last trade seen, #promote)
+              const cap = held.why?.rejudge ? (held.c.keptCut ? 0 : this.rejudge?.maxTrades ?? this.gate.cfg.maxTrades) : this.gate.cfg.maxTrades;
+              if (held.c.trades.length < cap) held.c.trades.push({ e, sig: signature, slot: slot ?? null, idx });
+            }
             if (missed) missed.curve(mint, () => e, "curve");
+            if (rjDrop || (rjProv && rjCoin)) {
+              const rt1 = performance.now();
+              this.#rjTiming = true;
+              try {
+                if (rjDrop) rj.trade(e, signature, slot, idx);
+                else { const nm = this.model.nameOf?.(mint) ?? null; rj.trade(e, signature, slot, idx, { provisional: true, creator: rjCoin.creator ?? null, symbol: nm?.symbol ?? null, name: nm?.name ?? null, createdAt: rjCoin.createdAt }); }
+              } finally { this.#rjTiming = false; rj.slice(rjDecMs + performance.now() - rt1); }
+            }
           } else if (missed) missed.curve(mint, () => decodeEvent(name, data), "curve");
         }
         else if (name === "CompleteEvent") { const e = decodeEvent(name, data); if (this.model.coins.has(e.mint)) this.#onComplete(e); }
@@ -1108,10 +1151,13 @@ export class Indexer {
    * (model.assetFamilies), so it joins the tree like a spawn. A depth ≥ 1 coin is a spawn and joins the tree.
    */
   onCreate(e, slot) {
+    // STORY_INDEX (lib/story-index.mjs): every launch's outcome row and creator, before READ_ALL may tell its words
+    if (this.model.storyIndex) try { this.model.storyIndex.launched(e, e.depth < 1 && !(e.quoteMint && e.quoteMint !== SOL_MINT) ? "sol" : "pair"); } catch (x) { this.log.warn(`story index: ${x.message}`); }
     if (this.readAll) try { this.readAll.note(e, e.depth < 1 && !(e.quoteMint && e.quoteMint !== SOL_MINT) ? "sol" : "pair", slot); } catch (x) { this.log.warn(`read all: ${x.message}`); }
     this.missed?.launched(e.mint); // the launch path (or the gate) has it: never a missed coin
     this.wordBursts?.add(e);
     this.waves?.add(e, slot); // every launch, the dropped SOL ones included; never throws
+    this.ogWoke?.launched(e); // OG_WOKE (lib/og-woke.mjs, set by index.mjs): every launch is a copy for an hour; memory only, never throws
     this.storyEvents?.add(e); // the same launches; memory only, never throws
     const assetQuoted = e.depth < 1 && !!e.quoteMint && e.quoteMint !== SOL_MINT;
     if (e.depth < 1 && !assetQuoted) { this.gate?.create(e, slot); return; }
@@ -1143,12 +1189,20 @@ export class Indexer {
     const pass = { c, why, mcapUsd: mcapUsd != null ? Math.round(mcapUsd) : null };
     if (this.model.provisional?.has(c.mint) && this.#inTree(c.mint)) return this.#confirm(pass);
     if (this.gateMode !== "on") return this.#gateDecide(pass, "shadow");
+    return this.#gateAdmit(pass);
+  }
+  /**
+   * The admission of a pass under TREND_GATE=on (a launch's own, or a TREND_REJUDGE dropped launch's): "tree" when it is
+   * in the tree already, promoted while the rolling hour (and minute) has room, else held up to gateHoldS or capped.
+   */
+  #gateAdmit(pass) {
+    const { c } = pass;
     this.gateRelease();
     if (this.#inTree(c.mint)) return this.#gateDecide(pass, "tree");
     if (this.#gateRoom() > 0) return this.#gateDecide(pass, "promoted");
     if (this.gateHoldS <= 0) return this.#gateDecide(pass, "capped");
-    this.gateHeld.set(c.mint, { ...pass, heldAt: nowS() }); this.gateCounts.held++;
-    if (this.gateHeld.size > this.gateHeldMax) { const weak = this.#gateBest(-1); this.gateHeld.delete(weak.c.mint); this.gateCounts.expired++; this.#gateDecide(weak, "capped"); }
+    this.gateHeld.set(c.mint, { ...pass, heldAt: nowS() }); this.#count(pass, "held");
+    if (this.gateHeld.size > this.gateHeldMax) { const weak = this.#gateBest(-1); this.gateHeld.delete(weak.c.mint); this.#count(weak, "expired"); this.#gateDecide(weak, "capped"); }
   }
   /**
    * TREND_EARLY: a launch the gate still watches reached the New list's minimum with a few buyers past the launch's own
@@ -1190,16 +1244,73 @@ export class Indexer {
     try { this.#promote(c, why, { early: true }); } catch (x) { this.log.warn(`trend gate: promote early ${mint}: ${x.message}`); return; }
     c.early = true; c.trades = [];
   }
+  /** A watch the gate ended without a pass: STORY_INDEX's outcome row; TREND_REJUDGE remembers the launch (not one let in early). */
+  #gateExpired(c, why) {
+    this.model.storyIndex?.swept(c, why);
+    if (this.rejudge && !c.early) this.rejudge.remember(c.create, c.slot, this.#launchFlowOf(c, why === "never"));
+  }
+  /**
+   * TREND_REJUDGE: the launcher's base amounts bought and sold in the launch's first DEAD_SOLD_S, from the trades the gate
+   * kept (recorded as the coin's launch_flow fact, which a late entry's stored rows cannot give). `complete`:
+   * the watch ran the whole span with every trade kept.
+   */
+  #launchFlowOf(c, ended) {
+    const who = c.create?.creator, t0 = Number(c.create?.timestamp) || c.t;
+    if (!who || !Number.isFinite(t0)) return null;
+    let bought = 0, sold = 0;
+    for (const { e } of c.trades) {
+      const t = Number(e.timestamp);
+      if (e.user !== who || !(t >= t0 && t < t0 + DEAD_SOLD_S)) continue;
+      const a = Number(e.tokenAmount ?? e.baseAmount) || 0;
+      if (e.isBuy) bought += a; else sold += a;
+    }
+    return { bought, sold, complete: !!ended && !c.full && nowS() >= t0 + DEAD_SOLD_S };
+  }
+  /**
+   * TREND_REJUDGE: an episode passed the gate's bar. The candidate takes back the real launch (its CreateEvent, slot and
+   * time) for path "dropped"; the pass is recorded in health (age at entry, buyers, inflow, market cap, whether it would
+   * have made Trending's list). Shadow stops there. On: a provisional coin is confirmed (no place in the hour: it is in
+   * already); a dropped launch goes through the gate's own admission (#gateAdmit: hourly cap, minute rule, hold).
+   */
+  #rejudgePass(c, why, launch) {
+    const rj = this.rejudge, mint = c.mint;
+    if (c.path === "dropped") {
+      if (!launch?.create) return;
+      c.create = launch.create; c.slot = launch.slot ?? null; c.t = Number(launch.create.timestamp) || c.t;
+      // a launcher who sold at launch keeps no coin off Trending (owner, Dec 18: dev selling is standard practice)
+    }
+    const launchT = Number.isFinite(c.launchT) ? c.launchT : (this.model.get(mint)?.createdAt ?? null);
+    why.ageS = Number.isFinite(launchT) ? Math.max(0, why.at - launchT) : null;
+    const last = c.last ?? null, sol = this.model.solUsd;
+    const mcapUsd = last && sol && Number(last.virtualTokenReserves) > 0 ? (Number(last.virtualQuoteReserves) / 1e9) / (Number(last.virtualTokenReserves) / 1e6) * 1e9 * sol : null;
+    const pass = { c, why, mcapUsd: mcapUsd != null ? Math.round(mcapUsd) : null };
+    let top = null;
+    try { const f = this.model.coinRows?.trendFloor?.(); if (f) top = f.n < f.max || why.counted >= f.minBuyers; } catch { top = null; }
+    const nm = c.create ?? {};
+    rj.entered({ mint, name: nm.name || null, symbol: nm.symbol || null, ageS: why.ageS, buyers: why.counted, inflowSol: why.inflowSol, mcapUsd: pass.mcapUsd, path: c.path, top, at: why.at });
+    this.log.info(`trend rejudge: ${rj.mode === "on" ? "pass" : "would"} ${nm.symbol ?? "?"} (${mint}) ${c.path}, ${why.counted} counted buyers, ${why.inflowSol} SOL in ${why.secs} s, age ${why.ageS ?? "?"} s${pass.mcapUsd ? `, $${Math.round(pass.mcapUsd / 1000)}k` : ""}`);
+    if (rj.mode !== "on") return;
+    if (c.path === "provisional") {
+      if (!this.model.provisional.has(mint)) return;
+      rj.c.let++;
+      return this.#confirm(pass);
+    }
+    try { this.model.xLine?.hot(mint); } catch { /* X_LINE: its post is read sooner; nothing else depends on it */ }
+    // its launch rows will not be stored: the launcher's flow the gate saw is recorded as the coin's launch fact
+    const f = launch.flow;
+    if (f?.complete) try { this.model.db.launchFlowPut?.(mint, f.bought, f.sold, c.t, null); } catch (x) { this.log.warn(`trend rejudge: launch flow ${mint}: ${x.message}`); }
+    return this.#gateAdmit(pass);
+  }
   /** A launch let in early passed the gate: from now on it is like any promoted coin. It takes no place in the hour: it is in already. */
   #confirm({ c, why, mcapUsd }) {
     this.model.provisional.delete(c.mint);
     const row = { mint: c.mint, at: why.at, mcapUsd, why };
     try { this.model.db.trendGateConfirm(row); } catch (x) { this.unconfirmed.set(c.mint, row); this.log.warn(`trend gate: confirm ${c.mint}: ${x.message}`); }
-    // what was left out while it was provisional starts now: its launcher's index, and the early build's one trigger
-    this.model.wakeups?.creatorChanged?.(c.mint); this.model.coinRows?.early?.delete?.(c.mint);
+    // the early build's one trigger starts again now
+    this.model.coinRows?.early?.delete?.(c.mint);
     if (c.trades.length) try { this.#keepTrades(c); } catch (x) { this.log.warn(`trend gate: trades ${c.mint}: ${x.message}`); } // an early promotion that failed half way
     if (this.gateTotals) { this.gateTotals.early = Math.max(0, (this.gateTotals.early ?? 0) - 1); this.gateTotals.promoted = (this.gateTotals.promoted ?? 0) + 1; }
-    this.earlyCounts.confirmed++;
+    if (why?.rejudge) this.rejudge.c.confirmed++; else this.earlyCounts.confirmed++;
     this.log.info(`trend gate: confirmed ${c.create.symbol ?? "?"} (${c.mint}) ${why.counted} counted buyers, ${why.inflowSol} SOL in ${why.secs} s`);
     this.#announceIn(c, why);
   }
@@ -1234,16 +1345,44 @@ export class Indexer {
     if (!this.gateHeld.size) return;
     // one already in the tree leaves the hold first, before it could take a place or be recorded capped
     for (const [m, h] of this.gateHeld) if (this.#inTree(m)) { this.gateHeld.delete(m); this.#gateDecide(h, "tree"); }
-    for (const [m, h] of this.gateHeld) if (now - h.heldAt > this.gateHoldS) { this.gateHeld.delete(m); this.gateCounts.expired++; this.#gateDecide(h, "capped"); }
+    for (const [m, h] of this.gateHeld) if (now - h.heldAt > this.gateHoldS) { this.gateHeld.delete(m); this.#count(h, "expired"); this.#gateDecide(h, "capped"); }
     // with a minute rule at most a few a call: their places free together a minute after a burst, and each replay is synchronous
-    for (let left = this.gatePerMin ? RELEASE_MAX : Infinity; left > 0 && this.gateHeld.size && this.#gateRoom() > 0; left--) { const h = this.#gateBest(1); this.gateHeld.delete(h.c.mint); this.gateCounts.released++; this.#gateDecide(h, "promoted"); }
+    for (let left = this.gatePerMin ? RELEASE_MAX : Infinity; left > 0 && this.gateHeld.size && this.#gateRoom() > 0; left--) { const h = this.#gateBest(1); this.gateHeld.delete(h.c.mint); this.#count(h, "released"); this.#gateDecideTimed(h, "promoted"); }
+  }
+  /** The live gate's since-start counters (health trendGate.decided); a TREND_REJUDGE pass is counted in trendRejudge alone. */
+  #count(pass, k) { if (!pass?.why?.rejudge) this.gateCounts[k]++; else if (this.rejudge && k in this.rejudge.held) this.rejudge.held[k]++; }
+  /** gateRelease's promotion of a held TREND_REJUDGE pass, its replay timed as the rejudge's own work (not when inside a timed call). */
+  #gateDecideTimed(h, outcome) {
+    if (!h.why?.rejudge || !this.rejudge || this.#rjTiming) return this.#gateDecide(h, outcome);
+    const t0 = performance.now();
+    try { return this.#gateDecide(h, outcome); } finally { this.rejudge.slice(performance.now() - t0); }
   }
   /** Records a pass's outcome (trend_gate; "promoted" is also the Discover-only flag model.load reads) and promotes it. */
   #gateDecide({ c, why, mcapUsd }, outcome) {
-    try { this.model.db.trendGatePut({ mint: c.mint, at: why.at, createdAt: c.t, outcome, symbol: c.create.symbol || null, name: c.create.name || null, mcapUsd, why }); }
-    catch (x) { this.log.warn(`trend gate: record ${c.mint}: ${x.message}`); }
-    if (this.gateTotals) this.gateTotals[outcome] = (this.gateTotals[outcome] ?? 0) + 1;
-    if (outcome !== "shadow") this.gateCounts[outcome]++;
+    let counted = true;
+    try {
+      const put = this.model.db.trendGatePut({ mint: c.mint, at: why.at, createdAt: c.t, outcome, symbol: c.create.symbol || null, name: c.create.name || null, mcapUsd, why });
+      // TREND_REJUDGE: an earlier shadow / capped row of this launch becomes "promoted" (the Discover-only flag model.load
+      // reads); the all-time totals follow the table (one taken off the old outcome), and a row left as it was adds nothing
+      if (!put && why?.rejudge) {
+        counted = false;
+        if (outcome === "promoted") {
+          const prior = this.model.db.trendGateOutcome?.(c.mint) ?? null;
+          if (this.model.db.trendGateRedo?.({ mint: c.mint, outcome, at: why.at, mcapUsd, why })) {
+            counted = true;
+            if (this.gateTotals && prior && this.gateTotals[prior] > 0) this.gateTotals[prior]--;
+          }
+        }
+      }
+    } catch (x) { this.log.warn(`trend gate: record ${c.mint}: ${x.message}`); }
+    if (this.rejudge) {
+      // a launch passed but not let in is remembered for a later burst; a re-judged one counted
+      if ((outcome === "capped" || outcome === "shadow") && !c.early && !why?.rejudge) this.rejudge.remember(c.create, c.slot, this.#launchFlowOf(c, false));
+      if (why?.rejudge && (outcome === "promoted" || outcome === "tree")) this.rejudge.c.let++;
+      if (why?.rejudge && outcome === "capped") this.rejudge.cappedLater(c.mint);
+    }
+    if (this.gateTotals && counted) this.gateTotals[outcome] = (this.gateTotals[outcome] ?? 0) + 1;
+    if (outcome !== "shadow") this.#count({ why }, outcome);
     this.log.info(`trend gate: ${outcome} ${c.create.symbol ?? "?"} (${c.mint}) ${why.counted} counted buyers, ${why.inflowSol} SOL in ${why.secs} s${mcapUsd ? `, $${Math.round(mcapUsd / 1000)}k` : ""}`);
     if (outcome === "tree") { try { this.#keepTrades(c); } catch (x) { this.log.warn(`trend gate: trades ${c.mint}: ${x.message}`); } return; }
     if (outcome !== "promoted") return;
@@ -1274,6 +1413,7 @@ export class Indexer {
     // flagged before the insert, so the insert's own map stamp (mapdelta) already leaves it out
     this.model.markDiscoverOnly?.(c.mint);
     this.#insertCreate(c.create, c.slot);
+    this.model.storyIndex?.tracked(c.mint); // (said by #insertCreate already; once per launch)
     // stream order is chain order; a stable sort on the slot alone keeps it (idx restarts in every transaction)
     const trades = [...c.trades].sort((a, b) => (a.slot ?? 0) - (b.slot ?? 0));
     const replay = () => { for (const { e, sig, slot, idx } of trades) {
@@ -1284,6 +1424,9 @@ export class Indexer {
     } };
     // one transaction for the whole replay (up to maxTrades rows and coin writes), not one commit per row
     if (typeof this.model.db?.transaction === "function") this.model.db.transaction(replay); else replay();
+    // TREND_REJUDGE: an episode past its kept-trades budget stored its first trades only; the reserves are the last seen
+    const L = c.keptCut ? c.last : null;
+    if (L?.mint === c.mint && L !== trades[trades.length - 1]?.e) this.model.upsertCoin({ mint: L.mint, virtualQuoteReserves: L.virtualQuoteReserves, virtualTokenReserves: L.virtualTokenReserves, realQuoteReserves: L.realQuoteReserves, realTokenReserves: L.realTokenReserves });
     this.hot.add(c.mint);
     this.#announceIn(c, why, { early });
     // no SSE "coin" event: that event feeds the map, which leaves a Discover-only coin out (Discover reads its own lists)
@@ -1294,7 +1437,8 @@ export class Indexer {
     // lands under its story within minutes; until then lib/stories.mjs places it by name (a story title that names it)
     if (!early) try { this.model.coinRows?.narr?.offer?.(c.mint, why?.counted ?? 0, { hot: true }); } catch (x) { this.log.warn(`trend gate: tag offer ${c.mint}: ${x.message}`); }
     // the New list, when somebody reads it, says the coin now: its kept trades were stored without passing recordTrade
-    try { this.model.newCoins?.promoted?.(c.mint); } catch (x) { this.log.warn(`trend gate: new list ${c.mint}: ${x.message}`); }
+    // (not for a TREND_REJUDGE entry: a late burst is no fresh launch; the New list's own one-hour window still applies)
+    if (!why?.rejudge) try { this.model.newCoins?.promoted?.(c.mint); } catch (x) { this.log.warn(`trend gate: new list ${c.mint}: ${x.message}`); }
   }
   /** The coin a CreateEvent describes, straight into the tree (no RPC): curve state at creation, mint data, metadata queued. */
   #insertCreate(e, slot, extra = {}) {
@@ -1312,6 +1456,8 @@ export class Indexer {
     if (e.uri && this.readAll) try { served = this.readAll.adopt(e.uri, e.mint); } catch (x) { this.log.warn(`read all: ${x.message}`); }
     if (e.uri && !served) this.meta?.request(e.uri, { front: true });
     this.hot.add(e.mint);
+    // STORY_INDEX: a launch seen since boot is 'tracked' (its 1 / 6 / 24 h checks); others are left alone
+    if (this.model.storyIndex) try { this.model.storyIndex.tracked(e.mint); } catch (x) { this.log.warn(`story index: ${x.message}`); }
   }
   /** Unknown parent (a depth-0 coin that just became one): pull its chain; then mint data and the sharing config of the coin itself. */
   async #enrich(mint, quoteMint) {
@@ -1653,6 +1799,9 @@ export function bs58(buf) {
 }
 /** The `mint` field of a TradeEvent is its first field: 32 bytes after the discriminator. */
 export const peekMint = (data) => new PublicKey(data.subarray(8, 40)).toBase58();
+/** A TradeEvent's `is_buy` read in place: byte 56 (discriminator 8, mint 32, sol_amount u64, token_amount u64). */
+export const TRADE_IS_BUY_OFFSET = 56;
+export const peekIsBuy = (data) => data.length > TRADE_IS_BUY_OFFSET && data[TRADE_IS_BUY_OFFSET] === 1;
 /** The pool of a pump-amm BuyEvent / SellEvent without decoding it: both put it after the discriminator and fourteen 8-byte fields. */
 export const POOL_EVENT_POOL_OFFSET = 8 + 14 * 8;
 export const peekPool = (data) => (data.length >= POOL_EVENT_POOL_OFFSET + 32 ? new PublicKey(data.subarray(POOL_EVENT_POOL_OFFSET, POOL_EVENT_POOL_OFFSET + 32)).toBase58() : null);

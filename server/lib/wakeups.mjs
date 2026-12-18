@@ -133,11 +133,12 @@
 // after it, is found again (else its family alerted a second time inside the 3 h after a restart).
 // A gap in the stored trades (the server was down) reads as quiet buckets and lowers a baseline until it rolls out.
 //
-// The creator's 10-minute buy/sell flow (the "sold" fact) is recorded from the same trades while a coin is under
-// 10 min old (O(1): one Map entry per young coin that traded, at most LAUNCH_MAX, its launcher's base amounts summed) and written to sqlite
+// The creator's 10-minute buy/sell flow is recorded from the same trades while a coin is under 10 min old (O(1): one
+// Map entry per young coin that traded, at most LAUNCH_MAX, its launcher's base amounts summed) and written to sqlite
 // (`launch_flow`) once the window closed, because the per-mint trim of `trades` deletes a busy coin's launch rows
-// within a day. Without a record, the stored rows decide only when they still reach back to the launch; otherwise
-// the fact is unknown (asked again later, counted in health `factsUnknown`) and the coin is not left out.
+// within a day. It is a plain fact (OUTCOME_LOG reads it): no coin is left out for it. Owner, Dec 18: a creator who
+// sold, launched many coins in an hour or relaunched a ticker keeps no coin off Trending and gets no label (dev selling
+// is standard practice; a relaunch can become the real OG), so the old creator checks (deadWhy) are gone.
 // The same launch window records the sniper share (a Discover row's `safety.sniperPct`): base units bought by wallets
 // other than the launcher in the creation slot or the first SNIPE_S seconds, also O(1) per trade, written with it.
 //
@@ -182,10 +183,10 @@ export const SET_MAX = 20_000;
 export const ROLL_S = 300, ROLL_MAX = 20_000;
 /** A bucket that ended this recently is closed by the tick only after this grace (s): block times trail our clock by a few seconds. */
 export const GRACE_S = 5;
-/** The three creator facts that marked dead coins in the backtest: the creator sold >= DEAD_SOLD of its own buy within DEAD_SOLD_S of launch; launched DEAD_LAUNCHES+ coins in the DEAD_LAUNCH_S before; relaunched the same ticker under the same parent. */
-export const DEAD_SOLD = 0.9, DEAD_SOLD_S = 600, DEAD_LAUNCHES = 10, DEAD_LAUNCH_S = 3600;
-/** Creator facts kept (a coin's are final once it is DEAD_SOLD_S old; a younger one's are asked again after FACT_YOUNG_MS, an unknown one after FACT_UNKNOWN_MS); creator indexes kept. */
-export const FACTS_MAX = 50_000, FACT_YOUNG_MS = 30_000, FACT_UNKNOWN_MS = 10 * 60_000, CREATORS_MAX = 2_000;
+/** The launch window the launcher's buy/sell flow is recorded over (s), and the share of its buy sold that OUTCOME_LOG and TREND_REJUDGE's record call "sold" (a fact only: no coin is left out for it). */
+export const DEAD_SOLD = 0.9, DEAD_SOLD_S = 600;
+/** Sniper shares kept (final once the coin is DEAD_SOLD_S old; a younger one's are asked again after FACT_YOUNG_MS, an unknown one after FACT_UNKNOWN_MS). */
+export const FACTS_MAX = 50_000, FACT_YOUNG_MS = 30_000, FACT_UNKNOWN_MS = 10 * 60_000;
 /** A launch window whose first trade was seen this soon (s) after creation is whole (the dev buy is in the create transaction); launch windows held at most. */
 export const LAUNCH_SEEN_S = 30, LAUNCH_MAX = 20_000;
 /** The sniper window: buys by others up to this many seconds after creation (or in the creation slot). */
@@ -199,7 +200,6 @@ const U16 = 0xffff;
 /** The baseline ring keeps one bucket more than the 288 it sums, so the mean before a window that starts inside the newest closed bucket is still O(1). */
 const RING = BASE_BUCKETS + 1;
 
-const normSym = (s) => (typeof s === "string" ? s.trim().toLowerCase() : "");
 
 function parentState(mint) {
   return {
@@ -264,14 +264,12 @@ export class Wakeups {
     this.early = new Map();   // coin mint → { at: its creation time, u: Set of its $1+ buyers in its minutes 15-30 }, while under HELD_BUYERS
     this.firstK = null;       // the bucket of the first trade seen (any coin): where the observed history starts
     this.launch = new Map();  // coin mint → { at, first, key, bought, sold }: launch windows still open, about in creation order
-    this.facts = new Map();   // coin mint → { why, unknown, until (ms) }, oldest first
-    this.creatorIdx = new Map(); // creator key → { size, times, firsts }, oldest first
     this.snipes = new Map();  // coin mint → { pct, until (ms) }: sniper shares, oldest first
     this.hits = new Map(); this.jobs = new Map(); // per timeframe: the last list build ({ at, snap, built: every family it built by parent, body }), the build under way
     this.quiet = new Map(); this.quietJobs = new Map(); // keyed tf + newline + mint
     this.listed = new Set(); this.listedAt = null; // the parents the list shows (at most LIST_MAX), as of second listedAt: familyState
     this.timer = null;
-    this.stats = { trades: 0, seedRows: 0, seedMs: null, closes: 0, started: 0, seededWakes: 0, events: 0, capped: 0, builds: 0, lastBuildMs: null, maxSliceMs: 0, served: 0, quietBuilt: 0, factQueries: 0, factsUnknown: 0, launchSaved: 0, launchSkipped: 0, launchDropped: 0, relisted: 0, rollCapped: 0, live: 0, cooling: 0,
+    this.stats = { trades: 0, seedRows: 0, seedMs: null, closes: 0, started: 0, seededWakes: 0, events: 0, capped: 0, builds: 0, lastBuildMs: null, maxSliceMs: 0, served: 0, quietBuilt: 0, factQueries: 0, launchSaved: 0, launchSkipped: 0, launchDropped: 0, relisted: 0, rollCapped: 0, live: 0, cooling: 0,
       // heldBack: launches flagged busy (20 buyers in their minutes 15-30); startedYoung: alerts whose most-bought EXISTING
       // coin (the coins the rule counted, not a launch bought beside them) was under 2 h old (36 % before the flag, 14 %
       // expected; counted over every coin it read 44 %); silenced / caughtUp: starts the always-busy gate held back, and those that
@@ -287,7 +285,7 @@ export class Wakeups {
     let held = 0, buys = 0;
     for (const P of this.open) held += P.buyers.size;
     for (const P of this.rolling) buys += P.roll.a.length - P.roll.h;
-    return { parents: this.parents.size, open: this.open.size, waking: this.waking.size, walletsOpen: held, rolling: this.rolling.size, rollHeld: buys, heldFlags: this.held.size, heldCounting: this.early.size, facts: this.facts.size, launching: this.launch.size, seenBuckets: this.firstK == null ? 0 : Math.max(0, Math.floor(this.#nowS() / BUCKET_S) - this.firstK), ...this.stats };
+    return { parents: this.parents.size, open: this.open.size, waking: this.waking.size, walletsOpen: held, rolling: this.rolling.size, rollHeld: buys, heldFlags: this.held.size, heldCounting: this.early.size, launching: this.launch.size, seenBuckets: this.firstK == null ? 0 : Math.max(0, Math.floor(this.#nowS() / BUCKET_S) - this.firstK), ...this.stats };
   }
 
   #nowS() { return Math.floor(this.now() / 1000); }
@@ -734,87 +732,7 @@ export class Wakeups {
     }
   }
 
-  // ---------------------------------------------------------------- creator facts
-  /** `mint` counts for Trending from now on (it passed the gate): its launcher's index is made again. */
-  creatorChanged(mint) { const c = this.model.coins.get(mint); for (const k of [c?.creator, c?.launcher]) if (k) this.creatorIdx.delete(k); }
-  /** One creator's launches: sorted creation times, and per `parent\nticker` the first coin. Rebuilt when the creator's set changed size. */
-  #creatorIndex(key) {
-    const set = this.model.creators?.get(key);
-    if (!set) return null;
-    let e = this.creatorIdx.get(key);
-    if (e && e.size === set.size) { this.creatorIdx.delete(key); this.creatorIdx.set(key, e); return e; }
-    const times = [], firsts = new Map();
-    for (const m of set) {
-      const x = this.model.coins.get(m);
-      if (!x || x.createdAt == null || (x.tracked && !inTrending(this.model, x))) continue; // let in early, not passed: it would not be known here without the early lane
-      times.push(x.createdAt);
-      const sym = normSym(this.model.nameOf(m).symbol);
-      if (!sym || !x.quoteMint) continue;
-      const fk = `${x.quoteMint}\n${sym}`, f = firsts.get(fk);
-      if (!f || x.createdAt < f.at || (x.createdAt === f.at && m < f.mint)) firsts.set(fk, { at: x.createdAt, mint: m });
-    }
-    times.sort((a, b) => a - b);
-    e = { size: set.size, times: Float64Array.from(times), firsts };
-    this.creatorIdx.delete(key); this.creatorIdx.set(key, e);
-    while (this.creatorIdx.size > CREATORS_MAX) this.creatorIdx.delete(this.creatorIdx.keys().next().value);
-    return e;
-  }
-
-  /**
-   * Why a coin is left out ("sold" | "spree" | "relaunch"), or null. Cached: final once the coin is DEAD_SOLD_S old,
-   * except an unknown "sold" fact (its launch rows are gone and nothing recorded it) and a coin with no known creator
-   * (one may come with its fee shares), both asked again after FACT_UNKNOWN_MS.
-   */
-  deadWhy(c, nowMs = this.now()) {
-    const hit = this.facts.get(c.mint);
-    if (hit && nowMs < hit.until) return hit.why;
-    const key = this.model.creatorKey(c), nowS = Math.floor(nowMs / 1000);
-    let why = null, unknown = false;
-    if (key && c.createdAt != null) {
-      const idx = this.#creatorIndex(key);
-      if (idx) {
-        const t = idx.times, lo = c.createdAt - DEAD_LAUNCH_S;
-        let a = 0, b = t.length;
-        while (a < b) { const mid = (a + b) >> 1; if (t[mid] < lo) a = mid + 1; else b = mid; }
-        let n = 0;
-        for (let i = a; i < t.length && t[i] < c.createdAt && n < DEAD_LAUNCHES; i++) n++;
-        if (n >= DEAD_LAUNCHES) why = "spree";
-        const sym = normSym(this.model.nameOf(c.mint).symbol);
-        const f = sym && c.quoteMint ? idx.firsts.get(`${c.quoteMint}\n${sym}`) : null;
-        if (!why && f && f.mint !== c.mint) why = "relaunch";
-      }
-      if (!why) { const f = this.#launchFlow(c, key, nowS); if (!f) unknown = true; else if (f.bought > 0 && f.sold >= DEAD_SOLD * f.bought) why = "sold"; }
-    }
-    const young = c.createdAt != null && nowS - c.createdAt < DEAD_SOLD_S;
-    const until = young ? nowMs + FACT_YOUNG_MS : unknown || !key ? nowMs + FACT_UNKNOWN_MS : Infinity;
-    const old = this.facts.get(c.mint);
-    if (old) { this.facts.delete(c.mint); if (old.unknown) this.stats.factsUnknown--; }
-    this.facts.set(c.mint, { why, unknown, until });
-    if (unknown) this.stats.factsUnknown++;
-    while (this.facts.size > FACTS_MAX) { const [m, f] = this.facts.entries().next().value; this.facts.delete(m); if (f.unknown) this.stats.factsUnknown--; }
-    return why;
-  }
-
-  /**
-   * The launcher's `{ bought, sold }` in the coin's first DEAD_SOLD_S, or null when unknown. A young coin's rows are all
-   * stored; an older one's come from its record (sqlite, else the window still open in memory), else from the rows when
-   * they still reach back to the launch (the trim deletes a coin's oldest rows first), which are then recorded.
-   */
-  #launchFlow(c, key, nowS) {
-    const db = this.model.db, end = c.createdAt + DEAD_SOLD_S;
-    if (nowS < end) { this.stats.factQueries++; return db.creatorFlow(c.mint, c.createdAt, end, key); }
-    const rec = db.launchFlowGet(c.mint);
-    if (rec) return rec;
-    const e = this.launch.get(c.mint);
-    if (e && e.key === key && e.first <= c.createdAt + LAUNCH_SEEN_S) return e;
-    this.stats.factQueries++;
-    const first = db.tradeFirstTime(c.mint);
-    if (first == null || first > c.createdAt + LAUNCH_SEEN_S) return null;
-    const f = db.creatorFlow(c.mint, c.createdAt, end, key);
-    if (db.launchFlowPut(c.mint, f.bought, f.sold, c.createdAt, db.sniperFlow(c.mint, c.createdAt, SNIPE_S, key, c.createdSlot ?? null, DEAD_SOLD_S))) this.stats.launchSaved++;
-    return f;
-  }
-
+  // ---------------------------------------------------------------- launch facts
   /**
    * The share of supply (percent, 1 dp) wallets other than the launcher bought in the coin's creation slot or its first
    * SNIPE_S seconds, or null when unknown (no launcher known, the window not seen from the launch, or no record and the
@@ -983,11 +901,11 @@ export class Wakeups {
   }
 
   /**
-   * One family of the list, in steps (a yield after every coin: a coin's first creator check may read sqlite, and the
+   * One family of the list, in steps (a yield after every coin, and the
    * shared scheduler keeps stepping one job until its 8 ms are spent, so the yields cost nothing). Its coins:
    * the children traded since the start that somebody bought ($1+) in the trailing 5 minutes (`buyers5m` from the
-   * snapshot), most such buyers first, then USD volume since the start, then the mint; creator-fact coins left out
-   * (counted in `hidden`), dust (a known market cap under $1,000) left out and counted in `dust` (among the
+   * snapshot), most such buyers first, then USD volume since the start, then the mint; `hidden` is always 0 (no coin is
+   * left out for its creator since Dec 18), dust (a known market cap under $1,000) left out and counted in `dust` (among the
    * FAMILY_SCAN looked at), at most COINS_MAX listed, the rest counted in `more`. All four count coins with a $1+ buy
    * in the trailing 5 minutes, the basis of the headline's `coinsTrading`, so rows + more + hidden + dust is that
    * number (the snapshot and the window are read up to 5 s apart). They used to count any trade, a sale too: a card
@@ -999,7 +917,8 @@ export class Wakeups {
     const cands = [], posts = new Map();
     // "existing" as the rule's window reads it as of the snapshot, a busy launch's hold included
     const line = snap.nowS - ROLL_S - EXISTING_S, since = w.startedAt - EXISTING_S;
-    let hidden = 0, bought = 0, sold = 0;
+    const hidden = 0; // no coin is left out for its creator (owner, Dec 18): kept in the body as 0 for old clients
+    let bought = 0, sold = 0;
     for (const [m, e] of w.coins) {
       yield;
       const c = model.coins.get(m);
@@ -1012,9 +931,7 @@ export class Wakeups {
         v.n++; if (c.createdAt != null && c.createdAt >= since) v.fresh++;
       }
       const T = snap.per.get(m)?.tf[1], buyers = T ? T.buyers : 0;
-      // Dollars are a fact of the family whoever launched the coin: a creator-fact coin's count too.
       if (T) { const born = c.createdAt == null ? null : this.held.get(m) ?? c.createdAt; if (born == null || born < line) { bought += T.bv; sold += T.v - T.bv; } }
-      if (this.deadWhy(c, nowMs)) { if (buyers) hidden++; continue; }
       cands.push({ c, buyers, usd: e.usd, postId });
     }
     cands.sort((x, y) => y.buyers - x.buyers || y.usd - x.usd || byMint(x.c.mint, y.c.mint));
@@ -1050,7 +967,7 @@ export class Wakeups {
     const exN = R ? R.exN : 0, allN = R ? R.allN : 0, ratio = exN / Math.max(base, BASE_FLOOR);
     // so the headline never reads above "down from"
     if (ratio > w.peak) w.peak = ratio;
-    // Breadth from the buyers the rows show (creator-fact coins are in neither); `cands` is in the list's own order,
+    // Breadth from the buyers the rows show; `cands` is in the list's own order,
     // so the most-bought coin is the first row unless that one is dust.
     const b = this.#breadthOf((function* () { for (const x of cands) { if (x.buyers < 1) break; yield [x.c.mint, x.buyers]; } })(), allN);
     return {
@@ -1183,8 +1100,7 @@ export class Wakeups {
   /**
    * The quiet answer, in steps: the 3 children most wallets bought ($1+) in the last 3 complete buckets, never one with
    * no such buyer (a coin only sold is not moving) and never dust (counted in `dust`). A yield every 256 entries merged
-   * and after every coin examined, at most QUIET_SCAN examined: a coin's first creator check may read sqlite, and many
-   * left out would be one long step.
+   * and after every coin examined, at most QUIET_SCAN examined (many rows in a row would be one long step).
    */
   *#quietGen(mint, snap, tf) {
     const nowMs = this.now(), nowS = Math.floor(nowMs / 1000);
@@ -1213,7 +1129,7 @@ export class Wakeups {
       seen++;
       yield;
       const c = this.model.coins.get(m);
-      if (!inTrending(this.model, c) || this.deadWhy(c, nowMs)) continue;
+      if (!inTrending(this.model, c)) continue;
       const row = this.model.coinRows.row(c, snap, tf, { at: nowS, px, safety: false });
       yield;
       if (isDust(row)) { dust++; continue; }

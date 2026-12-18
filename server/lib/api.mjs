@@ -289,19 +289,26 @@ export function healthOf({ model, indexer, hub, images, meta, metahost, treasury
     // The pump-amm stream (graduated coins' pool trades): its socket, and Buy/SellEvents seen, of tracked pools, stored.
     launchLog: snap.launchLog ?? null,
     trendGate: snap.trendGate ?? null,
+    // TREND_REJUDGE (lib/trend-rejudge.mjs): provisional and dropped launches judged again on the gate's bar (would / let, ages, examples, map, slices); null when off.
+    trendRejudge: snap.trendRejudge ?? null,
     // MISSED_COINS (lib/missed-coins.mjs): queued, watched, added / known / skipped / failed / dropped, the caps, the gaps, examples; null when off.
     missedCoins: snap.missedCoins ?? null,
     // READ_ALL (lib/read-all.mjs): every launch's metadata read at sight: counts, errors by kind, lag, per-host answers, pauses; null when off.
     readAll: model.readAll?.snapshot?.() ?? null,
     // HEADER_NOW (lib/header-now.mjs): launches' headers worked out as their reads land: size, rungs, timings, agree / differ with the lists; null when off.
     headerNow: model.headerNow?.snapshot?.() ?? null,
+    // STORY_INDEX (lib/story-index.mjs): stories grown from hard links (shadow): joins by rule, bridges, folds, candidates by signs, outcomes, slices, rows; null when off.
+    storyIndex: model.storyIndex?.snapshot?.() ?? null,
+    storyCards: model.storyCards?.snapshot?.() ?? { mode: "off" },
+    // OUTCOME_LOG (lib/outcome-log.mjs): shown coins' outcomes (shadow): open / closed rows, by surface, checkpoints filled / late, dead, migrated, peak p50 / p90, rows, size, slices, drops; null when off.
+    outcomeLog: model.outcomeLog?.snapshot?.() ?? null,
     // AGE_PROBE (lib/age-probe.mjs): undated tracked coins queued for a deep creation look-up, outcomes, pages, the shared page budget; null when off.
     ageProbe: snap.ageProbe ?? null,
     // Coins the gate promoted (Discover-only, lib/model.mjs mapHidden): all time, off the map now, parents since (on the map).
     discoverOnly: model.discoverOnlyStats?.() ?? null,
     wordBursts: model.wordBursts?.snapshot?.() ?? null,
-    // Name waves (lib/waves.mjs, WAVES=shadow): counts, baseline, waves, coins, evidence pass and caps; null when off.
-    waves: model.waves?.snapshot?.() ?? null,
+    // The launch ring (lib/launch-ring.mjs, always on; the name waves it was part of were retired Dec 18): ring, name counts, writes.
+    launchRing: model.waves?.snapshot?.() ?? null,
     // Story events (lib/story-events.mjs, STORY_EVENTS=shadow): window, bursts, event words, sourced lines, writes; mode off when off.
     storyEvents: model.storyEvents?.snapshot?.() ?? { mode: "off" },
     // Poster roles (lib/posters.mjs, POSTER_STATS): queue, recorded coins, handles, catch-up, curated list; null when off.
@@ -873,6 +880,7 @@ export function createApp({ model, indexer, rpc, hub, images, meta, metahost = n
       return { kind: "unknown", title: key };
     };
     const coinOf = (mint) => { const { name, symbol } = model.nameOf(mint); return { mint, symbol, name, image: imageProxyUrl(model.metaFor({ mint })?.image ?? null) }; };
+    // story passes: the story gate's old rows (retired Dec 18: the table story_gate is kept, no longer written)
     let storyPasses = [], coinPasses = [];
     try { storyPasses = db.storyGateIn?.(q.from, q.to) ?? []; coinPasses = db.trendGateIn?.(q.from, q.to) ?? []; } catch (e) { log.warn(`timeline gates: ${e.message}`); }
     const body = buildTimeline({ peaks, starts, rowsOf, siteRows, from: q.from, to: q.to, min: q.min, asOf: nowS, describe, coinOf, storyPasses, coinPasses });

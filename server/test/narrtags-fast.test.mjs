@@ -16,6 +16,9 @@ import { shownMints } from "../lib/coinrows.mjs";
 import { Db } from "../lib/db.mjs";
 import { quiet } from "./helpers/tree.mjs";
 import { fakeClock, T0 } from "./helpers/chain.mjs";
+import { splitModels } from "./helpers/roles.mjs";
+/** A tagger whose first reads name DEFAULT_MODEL and careful reads cfg.model, so the fake client can tell them apart. */
+const NT = (o) => splitModels(new NarrTags(o));
 
 const sentCoins = (req) => JSON.parse(userText(req.messages[0]).split("<coins>\n")[1].split("\n</coins>")[0]);
 const NO_LINE = { subject: "", happened: "", keys: [] };
@@ -51,7 +54,7 @@ function fakeModel() {
   m.add = (mint, o = {}) => { m.coins.set(mint, { mint, quoteMint: null, createdAt: o.createdAt ?? null, tracked: true }); m.mints.set(mint, { name: o.name ?? `${mint} coin`, symbol: o.symbol ?? mint.toUpperCase(), uri: `uri:${mint}` }); m.meta.set(mint, { description: o.description ?? "says what it is about", twitter: null, website: null }); return mint; };
   return m;
 }
-const BATCH_ON = { on: true, model: DEFAULT_MODEL, size: 16, inUsdPerM: null, outUsdPerM: null, carefulBuyers: 25, carefulAfterS: 1800, carefulShare: 0.5 };
+const BATCH_ON = { on: true, size: 16, carefulBuyers: 25, carefulAfterS: 1800 };
 const CARD = ["z1", "z2", "z3", "z4"];
 const ALL = [...CARD, "x1", "x2"];
 /** Four Zorblax coins on one burst card, two coins of no card; narrative 1 "ai bubble popping" exists (as narrtags-quorum.test.mjs). */
@@ -64,7 +67,7 @@ function scene({ quorum = { on: true }, timing = undefined, answer, db = new Db(
   }
   const client = fakeClient(answer, clock);
   const cfg = { on: true, model: CAREFUL, inUsdPerM: 3, outUsdPerM: 15, dailyUsd: 1, minBuyers: 10, keyFile: null, batch: BATCH_ON, ...(quorum ? { quorum } : null), ...(timing === undefined ? null : { timing }) };
-  const t = new NarrTags({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, later: null, log: quiet });
+  const t = NT({ model, db, cfg, clientFactory: client, now: clock.now, perMin: 600, hotFillMs: 0, batchFillMs: 0, later: null, log: quiet });
   if (!db.narrGet(1)) db.narrAdd({ title: "ai bubble popping", theme: "ai", key: titleKey("ai bubble popping"), at: T0 - 100 });
   const offerAll = () => {
     t.cards([{ key: "b:zorblax", mints: CARD, lead: "z1", burst: { stem: "zorblax", named: 4, deployers: 4, spanS: 300 }, title: null, buyers: 3 }]);
@@ -164,7 +167,7 @@ test(`fast: at most ${QUORUM_FAST_INFLIGHT} second-read requests in flight; the 
   t.stop();
 });
 
-test("fast: a failed request pauses the lane (overloaded backs off); the cap stops it; both counted as refused with timing on", async () => {
+test("fast: a failed request pauses the lane (overloaded backs off), counted as refused with timing on; no cap stops it", async () => {
   const { t, clock, client, offerAll, steps } = scene({ quorum: { on: true, fast: true }, timing: true, answer: agreeing });
   client.failB = Object.assign(new Error("overloaded"), { status: 529 });
   offerAll();
@@ -181,16 +184,15 @@ test("fast: a failed request pauses the lane (overloaded backs off); the cap sto
   clock.t += t.qb.pausedMs();
   await steps(8);
   assert.equal(t.snapshot().quorum.agree, 6, "after the pause the lane goes on");
-  // the day's cap: nothing more goes
+  // no day's cap any more (the local model costs no money): a stale cappedDay is not read, the lane goes on
   const s = scene({ quorum: { on: true, fast: true }, timing: true, answer: agreeing });
   s.offerAll();
   s.t.qb.cappedDay = s.t.qb.day();
   s.clock.t += 1_000;
   await s.t.pump();
   await s.steps(4);
-  assert.deepEqual([s.client.of("A").length, s.client.of("B").length], [1, 0]);
-  assert.ok(s.t.snapshot().timing.refused.capped >= 1);
-  assert.equal(s.t.snapshot().quorum.waiting, 6);
+  assert.deepEqual([s.client.of("A").length, s.client.of("B").length > 0], [1, true]);
+  assert.equal(s.t.snapshot().timing.refused.capped ?? 0, 0);
   t.stop(); s.t.stop();
 });
 

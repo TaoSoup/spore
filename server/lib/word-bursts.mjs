@@ -1,4 +1,4 @@
-// Same-word launch bursts (the story gate's "launches" trigger, lib/story-gate.mjs): every pump.fun launch the live
+// Same-word launch bursts (once the retired story gate's "launches" trigger; now BURST_LINKS): every pump.fun launch the live
 // stream delivers (the indexer's onCreate sees them all, the plain SOL ones it drops included) is split into the
 // distinctive words of its name and symbol, and each word keeps the distinct creators that launched with it in the last
 // hour. A word launched by 5+ different creators within the hour is bursting: copycat waves that follow a story.
@@ -9,7 +9,7 @@
 // With `cfg.stems` (BURST_LINKS, lib/burst-links.mjs) it also keeps each launch's name stems (burstStems: whole words,
 // camelCase parts and known-token splits, stemmed; `cfg.stems.vocab()` the waves' vocabulary) with their distinct
 // creators over `cfg.stems.windowS`, and all launches per minute (60 minutes), for the burst links' test. `cfg.words`
-// false (the story gate off) keeps the stems only. The story gate's words are the same either way. For each stem it also
+// false (the server's only use since the story gate was retired, Dec 18) keeps the stems only. For each stem it also
 // keeps which creators wrote it whole (a name word or camelCase part, or a short stem's exact symbol; not a cut of a
 // longer word: the book refuses a stem cut only out of longer words) and the word each creator wrote (health shows it).
 import { words } from "../scripts/subject-replay.mjs";

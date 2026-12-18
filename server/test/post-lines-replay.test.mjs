@@ -1,7 +1,7 @@
 // scripts/post-lines-replay.mjs: the owner's LOG-ONLY replay of the stored post lines under the new rules. What it
 // reads from the database (the old lines, the posts' texts, the coins that link them), that the quoted posts are read
 // through the X fetcher's own path (one t.co request that reads the redirect only, then the embed call), that the model
-// path is the server's own PostLines (batches, checks, the re-ask), the hard --max-usd stop, the dry run, what it writes,
+// path is the server's own PostLines (batches, checks, the re-ask), the dry run, what it writes,
 // that the key never shows, and that the database file is never written. A fake fetch and a fake client: no network.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,6 +10,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runReplay, parseArgs, settingsOf } from "../scripts/post-lines-replay.mjs";
+import { DEFAULT_OPENAI_URL, DEFAULT_OPENAI_MODEL } from "../lib/local-openai.mjs";
 import { Db } from "../lib/db.mjs";
 import { userText } from "../lib/narrtags.mjs";
 import { BATCH, LINE_RULES_KEY, LINE_RULES_VERSION } from "../lib/post-lines.mjs";
@@ -96,24 +97,23 @@ function fakeModel(usage = { input_tokens: 2000, output_tokens: 300 }) {
 }
 const clockOf = () => { const c = { t: NOW * 1000, now: () => c.t, sleep: async (ms) => { c.t += ms; } }; return c; };
 
-test("replay arguments and settings: the documented options; the model settings are the server's own, read from the environment; no option takes a key", () => {
-  assert.deepEqual(parseArgs(["--db", "d.sqlite", "--out", "o.json"]), { maxUsd: 1, perMin: 2, maxLinks: 300, linkGapMs: 4000, dryRun: false, db: "d.sqlite", out: "o.json" });
-  assert.deepEqual(parseArgs(["--db=d", "--out=o.json", "--max-usd", "0.25", "--limit=10", "--dry-run", "--per-min", "4", "--max-links", "50", "--link-gap-ms=1000"]), { maxUsd: 0.25, perMin: 4, maxLinks: 50, linkGapMs: 1000, dryRun: true, db: "d", out: "o.json", limit: 10 });
+test("replay arguments and settings: the documented options; the local model's settings are the server's own, read from the environment; no option takes a key or a spend cap", () => {
+  assert.deepEqual(parseArgs(["--db", "d.sqlite", "--out", "o.json"]), { perMin: 2, maxLinks: 300, linkGapMs: 4000, dryRun: false, db: "d.sqlite", out: "o.json" });
+  assert.deepEqual(parseArgs(["--db=d", "--out=o.json", "--limit=10", "--dry-run", "--per-min", "4", "--max-links", "50", "--link-gap-ms=1000"]), { perMin: 4, maxLinks: 50, linkGapMs: 1000, dryRun: true, db: "d", out: "o.json", limit: 10 });
   assert.throws(() => parseArgs(["--out", "o.json"]), /--db <path to the server's sqlite file> is required/);
   assert.throws(() => parseArgs(["--db", "d"]), /--out <file\.json> is required/);
-  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--max-usd", "x"]), /--max-usd must be a number/);
+  assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--max-usd", "1"]), /unknown option --max-usd/);
   assert.throws(() => parseArgs(["--db", "d", "--out", "o", "--key", KEY]), (e) => /unknown option --key/.test(e.message) && !e.message.includes(KEY));
-  assert.deepEqual(settingsOf({ NARRATIVE_KEY_FILE: "k.txt", NARRATIVE_MODEL: "claude-sonnet-5-5", NARRATIVE_IN_USD_PER_M: "3", NARRATIVE_OUT_USD_PER_M: "15", NARRATIVE_KEY: KEY }), { keyFile: "k.txt", model: "claude-sonnet-5-5", inUsdPerM: 3, outUsdPerM: 15 });
-  assert.deepEqual(settingsOf({}), { keyFile: null, model: "claude-haiku-5-5", inUsdPerM: null, outUsdPerM: null });
+  assert.deepEqual(settingsOf({ NARRATIVE_LOCAL_URL: "http://127.0.0.1:9000", NARRATIVE_LOCAL_MODEL: "qwen-x", NARRATIVE_MODEL: "claude-sonnet-5-5", NARRATIVE_KEY: KEY }), { url: "http://127.0.0.1:9000", model: "qwen-x" });
+  assert.deepEqual(settingsOf({}), { url: DEFAULT_OPENAI_URL, model: DEFAULT_OPENAI_MODEL });
 });
 
 test("a replay: old and new line per post, the quoted post read over the X fetcher's path, the server's own lines without a model, and the database file untouched", async () => {
   const dir = mkdtempSync(join(tmpdir(), "spore-lines-replay-"));
   try {
     const file = fixture(dir), before = sha(file), out = join(dir, "out", "replay.json"), printed = [];
-    const keyFile = join(dir, "key.txt"); writeFileSync(keyFile, KEY);
     const x = fakeX(), model = fakeModel(), clock = clockOf();
-    const r = await runReplay({ db: file, out, maxUsd: 1 }, { clientFactory: model, fetch: x, sleep: clock.sleep, now: clock.now, print: (l) => printed.push(String(l)), env: { NARRATIVE_KEY_FILE: keyFile, NARRATIVE_MODEL: "claude-haiku-5-5" } });
+    const r = await runReplay({ db: file, out }, { clientFactory: model, fetch: x, sleep: clock.sleep, now: clock.now, print: (l) => printed.push(String(l)), env: { NARRATIVE_LOCAL_MODEL: "qwen-x", NARRATIVE_KEY: KEY } });
     // the database: the same bytes, the stored lines and the rules version as they were. (sqlite itself puts an EMPTY
     // write-ahead file and its index beside a database it reads when the server is not running; nothing is in them.)
     assert.equal(sha(file), before, "the database file is never written");
@@ -150,9 +150,9 @@ test("a replay: old and new line per post, the quoted post read over the X fetch
     assert.deepEqual(t.byState, { ok: 2, server: 2, rejected: 1, no_text: 1, thin: 1 });
     assert.deepEqual(t.byKind, { claim: 2, "server:quote": 2 });
     assert.deepEqual([t.bySource, t.byRejectReason, t.links], [{ quoted: 1, post: 1 }, { hype: 2 }, { read: 3, posts: 1, articles: 1, websites: 0, pictures: 0, unread: 1 }]);
-    assert.ok(Math.abs(t.usd - 2 * (2000 * 0.10 + 300 * 0.50) / 1e6) < 1e-9, "the run's cost at the model's price");
-    assert.deepEqual([r.stopped, r.dryRun, r.rulesVersion, r.model, r.maxUsd], [null, false, LINE_RULES_VERSION, "claude-haiku-5-5", 1]);
-    // what is written and printed: the same report, and never the key
+    assert.equal("usd" in t, false, "no price: the local model costs no money");
+    assert.deepEqual([r.stopped, r.dryRun, r.rulesVersion, r.model, "maxUsd" in r], [null, false, LINE_RULES_VERSION, "qwen-x", false]);
+    // what is written and printed: the same report, and never a secret from the environment
     assert.deepEqual(JSON.parse(readFileSync(out, "utf8")), JSON.parse(JSON.stringify(r)));
     const everything = `${printed.join("\n")}\n${readFileSync(out, "utf8")}`;
     assert.equal(everything.includes(KEY), false, "the key is never printed or written");
@@ -161,37 +161,16 @@ test("a replay: old and new line per post, the quoted post read over the X fetch
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("--max-usd is a hard stop: a request whose worst case does not fit is not sent, and the posts left are marked not run", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "spore-lines-replay-"));
-  try {
-    const file = fixture(dir), before = sha(file), out = join(dir, "replay.json");
-    const x = fakeX(), model = fakeModel(), clock = clockOf();
-    const r = await runReplay({ db: file, out, maxUsd: 0.0005 }, { clientFactory: model, fetch: x, sleep: clock.sleep, now: clock.now, print() {}, env: {} });
-    assert.equal(model.calls.length, 0, "the first request's worst case is over the cap");
-    assert.deepEqual([r.stopped, r.totals.requests, r.totals.usd], ["max_usd", 0, 0]);
-    assert.deepEqual(r.totals.byState, { not_run: 4, server: 2, no_text: 1 });
-    assert.equal(sha(file), before);
-    // one request fits, the re-ask does not
-    const m2 = fakeModel({ input_tokens: 20_000, output_tokens: 300 }), r2 = await runReplay({ db: file, out, maxUsd: 0.0025 }, { clientFactory: m2, fetch: fakeX(), sleep: clock.sleep, now: clock.now, print() {}, env: {} });
-    assert.deepEqual([m2.calls.length, r2.stopped, r2.totals.byState.not_run], [1, "max_usd", 1]);
-    assert.ok(r2.totals.usd <= 0.0025);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test("a dry run sends nothing to X or to a model and still says which posts would be asked; a model without a price, a missing key file and an --out that is the database are said plainly", async () => {
+test("a dry run sends nothing to X or to a model and still says which posts would be asked; an --out that is the database is said plainly", async () => {
   const dir = mkdtempSync(join(tmpdir(), "spore-lines-replay-"));
   try {
     const file = fixture(dir), before = sha(file), out = join(dir, "dry.json");
     const boom = async () => { throw new Error("a dry run reached the network"); };
-    const r = await runReplay({ db: file, out, dryRun: true, limit: 0 }, { fetch: boom, print() {}, env: { NARRATIVE_MODEL: "some-unpriced-model" }, now: () => NOW * 1000 });
-    assert.deepEqual([r.dryRun, r.totals.requests, r.totals.xRequests, r.totals.usd], [true, 0, 0, 0]);
+    const r = await runReplay({ db: file, out, dryRun: true, limit: 0 }, { fetch: boom, print() {}, env: {}, now: () => NOW * 1000 });
+    assert.deepEqual([r.dryRun, r.totals.requests, r.totals.xRequests], [true, 0, 0]);
     assert.deepEqual(r.totals.byState, { server: 3, would_ask: 3, no_text: 1 }, "without its quoted post the short post is the server's too");
     assert.equal(sha(file), before);
     assert.equal((await runReplay({ db: file, out, dryRun: true, limit: 2 }, { fetch: boom, print() {}, env: {}, now: () => NOW * 1000 })).posts.length, 2);
-    await assert.rejects(runReplay({ db: file, out }, { fetch: boom, print() {}, env: { NARRATIVE_MODEL: "some-unpriced-model" } }), /no price is known for model some-unpriced-model/);
-    await assert.rejects(runReplay({ db: file, out }, { fetch: boom, print() {}, env: {} }), /NARRATIVE_KEY_FILE is not set/);
-    await assert.rejects(runReplay({ db: file, out }, { fetch: boom, print() {}, env: { NARRATIVE_KEY_FILE: join(dir, "nope.txt") } }), /NARRATIVE_KEY_FILE is not a readable file \(ENOENT\)/);
-    await assert.rejects(runReplay({ db: file, out }, { fetch: boom, print() {}, env: { NARRATIVE_KEY_FILE: file, ANTHROPIC_CUSTOM_HEADERS: "x: y" } }), /ANTHROPIC_CUSTOM_HEADERS is set/);
     await assert.rejects(runReplay({ db: file, out: file, dryRun: true }, { print() {} }), /--out must be a JSON file of its own, never the database/);
     await assert.rejects(runReplay({ db: file, out: join(dir, "x.sqlite"), dryRun: true }, { print() {} }), /never the database/);
     assert.equal(sha(file), before);

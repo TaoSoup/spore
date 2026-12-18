@@ -64,13 +64,17 @@ const addCapped = (map, k, v, max) => { let s = map.get(k); if (!s) { s = new Se
 const WHOLE = 1e6; // one token, base units
 const r2 = (x) => Math.round(x * 100) / 100;
 
-/** The groups of `rows`: the same normalised name (twinPart) or the same linked post (`postOf(row)`) is one; a name with no letter or digit joins nothing. */
-export function groupNew(rows, postOf = () => null) {
+/**
+ * The groups of `rows`: the same normalised name (twinPart) or the same linked post (`postOf(row)`) is one; a name with no
+ * letter or digit joins nothing. STORY_CARDS=on (lib/story-cards.mjs): `storyOf(row)`, the row's story index id or null, is
+ * a third key (x:); without it the groups are exactly as before.
+ */
+export function groupNew(rows, postOf = () => null, storyOf = null) {
   const up = rows.map((_, i) => i), first = new Map();
   const root = (i) => { while (up[i] !== i) i = up[i] = up[up[i]]; return i; };
   rows.forEach((r, i) => {
-    const n = twinPart(r.name), p = postOf(r);
-    for (const k of [n && `n:${n}`, p && `p:${p}`]) { if (!k) continue; const j = first.get(k); if (j === undefined) first.set(k, i); else up[root(i)] = root(j); }
+    const n = twinPart(r.name), p = postOf(r), x = storyOf ? storyOf(r) : null;
+    for (const k of [n && `n:${n}`, p && `p:${p}`, x != null && `x:${x}`]) { if (!k) continue; const j = first.get(k); if (j === undefined) first.set(k, i); else up[root(i)] = root(j); }
   });
   const by = new Map();
   rows.forEach((r, i) => { const k = root(i); if (!by.has(k)) by.set(k, []); by.get(k).push(r); });
@@ -120,6 +124,8 @@ export class NewCoins {
     // headers: mint → when its post may be asked for again (ms; Infinity: answered), and what the last list waits for: post id → its mints, metadata uri → its mint; `listed`: its mints; `reread`: the ones the tagger was told of
     this.postAt = new Map(); this.waitPosts = new Map(); this.waitMeta = new Map(); this.listed = new Set(); this.reread = new Set();
     this.groups = null; // lib/group-rows.mjs GroupRows (GROUP_ROWS=on, index.mjs): puts `group` on each card
+    this.woke = null;   // lib/og-woke.mjs OgWoke (OG_WOKE=shadow|on, index.mjs): sees every stored live trade first
+    this.storyCards = null; // lib/story-cards.mjs StoryCards (STORY_CARDS=shadow|on, index.mjs): the x: key and `story` of each card
     this.hit = null; this.job = null; this.memory = new CardMemory(); this.names = new WeakMap(); this.q = null;
     this.stats = { builds: 0, lastMs: 0, maxSliceMs: 0, cards: 0, coins: 0, launched: null, missed: null, errors: 0, holdersLate: 0, nudges: 0, headers: null, postAsked: 0, postRefused: { budget: 0, busy: 0, retry: 0 }, postLowPaused: false, nudgesText: 0, promoted: 0, postRetryWaits: 0 };
     // POST_PUSH: "off" | "shadow" | "on"; what else a header waits for: post id → mints asked between builds, details uri → mint
@@ -133,16 +139,22 @@ export class NewCoins {
   /** The body, built when the snapshot moved on; with `stale` the last one is served while its rebuild runs (CoinRows.stories). */
   async serve({ stale = false } = {}) {
     if (stale) this.askedAt = this.now(); // a page's ask (the HTTP route)
+    const body = await this.#serve(stale);
+    if (stale && this.woke) this.woke.served(body); // OG_WOKE: the lag to the page's read (it catches nothing: O(rows placed))
+    return body;
+  }
+  #serve(stale) {
     const hit = this.hit;
     if (hit && hit.snap === this.rows.current()) return hit.body;
     const job = this.#run(), now = this.now();
     if (stale && hit && now - hit.builtAt < STALE_MS && now - hit.snap.at < STALE_SNAP_MAX_MS) return hit.body;
     return job;
   }
-  stop() { this.stopped = true; clearTimeout(this.timer); this.timer = null; this.groups?.stop(); }
+  stop() { this.stopped = true; clearTimeout(this.timer); this.timer = null; this.woke?.stop(); this.groups?.stop(); }
 
   /** A live trade (model.recordTrade): O(1). A launch of the last hour that is over one of STEPS while the last list built has it under is announced. */
   record(t) {
+    if (this.woke) this.woke.trade(t); // OG_WOKE: every trade, before the early returns below (it catches its own faults)
     const now = this.now(), watched = !!this.hub && now - this.askedAt <= WATCH_MS;
     if (this.stopped || !(t?.priceUsd > 0) || (!watched && !this.posts)) return;
     const c = this.model.coins.get(t.mint);
@@ -266,6 +278,24 @@ export class NewCoins {
     if (!dry) this.#text();
     return true;
   }
+  /**
+   * OG_WOKE (lib/og-woke.mjs): an older coin traded for a listed launch: the list is built and announced at once while it
+   * is read (the crossings' path, at most one build every NUDGE_GAP_MS). `fast` (on): a build under way stops waiting for
+   * holder counts and spreads, and the build asked for does not wait for them (they are still asked for: the next build has
+   * them); shadow asks without `fast`, the list as it would be. Whether a build was asked for.
+   */
+  wake({ fast = false } = {}) {
+    if (this.stopped || !this.hub || this.now() - this.askedAt > WATCH_MS) return false;
+    if (fast) { this.fastNext = true; this.#hurryNow(); }
+    this.#nudge();
+    return true;
+  }
+  /** A promise a build's waits race (resolves "hurry" at the next fast wake); the same one for every wait until then. */
+  #hurryP() {
+    if (!this.hurryW) { let res; const p = new Promise((r) => { res = r; }); this.hurryW = { p, res }; }
+    return this.hurryW.p;
+  }
+  #hurryNow() { const w = this.hurryW; this.hurryW = null; if (w) { this.stats.hurried = (this.stats.hurried ?? 0) + 1; w.res("hurry"); } }
   /** The tagger stored a line of `mint` (lib/narrtags.mjs onLine). */
   lineCame(mint) { if (this.listed.has(mint)) this.#text(); }
   /** The metadata at `uri` was read for the first time (model.setMeta). */
@@ -334,8 +364,9 @@ export class NewCoins {
     if (this.job) await this.job.catch(() => {});
     this.timer = null; this.nudgedAt = this.now();
     if (this.stopped) return;
+    const fast = this.fastNext === true; this.fastNext = false;
     let body;
-    try { body = await this.#run(this.settleMs); } catch (e) {
+    try { body = await this.#run(this.settleMs, { fast }); } catch (e) {
       if (this.now() - this.askedAt <= WATCH_MS) this.#nudge(); // the crossing is not lost with the build: again after the gap, while somebody reads
       throw e;
     }
@@ -350,25 +381,36 @@ export class NewCoins {
     for (const m of this.caps.keys()) if (!(this.model.coins.get(m)?.createdAt > from)) this.caps.delete(m);
   }
 
-  #run(maxAgeMs = undefined) {
-    if (this.job) return this.job;
+  /** `fast`: no holder or spread wait (OG_WOKE on, wake); a build without it ends its waits at a fast wake (#hurryNow). */
+  #run(maxAgeMs = undefined, { fast = false } = {}) {
+    if (this.job) { if (fast) this.#hurryNow(); return this.job; }
     const t0 = performance.now();
+    let waitedMs = 0;
+    const hurry = this.woke?.mode === "on"; // only on mode's wakes end a build's waits early
     this.job = this.rows.snap({ maxAgeMs }).then(async (snap) => {
       const t1 = performance.now();
       const ctx = this.rows.listCtx(), found = (await runSliced(this.#candidatesGen(snap, ctx))).value, book = this.rows.facts?.book;
-      if (book && found.length) { const mints = found.map((c) => c.mint); book.want(mints); if (!(await book.settled(mints, HOLDERS_WAIT_MS))) this.stats.holdersLate++; }
+      if (book && found.length) {
+        const mints = found.map((c) => c.mint), w0 = this.now();
+        book.want(mints);
+        const w = book.settled(mints, HOLDERS_WAIT_MS); // also puts these coins first in the book's queue
+        // a fast wake came before this build's waits began (fastNext: its own build is not started yet): no wait either
+        if (fast || (hurry && this.fastNext === true)) this.stats.holdersSkipped = (this.stats.holdersSkipped ?? 0) + 1;
+        else if ((await (hurry ? Promise.race([w, this.#hurryP()]) : w)) !== true) this.stats.holdersLate++;
+        waitedMs = this.now() - w0;
+      }
       const t2 = performance.now(), run = await runSliced(this.buildGen(snap, ctx, found));
       this.stats.wallMs = { snap: r2(t1 - t0), holders: r2(t2 - t1), build: r2(performance.now() - t2) }; // where the last build's time went, by the clock
       this.stats.builds++; this.stats.lastMs = r2(run.cpuMs); this.stats.lastStep = { ms: r2(run.maxStepMs), at: run.maxStepAt ?? null };
       if (run.maxSliceMs > this.stats.maxSliceMs) this.stats.maxSliceMs = r2(run.maxSliceMs);
       if (this.groups) { // an extra of the cards, after everything else: it catches its own faults
         const t3 = performance.now();
-        await this.groups.add(run.value, snap, ctx, this.model.waves?.launchesSince?.(snap.nowS - WINDOW_S) ?? null, this.names);
+        await this.groups.add(run.value, snap, ctx, this.model.waves?.launchesSince?.(snap.nowS - WINDOW_S) ?? null, this.names, this.woke ? { fast: fast || (hurry && this.fastNext === true), hurry: hurry ? () => this.#hurryP() : null, waitedMs } : undefined);
         this.stats.wallMs.groups = r2(performance.now() - t3);
       }
       this.hit = { snap, body: run.value, builtAt: this.now() };
       return run.value;
-    }).finally(() => { this.job = null; });
+    }).finally(() => { this.job = null; const w = this.hurryW; this.hurryW = null; w?.res("done"); }); // a hurry promise lives one build: its waiters go with it
     this.job.catch((e) => { this.stats.errors++; this.log.warn?.(`new coins: ${e?.message ?? e}`); }); // logged when nobody waits for it
     return this.job;
   }
@@ -401,7 +443,9 @@ export class NewCoins {
     }
     // 5-minute buyers first, as everywhere on Discover; then the cap, then the mint
     list.sort((a, b) => b.buyers5m - a.buyers5m || b.mcapUsd - a.mcapUsd || (a.mint < b.mint ? -1 : 1));
-    const groups = groupNew(list, (r) => ctx.ids.get(r.mint) ?? null), places = this.memory.assign(groups, this.now());
+    // STORY_CARDS (lib/story-cards.mjs): on, the story index's x: key too; shadow and off, the groups as without it
+    const SC = this.storyCards, postKey = (r) => ctx.ids.get(r.mint) ?? null;
+    const groups = SC ? SC.groupNew(list, postKey, { nameRows: !!this.groups }) : groupNew(list, postKey), places = this.memory.assign(groups, this.now());
     yield "group";
     const launches = model.waves?.launchesSince?.(from) ?? null;
     const counts = launches ? yield* this.#namesGen(groups, launches) : null;
@@ -413,6 +457,9 @@ export class NewCoins {
     for (const [i, coins] of groups.entries()) {
       yield "card";
       const h = headerLine(coins.filter((r) => !nameOnly(r.storyLine)));
+      // STORY_CARDS on: the card's story (its names, its earlier coins, a borrowed header); null in shadow and off
+      // the card's copies and older coins of the name are drawn on it; GROUP_ROWS lists every coin of its names in Show all
+      const story = SC ? SC.cardStory(coins, { copies: [...(others?.[i]?.copies ?? []), ...(older?.[i]?.older ?? [])], hasLine: !!h.mint, nameRows: !!this.groups }) : null;
       const at = coins.map((r) => r.createdAt), post = rows.listPost(coins, { lead: h.mint, ids: ctx.ids, nowS });
       cards.push({
         key: places[i].key, kind: "new", coins,
@@ -423,8 +470,10 @@ export class NewCoins {
         ...(others?.[i] ?? null),
         ...(older?.[i] ?? null),
         launch: counts?.[i] ?? null, buyers5m: coins[0].buyers5m, order: places[i].order,
+        ...(story ? { story } : null),
       });
     }
+    SC?.endBuild();
     // a wallet in three coins of a card is one buyer of the card
     const many = cards.filter((c) => c.coins.length > 1);
     if (many.length) { yield* rows.cardBuyersGen(snap, NEW_TF, many); for (const c of many) { c.buyers5m = c.buyers ?? c.buyers5m; delete c.buyers; } }
@@ -497,7 +546,7 @@ export class NewCoins {
     });
   }
   /**
-   * The wallet that launched `L` (lib/waves.mjs ring), or null. A holder-reward coin's creator is an account of its own,
+   * The wallet that launched `L` (lib/launch-ring.mjs), or null. A holder-reward coin's creator is an account of its own,
    * one per coin, so counting it would make one person's five coins five wallets: the ring keeps the signer for those
    * (`by`); one restored from sqlite has only the creator, and an address no wallet can have is left out of the count.
    */

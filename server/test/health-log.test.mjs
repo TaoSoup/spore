@@ -3,12 +3,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { snapshotOf, rates } from "../scripts/health-log.mjs";
 
-const health = (up, local, tagged) => ({ uptimeS: up, narrTags: { tagged, none: 0, pending: 5, requests: local.requests, failed: local.failed, local: { mode: "fallback", api: "openai", routing: "local", vision: "no", ...local, p50Ms: 900, p95Ms: 4000 }, images: { on: true, sent: 0, noVision: 3 }, quorum: { agree: 1, escalated: 0 } }, postLines: { requests: 2, ok: 2 }, storyLinks: { headers: { requests: 1, written: 1 } } });
+const health = (up, local, tagged) => ({ uptimeS: up, narrTags: { tagged, none: 0, pending: 5, requests: local.requests, failed: local.failed, local: { mode: "on", api: "openai", routing: "local", vision: "no", ...local, p50Ms: 900, p95Ms: 4000 }, images: { on: true, sent: 0, noVision: 3 }, quorum: { agree: 1, escalated: 0 } }, postLines: { requests: 2, ok: 2 }, storyLinks: { headers: { requests: 1, written: 1 } } });
 
 test("snapshotOf keeps the counters and states the trial reads, and nothing else", () => {
   const s = snapshotOf(health(100, { requests: 10, ok: 9, failed: 1, lastError: "timeout" }, 7), 1_700_000_000_000);
   assert.equal(s.at, 1_700_000_000);
-  assert.deepEqual(s.local, { mode: "fallback", api: "openai", routing: "local", vision: "no", requests: 10, ok: 9, failed: 1, lastError: "timeout", p50Ms: 900, p95Ms: 4000 });
+  assert.deepEqual(s.local, { mode: "on", api: "openai", vision: "no", requests: 10, ok: 9, failed: 1, lastError: "timeout", p50Ms: 900, p95Ms: 4000 });
   assert.deepEqual(s.images, { on: true, sent: 0, noVision: 3 });
   assert.deepEqual(s.headers, { requests: 1, written: 1 });
   assert.equal(snapshotOf({}).local, null);

@@ -161,14 +161,14 @@ test("the held hour: the seed's older rows and anything past HOLD_S are let go; 
   again.wakeups.stop(); w.close();
 });
 
-test("a family's coins: only coins bought ($1+) in the trailing 5 min, never dust (counted), never creator-fact coins (hidden); rows carry the timeframe asked", async () => {
+test("a family's coins: only coins bought ($1+) in the trailing 5 min, never dust (counted), a relaunch listed like any coin (owner, Dec 18: nothing hidden for its creator); rows carry the timeframe asked", async () => {
   const w = world();
   const E = [0, 1, 2].map((i) => w.coin(mintN(140 + i), `E${i}`));
   const dust = w.coin(mintN(143), "DUST", { vq: "1000000000" });           // a $0.01 cap
   const sold = w.coin(mintN(144), "SOLD");                                  // bought in the burst only, then sold
   const L = mintN(9, 9);
   w.coin(mintN(145), "DUP", { launcher: L, createdAt: OLD - 100 });
-  const relaunch = w.coin(mintN(146), "DUP", { launcher: L });              // a relaunch of its ticker under PAR
+  const relaunch = w.coin(mintN(146), "DUP", { launcher: L });              // a relaunch of its ticker under PAR: listed
   for (let i = 0; i < 50; i++) w.trade([...E, dust, sold, relaunch][i % 6], `b${i}`, K0 * B + i);
   w.trade(sold, "x", K0 * B + 200, { isBuy: false });
   for (const m of [E[0], E[1], dust, relaunch]) w.trade(m, `late${m.slice(0, 4)}`, K0 * B + 250);
@@ -176,18 +176,17 @@ test("a family's coins: only coins bought ($1+) in the trailing 5 min, never dus
   const body = await w.wk.serve("1h");
   const [f] = body.families;
   assert.equal(body.tf, "1h");
-  assert.deepEqual(f.coins.map((c) => c.symbol), ["E0", "E1", "SOLD", "E2"], "every one was bought in the trailing 5 min (the burst is inside it): 10, 10, 8 and 8 buyers, SOLD's sale adds to its volume");
-  assert.deepEqual([f.hidden, f.dust, f.more], [1, 1, 0]);
+  assert.deepEqual(f.coins.map((c) => c.symbol), ["E0", "E1", "DUP", "SOLD", "E2"], "every one was bought in the trailing 5 min (the burst is inside it): 10, 10, 9, 8 and 8 buyers, SOLD's sale adds to its volume");
+  assert.deepEqual([f.hidden, f.dust, f.more], [0, 1, 0]);
   assert.ok(f.coins.every((c) => c.buyers5m >= 1));
   // 4 min later only E0, E1 (and the dust, still left out) were bought within 5 min
   w.wk.forget();
   w.clock.t = (K0 * B + 250 + 240) * 1000;
   const [g] = (await w.wk.serve("5m")).families;
-  assert.deepEqual([g.coins.map((c) => c.symbol), g.dust, g.more, g.hidden], [["E0", "E1"], 1, 0, 1], "SOLD was only sold in the 5 min: not in more, which counts coins bought, as the headline does");
+  assert.deepEqual([g.coins.map((c) => c.symbol), g.dust, g.more, g.hidden], [["E0", "E1", "DUP"], 1, 0, 0], "SOLD was only sold in the 5 min: not in more, which counts coins bought, as the headline does");
   assert.equal(g.coinsTrading, g.coins.length + g.more + g.hidden + g.dust);
   assert.deepEqual(g.coins[0].tf.buyers, 1);
-  // once nothing of the family traded in the 5 minutes, the relaunch is no longer counted as hidden (it was counted
-  // for as long as the wake-up lasted, beside two counts over 5 minutes)
+  // once nothing of the family traded in the 5 minutes, nothing is listed or counted
   w.wk.forget();
   w.clock.t = (K0 * B + 250 + 300 + GRACE_S + 1) * 1000; // the trailing window is moved to 5 s ago: its buys leave up to 5 s after the rows'
   const [h] = (await w.wk.serve("5m")).families;
@@ -195,7 +194,7 @@ test("a family's coins: only coins bought ($1+) in the trailing 5 min, never dus
   w.close();
 });
 
-test("/api/trending: most buyers who have not sold over the timeframe, then volume, then the mint; at most 50; no coin nobody bought, no dust, no creator-fact coin; parent and family tags", async () => {
+test("/api/trending: most buyers who have not sold over the timeframe, then volume, then the mint; at most 50; no coin nobody bought, no dust; a relaunch listed like any coin (owner, Dec 18); parent and family tags", async () => {
   const w = world();
   const E = [0, 1, 2].map((i) => w.coin(mintN(150 + i), `E${i}`));
   const root = w.coin(mintN(160, 2), "ROOT", { parent: null, createdAt: OLD });
@@ -219,12 +218,12 @@ test("/api/trending: most buyers who have not sold over the timeframe, then volu
   assert.deepEqual([body.floor, body.floor5m, body.candidates], [0, 0, 6], "5m: no floor; ROOT, E0-E2, the dust coin and the relaunch were bought");
   assert.deepEqual(asked, body.rows.map((r) => r.mint), "holder reads are asked for the listed rows only, in list order (not the dust row)");
   assert.equal(body.rows[0].safety.state, "pending");
-  assert.deepEqual(body.rows.map((r) => r.symbol), ["ROOT", "E0", "E1", "E2"], "E0 and E1 have 17 buyers, E2 16");
-  const [r0, e0] = body.rows;
+  assert.deepEqual(body.rows.map((r) => r.symbol), ["DUP", "ROOT", "E0", "E1", "E2"], "the relaunch's 80 buyers first (no creator exclusion); E0 and E1 have 17 buyers, E2 16");
+  const [, r0, e0] = body.rows;
   assert.deepEqual([r0.parent, r0.family, r0.tf.buyers, r0.sinceStart], [null, null, 60, null], "a SOL root: no parent");
   assert.deepEqual(e0.parent, { mint: PAR, symbol: "PAR", image: `/api/img?u=${encodeURIComponent("https://ipfs.io/ipfs/img-PAR")}` });
   assert.deepEqual([e0.family, typeof e0.sinceStart], ["live", "number"], "its family is waking: tagged live, sinceStart measured");
-  assert.deepEqual(Object.keys(e0), ["mint", "name", "symbol", "image", "createdAt", "existing", "mcapUsd", "priceUsd", "sinceStart", "buyers5m", "tf", "liqUsd", "spark", "safety", "firstSeenAt", "graduated", "thin", "parent", "family"]);
+  assert.deepEqual(Object.keys(e0), ["mint", "name", "symbol", "image", "createdAt", "existing", "mcapUsd", "priceUsd", "sinceStart", "buyers5m", "tf", "liqUsd", "spark", "safety", "firstSeenAt", "graduated", "thin", "fl", "parent", "family"]);
   assert.equal(e0.liqUsd, 0, "no real quote on its curve: its 1e9 PAR of virtual quote is not liquidity");
   // the 1h list is its own build; cached 5 s per timeframe
   assert.deepEqual((await w.rows.trending("1h")).tf, "1h");
@@ -238,7 +237,7 @@ test("/api/trending: most buyers who have not sold over the timeframe, then volu
   w.clock.t = (K0 * B + 220) * 1000;
   const big = await w.rows.trending("5m");
   assert.equal(big.rows.length, TREND_MAX);
-  assert.deepEqual(big.rows.slice(0, 6).map((r) => r.symbol), ["ROOT", "E0", "E1", "E2", "M59", "M58"], "1 buyer each: the larger volume first");
+  assert.deepEqual(big.rows.slice(0, 6).map((r) => r.symbol), ["DUP", "ROOT", "E0", "E1", "E2", "M59"], "1 buyer each: the larger volume first");
   assert.equal(big.candidates, 66, "every coin somebody bought, the ones not listed too");
   w.close();
 });
@@ -990,41 +989,23 @@ test("stories with narrative tags: the snapshot offers coins with 10+ buyers, th
   const app = await serveApp(w, { narrTags: narr });
   try {
     const h = (await app.get("/api/health")).body.narrTags;
-    assert.deepEqual([h.on, h.tagged, h.none, h.narratives, h.pending, h.requestsToday, h.capped, h.lastError], [true, 2, 1, 1, 0, 1, false, null]);
+    assert.deepEqual([h.on, h.tagged, h.none, h.narratives, h.pending, h.requests, h.lastError], [true, 2, 1, 1, 0, 1, null]);
   } finally { await app.close(); }
   narr.stop(); w.close();
 });
 
-test("story gate: shadow records a passing story and leaves the body unchanged; on ranks passing stories first and the card carries gate", async () => {
-  const idAt = (s, n = 0) => String(((BigInt(s * 1000) - 1288834974657n) << 22n) + BigInt(n));
-  const T0 = K0 * B;
-  for (const mode of ["shadow", "on"]) {
-    const w = world();
-    const X = idAt(T0 - 600, 1);
-    const E = [0, 1, 2].map((i) => w.coin(mintN(290 + i), `G${i}`));
-    for (const m of E) w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: null, description: null, twitter: `https://x.com/a/status/${X}`, telegram: null, website: null, fetchedAt: 1, ok: true });
-    for (let i = 0; i < 51; i++) w.trade(E[i % 3], `w${i}`, T0 + i, { usd: 20 });
-    const records = new Map([[X, { id: X, state: "ok", handle: "poster", text: "big news", flagged: false }]]);
-    const posts = { peek: (id) => records.get(id) ?? null, canQueue: () => "cached", want: () => "cached", state: () => "idle", snapshot: () => ({}), start() {}, stop() {} };
-    w.wk.attach({ narrative: new Narrative({ model: w.model, posts, now: w.clock.now, log: quiet }) });
-    w.rows.attachStoryGate({ mode, cfg: { minBuyers: 10, minInflowSol: 1 } });
-    w.model.attention.liftOf = (k) => (k === X ? { last30: 51, base30: null, old: false } : null); // a young story: the floor
-    w.clock.t = (T0 + 100) * 1000;
-    const b = await w.rows.stories("5m");
-    const rec = w.db.storyGateRecent(0);
-    assert.deepEqual(rec.map((r) => [r.key, r.mode, r.buyers, r.coins5, r.why.pass]), [[X, mode, 51, 3, true]], `${mode}: one record`);
-    assert.equal(rec[0].title, "@poster: big news");
-    const gate = b.cards[0].gate;
-    if (mode === "shadow") assert.equal(gate, undefined, "shadow: the body is unchanged");
-    else {
-      assert.deepEqual([gate.pass, gate.buyers30m, gate.lift, gate.coins5], [true, 51, 17, 3], "on: a young story, 51 against the floor of 3");
-      const h = await w.rows.stories("1h");
-      assert.deepEqual(h.cards[0].gate, gate, "another timeframe reuses the 5-minute verdict");
-      assert.equal(w.db.storyGateRecent(0).length, 1, "and records nothing of its own");
-    }
-    assert.equal(w.rows.snapshot().storyGate.passing, 1);
-    w.rows.stopStoryGate(); w.close();
-  }
+test("story gate retired (owner, Dec 18): the rows have no gate to attach, no gate in the snapshot or on a card, and no story_gate rows are written (the table is kept)", async () => {
+  const w = world();
+  assert.equal(typeof w.rows.attachStoryGate, "undefined");
+  assert.equal(typeof w.rows.stopStoryGate, "undefined");
+  const E = [0, 1, 2].map((i) => w.coin(mintN(290 + i), `G${i}`));
+  for (let i = 0; i < 51; i++) w.trade(E[i % 3], `w${i}`, K0 * B + i, { usd: 20 });
+  w.clock.t = (K0 * B + 100) * 1000;
+  const b = await w.rows.stories("5m");
+  assert.ok(b.cards.every((c) => !("gate" in c)) && b.loose.every((r) => !("gate" in r)));
+  assert.equal("storyGate" in w.rows.snapshot(), false);
+  assert.equal(w.db.storyGateRecent(0).length, 0);
+  w.rows.stopTimers(); w.close();
 });
 
 test("story lines in the stories body: a model's line rides on its row and heads a card with no post (the most-bought coin's, marked ai and coin_line); a listed coin tagged before lines is read once more for its line alone", async () => {
@@ -1328,14 +1309,14 @@ test("story links on, STORY_HEADERS_THIN: a server header heads the card as a se
   const L = linkWorld(), w = L.w;
   const ids = new StoryIds({ db: w.db, now: w.clock.now, log: quiet });
   const before = await (async () => { const W = linkWorld(); const I = new StoryIds({ db: W.w.db, now: W.w.clock.now, log: quiet }); W.w.rows.attach({ narr: W.narr, links: { mode: "on", ids: I, headers: { on: true, headerOf: () => null, snapshot: () => ({ on: true }) } } }); const b = await W.w.rows.stories("5m"); W.w.close(); return b.cards[0].line; })();
-  const headers = { on: true, headerOf: () => ({ title: "World Liberty Financial", claim: "Two coins; no texts or posts say more about World Liberty Financial", by: "server", n: 2 }), snapshot: () => ({ on: true, waiting: 0 }) };
+  const headers = { on: true, headerOf: () => ({ title: "World Liberty Financial", claim: "No story yet", by: "server" }), snapshot: () => ({ on: true, waiting: 0 }) };
   w.rows.attach({ narr: L.narr, links: { mode: "on", ids, headers } });
   const b = await w.rows.stories("5m");
   const c = b.cards[0];
   assert.equal(before?.by ?? "server", "server", "without it the card had the server's own name-only header (or none)");
   // `n`: the coins the claim counts, so the page says its own count when it counts otherwise (web lib/discover.ts lineBase)
-  assert.deepEqual(c.line, { subject: "World Liberty Financial", happened: "Two coins; no texts or posts say more about World Liberty Financial", kind: "thin", by: "server", quote: false, chips: [], n: 2 });
-  assert.deepEqual(c.story, { id: "s:1", title: "World Liberty Financial", claim: "Two coins; no texts or posts say more about World Liberty Financial", by: "server" });
+  assert.deepEqual(c.line, { subject: "World Liberty Financial", happened: "No story yet", kind: "thin", by: "server", quote: false, chips: [] });
+  assert.deepEqual(c.story, { id: "s:1", title: "World Liberty Financial", claim: "No story yet", by: "server" });
   assert.equal(w.rows.linksSnapshot().headers.server, 1);
   w.close();
 });
@@ -1408,12 +1389,13 @@ test("stories with burst links: on, coins several deployers named for an open bu
       // exact carriers' word is the Pump Stocks copies' "stocks"
       assert.deepEqual(card.burst, { stem: "stock", word: "stocks", coinsN: 3, named: 3, deployers: 3, spanS: 20, since: T0 - 60, windowS: 600 });
       assert.equal(card.narrative.title, "stocks");
-      assert.deepEqual(card.line, { subject: "stocks", happened: "3 new coins named for this word within 1 min, from 3 deployers", kind: "thin", by: "server", quote: false, chips: ["burst"] });
+      assert.ok(!card.line || !/\d+ (?:new )?coins/.test(card.line.happened), `no counted header (owner, Dec 18): ${JSON.stringify(card.line)}`);
+      assert.ok(!card.line?.chips?.includes("burst"));
       assert.ok(card.coins.every((r) => r.why?.how === "burst" && r.why.ref === "stocks"), "the row says the word as written, not the stem");
       assert.deepEqual(b.loose.map((r) => r.symbol), ["INUK"]);
       assert.ok(book.ticks >= 1, "the book is re-tested by the build");
       const h = (await app.get("/api/health")).body.burstLinks;
-      assert.deepEqual([h.mode, h.open, h.labels, h.textJoined, h.cut, h.headers >= 1, h.shadow, h.rejected.stop], ["on", 1, 1, 0, 0, true, null, 1]);
+      assert.deepEqual([h.mode, h.open, h.labels, h.textJoined, h.cut, h.headers, h.shadow, h.rejected.stop], ["on", 1, 1, 0, 0, undefined, null, 1]);
     } finally { await app.close(); w.close(); }
   }
   {
@@ -2253,4 +2235,21 @@ test("WAVE_CARDS: off and shadow serve the same body (shadow fills health and to
     assert.equal(H2.origin.lead, H2.wave.lead.mint, "the deployer facts are the lead's");
     assert.deepEqual(w.rows.snapshot().waveCards.header, { mode: "on", withPost: 0, withLead: 1 });
   } finally { L.close(); }
+});
+
+test("row fl: Mayhem, holder rewards, an X post or account, a website and Telegram as small flags; a plain coin has fl {}", () => {
+  const w = world();
+  const plain = w.coin(mintN(900), "PLN");
+  const may = w.coin(mintN(901), "MAY", { extra: { mayhem: true, holderReward: true } });
+  const post = w.coin(mintN(902), "PST"), acct = w.coin(mintN(903), "ACT");
+  const meta = (m, o) => w.model.setMeta(`https://ipfs.io/ipfs/${m}`, { image: null, description: null, twitter: null, telegram: null, website: null, fetchedAt: 1, ok: true, ...o });
+  meta(post, { twitter: "https://x.com/someone/status/1234567890123456789", website: "https://example.org", telegram: "https://t.me/group" });
+  meta(acct, { twitter: "https://x.com/someone", website: "https://x.com/someone" });
+  const snap = w.snap();
+  const r = (m) => w.rows.row(w.model.get(m), snap, "5m");
+  assert.deepEqual(r(plain).fl, {}, "no flags: an empty object (the page reads a missing key as an older server)");
+  assert.deepEqual(r(may).fl, { m: 1, h: 1 });
+  assert.deepEqual(r(post).fl, { x: "post", w: 1, t: 1 });
+  assert.deepEqual(r(acct).fl, { x: "acct" }, "an X link as the website is not a site");
+  w.close();
 });
