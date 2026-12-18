@@ -480,6 +480,8 @@ const metaGc = cfg.metaGcHours > 0 ? setInterval(() => { metahost.gc({ reference
 const checkpoint = setInterval(() => { if (checkpointer.state !== "worker") db.checkpoint(); }, 15 * 60_000); checkpoint.unref();
 
 try { await indexer.start(); } catch (e) { log.error(`indexer failed to start: ${e.stack ?? e}`); process.exitCode = 1; shutdown("indexer"); }
+// Declared before the indexer start: a failed start calls shutdown(), which reads it.
+let stopping = false;
 // Off-chain metadata for every tracked coin (DESIGN §11.5): a background sweep every minute, by
 // locked value then recency; HTTP to gateways only, so it never competes with the RPC lanes. The first sweep too runs
 // in slices: the server is answering requests by now.
@@ -522,7 +524,6 @@ if (liveAgents) {
  * in-flight requests finish, then checkpoint and close sqlite. A hard exit after 8 s guards
  * against a stuck socket; PM2/systemd both wait that long (kill_timeout / TimeoutStopSec).
  */
-let stopping = false;
 function shutdown(signal) {
   if (stopping) return;
   stopping = true;
